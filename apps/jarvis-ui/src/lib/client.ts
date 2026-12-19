@@ -24,7 +24,6 @@ import type {
   ThreadWorkspacePatch,
   UpsertAutomationRequest,
   WorkspaceDiffResponse,
-  WorkspaceExecResponse,
   WorkspaceFileResponse,
   WorkspaceTreeResponse,
 } from "../types/jarvis";
@@ -400,21 +399,6 @@ export class JarvisClient {
     if (root) params.set("root", root);
     params.set("path", path);
     return this.request(`/api/workspace/diff?${params.toString()}`);
-  }
-
-  execWorkspaceCommand(
-    workingDirectory: string | null | undefined,
-    command: string,
-    timeoutSecs = 30
-  ): Promise<WorkspaceExecResponse> {
-    return this.request("/api/workspace/exec", {
-      method: "POST",
-      body: JSON.stringify({
-        working_directory: workingDirectory || undefined,
-        command,
-        timeout_secs: timeoutSecs,
-      }),
-    });
   }
 
   connectEventStream(

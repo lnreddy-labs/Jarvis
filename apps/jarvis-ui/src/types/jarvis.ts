@@ -428,7 +428,7 @@ export interface UpsertAutomationRequest {
   max_steps?: number;
 }
 
-export type RightPanelTab = "files" | "terminal" | "browser" | "tasks";
+export type RightPanelTab = "files" | "browser" | "tasks";
 
 export interface WorkspaceChangedFile {
   path: string;
@@ -465,14 +465,4 @@ export interface WorkspaceFileResponse {
 export interface WorkspaceDiffResponse {
   path: string;
   diff: string;
-}
-
-export interface WorkspaceExecResponse {
-  cwd: string;
-  command: string;
-  exit_code: number;
-  stdout: string;
-  stderr: string;
-  duration_ms: number;
-  timed_out: boolean;
 }

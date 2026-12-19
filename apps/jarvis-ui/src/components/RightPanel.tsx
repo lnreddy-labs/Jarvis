@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
 import type {
   ApprovalRecord,
@@ -11,7 +11,6 @@ import type {
   SubagentRunRecord,
   ThreadRecord,
   WorkspaceDiffResponse,
-  WorkspaceExecResponse,
   WorkspaceFileResponse,
   WorkspaceTreeResponse,
 } from "../types/jarvis";
@@ -45,16 +44,6 @@ interface RightPanelProps {
   onCancelRun: (runId: string, threadId?: string) => Promise<void>;
   onReplayRun: (runId: string) => Promise<void>;
   onSendToChat: (prompt: string) => void;
-}
-
-interface TerminalEntry {
-  id: string;
-  command: string;
-  cwd: string;
-  running: boolean;
-  result?: WorkspaceExecResponse;
-  error?: string;
-  startedAt: number;
 }
 
 function getBasename(p?: string | null): string {
@@ -142,15 +131,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
 
-  // ---------------- TERMINAL STATE ----------------
-  const [termCwd, setTermCwd] = useState<string>(workingDir);
-  const [termEntries, setTermEntries] = useState<TerminalEntry[]>([]);
-  const [termInput, setTermInput] = useState("");
-  const [termHistory, setTermHistory] = useState<string[]>([]);
-  const [historyIdx, setHistoryIdx] = useState<number>(-1);
-  const [termRunning, setTermRunning] = useState(false);
-  const termBottomRef = useRef<HTMLDivElement>(null);
-
   // ---------------- BROWSER STATE ----------------
   const [browserSubMode, setBrowserSubMode] = useState<"live" | "captures">("live");
   const [urlInput, setUrlInput] = useState("");
@@ -164,7 +144,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   // Reset directory navigation when workspace root changes
   useEffect(() => {
     setRelDir("");
-    setTermCwd(workingDir);
     setSelectedFilePath(null);
     setFileData(null);
     setDiffData(null);
@@ -244,48 +223,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       // ignore
     }
   };
-
-  // Terminal execution
-  const runTerminalCommand = async (rawCommand: string) => {
-    const cmd = rawCommand.trim();
-    if (!cmd || termRunning) return;
-    const effectiveCwd = termCwd || workingDir || ".";
-    const entryId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setTermInput("");
-    setHistoryIdx(-1);
-    setTermHistory((prev) => [cmd, ...prev.filter((c) => c !== cmd)].slice(0, 40));
-    setTermRunning(true);
-    setTermEntries((prev) => [
-      ...prev,
-      { id: entryId, command: cmd, cwd: effectiveCwd, running: true, startedAt: Date.now() },
-    ]);
-
-    try {
-      const res = await jarvisClient.execWorkspaceCommand(effectiveCwd || null, cmd, 45);
-      if (res.cwd) setTermCwd(res.cwd);
-      setTermEntries((prev) =>
-        prev.map((e) => (e.id === entryId ? { ...e, running: false, cwd: res.cwd, result: res } : e))
-      );
-      // Refresh git/files quietly in case command modified files
-      if (treeData) void loadTree(relDir);
-    } catch (err) {
-      setTermEntries((prev) =>
-        prev.map((e) =>
-          e.id === entryId
-            ? { ...e, running: false, error: err instanceof Error ? err.message : String(err) }
-            : e
-        )
-      );
-    } finally {
-      setTermRunning(false);
-    }
-  };
-
-  useEffect(() => {
-    if (activeTab === "terminal") {
-      termBottomRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [termEntries, activeTab]);
 
   // Browser captures from thread messages
   const capturedScreenshots = useMemo<ImageAttachment[]>(() => {
@@ -399,20 +336,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </svg>
             <span>Files</span>
             {changedCount > 0 && <span className="rp-tab-badge">{changedCount}</span>}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "terminal"}
-            className={`rp-tab ${activeTab === "terminal" ? "active" : ""}`}
-            onClick={() => onSelectTab("terminal")}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points="4 17 10 11 4 5" />
-              <line x1="12" y1="19" x2="20" y2="19" />
-            </svg>
-            <span>Terminal</span>
           </button>
 
           <button
@@ -753,149 +676,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         </div>
       )}
 
-      {/* ==================== TAB 2: SESSION TERMINAL ==================== */}
-      {activeTab === "terminal" && (
-        <div className="rp-body rp-terminal-wrap">
-          <div className="rp-subbar">
-            <span className="rp-term-cwd truncate" title={termCwd || workingDir}>
-              PS {getBasename(termCwd || workingDir)}
-            </span>
-            <div className="rp-subbar-right">
-              <button
-                type="button"
-                className="rp-mini-btn"
-                disabled={termRunning}
-                onClick={() => void runTerminalCommand("git status -sb")}
-              >
-                git status
-              </button>
-              <button
-                type="button"
-                className="rp-mini-btn"
-                disabled={termRunning}
-                onClick={() => void runTerminalCommand("git log -n 5 --oneline")}
-              >
-                git log
-              </button>
-              {termEntries.length > 0 && (
-                <button
-                  type="button"
-                  className="rp-mini-btn"
-                  onClick={() => setTermEntries([])}
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="rp-term-output">
-            {termEntries.length === 0 ? (
-              <div className="rp-empty-state">
-                Run commands directly inside <code>{workingDir || "workspace"}</code>. Use ↑/↓ for history or click <strong>Send to chat</strong> on any output.
-              </div>
-            ) : (
-              termEntries.map((entry) => (
-                <div key={entry.id} className="rp-term-block">
-                  <div className="rp-term-cmd-row">
-                    <span className="rp-term-prompt">&gt;</span>
-                    <code className="rp-term-cmd">{entry.command}</code>
-                    <div className="rp-term-cmd-meta">
-                      {entry.running ? (
-                        <span className="rp-term-pill running">running…</span>
-                      ) : entry.result ? (
-                        <>
-                          <span
-                            className={`rp-term-pill ${
-                              entry.result.exit_code === 0 ? "ok" : "err"
-                            }`}
-                          >
-                            exit {entry.result.exit_code}
-                          </span>
-                          <span className="rp-term-dur">{entry.result.duration_ms}ms</span>
-                          <button
-                            type="button"
-                            className="rp-mini-btn"
-                            title="Send command output to active chat"
-                            onClick={() => {
-                              const combined = [entry.result?.stdout, entry.result?.stderr]
-                                .filter(Boolean)
-                                .join("\n")
-                                .trim()
-                                .slice(0, 4000);
-                              onSendToChat(
-                                `Here is the output of \`${entry.command}\` (exit ${entry.result?.exit_code}):\n\`\`\`\n${combined || "(no output)"}\n\`\`\`\nPlease analyze this.`
-                              );
-                            }}
-                          >
-                            → Chat
-                          </button>
-                        </>
-                      ) : null}
-                    </div>
-                  </div>
-                  {entry.error && <pre className="rp-term-stderr">{entry.error}</pre>}
-                  {entry.result?.stdout && (
-                    <pre className="rp-term-stdout">{entry.result.stdout}</pre>
-                  )}
-                  {entry.result?.stderr && (
-                    <pre className="rp-term-stderr">{entry.result.stderr}</pre>
-                  )}
-                  {entry.result && !entry.result.stdout && !entry.result.stderr && (
-                    <div className="rp-term-empty-out">(no output)</div>
-                  )}
-                </div>
-              ))
-            )}
-            <div ref={termBottomRef} />
-          </div>
-
-          <form
-            className="rp-term-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runTerminalCommand(termInput);
-            }}
-          >
-            <span className="rp-term-prompt">PS&gt;</span>
-            <input
-              type="text"
-              className="rp-term-input"
-              value={termInput}
-              disabled={termRunning}
-              placeholder="Run PowerShell command in workspace..."
-              onChange={(e) => setTermInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowUp" && termHistory.length > 0) {
-                  e.preventDefault();
-                  const nextIdx = Math.min(historyIdx + 1, termHistory.length - 1);
-                  setHistoryIdx(nextIdx);
-                  setTermInput(termHistory[nextIdx]);
-                } else if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  if (historyIdx <= 0) {
-                    setHistoryIdx(-1);
-                    setTermInput("");
-                  } else {
-                    const nextIdx = historyIdx - 1;
-                    setHistoryIdx(nextIdx);
-                    setTermInput(termHistory[nextIdx]);
-                  }
-                }
-              }}
-            />
-            <button
-              type="submit"
-              className="rp-mini-btn rp-mini-btn-accent"
-              disabled={termRunning || !termInput.trim()}
-            >
-              Run
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* ==================== TAB 3: BROWSER & PLAYWRIGHT ==================== */}
+      {/* ==================== TAB 2: BROWSER & PLAYWRIGHT ==================== */}
       {activeTab === "browser" && (
         <div className="rp-body rp-browser-wrap">
           <form

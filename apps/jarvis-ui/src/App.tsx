@@ -78,7 +78,7 @@ export const App: React.FC = () => {
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>(() => {
     try {
       const saved = window.localStorage.getItem("jarvis.rightPanel.tab");
-      if (saved === "files" || saved === "terminal" || saved === "browser" || saved === "tasks") {
+      if (saved === "files" || saved === "browser" || saved === "tasks") {
         return saved;
       }
     } catch {

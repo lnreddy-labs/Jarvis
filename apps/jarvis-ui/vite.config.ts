@@ -5,6 +5,9 @@ const isTauri = Boolean(process.env.TAURI_ENV_PLATFORM);
 
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    dedupe: ["react", "react-dom"],
+  },
   clearScreen: false,
   server: {
     host: isTauri ? "127.0.0.1" : "0.0.0.0",

@@ -196,7 +196,6 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/workspace/tree", get(workspace_tree))
         .route("/api/workspace/file", get(workspace_file))
         .route("/api/workspace/diff", get(workspace_diff))
-        .route("/api/workspace/exec", post(workspace_exec))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(runtime)
@@ -1761,15 +1760,6 @@ struct WorkspaceFileQuery {
     path: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct WorkspaceExecRequest {
-    #[serde(default)]
-    working_directory: Option<String>,
-    command: String,
-    #[serde(default)]
-    timeout_secs: Option<u64>,
-}
-
 #[derive(Debug, Serialize)]
 struct WorkspaceChangedFile {
     path: String,
@@ -2159,99 +2149,4 @@ async fn workspace_diff(
         })),
     )
         .into_response()
-}
-
-async fn workspace_exec(
-    State(rt): State<Arc<AgentRuntime>>,
-    Json(req): Json<WorkspaceExecRequest>,
-) -> impl IntoResponse {
-    let command = req.command.trim();
-    if command.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "command cannot be empty" })),
-        )
-            .into_response();
-    }
-
-    let root = match resolve_workspace_root(&rt, req.working_directory.as_deref()) {
-        Ok(r) => r,
-        Err(err) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
-        }
-    };
-
-    let timeout_secs = req.timeout_secs.unwrap_or(30).clamp(1, 120);
-    let started = std::time::Instant::now();
-    const CWD_MARKER: &str = "__JARVIS_CWD__=";
-
-    let mut cmd = if cfg!(windows) {
-        let wrapped = format!(
-            "$__jarvis_ec = 0; try {{ {command}; if ($null -ne $LASTEXITCODE) {{ $__jarvis_ec = $LASTEXITCODE }} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $__jarvis_ec = 1 }}; Write-Output ('{CWD_MARKER}' + (Get-Location).Path); exit $__jarvis_ec"
-        );
-        let mut c = tokio::process::Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
-        c
-    } else {
-        let wrapped = format!(
-            "{command}\n__ec=$?\nprintf '\\n{CWD_MARKER}%s\\n' \"$PWD\"\nexit $__ec"
-        );
-        let mut c = tokio::process::Command::new("sh");
-        c.args(["-lc", &wrapped]);
-        c
-    };
-    cmd.current_dir(&root);
-
-    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output()).await {
-        Ok(Ok(output)) => {
-            let duration_ms = started.elapsed().as_millis() as u64;
-            let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let mut next_cwd = strip_windows_verbatim(&root);
-            let mut clean_lines: Vec<&str> = Vec::new();
-            for line in raw_stdout.lines() {
-                if let Some(rest) = line.trim().strip_prefix(CWD_MARKER) {
-                    let trimmed = rest.trim();
-                    if !trimmed.is_empty() {
-                        next_cwd = trimmed.to_string();
-                    }
-                } else {
-                    clean_lines.push(line);
-                }
-            }
-            let stdout = clean_lines.join("\n");
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let exit_code = output.status.code().unwrap_or(-1);
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "cwd": next_cwd,
-                    "command": command,
-                    "exit_code": exit_code,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "duration_ms": duration_ms,
-                    "timed_out": false,
-                })),
-            )
-                .into_response()
-        }
-        Ok(Err(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("failed to execute command: {err}") })),
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::OK,
-            Json(json!({
-                "cwd": strip_windows_verbatim(&root),
-                "command": command,
-                "exit_code": -1,
-                "stdout": "",
-                "stderr": format!("Command timed out after {timeout_secs}s"),
-                "duration_ms": started.elapsed().as_millis() as u64,
-                "timed_out": true,
-            })),
-        )
-            .into_response(),
-    }
 }
