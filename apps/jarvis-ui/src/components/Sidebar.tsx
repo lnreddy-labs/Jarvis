@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentSummary,
   ApprovalRecord,
@@ -7,7 +7,6 @@ import type {
   RunRecord,
   SubagentRunRecord,
   ThreadRecord,
-  TriggerSpec,
   WorkspaceTab,
 } from "../types/jarvis";
 
@@ -30,7 +29,7 @@ interface SidebarProps {
   providersStatus: ProvidersStatusResponse | null;
   onSelectTab: (tab: WorkspaceTab) => void;
   onSelectThread: (threadId: string) => void;
-  onNewSession: () => void;
+  onNewSession: (workingDirectory?: string) => void;
   onDeleteThread: (threadId: string) => Promise<void> | void;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => void;
   onOpenStudio: () => void;
@@ -39,18 +38,21 @@ interface SidebarProps {
   onToggleInspector: () => void;
 }
 
-function formatTriggerCompact(t: TriggerSpec): string {
-  switch (t.type) {
-    case "cron":
-      return `cron ${t.expression}`;
-    case "interval":
-      return t.every_secs >= 60
-        ? `every ${Math.round(t.every_secs / 60)}m`
-        : `every ${t.every_secs}s`;
-    case "event":
-      return `on ${t.topic}`;
-    case "manual":
-      return "manual";
+type ThreadFilterKind = "all" | "chats" | "auto";
+type ThreadGroupMode = "workspace" | "time";
+
+const PINNED_STORAGE_KEY = "jarvis.sidebar.pinnedThreads.v1";
+const GROUP_MODE_STORAGE_KEY = "jarvis.sidebar.groupMode.v1";
+const FILTER_KIND_STORAGE_KEY = "jarvis.sidebar.filterKind.v1";
+
+function loadStringArray(key: string): string[] {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
   }
 }
 
@@ -60,6 +62,39 @@ function getFolderBasename(fullPath?: string | null): string | null {
   if (!trimmed) return null;
   const parts = trimmed.split(/[\\/]/).filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : trimmed;
+}
+
+function formatCompactTime(iso: string, nowMs: number): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return "now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 7) return `${days}d`;
+  const d = new Date(ts);
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function timeBucketFor(iso: string, now: Date): "Today" | "Yesterday" | "Previous 7 Days" | "Earlier" {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Earlier";
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const ts = d.getTime();
+  if (ts >= startOfToday) return "Today";
+  if (ts >= startOfToday - 86_400_000) return "Yesterday";
+  if (ts >= startOfToday - 7 * 86_400_000) return "Previous 7 Days";
+  return "Earlier";
+}
+
+interface ThreadGroup {
+  key: string;
+  label: string;
+  workingDirectory?: string | null;
+  threads: ThreadRecord[];
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -83,41 +118,117 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectThread,
   onNewSession,
   onDeleteThread,
-  onTriggerAgent,
-  onOpenStudio,
   onOpenPalette,
   onToggleSidebar,
   onToggleInspector,
 }) => {
+  const [searchOpen, setSearchOpen] = useState(false);
   const [filter, setFilter] = useState("");
+  const [filterKind, setFilterKind] = useState<ThreadFilterKind>(() => {
+    try {
+      const saved = window.localStorage.getItem(FILTER_KIND_STORAGE_KEY);
+      if (saved === "chats" || saved === "auto" || saved === "all") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "all";
+  });
+  const [groupMode, setGroupMode] = useState<ThreadGroupMode>(() => {
+    try {
+      const saved = window.localStorage.getItem(GROUP_MODE_STORAGE_KEY);
+      if (saved === "time" || saved === "workspace") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "workspace";
+  });
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadStringArray(PINNED_STORAGE_KEY));
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (searchOpen) {
+      window.setTimeout(() => searchInputRef.current?.focus(), 20);
+    }
+  }, [searchOpen]);
+
+  const updateFilterKind = (next: ThreadFilterKind) => {
+    setFilterKind(next);
+    try {
+      window.localStorage.setItem(FILTER_KIND_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleGroupMode = () => {
+    const next: ThreadGroupMode = groupMode === "workspace" ? "time" : "workspace";
+    setGroupMode(next);
+    try {
+      window.localStorage.setItem(GROUP_MODE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const togglePin = (e: React.MouseEvent, threadId: string) => {
+    e.stopPropagation();
+    setPinnedIds((prev) => {
+      const next = prev.includes(threadId)
+        ? prev.filter((id) => id !== threadId)
+        : [threadId, ...prev];
+      try {
+        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const toggleCollapseGroup = (key: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   const agentNameById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const a of agents) {
-      map.set(a.id, a.name);
-    }
+    for (const a of agents) map.set(a.id, a.name);
     return map;
   }, [agents]);
 
-  const { attentionThreads, recentThreads, filteredAgents } = useMemo(() => {
-    const q = filter.trim().toLowerCase();
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
-    const sortedThreads = [...threads]
+  const { attentionThreads, pinnedThreads, groupedThreads, totalFilteredCount } = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    const now = new Date(nowMs);
+
+    const sorted = [...threads]
       .filter((t) => {
+        const isAuto = t.agent_id !== "jarvis";
+        if (filterKind === "chats" && isAuto) return false;
+        if (filterKind === "auto" && !isAuto) return false;
         if (!q) return true;
         return (
           t.title.toLowerCase().includes(q) ||
           t.agent_id.toLowerCase().includes(q) ||
+          (agentNameById.get(t.agent_id) ?? "").toLowerCase().includes(q) ||
           (t.working_directory ?? "").toLowerCase().includes(q)
         );
       })
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 
     const attention: ThreadRecord[] = [];
+    const pinned: ThreadRecord[] = [];
     const regular: ThreadRecord[] = [];
 
-    for (const thread of sortedThreads) {
+    for (const thread of sorted) {
       const pendingApp = approvals.filter(
         (a) =>
           a.status === "pending" &&
@@ -130,41 +241,93 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ).length;
       const latestRun = runs.find((r) => r.thread_id === thread.id);
 
-      if (
+      const needsAttention =
         pendingApp > 0 ||
         pendingClar > 0 ||
         latestRun?.status === "waiting_approval" ||
         latestRun?.status === "waiting_input" ||
-        latestRun?.status === "waiting_auth"
-      ) {
+        latestRun?.status === "waiting_auth";
+
+      if (needsAttention) {
         attention.push(thread);
+      } else if (pinnedSet.has(thread.id)) {
+        pinned.push(thread);
       } else {
         regular.push(thread);
       }
     }
 
-    const specialists = agents.filter((a) => {
-      if (a.id === "jarvis") return false;
-      if (!q) return true;
-      return (
-        a.name.toLowerCase().includes(q) ||
-        a.id.toLowerCase().includes(q) ||
-        a.description.toLowerCase().includes(q)
-      );
-    });
+    const groups: ThreadGroup[] = [];
+    if (groupMode === "workspace") {
+      const byDir = new Map<string, ThreadGroup>();
+      for (const thread of regular) {
+        const normalizedDir = thread.working_directory?.trim().replace(/[\\/]+$/, "") || "";
+        const key = normalizedDir ? `ws:${normalizedDir.toLowerCase()}` : "ws:__general__";
+        let group = byDir.get(key);
+        if (!group) {
+          group = {
+            key,
+            label: getFolderBasename(normalizedDir) || "General",
+            workingDirectory: normalizedDir || null,
+            threads: [],
+          };
+          byDir.set(key, group);
+          groups.push(group);
+        }
+        group.threads.push(thread);
+      }
+    } else {
+      const order: Array<"Today" | "Yesterday" | "Previous 7 Days" | "Earlier"> = [
+        "Today",
+        "Yesterday",
+        "Previous 7 Days",
+        "Earlier",
+      ];
+      const buckets = new Map<string, ThreadRecord[]>();
+      for (const label of order) buckets.set(label, []);
+      for (const thread of regular) {
+        const bucket = timeBucketFor(thread.updated_at, now);
+        buckets.get(bucket)?.push(thread);
+      }
+      for (const label of order) {
+        const list = buckets.get(label) ?? [];
+        if (list.length > 0) {
+          groups.push({ key: `time:${label}`, label, threads: list });
+        }
+      }
+    }
 
     return {
       attentionThreads: attention,
-      recentThreads: regular,
-      filteredAgents: specialists,
+      pinnedThreads: pinned,
+      groupedThreads: groups,
+      totalFilteredCount: sorted.length,
     };
-  }, [agents, threads, approvals, clarifications, runs, filter]);
+  }, [
+    threads,
+    filter,
+    filterKind,
+    groupMode,
+    approvals,
+    clarifications,
+    runs,
+    pinnedSet,
+    agentNameById,
+    nowMs,
+  ]);
 
-  const activeProviderLabel = providersStatus
-    ? providersStatus.active_model
+  const activeModelShort = useMemo(() => {
+    if (!providersStatus) return providerName;
+    if (providersStatus.active_model) return providersStatus.active_model;
+    return providersStatus.active_label || providersStatus.active_provider;
+  }, [providersStatus, providerName]);
+
+  const activeProviderFull = useMemo(() => {
+    if (!providersStatus) return providerName;
+    return providersStatus.active_model
       ? `${providersStatus.active_label || providersStatus.active_provider} · ${providersStatus.active_model}`
-      : providersStatus.active_label || providersStatus.active_provider
-    : providerName;
+      : providersStatus.active_label || providersStatus.active_provider;
+  }, [providersStatus, providerName]);
 
   const handleDeleteClick = async (e: React.MouseEvent, threadId: string) => {
     e.stopPropagation();
@@ -177,8 +340,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  const renderThreadRow = (thread: ThreadRecord) => {
+  const renderThreadRow = (thread: ThreadRecord, hideWorkspaceLabel: boolean) => {
     const isSelected = activeTab === "chat" && thread.id === selectedThreadId;
+    const isPinned = pinnedSet.has(thread.id);
+    const isAutomationThread = thread.agent_id !== "jarvis";
     const latestRun = runs.find((r) => r.thread_id === thread.id);
     const pendingAppCount = approvals.filter(
       (a) =>
@@ -191,54 +356,64 @@ export const Sidebar: React.FC<SidebarProps> = ({
         (c.thread_id === thread.id || c.parent_thread_id === thread.id)
     ).length;
     const attentionCount = pendingAppCount + pendingClarCount;
-
-    const dotClass =
-      attentionCount > 0 ||
-      latestRun?.status === "waiting_approval" ||
-      latestRun?.status === "waiting_input" ||
-      latestRun?.status === "waiting_auth"
-        ? "state-warn"
-        : latestRun?.status === "running"
-          ? "state-running"
-          : latestRun?.status === "failed"
-            ? "state-err"
-            : "state-idle";
-
-    const statusTag =
-      latestRun?.status === "running"
-        ? "running"
-        : pendingAppCount > 0 || latestRun?.status === "waiting_approval"
-          ? "needs approval"
-          : pendingClarCount > 0 || latestRun?.status === "waiting_input"
-            ? "waiting input"
-            : latestRun?.status === "failed"
-              ? "failed"
-              : null;
-
-    const folderBadge = getFolderBasename(thread.working_directory);
-    const isAllowAll =
-      thread.permission_mode === "allow-all" || thread.permission_mode === "autopilot";
-    const isAssisted = thread.permission_mode === "assisted";
-    const agentModeBadge =
-      thread.agent_mode === "autopilot"
-        ? "Autopilot"
-        : thread.agent_mode === "plan"
-          ? "Plan"
-          : null;
-    const mcpCount = thread.enabled_mcp_servers?.length ?? 0;
     const threadRunningSubagents = subagents.filter(
       (s) => s.thread_id === thread.id && s.status.toLowerCase() === "running"
     ).length;
-    const showAgentChip = thread.agent_id !== "jarvis";
+
+    const isRunning = latestRun?.status === "running";
+    const isAttention =
+      attentionCount > 0 ||
+      latestRun?.status === "waiting_approval" ||
+      latestRun?.status === "waiting_input" ||
+      latestRun?.status === "waiting_auth";
+    const isFailed = latestRun?.status === "failed";
+
+    // Build ONE calm, concise secondary line (only when useful)
+    let subtitleText: string | null = null;
+    let subtitleTone: "default" | "running" | "warn" | "err" = "default";
+
+    if (isAttention) {
+      subtitleTone = "warn";
+      subtitleText =
+        pendingAppCount > 0 || latestRun?.status === "waiting_approval"
+          ? "Needs approval"
+          : pendingClarCount > 0 || latestRun?.status === "waiting_input"
+            ? "Waiting for input"
+            : "Needs sign-in";
+    } else if (isRunning) {
+      subtitleTone = "running";
+      subtitleText =
+        threadRunningSubagents > 0
+          ? `Running · ${threadRunningSubagents} subagent${threadRunningSubagents === 1 ? "" : "s"}`
+          : "Running…";
+    } else if (isFailed) {
+      subtitleTone = "err";
+      subtitleText = "Last run failed";
+    } else {
+      const parts: string[] = [];
+      if (isAutomationThread) {
+        parts.push(agentNameById.get(thread.agent_id) ?? thread.agent_id);
+      }
+      if (!hideWorkspaceLabel) {
+        const folder = getFolderBasename(thread.working_directory);
+        if (folder) parts.push(folder);
+      }
+      if (thread.agent_mode === "plan") {
+        parts.push("Plan");
+      }
+      if (parts.length > 0) {
+        subtitleText = parts.join(" · ");
+      }
+    }
+
+    const timeLabel = formatCompactTime(thread.updated_at, nowMs);
 
     return (
       <div
         key={thread.id}
         role="button"
         tabIndex={0}
-        className={`session-row ${isSelected ? "active" : ""} ${
-          attentionCount > 0 ? "has-attention" : ""
-        }`}
+        className={`sb-thread-row ${isSelected ? "active" : ""} ${isAttention ? "is-attention" : ""}`}
         onClick={() => onSelectThread(thread.id)}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -248,173 +423,100 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
         title={
           thread.working_directory
-            ? `${thread.title} — ${thread.working_directory}`
+            ? `${thread.title}\n${thread.working_directory}`
             : thread.title
         }
       >
-        <span className={`state-dot ${dotClass}`} />
-        <div className="session-row-body">
-          <span className="session-row-name truncate">{thread.title}</span>
-          <div className="session-row-meta">
-            {statusTag && (
-              <span
-                className={`session-row-tag truncate ${
-                  latestRun?.status === "running"
-                    ? "tag-running"
-                    : latestRun?.status === "failed"
-                      ? "tag-err"
-                      : "tag-warn"
-                }`}
-              >
-                {statusTag}
-              </span>
-            )}
-            {folderBadge && (
-              <span
-                className="session-meta-chip truncate"
-                title={`Working directory: ${thread.working_directory}`}
-              >
-                <svg
-                  width="10"
-                  height="10"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                </svg>
-                <span className="truncate">{folderBadge}</span>
-              </span>
-            )}
-            {isAllowAll && (
-              <span
-                className="session-meta-chip chip-autopilot"
-                title="Native SDK permissionMode: allow-all"
-              >
-                Allow All
-              </span>
-            )}
-            {isAssisted && (
-              <span
-                className="session-meta-chip chip-mcp"
-                title="Native SDK permissionMode: assisted"
-              >
-                Assisted
-              </span>
-            )}
-            {agentModeBadge && (
-              <span
-                className="session-meta-chip chip-autopilot"
-                title={`Native SDK agent mode: ${agentModeBadge}`}
-              >
-                {agentModeBadge}
-              </span>
-            )}
-            {threadRunningSubagents > 0 && (
-              <span
-                className="session-meta-chip chip-subagents"
-                title={`${threadRunningSubagents} subagent${threadRunningSubagents === 1 ? "" : "s"} currently running`}
-              >
-                {threadRunningSubagents} subagent{threadRunningSubagents === 1 ? "" : "s"}
-              </span>
-            )}
-            {mcpCount > 0 && (
-              <span
-                className="session-meta-chip chip-mcp"
-                title={`Enabled MCP servers: ${thread.enabled_mcp_servers?.join(", ")}`}
-              >
-                {mcpCount === 1 ? thread.enabled_mcp_servers?.[0] : `${mcpCount} MCP`}
-              </span>
-            )}
-            {showAgentChip && !statusTag && !folderBadge && (
-              <span className="session-row-tag truncate">
-                {agentNameById.get(thread.agent_id) ?? thread.agent_id}
-              </span>
-            )}
-          </div>
+        <span className="sb-thread-glyph" aria-hidden="true">
+          {isRunning ? (
+            <span className="state-dot state-running" />
+          ) : isAttention ? (
+            <span className="state-dot state-warn" />
+          ) : isFailed ? (
+            <span className="state-dot state-err" />
+          ) : isAutomationThread ? (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="sb-auto-glyph"
+            >
+              <circle cx="12" cy="12" r="9" />
+              <polyline points="12 7 12 12 15 14" />
+            </svg>
+          ) : (
+            <span className="state-dot state-idle" />
+          )}
+        </span>
+
+        <div className="sb-thread-content">
+          <div className="sb-thread-title truncate">{thread.title}</div>
+          {subtitleText && (
+            <div className={`sb-thread-sub truncate tone-${subtitleTone}`}>{subtitleText}</div>
+          )}
         </div>
 
-        <div className="session-row-trailing">
-          {attentionCount > 0 && (
+        <div className="sb-thread-right">
+          {attentionCount > 0 ? (
             <span
-              className="session-badge-warn"
-              title={`${attentionCount} item${attentionCount === 1 ? "" : "s"} awaiting input`}
+              className="sb-badge-warn"
+              title={`${attentionCount} item${attentionCount === 1 ? "" : "s"} awaiting action`}
             >
               {attentionCount}
             </span>
+          ) : (
+            <span className="sb-thread-time">{timeLabel}</span>
           )}
-          <button
-            type="button"
-            className="session-delete-btn"
-            title="Delete session"
-            aria-label={`Delete session ${thread.title}`}
-            disabled={deletingThreadId === thread.id}
-            onClick={(e) => void handleDeleteClick(e, thread.id)}
-          >
-            ×
-          </button>
-        </div>
-      </div>
-    );
-  };
 
-  const renderAgentRow = (agent: AgentSummary) => {
-    const agentThread = threads.find((t) => t.agent_id === agent.id);
-    const latestRun = runs.find((r) => r.agent_id === agent.id);
-    const dotClass =
-      latestRun?.status === "running"
-        ? "state-running"
-        : latestRun?.status === "failed"
-          ? "state-err"
-          : "state-idle";
-
-    const triggerLabel =
-      agent.triggers.length > 0 ? formatTriggerCompact(agent.triggers[0]) : "manual";
-
-    return (
-      <div
-        key={agent.id}
-        role="button"
-        tabIndex={0}
-        className="session-row session-row-compact"
-        onClick={() => {
-          if (agentThread) onSelectThread(agentThread.id);
-          else onTriggerAgent(agent.id, false);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            if (agentThread) onSelectThread(agentThread.id);
-            else onTriggerAgent(agent.id, false);
-          }
-        }}
-        title={agent.description || agent.name}
-      >
-        <span className={`state-dot ${dotClass}`} />
-        <div className="session-row-body">
-          <span className="session-row-name truncate">{agent.name}</span>
-          <span className="session-row-tag truncate">{triggerLabel}</span>
-        </div>
-
-        <div className="session-row-trailing">
-          <button
-            type="button"
-            className="session-play-btn"
-            title={`Run ${agent.name} (Shift+click for dry run)`}
-            aria-label={`Run ${agent.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onTriggerAgent(agent.id, e.shiftKey);
-            }}
-          >
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <polygon points="6 4 20 12 6 20 6 4" />
-            </svg>
-          </button>
+          <div className="sb-thread-hover-actions">
+            <button
+              type="button"
+              className={`sb-row-action-btn ${isPinned ? "is-pinned" : ""}`}
+              title={isPinned ? "Unpin thread" : "Pin thread"}
+              aria-label={isPinned ? `Unpin ${thread.title}` : `Pin ${thread.title}`}
+              onClick={(e) => togglePin(e, thread.id)}
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill={isPinned ? "currentColor" : "none"}
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="sb-row-action-btn sb-row-delete-btn"
+              title="Delete thread"
+              aria-label={`Delete ${thread.title}`}
+              disabled={deletingThreadId === thread.id}
+              onClick={(e) => void handleDeleteClick(e, thread.id)}
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -422,27 +524,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <aside className="sidebar" aria-label="Workspace sidebar">
+      {/* Top Brand & Utility Bar */}
       <div className="sidebar-header">
         <div className="sidebar-brand">
           <span className="jarvis-mark" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
               <path
                 d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z"
                 stroke="currentColor"
-                strokeWidth="1.8"
+                strokeWidth="1.9"
                 strokeLinejoin="round"
               />
-              <circle cx="12" cy="12" r="3" fill="currentColor" />
+              <circle cx="12" cy="12" r="2.8" fill="currentColor" />
             </svg>
           </span>
           <span className="sidebar-wordmark">Jarvis</span>
-          <span
-            className={`dot ${connected ? "online" : "offline"}`}
-            title={connected ? "Daemon connected" : "Daemon offline"}
-          />
         </div>
 
         <div className="sidebar-header-actions">
+          <button
+            type="button"
+            className={`sidebar-icon-btn ${searchOpen || filter ? "active" : ""}`}
+            title="Filter threads"
+            aria-label="Filter threads"
+            onClick={() => {
+              if (searchOpen && !filter) {
+                setSearchOpen(false);
+              } else {
+                setSearchOpen(true);
+              }
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+          </button>
           <button
             type="button"
             className="sidebar-kbd-btn"
@@ -459,16 +576,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-label="Collapse sidebar"
             onClick={onToggleSidebar}
           >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="2" />
               <line x1="9" y1="3" x2="9" y2="21" />
             </svg>
@@ -476,41 +584,61 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      <nav className="workspace-nav" aria-label="Workspace sections">
+      {/* Primary Action + Core Workflow Nav (Clean Single-Column Hierarchy) */}
+      <nav className="sb-primary-nav" aria-label="Primary navigation">
         <button
           type="button"
-          className={`nav-pill ${activeTab === "chat" ? "active" : ""}`}
-          onClick={() => onSelectTab("chat")}
+          className="sb-new-thread-btn"
+          title="Start a fresh workspace thread"
+          onClick={() => onNewSession()}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-          </svg>
-          <span>Sessions</span>
+          <span className="sb-new-thread-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+          </span>
+          <span>New thread</span>
         </button>
 
         <button
           type="button"
-          className={`nav-pill ${activeTab === "automations" ? "active" : ""}`}
+          className={`sb-nav-row ${activeTab === "automations" ? "active" : ""}`}
           onClick={() => onSelectTab("automations")}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
             <circle cx="12" cy="12" r="9" />
             <polyline points="12 7 12 12 15.5 14" />
           </svg>
           <span>Automations</span>
           {runningAutomationCount > 0 ? (
-            <span className="nav-pill-badge nav-pill-badge-live">{runningAutomationCount}</span>
+            <span className="sb-nav-pill sb-nav-pill-live">{runningAutomationCount}</span>
           ) : activeAutomationCount > 0 ? (
-            <span className="nav-pill-badge nav-pill-badge-muted">{activeAutomationCount}</span>
+            <span className="sb-nav-pill">{activeAutomationCount}</span>
           ) : null}
         </button>
 
         <button
           type="button"
-          className={`nav-pill ${activeTab === "subagents" ? "active" : ""}`}
+          className={`sb-nav-row ${activeTab === "approvals" ? "active" : ""}`}
+          onClick={() => onSelectTab("approvals")}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+          <span>Approvals</span>
+          {pendingApprovalCount > 0 && (
+            <span className="sb-nav-pill sb-nav-pill-warn">{pendingApprovalCount}</span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          className={`sb-nav-row ${activeTab === "subagents" ? "active" : ""}`}
           onClick={() => onSelectTab("subagents")}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
             <rect x="2" y="3" width="8" height="7" rx="1.5" />
             <rect x="14" y="3" width="8" height="7" rx="1.5" />
             <rect x="8" y="14" width="8" height="7" rx="1.5" />
@@ -518,30 +646,218 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </svg>
           <span>Subagents</span>
           {runningSubagentCount > 0 ? (
-            <span className="nav-pill-badge nav-pill-badge-live">{runningSubagentCount}</span>
+            <span className="sb-nav-pill sb-nav-pill-live">{runningSubagentCount}</span>
           ) : subagents.length > 0 ? (
-            <span className="nav-pill-badge nav-pill-badge-muted">{subagents.length}</span>
+            <span className="sb-nav-pill">{subagents.length}</span>
           ) : null}
         </button>
+      </nav>
+
+      {/* Threads Header: Filter Segmented Control + Group Mode Toggle */}
+      <div className="sb-threads-bar">
+        <div className="sb-filter-seg" role="tablist" aria-label="Filter thread type">
+          {(
+            [
+              ["all", "All"],
+              ["chats", "Chats"],
+              ["auto", "Auto"],
+            ] as Array<[ThreadFilterKind, string]>
+          ).map(([kind, label]) => (
+            <button
+              key={kind}
+              type="button"
+              role="tab"
+              aria-selected={filterKind === kind}
+              className={`sb-seg-btn ${filterKind === kind ? "active" : ""}`}
+              onClick={() => updateFilterKind(kind)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
 
         <button
           type="button"
-          className={`nav-pill ${activeTab === "approvals" ? "active" : ""}`}
-          onClick={() => onSelectTab("approvals")}
+          className="sb-group-toggle-btn"
+          title={
+            groupMode === "workspace"
+              ? "Grouped by workspace folder — click to group by time"
+              : "Grouped by time — click to group by workspace folder"
+          }
+          aria-label="Toggle thread grouping mode"
+          onClick={toggleGroupMode}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-            <path d="m9 12 2 2 4-4" />
-          </svg>
-          <span>Approvals</span>
-          {pendingApprovalCount > 0 && (
-            <span className="nav-pill-badge">{pendingApprovalCount}</span>
+          {groupMode === "workspace" ? (
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+          ) : (
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <polyline points="12 7 12 12 15 15" />
+            </svg>
           )}
+          <span>{groupMode === "workspace" ? "Folder" : "Time"}</span>
         </button>
+      </div>
 
+      {/* Expandable Inline Search */}
+      {(searchOpen || filter.length > 0) && (
+        <div className="sb-search-bar">
+          <svg
+            className="sb-search-icon"
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setFilter("");
+                setSearchOpen(false);
+              }
+            }}
+            placeholder="Filter threads or folders..."
+            aria-label="Filter threads or folders"
+          />
+          <button
+            type="button"
+            className="sb-search-clear"
+            aria-label="Close search"
+            onClick={() => {
+              setFilter("");
+              setSearchOpen(false);
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Scrollable Threads List */}
+      <div className="sidebar-scroll sb-threads-scroll">
+        {attentionThreads.length > 0 && (
+          <div className="sb-group">
+            <div className="sb-group-head sb-group-head-warn">
+              <span className="sb-group-label">Needs attention</span>
+              <span className="sb-group-count">{attentionThreads.length}</span>
+            </div>
+            <div className="sb-group-list">
+              {attentionThreads.map((t) => renderThreadRow(t, false))}
+            </div>
+          </div>
+        )}
+
+        {pinnedThreads.length > 0 && (
+          <div className="sb-group">
+            <button
+              type="button"
+              className="sb-group-head sb-group-toggle"
+              onClick={() => toggleCollapseGroup("__pinned__")}
+              aria-expanded={!collapsedGroups["__pinned__"]}
+            >
+              <span className={`sb-chevron ${collapsedGroups["__pinned__"] ? "collapsed" : ""}`}>
+                ▾
+              </span>
+              <span className="sb-group-label">Pinned</span>
+              <span className="sb-group-count">{pinnedThreads.length}</span>
+            </button>
+            {!collapsedGroups["__pinned__"] && (
+              <div className="sb-group-list">
+                {pinnedThreads.map((t) => renderThreadRow(t, false))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {groupedThreads.map((group) => {
+          const isCollapsed = Boolean(collapsedGroups[group.key]);
+          const isWorkspaceGroup = groupMode === "workspace";
+          return (
+            <div key={group.key} className="sb-group">
+              <div className="sb-group-head-wrap">
+                <button
+                  type="button"
+                  className="sb-group-head sb-group-toggle"
+                  onClick={() => toggleCollapseGroup(group.key)}
+                  aria-expanded={!isCollapsed}
+                  title={group.workingDirectory ?? group.label}
+                >
+                  <span className={`sb-chevron ${isCollapsed ? "collapsed" : ""}`}>▾</span>
+                  {isWorkspaceGroup && (
+                    <svg
+                      className="sb-folder-icon"
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                    </svg>
+                  )}
+                  <span className="sb-group-label truncate">{group.label}</span>
+                  <span className="sb-group-count">{group.threads.length}</span>
+                </button>
+
+                {isWorkspaceGroup && group.workingDirectory && (
+                  <button
+                    type="button"
+                    className="sb-group-add-btn"
+                    title={`New thread in ${group.label}`}
+                    aria-label={`New thread in ${group.label}`}
+                    onClick={() => onNewSession(group.workingDirectory ?? undefined)}
+                  >
+                    +
+                  </button>
+                )}
+              </div>
+
+              {!isCollapsed && (
+                <div className="sb-group-list">
+                  {group.threads.map((t) => renderThreadRow(t, isWorkspaceGroup))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {totalFilteredCount === 0 && (
+          <div className="sb-empty">
+            {filter.trim() ? (
+              <span>No threads match &ldquo;{filter.trim()}&rdquo;</span>
+            ) : filterKind === "auto" ? (
+              <span>No automation runs yet. Trigger one from Automations.</span>
+            ) : (
+              <span>No threads yet. Click New thread to start.</span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Secondary Tools Dock (1-click access without top clutter) */}
+      <div className="sb-tools-dock" role="navigation" aria-label="Workspace tools">
         <button
           type="button"
-          className={`nav-pill ${activeTab === "studio" ? "active" : ""}`}
+          className={`sb-dock-btn ${activeTab === "studio" ? "active" : ""}`}
+          title="AGENT.md Studio"
           onClick={() => onSelectTab("studio")}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -553,7 +869,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <button
           type="button"
-          className={`nav-pill ${activeTab === "memory" ? "active" : ""}`}
+          className={`sb-dock-btn ${activeTab === "memory" ? "active" : ""}`}
+          title="Semantic Memory"
           onClick={() => onSelectTab("memory")}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -566,7 +883,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <button
           type="button"
-          className={`nav-pill ${activeTab === "integrations" ? "active" : ""}`}
+          className={`sb-dock-btn ${activeTab === "integrations" ? "active" : ""}`}
+          title="MCP Servers & Evaluators"
           onClick={() => onSelectTab("integrations")}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -580,7 +898,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <button
           type="button"
-          className={`nav-pill ${activeTab === "traces" ? "active" : ""}`}
+          className={`sb-dock-btn ${activeTab === "traces" ? "active" : ""}`}
+          title="Workflow Traces"
           onClick={() => onSelectTab("traces")}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -592,118 +911,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </svg>
           <span>Traces</span>
         </button>
-      </nav>
-
-      <div className="sidebar-session-cta-wrap">
-        <button
-          type="button"
-          className="sidebar-new-session-btn"
-          title="Start a fresh independent task workspace session"
-          onClick={onNewSession}
-        >
-          <svg
-            width="13"
-            height="13"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          <span>New Session</span>
-        </button>
       </div>
 
-      <div className="sidebar-sessions-toolbar">
-        <div className="sidebar-search-wrap">
-          <svg
-            className="sidebar-search-icon"
-            width="13"
-            height="13"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <circle cx="11" cy="11" r="8" />
-            <line x1="21" y1="21" x2="16.65" y2="16.65" />
-          </svg>
-          <input
-            type="text"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter sessions & agents..."
-            aria-label="Filter sessions and agents"
-          />
-        </div>
-      </div>
-
-      <div className="sidebar-scroll">
-        {attentionThreads.length > 0 && (
-          <div className="session-group">
-            <div className="section-label section-label-warn">
-              NEEDS ATTENTION · {attentionThreads.length}
-            </div>
-            <div className="session-list">{attentionThreads.map(renderThreadRow)}</div>
-          </div>
-        )}
-
-        <div className="session-group">
-          <div className="section-label">
-            SESSIONS · {recentThreads.length}
-          </div>
-          <div className="session-list">
-            {recentThreads.map(renderThreadRow)}
-            {recentThreads.length === 0 && attentionThreads.length === 0 && (
-              <div className="empty-hint">
-                No sessions yet. Click <strong>+ New Session</strong> to start one.
-              </div>
-            )}
-          </div>
-        </div>
-
-        {(filteredAgents.length > 0 || !filter.trim()) && (
-          <div className="session-group">
-            <div className="section-label-row">
-              <span className="section-label" style={{ marginBottom: 0 }}>
-                AGENTS · {filteredAgents.length}
-              </span>
-              <button
-                type="button"
-                className="section-inline-btn"
-                title="Create or edit specialist agents in Studio"
-                onClick={onOpenStudio}
-              >
-                + Studio
-              </button>
-            </div>
-            <div className="session-list">
-              {filteredAgents.map(renderAgentRow)}
-              {filteredAgents.length === 0 && !filter.trim() && (
-                <div className="empty-hint">
-                  Use <strong>Studio</strong> to add specialist agents.
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-
+      {/* Compact Daemon & Inspector Status Footer */}
       <div className="sidebar-footer">
         <div
           className="sidebar-provider-status"
-          title={connected ? activeProviderLabel : "Daemon offline"}
+          title={connected ? activeProviderFull : "Daemon offline"}
         >
           <span className={`dot ${connected ? "online" : "offline"}`} />
-          <span className="truncate">{connected ? activeProviderLabel : "Daemon offline"}</span>
+          <span className="truncate">{connected ? activeModelShort : "Daemon offline"}</span>
         </div>
         <button
           type="button"
@@ -712,16 +929,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           aria-label="Toggle Telemetry Inspector"
           onClick={onToggleInspector}
         >
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
             <rect x="3" y="3" width="18" height="18" rx="2" />
             <line x1="15" y1="3" x2="15" y2="21" />
           </svg>

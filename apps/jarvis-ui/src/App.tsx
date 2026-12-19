@@ -656,7 +656,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleNewChat = async (agentId: string) => {
+  const handleNewChat = async (agentId: string, workingDirectory?: string) => {
     const currentThread = threads.find((t) => t.id === selectedThreadId);
     const rawPerm = currentThread?.permission_mode;
     const normalizedPerm =
@@ -667,7 +667,9 @@ export const App: React.FC = () => {
           : "manual";
     const created = await jarvisClient.createThread(agentId, {
       working_directory:
-        currentThread?.working_directory ?? harnessStatus?.default_working_directory,
+        workingDirectory ??
+        currentThread?.working_directory ??
+        harnessStatus?.default_working_directory,
       permission_mode: normalizedPerm,
       agent_mode: currentThread?.agent_mode ?? "interactive",
     });
@@ -679,13 +681,13 @@ export const App: React.FC = () => {
     void refreshAll();
   };
 
-  const handleNewSession = () => {
+  const handleNewSession = (workingDirectory?: string) => {
     const defaultAgentId =
       agents.find((a) => a.id === "jarvis")?.id ??
       selectedThread?.agent_id ??
       agents[0]?.id ??
       "jarvis";
-    void handleNewChat(defaultAgentId);
+    void handleNewChat(defaultAgentId, workingDirectory);
   };
 
   const handleUpdateThread = async (threadId: string, patch: ThreadWorkspacePatch) => {
