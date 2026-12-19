@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
 import type { BrowserStatus, ImageAttachment } from "../types/jarvis";
 
@@ -6,6 +6,70 @@ interface LiveBrowserPanelProps {
   capturedScreenshots: ImageAttachment[];
   onSendToChat: (prompt: string) => void;
   onOpenLightbox: (shot: ImageAttachment) => void;
+}
+
+type ViewportPresetId = "fit" | "desktop" | "wide" | "tablet" | "mobile" | "custom";
+
+interface ViewportPreset {
+  id: ViewportPresetId;
+  label: string;
+  shortLabel: string;
+  width: number;
+  height: number;
+  mobile: boolean;
+  dpr: number;
+}
+
+const VIEWPORT_PRESETS: ViewportPreset[] = [
+  { id: "fit", label: "Fit Panel (Responsive)", shortLabel: "Fit", width: 0, height: 0, mobile: false, dpr: 1 },
+  { id: "desktop", label: "Desktop · 1280×800", shortLabel: "1280×800", width: 1280, height: 800, mobile: false, dpr: 1 },
+  { id: "wide", label: "Wide · 1440×900", shortLabel: "1440×900", width: 1440, height: 900, mobile: false, dpr: 1 },
+  { id: "tablet", label: "Tablet · 768×1024", shortLabel: "Tablet", width: 768, height: 1024, mobile: true, dpr: 2 },
+  { id: "mobile", label: "Mobile · 390×844", shortLabel: "Mobile", width: 390, height: 844, mobile: true, dpr: 2 },
+  { id: "custom", label: "Custom Size…", shortLabel: "Custom", width: 1024, height: 768, mobile: false, dpr: 1 },
+];
+
+interface InspectedElement {
+  tag: string;
+  id: string;
+  classes: string[];
+  selector: string;
+  role: string;
+  name: string;
+  href: string;
+  text: string;
+  outerHtml: string;
+  rect: { x: number; y: number; width: number; height: number };
+  styles: {
+    color: string;
+    background: string;
+    fontSize: string;
+    display: string;
+    padding: string;
+  };
+}
+
+interface ConsoleEntry {
+  id: string;
+  level: "log" | "info" | "warn" | "error" | "debug";
+  text: string;
+  url?: string;
+  line?: number;
+  source?: string;
+  timestamp: number;
+}
+
+interface NetworkEntry {
+  requestId: string;
+  method: string;
+  url: string;
+  resourceType: string;
+  status: number | null;
+  statusText?: string;
+  failed: boolean;
+  errorText?: string;
+  startTs: number;
+  durationMs?: number;
 }
 
 function normalizeUrl(input: string): string {
@@ -34,6 +98,16 @@ function computeModifiers(e: {
   return m;
 }
 
+function shortUrlPath(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const p = `${u.pathname}${u.search}`;
+    return p === "/" ? u.host : `${u.host}${p}`;
+  } catch {
+    return raw;
+  }
+}
+
 const SPECIAL_KEY_CODES: Record<string, number> = {
   Backspace: 8,
   Tab: 9,
@@ -55,39 +129,116 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   onSendToChat,
   onOpenLightbox,
 }) => {
-  const [subMode, setSubMode] = useState<"live" | "captures">("live");
   const [status, setStatus] = useState<BrowserStatus | null>(null);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [urlFocused, setUrlFocused] = useState(false);
+  const urlFocusedRef = useRef(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [copiedFlag, setCopiedFlag] = useState<"url" | "selector" | null>(null);
 
-  // Live screencast state
+  // Live screencast & viewport emulation state
   const [wsState, setWsState] = useState<"idle" | "connecting" | "live" | "error">("idle");
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [viewportDims, setViewportDims] = useState<{ width: number; height: number }>({
     width: 1280,
-    height: 840,
+    height: 800,
   });
   const [viewportFocused, setViewportFocused] = useState(false);
+
+  // Viewport resolution controls
+  const [presetId, setPresetId] = useState<ViewportPresetId>("desktop");
+  const [rotated, setRotated] = useState(false);
+  const [customW, setCustomW] = useState("1024");
+  const [customH, setCustomH] = useState("768");
+  const [isMobileEmulated, setIsMobileEmulated] = useState(false);
+
+  // Element Picker state
+  const [pickMode, setPickMode] = useState(false);
+  const [hoverElement, setHoverElement] = useState<InspectedElement | null>(null);
+  const [pickedElement, setPickedElement] = useState<InspectedElement | null>(null);
+  const [elementNote, setElementNote] = useState("");
+
+  // DevTools bottom drawer state (Console, Network, Captures)
+  const [drawerTab, setDrawerTab] = useState<"none" | "console" | "network" | "captures">("none");
+  const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
+  const [consoleFilter, setConsoleFilter] = useState<"all" | "error" | "warn">("all");
+  const [networkEntries, setNetworkEntries] = useState<NetworkEntry[]>([]);
+  const [networkFilter, setNetworkFilter] = useState<"all" | "xhr" | "failed">("all");
+  const [localSnapshots, setLocalSnapshots] = useState<ImageAttachment[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const lastMoveSentRef = useRef<number>(0);
+  const lastInspectSentRef = useRef<number>(0);
+  const lastFitSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const activeTabUrlRef = useRef<string>("");
+
+  const allCaptures = useMemo(
+    () => [...localSnapshots, ...capturedScreenshots],
+    [localSnapshots, capturedScreenshots]
+  );
+
+  useEffect(() => {
+    urlFocusedRef.current = urlFocused;
+  }, [urlFocused]);
+
+  const sendWs = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  // Compute and push the active viewport size to CDP
+  const applyViewportToCdp = useCallback(
+    (targetPreset: ViewportPresetId, isRot: boolean, cW?: string, cH?: string) => {
+      if (targetPreset === "fit") {
+        const el = viewportRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const w = Math.max(320, Math.min(2560, Math.floor(rect.width)));
+        const h = Math.max(300, Math.min(2000, Math.floor(rect.height)));
+        if (w <= 0 || h <= 0) return;
+        lastFitSizeRef.current = { w, h };
+        setIsMobileEmulated(false);
+        sendWs({ type: "resize", width: w, height: h, mobile: false, device_scale_factor: 1 });
+        return;
+      }
+
+      const preset = VIEWPORT_PRESETS.find((p) => p.id === targetPreset) ?? VIEWPORT_PRESETS[1];
+      let w = preset.width;
+      let h = preset.height;
+      if (targetPreset === "custom") {
+        w = Math.max(280, Math.min(2560, parseInt(cW ?? customW, 10) || 1024));
+        h = Math.max(280, Math.min(2000, parseInt(cH ?? customH, 10) || 768));
+      } else if (isRot) {
+        [w, h] = [h, w];
+      }
+      setIsMobileEmulated(preset.mobile);
+      sendWs({
+        type: "resize",
+        width: w,
+        height: h,
+        mobile: preset.mobile,
+        device_scale_factor: preset.dpr,
+      });
+    },
+    [customH, customW, sendWs]
+  );
+
+  // Keep latest applyViewportToCdp in a ref for ws.onopen
+  const applyViewportRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    applyViewportRef.current = () => applyViewportToCdp(presetId, rotated, customW, customH);
+  }, [applyViewportToCdp, presetId, rotated, customW, customH]);
 
   const refreshStatus = useCallback(async () => {
     try {
       const s = await jarvisClient.getBrowserStatus();
       setStatus(s);
-      if (s.viewport_width && s.viewport_height) {
-        setViewportDims((prev) =>
-          prev.width === s.viewport_width && prev.height === s.viewport_height
-            ? prev
-            : { width: s.viewport_width, height: s.viewport_height }
-        );
-      }
       setActiveTabId((prev) => {
         if (!s.running || s.tabs.length === 0) return null;
         if (prev && s.tabs.some((t) => t.id === prev)) return prev;
@@ -106,17 +257,48 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     return () => window.clearInterval(timer);
   }, [refreshStatus]);
 
-  // Keep URL bar synced with active tab unless the user is typing in it
   const activeTab = status?.tabs.find((t) => t.id === activeTabId) ?? null;
   useEffect(() => {
+    activeTabUrlRef.current = activeTab?.url || "";
     if (!urlFocused && activeTab?.url) {
       setUrlInput(activeTab.url === "about:blank" ? "" : activeTab.url);
     }
   }, [activeTab?.url, urlFocused]);
 
+  // Auto-Fit ResizeObserver when presetId === "fit"
+  useEffect(() => {
+    if (presetId !== "fit" || wsState !== "live") return;
+    const el = viewportRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+
+    let timer: number | null = null;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const w = Math.max(320, Math.min(2560, Math.floor(entry.contentRect.width)));
+      const h = Math.max(300, Math.min(2000, Math.floor(entry.contentRect.height)));
+      if (
+        Math.abs(w - lastFitSizeRef.current.w) < 10 &&
+        Math.abs(h - lastFitSizeRef.current.h) < 10
+      ) {
+        return;
+      }
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        lastFitSizeRef.current = { w, h };
+        sendWs({ type: "resize", width: w, height: h, mobile: false, device_scale_factor: 1 });
+      }, 180);
+    });
+    ro.observe(el);
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, [presetId, wsState, sendWs]);
+
   // Connect CDP screencast WebSocket whenever activeTabId changes
   useEffect(() => {
-    if (!status?.running || !activeTabId || subMode !== "live") {
+    if (!status?.running || !activeTabId) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -127,34 +309,137 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
     setWsState("connecting");
     setError(null);
+    setHoverElement(null);
+    setPickedElement(null);
     const ws = new WebSocket(jarvisClient.getBrowserWebSocketUrl(activeTabId));
     wsRef.current = ws;
 
     ws.onopen = () => {
       setWsState("live");
+      // Apply the user's selected viewport preset immediately upon attaching
+      window.setTimeout(() => applyViewportRef.current(), 80);
     };
 
     ws.onmessage = (event) => {
       try {
-        const msg = JSON.parse(String(event.data)) as {
-          type?: string;
-          data?: string;
-          width?: number;
-          height?: number;
-          url?: string;
-          message?: string;
-        };
-        if (msg.type === "frame" && msg.data) {
+        const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+        const type = msg.type as string | undefined;
+
+        if (type === "frame" && typeof msg.data === "string") {
           setFrameSrc(`data:image/jpeg;base64,${msg.data}`);
-          if (msg.width && msg.height) {
+          if (typeof msg.width === "number" && typeof msg.height === "number") {
             setViewportDims({ width: Math.round(msg.width), height: Math.round(msg.height) });
           }
-        } else if (msg.type === "navigated" && typeof msg.url === "string") {
-          if (!urlFocused) {
+        } else if (type === "resized") {
+          if (typeof msg.width === "number" && typeof msg.height === "number") {
+            setViewportDims({ width: Math.round(msg.width), height: Math.round(msg.height) });
+          }
+          if (typeof msg.mobile === "boolean") {
+            setIsMobileEmulated(msg.mobile);
+          }
+        } else if (type === "navigated" && typeof msg.url === "string") {
+          if (!urlFocusedRef.current) {
             setUrlInput(msg.url === "about:blank" ? "" : msg.url);
           }
+          setHoverElement(null);
           void refreshStatus();
-        } else if (msg.type === "error" && msg.message) {
+        } else if (type === "inspect_result") {
+          const mode = msg.mode as string | undefined;
+          const elem = (msg.element as InspectedElement | null) ?? null;
+          if (mode === "pick") {
+            setPickedElement(elem);
+            setHoverElement(null);
+            setPickMode(false);
+            setElementNote("");
+          } else {
+            setHoverElement(elem);
+          }
+        } else if (type === "snapshot" && typeof msg.data === "string") {
+          const snap: ImageAttachment = {
+            id: `snap_${Date.now()}`,
+            mime_type: "image/png",
+            data_url: `data:image/png;base64,${msg.data}`,
+            label: `${activeTabUrlRef.current || "Browser"} (${msg.width ?? viewportDims.width}×${msg.height ?? viewportDims.height})`,
+          };
+          setLocalSnapshots((prev) => [snap, ...prev].slice(0, 20));
+          onOpenLightbox(snap);
+        } else if (type === "console") {
+          const level = (msg.level as ConsoleEntry["level"]) || "log";
+          const entry: ConsoleEntry = {
+            id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            level,
+            text: String(msg.text || ""),
+            url: typeof msg.url === "string" && msg.url ? msg.url : undefined,
+            line: typeof msg.line === "number" ? msg.line : undefined,
+            source: typeof msg.source === "string" ? msg.source : undefined,
+            timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+          };
+          setConsoleLogs((prev) => [...prev.slice(-149), entry]);
+        } else if (type === "network") {
+          const phase = msg.phase as string;
+          const requestId = String(msg.request_id || "");
+          if (!requestId) return;
+          const ts = typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
+          setNetworkEntries((prev) => {
+            const idx = prev.findIndex((item) => item.requestId === requestId);
+            if (phase === "start") {
+              const next: NetworkEntry = {
+                requestId,
+                method: String(msg.method || "GET"),
+                url: String(msg.url || ""),
+                resourceType: String(msg.resource_type || "Other"),
+                status: null,
+                failed: false,
+                startTs: ts,
+              };
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = { ...copy[idx], ...next };
+                return copy;
+              }
+              return [...prev.slice(-149), next];
+            }
+            if (phase === "response") {
+              const statusCode = typeof msg.status === "number" ? msg.status : 0;
+              const failed = statusCode >= 400;
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = {
+                  ...copy[idx],
+                  status: statusCode,
+                  statusText: String(msg.status_text || ""),
+                  failed,
+                  durationMs: Math.max(0, ts - copy[idx].startTs),
+                };
+                return copy;
+              }
+              return [
+                ...prev.slice(-149),
+                {
+                  requestId,
+                  method: "GET",
+                  url: String(msg.url || ""),
+                  resourceType: String(msg.resource_type || "Other"),
+                  status: statusCode,
+                  statusText: String(msg.status_text || ""),
+                  failed,
+                  startTs: ts,
+                },
+              ];
+            }
+            if (phase === "failed" && idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = {
+                ...copy[idx],
+                failed: !msg.canceled,
+                errorText: String(msg.error_text || "Failed"),
+                durationMs: Math.max(0, ts - copy[idx].startTs),
+              };
+              return copy;
+            }
+            return prev;
+          });
+        } else if (type === "error" && typeof msg.message === "string") {
           setError(msg.message);
           setWsState("error");
         }
@@ -180,14 +465,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       }
       ws.close();
     };
-  }, [status?.running, activeTabId, subMode, refreshStatus, urlFocused]);
-
-  const sendWs = useCallback((payload: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
-  }, []);
+  }, [status?.running, activeTabId, refreshStatus, onOpenLightbox]);
 
   const handleLaunchBrowser = async (initialUrl?: string) => {
     if (starting) return;
@@ -207,7 +485,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         }
       }
       setActiveTabId(targetId);
-      setSubMode("live");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -226,6 +503,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setActiveTabId(null);
       setFrameSrc(null);
       setWsState("idle");
+      setPickMode(false);
+      setHoverElement(null);
+      setPickedElement(null);
+      setConsoleLogs([]);
+      setNetworkEntries([]);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -252,6 +534,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setActiveTabId(tab.id);
       setUrlInput("");
       setFrameSrc(null);
+      setConsoleLogs([]);
+      setNetworkEntries([]);
       await refreshStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -261,6 +545,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const handleSelectTab = async (id: string) => {
     setActiveTabId(id);
     setFrameSrc(null);
+    setConsoleLogs([]);
+    setNetworkEntries([]);
+    setHoverElement(null);
+    setPickedElement(null);
     try {
       await jarvisClient.activateBrowserTab(id);
     } catch {
@@ -282,6 +570,38 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   };
 
+  const handlePresetChange = (nextId: ViewportPresetId) => {
+    setPresetId(nextId);
+    setRotated(false);
+    if (nextId !== "custom") {
+      applyViewportToCdp(nextId, false);
+    } else {
+      applyViewportToCdp("custom", false, customW, customH);
+    }
+  };
+
+  const handleRotate = () => {
+    if (presetId === "fit") return;
+    if (presetId === "custom") {
+      const nextW = customH;
+      const nextH = customW;
+      setCustomW(nextW);
+      setCustomH(nextH);
+      applyViewportToCdp("custom", false, nextW, nextH);
+      return;
+    }
+    const nextRot = !rotated;
+    setRotated(nextRot);
+    applyViewportToCdp(presetId, nextRot);
+  };
+
+  const handleCopyText = (kind: "url" | "selector", text: string) => {
+    if (!text) return;
+    void navigator.clipboard.writeText(text);
+    setCopiedFlag(kind);
+    window.setTimeout(() => setCopiedFlag((c) => (c === kind ? null : c)), 1400);
+  };
+
   // Map mouse pointer position on the scaled <img> directly to exact CDP viewport coordinates
   const mapCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const img = imgRef.current;
@@ -301,9 +621,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const handleMouseDown = (e: React.MouseEvent<HTMLImageElement>) => {
     e.preventDefault();
-    viewportRef.current?.focus();
     const pt = mapCoords(e.clientX, e.clientY);
     if (!pt) return;
+
+    if (pickMode) {
+      sendWs({ type: "inspect_point", x: pt.x, y: pt.y, mode: "pick" });
+      return;
+    }
+
+    viewportRef.current?.focus();
     sendWs({
       type: "mouse",
       action: "mousePressed",
@@ -317,6 +643,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const handleMouseUp = (e: React.MouseEvent<HTMLImageElement>) => {
     e.preventDefault();
+    if (pickMode) return;
     const pt = mapCoords(e.clientX, e.clientY);
     if (!pt) return;
     sendWs({
@@ -331,11 +658,19 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLImageElement>) => {
-    const now = performance.now();
-    if (now - lastMoveSentRef.current < 36) return;
-    lastMoveSentRef.current = now;
     const pt = mapCoords(e.clientX, e.clientY);
     if (!pt) return;
+
+    const now = performance.now();
+    if (pickMode) {
+      if (now - lastInspectSentRef.current < 65) return;
+      lastInspectSentRef.current = now;
+      sendWs({ type: "inspect_point", x: pt.x, y: pt.y, mode: "hover" });
+      return;
+    }
+
+    if (now - lastMoveSentRef.current < 36) return;
+    lastMoveSentRef.current = now;
     sendWs({
       type: "mouse",
       action: "mouseMoved",
@@ -360,10 +695,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape" && pickMode) {
+      setPickMode(false);
+      setHoverElement(null);
+      return;
+    }
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const modifiers = computeModifiers(e);
 
-    // Handle paste into shared browser (Ctrl/Cmd + V)
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
       e.preventDefault();
       void navigator.clipboard.readText().then((txt) => {
@@ -410,9 +749,103 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const currentUrl = activeTab?.url || urlInput;
 
+  // Compute highlight box coordinates on the rendered <img>
+  const computeOverlayStyle = (elem: InspectedElement | null): React.CSSProperties | null => {
+    if (!elem || !imgRef.current || !viewportRef.current) return null;
+    if (elem.rect.width <= 0 || elem.rect.height <= 0) return null;
+    const imgRect = imgRef.current.getBoundingClientRect();
+    const stageRect = viewportRef.current.getBoundingClientRect();
+    if (imgRect.width <= 0 || imgRect.height <= 0) return null;
+
+    const scaleX = imgRect.width / viewportDims.width;
+    const scaleY = imgRect.height / viewportDims.height;
+    const left = imgRect.left - stageRect.left + elem.rect.x * scaleX;
+    const top = imgRect.top - stageRect.top + elem.rect.y * scaleY;
+    const width = Math.max(4, elem.rect.width * scaleX);
+    const height = Math.max(4, elem.rect.height * scaleY);
+    return { left, top, width, height };
+  };
+
+  const activeHighlight = pickMode ? hoverElement : pickedElement;
+  const overlayStyle = computeOverlayStyle(activeHighlight);
+
+  const errorCount = consoleLogs.filter((l) => l.level === "error").length;
+  const warnCount = consoleLogs.filter((l) => l.level === "warn").length;
+  const failedNetCount = networkEntries.filter((n) => n.failed).length;
+
+  const filteredConsole = useMemo(() => {
+    if (consoleFilter === "error") return consoleLogs.filter((l) => l.level === "error");
+    if (consoleFilter === "warn")
+      return consoleLogs.filter((l) => l.level === "warn" || l.level === "error");
+    return consoleLogs;
+  }, [consoleLogs, consoleFilter]);
+
+  const filteredNetwork = useMemo(() => {
+    if (networkFilter === "failed") return networkEntries.filter((n) => n.failed);
+    if (networkFilter === "xhr") {
+      return networkEntries.filter((n) =>
+        ["XHR", "Fetch"].includes(n.resourceType)
+      );
+    }
+    return networkEntries;
+  }, [networkEntries, networkFilter]);
+
+  const handleSendPickedElement = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!pickedElement) return;
+    const instruction =
+      elementNote.trim() || "Inspect this element in our shared browser and help me work with it.";
+    const lines = [
+      instruction,
+      "",
+      `Page: ${currentUrl || "about:blank"} (${viewportDims.width}×${viewportDims.height}${isMobileEmulated ? " mobile" : ""})`,
+      `Selector: \`${pickedElement.selector}\``,
+      `Element: \`<${pickedElement.tag}${pickedElement.id ? `#${pickedElement.id}` : ""}${pickedElement.classes.length ? `.${pickedElement.classes.slice(0, 3).join(".")}` : ""}>\` (${pickedElement.rect.width}×${pickedElement.rect.height}px)`,
+      pickedElement.text ? `Text: "${pickedElement.text}"` : "",
+      pickedElement.styles.fontSize
+        ? `Styles: font-size ${pickedElement.styles.fontSize}, color ${pickedElement.styles.color}, bg ${pickedElement.styles.background}`
+        : "",
+      pickedElement.outerHtml ? `HTML: \`${pickedElement.outerHtml}\`` : "",
+    ].filter(Boolean);
+    onSendToChat(lines.join("\n"));
+    setPickedElement(null);
+    setElementNote("");
+  };
+
+  const handleSendConsoleErrors = () => {
+    const issues = consoleLogs
+      .filter((l) => l.level === "error" || l.level === "warn")
+      .slice(-15);
+    const list = issues.length > 0 ? issues : consoleLogs.slice(-15);
+    if (list.length === 0) return;
+    const summary = list
+      .map(
+        (item) =>
+          `- [${item.level.toUpperCase()}] ${item.text}${item.url ? ` (${shortUrlPath(item.url)}${item.line != null ? `:${item.line}` : ""})` : ""}`
+      )
+      .join("\n");
+    onSendToChat(
+      `Debug these browser console logs from ${currentUrl || "our shared browser"}:\n\n${summary}`
+    );
+  };
+
+  const handleSendFailedNetwork = () => {
+    const bad = networkEntries.filter((n) => n.failed).slice(-15);
+    if (bad.length === 0) return;
+    const summary = bad
+      .map(
+        (n) =>
+          `- ${n.method} ${n.url} → ${n.status ? `HTTP ${n.status} ${n.statusText || ""}`.trim() : n.errorText || "FAILED"} (${n.resourceType})`
+      )
+      .join("\n");
+    onSendToChat(
+      `Investigate these failed network requests on ${currentUrl || "our shared browser"}:\n\n${summary}`
+    );
+  };
+
   return (
     <div className="rp-body rp-browser-wrap">
-      {/* Shared Browser Tabs Strip (when running) */}
+      {/* Shared Browser Tabs Strip */}
       {status?.running && status.tabs.length > 0 && (
         <div className="rp-btab-strip">
           <div className="rp-btabs" role="tablist" aria-label="Shared browser tabs">
@@ -463,7 +896,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         </div>
       )}
 
-      {/* Navigation & Address Bar */}
+      {/* Row 1: Navigation & Address Bar */}
       <form className="rp-browser-bar" onSubmit={(e) => void handleNavigateSubmit(e)}>
         <button
           type="button"
@@ -500,7 +933,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           onFocus={() => setUrlFocused(true)}
           onBlur={() => setUrlFocused(false)}
           onChange={(e) => setUrlInput(e.target.value)}
-          placeholder="Enter URL (works with GitHub, Jira, SSO, localhost...)"
+          placeholder="Enter URL (GitHub, Jira, SSO, localhost...)"
           aria-label="Shared browser URL"
         />
 
@@ -526,61 +959,137 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         )}
       </form>
 
-      {/* Optional Captures Switcher */}
-      {capturedScreenshots.length > 0 && (
-        <div className="rp-subbar">
-          <div className="rp-seg">
+      {/* Row 2: Viewport Presets, Element Picker & Quick Actions */}
+      {status?.running && (
+        <div className="rp-cdp-tools">
+          <div className="rp-cdp-tools-left">
+            <select
+              className="rp-vp-select"
+              value={presetId}
+              aria-label="Browser viewport resolution"
+              title="Switch viewport resolution (Desktop, Tablet, Mobile, Fit Panel, Custom)"
+              disabled={wsState !== "live"}
+              onChange={(e) => handlePresetChange(e.target.value as ViewportPresetId)}
+            >
+              {VIEWPORT_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+
+            {presetId === "custom" ? (
+              <form
+                className="rp-vp-custom"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  applyViewportToCdp("custom", false, customW, customH);
+                }}
+              >
+                <input
+                  type="number"
+                  min={280}
+                  max={2560}
+                  value={customW}
+                  onChange={(e) => setCustomW(e.target.value)}
+                  onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
+                  aria-label="Custom viewport width"
+                />
+                <span>×</span>
+                <input
+                  type="number"
+                  min={280}
+                  max={2000}
+                  value={customH}
+                  onChange={(e) => setCustomH(e.target.value)}
+                  onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
+                  aria-label="Custom viewport height"
+                />
+              </form>
+            ) : (
+              <span className="rp-vp-dim" title="Active browser viewport dimensions">
+                {viewportDims.width}×{viewportDims.height}
+                {isMobileEmulated ? " · Touch" : ""}
+              </span>
+            )}
+
+            {presetId !== "fit" && (
+              <button
+                type="button"
+                className={`rp-mini-icon-btn ${rotated ? "active" : ""}`}
+                title="Rotate orientation (Portrait / Landscape)"
+                disabled={wsState !== "live"}
+                onClick={handleRotate}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <rect x="6" y="3" width="12" height="18" rx="2" />
+                  <path d="M2 12h2M20 12h2" />
+                </svg>
+              </button>
+            )}
+          </div>
+
+          <div className="rp-cdp-tools-right">
             <button
               type="button"
-              className={`rp-seg-btn ${subMode === "live" ? "active" : ""}`}
-              onClick={() => setSubMode("live")}
+              className={`rp-mini-btn rp-tool-pill ${pickMode ? "active" : ""}`}
+              title="Pick an element on the page to send its CSS selector & DOM context to Jarvis"
+              disabled={wsState !== "live"}
+              onClick={() => {
+                setPickMode((prev) => {
+                  if (prev) setHoverElement(null);
+                  else setPickedElement(null);
+                  return !prev;
+                });
+              }}
             >
-              Live Browser
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <circle cx="12" cy="12" r="8" />
+                <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+              </svg>
+              <span>{pickMode ? "Picking…" : "Pick"}</span>
             </button>
+
             <button
               type="button"
-              className={`rp-seg-btn ${subMode === "captures" ? "active" : ""}`}
-              onClick={() => setSubMode("captures")}
+              className="rp-mini-icon-btn"
+              title="Capture high-res PNG snapshot of current viewport"
+              disabled={wsState !== "live"}
+              onClick={() => sendWs({ type: "snapshot" })}
             >
-              Captures ({capturedScreenshots.length})
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                <circle cx="12" cy="13" r="4" />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              className="rp-mini-icon-btn"
+              title={copiedFlag === "url" ? "URL copied!" : "Copy current URL"}
+              disabled={!currentUrl || currentUrl === "about:blank"}
+              onClick={() => handleCopyText("url", currentUrl)}
+            >
+              {copiedFlag === "url" ? "✓" : (
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+              )}
             </button>
           </div>
-          {status?.running && (
-            <button
-              type="button"
-              className="rp-mini-btn rp-mini-btn-danger"
-              title="Stop shared Chromium process"
-              onClick={() => void handleStopBrowser()}
-            >
-              Stop
-            </button>
-          )}
         </div>
       )}
 
       {error && <div className="rp-error-box">{error}</div>}
 
-      {/* Main Content: Captures Gallery OR Live Shared CDP Viewport */}
-      {subMode === "captures" && capturedScreenshots.length > 0 ? (
-        <div className="rp-scroll-list rp-captures-grid">
-          {capturedScreenshots.map((shot) => (
-            <button
-              key={shot.id}
-              type="button"
-              className="rp-capture-card"
-              onClick={() => onOpenLightbox(shot)}
-            >
-              <img src={shot.data_url} alt={shot.label || "Captured screenshot"} />
-              <span className="truncate">{shot.label || "Playwright capture"}</span>
-            </button>
-          ))}
-        </div>
-      ) : !status?.running ? (
+      {/* Main Content: Empty Launcher OR Live Shared CDP Viewport */}
+      {!status?.running ? (
         <div className="rp-browser-empty">
           <div className="rp-shared-badge">Shared CDP · Agent + You</div>
           <div className="rp-browser-empty-title">Launch Jarvis Shared Browser</div>
           <p className="muted" style={{ margin: 0, textAlign: "center", maxWidth: 300 }}>
-            One real Chromium session shared with your running agent via Playwright MCP — watch it browse live, or click straight in to handle SSO &amp; MFA logins.
+            One real Chromium session shared with your running agent via Playwright MCP — watch it browse live, switch device viewports, pick elements, or click in for SSO &amp; MFA.
           </p>
           <button
             type="button"
@@ -613,11 +1122,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <div
             ref={viewportRef}
             tabIndex={0}
-            className={`rp-cdp-stage ${viewportFocused ? "focused" : ""}`}
+            className={`rp-cdp-stage ${viewportFocused ? "focused" : ""} ${pickMode ? "picking" : ""}`}
             onFocus={() => setViewportFocused(true)}
             onBlur={() => setViewportFocused(false)}
             onKeyDown={handleKeyDown}
             onKeyUp={handleKeyUp}
+            onMouseLeave={() => {
+              if (pickMode) setHoverElement(null);
+            }}
           >
             {frameSrc ? (
               <img
@@ -639,18 +1151,287 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   : "Waiting for browser frame… Enter a URL above or ask Jarvis to browse."}
               </div>
             )}
+
+            {/* Real-time Element Picker Highlight Overlay */}
+            {overlayStyle && activeHighlight && (
+              <div className="rp-picker-overlay" style={overlayStyle}>
+                <span className="rp-picker-tag">
+                  &lt;{activeHighlight.tag}
+                  {activeHighlight.id ? `#${activeHighlight.id}` : ""}
+                  {activeHighlight.classes.length > 0 ? `.${activeHighlight.classes[0]}` : ""}&gt;{" "}
+                  {activeHighlight.rect.width}×{activeHighlight.rect.height}
+                </span>
+              </div>
+            )}
           </div>
 
+          {/* Picked Element Action Card (Point-and-Prompt) */}
+          {pickedElement && (
+            <form className="rp-picked-card" onSubmit={handleSendPickedElement}>
+              <div className="rp-picked-head">
+                <div className="rp-picked-meta truncate">
+                  <span className="rp-picked-badge">&lt;{pickedElement.tag}&gt;</span>
+                  <code className="rp-picked-sel truncate" title={pickedElement.selector}>
+                    {pickedElement.selector}
+                  </code>
+                </div>
+                <div className="rp-picked-actions">
+                  <button
+                    type="button"
+                    className="rp-link-btn"
+                    onClick={() => handleCopyText("selector", pickedElement.selector)}
+                  >
+                    {copiedFlag === "selector" ? "Copied" : "Copy"}
+                  </button>
+                  <button
+                    type="button"
+                    className="rp-link-btn"
+                    onClick={() => setPickedElement(null)}
+                    aria-label="Dismiss picked element"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+              {pickedElement.text && (
+                <div className="rp-picked-text truncate">“{pickedElement.text}”</div>
+              )}
+              <div className="rp-picked-prompt-row">
+                <input
+                  type="text"
+                  className="rp-url-input"
+                  value={elementNote}
+                  onChange={(e) => setElementNote(e.target.value)}
+                  placeholder="Tell Jarvis what to do with this element…"
+                  autoFocus
+                />
+                <button type="submit" className="rp-mini-btn rp-mini-btn-accent">
+                  Send
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Collapsible DevTools Drawer: Console | Network | Captures */}
+          {drawerTab !== "none" && (
+            <div className="rp-devtools-drawer">
+              {drawerTab === "console" && (
+                <>
+                  <div className="rp-dt-header">
+                    <div className="rp-seg">
+                      {(["all", "error", "warn"] as const).map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          className={`rp-seg-btn ${consoleFilter === f ? "active" : ""}`}
+                          onClick={() => setConsoleFilter(f)}
+                        >
+                          {f === "all" ? `All (${consoleLogs.length})` : f === "error" ? `Errors (${errorCount})` : `Warns (${warnCount})`}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="rp-dt-actions">
+                      {consoleLogs.length > 0 && (
+                        <button
+                          type="button"
+                          className="rp-mini-btn rp-mini-btn-accent"
+                          onClick={handleSendConsoleErrors}
+                          title="Send console errors & warnings to Jarvis chat"
+                        >
+                          Ask Jarvis
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="rp-link-btn"
+                        onClick={() => setConsoleLogs([])}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div className="rp-dt-list">
+                    {filteredConsole.length === 0 ? (
+                      <div className="rp-dt-empty">No console entries yet.</div>
+                    ) : (
+                      filteredConsole.map((entry) => (
+                        <div key={entry.id} className={`rp-dt-row rp-console-${entry.level}`}>
+                          <span className="rp-dt-lvl">{entry.level}</span>
+                          <span className="rp-dt-msg">{entry.text}</span>
+                          {entry.url && (
+                            <span className="rp-dt-src truncate">
+                              {shortUrlPath(entry.url)}
+                              {entry.line != null ? `:${entry.line}` : ""}
+                            </span>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+
+              {drawerTab === "network" && (
+                <>
+                  <div className="rp-dt-header">
+                    <div className="rp-seg">
+                      {(["all", "xhr", "failed"] as const).map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          className={`rp-seg-btn ${networkFilter === f ? "active" : ""}`}
+                          onClick={() => setNetworkFilter(f)}
+                        >
+                          {f === "all"
+                            ? `All (${networkEntries.length})`
+                            : f === "xhr"
+                              ? "Fetch/XHR"
+                              : `Failed (${failedNetCount})`}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="rp-dt-actions">
+                      {failedNetCount > 0 && (
+                        <button
+                          type="button"
+                          className="rp-mini-btn rp-mini-btn-accent"
+                          onClick={handleSendFailedNetwork}
+                          title="Send failed network requests to Jarvis chat"
+                        >
+                          Debug Failed
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="rp-link-btn"
+                        onClick={() => setNetworkEntries([])}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div className="rp-dt-list">
+                    {filteredNetwork.length === 0 ? (
+                      <div className="rp-dt-empty">No network requests recorded yet.</div>
+                    ) : (
+                      filteredNetwork.map((req) => (
+                        <div
+                          key={req.requestId}
+                          className={`rp-dt-row rp-net-row ${req.failed ? "failed" : ""}`}
+                          title={req.url}
+                        >
+                          <span className="rp-net-method">{req.method}</span>
+                          <span
+                            className={`rp-net-status ${
+                              req.failed
+                                ? "err"
+                                : req.status && req.status >= 300
+                                  ? "warn"
+                                  : req.status
+                                    ? "ok"
+                                    : "pending"
+                            }`}
+                          >
+                            {req.status ?? (req.failed ? "ERR" : "…")}
+                          </span>
+                          <span className="rp-net-url truncate">{shortUrlPath(req.url)}</span>
+                          <span className="rp-net-type">
+                            {req.durationMs != null ? `${req.durationMs}ms` : req.resourceType}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+
+              {drawerTab === "captures" && (
+                <>
+                  <div className="rp-dt-header">
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      Snapshots &amp; Playwright captures ({allCaptures.length})
+                    </span>
+                    {localSnapshots.length > 0 && (
+                      <button
+                        type="button"
+                        className="rp-link-btn"
+                        onClick={() => setLocalSnapshots([])}
+                      >
+                        Clear snaps
+                      </button>
+                    )}
+                  </div>
+                  <div className="rp-dt-list rp-captures-strip">
+                    {allCaptures.length === 0 ? (
+                      <div className="rp-dt-empty">Click the camera icon to capture a snapshot.</div>
+                    ) : (
+                      allCaptures.map((shot) => (
+                        <button
+                          key={shot.id}
+                          type="button"
+                          className="rp-capture-thumb"
+                          onClick={() => onOpenLightbox(shot)}
+                          title={shot.label || "Snapshot"}
+                        >
+                          <img src={shot.data_url} alt={shot.label || "Capture"} />
+                          <span className="truncate">{shot.label || "Snapshot"}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Status & DevTools Toggle Footer */}
           <div className="rp-cdp-statusbar">
-            <span className="rp-cdp-live-pill">
-              <span className={`rp-btab-dot ${wsState === "live" ? "on" : ""}`} />
-              <span>Shared CDP · Agent + You</span>
-            </span>
-            <div className="rp-cdp-status-right">
-              <span className="muted">
-                {viewportFocused ? "Keyboard active" : "Click page to interact"}
+            <div className="rp-cdp-status-left">
+              <span className="rp-cdp-live-pill" title="Shared Chromium CDP — Agent + You">
+                <span className={`rp-btab-dot ${wsState === "live" ? "on" : ""}`} />
+                <span>Shared CDP</span>
               </span>
-              {status.managed && capturedScreenshots.length === 0 && (
+
+              <button
+                type="button"
+                className={`rp-dt-tab ${drawerTab === "console" ? "active" : ""}`}
+                onClick={() => setDrawerTab((t) => (t === "console" ? "none" : "console"))}
+              >
+                <span>Console</span>
+                {errorCount > 0 ? (
+                  <span className="rp-dt-badge err">{errorCount}</span>
+                ) : warnCount > 0 ? (
+                  <span className="rp-dt-badge warn">{warnCount}</span>
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                className={`rp-dt-tab ${drawerTab === "network" ? "active" : ""}`}
+                onClick={() => setDrawerTab((t) => (t === "network" ? "none" : "network"))}
+              >
+                <span>Network</span>
+                {failedNetCount > 0 ? (
+                  <span className="rp-dt-badge err">{failedNetCount}</span>
+                ) : networkEntries.length > 0 ? (
+                  <span className="rp-dt-badge">{networkEntries.length}</span>
+                ) : null}
+              </button>
+
+              {allCaptures.length > 0 && (
+                <button
+                  type="button"
+                  className={`rp-dt-tab ${drawerTab === "captures" ? "active" : ""}`}
+                  onClick={() => setDrawerTab((t) => (t === "captures" ? "none" : "captures"))}
+                >
+                  <span>Snaps</span>
+                  <span className="rp-dt-badge">{allCaptures.length}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="rp-cdp-status-right">
+              {status.managed && (
                 <button
                   type="button"
                   className="rp-link-btn"
