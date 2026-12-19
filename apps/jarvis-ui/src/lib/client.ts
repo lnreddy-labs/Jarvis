@@ -11,6 +11,7 @@ import type {
   ClarificationRecord,
   CorrelationTrace,
   EvaluatorMetrics,
+  ExternalThreadRecord,
   HarnessStatusResponse,
   HealthResponse,
   ImageAttachment,
@@ -19,6 +20,7 @@ import type {
   MemorySearchMatch,
   MessageRecord,
   ProvidersStatusResponse,
+  RunAuditBundle,
   RunRecord,
   StandingRule,
   SubagentRunRecord,
@@ -29,6 +31,17 @@ import type {
   WorkspaceFileResponse,
   WorkspaceTreeResponse,
 } from "../types/jarvis";
+
+function getLocalApiToken(): string | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.localStorage?.getItem("jarvis_api_token");
+    const trimmed = raw?.trim();
+    return trimmed ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
 
 function resolveDefaultBase(): string {
   if (typeof window !== "undefined") {
@@ -53,10 +66,25 @@ export interface ApprovalDecisionPayload {
 export class JarvisClient {
   constructor(private readonly baseUrl: string = DEFAULT_BASE) {}
 
+  private appendWsToken(url: string): string {
+    const token = getLocalApiToken();
+    if (!token) return url;
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}token=${encodeURIComponent(token)}`;
+  }
+
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers = new Headers(init?.headers);
+    if (!headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    const token = getLocalApiToken();
+    if (token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
     const resp = await fetch(`${this.baseUrl}${path}`, {
-      headers: { "Content-Type": "application/json" },
       ...init,
+      headers,
     });
     if (!resp.ok) {
       const text = await resp.text();
@@ -366,6 +394,14 @@ export class JarvisClient {
     return this.request("/api/runs");
   }
 
+  getRunAuditBundle(runId: string): Promise<RunAuditBundle> {
+    return this.request(`/api/runs/${encodeURIComponent(runId)}/audit-bundle`);
+  }
+
+  listExternalThreads(limit = 50): Promise<ExternalThreadRecord[]> {
+    return this.request(`/api/external-threads?limit=${encodeURIComponent(String(limit))}`);
+  }
+
   listSubagents(threadId?: string, limit = 120): Promise<SubagentRunRecord[]> {
     const params = new URLSearchParams();
     if (threadId) params.set("thread_id", threadId);
@@ -375,6 +411,19 @@ export class JarvisClient {
 
   getSubagent(id: string): Promise<SubagentRunRecord> {
     return this.request(`/api/subagents/${encodeURIComponent(id)}`);
+  }
+
+  pickWorkspaceFolder(
+    initialDir?: string | null,
+    title?: string
+  ): Promise<{ path: string | null; canceled: boolean }> {
+    return this.request("/api/workspace/pick-folder", {
+      method: "POST",
+      body: JSON.stringify({
+        initial_dir: initialDir || undefined,
+        title: title || undefined,
+      }),
+    });
   }
 
   getWorkspaceTree(
@@ -435,21 +484,22 @@ export class JarvisClient {
   }
 
   getBrowserWebSocketUrl(targetId: string): string {
-    return this.baseUrl.replace(/^http/, "ws") + `/ws/browser/${encodeURIComponent(targetId)}`;
+    const url = this.baseUrl.replace(/^http/, "ws") + `/ws/browser/${encodeURIComponent(targetId)}`;
+    return this.appendWsToken(url);
   }
 
   connectEventStream(
     onEvent: (event: BusEvent) => void,
     onStateChange?: (connected: boolean) => void
   ): () => void {
-    const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws";
+    const baseWsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws";
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | undefined;
 
     const connect = () => {
       if (closed) return;
-      ws = new WebSocket(wsUrl);
+      ws = new WebSocket(this.appendWsToken(baseWsUrl));
       ws.onopen = () => onStateChange?.(true);
       ws.onclose = () => {
         onStateChange?.(false);

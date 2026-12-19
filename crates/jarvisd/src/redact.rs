@@ -1,0 +1,516 @@
+use serde_json::{Map, Value};
+
+pub const REDACTED: &str = "[REDACTED]";
+
+const SENSITIVE_KEY_TERMS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "private_key",
+    "client_secret",
+    "access_key",
+    "webhook_url",
+    "credential",
+];
+
+const INLINE_KV_SENSITIVE_TERMS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "private_key",
+    "private-key",
+    "client_secret",
+    "client-secret",
+    "access_key",
+    "access-key",
+    "webhook_url",
+    "webhook-url",
+    "credential",
+];
+
+/// Well-known secret token prefixes paired with a minimum suffix length to avoid
+/// false positives on short unrelated fragments.
+const KNOWN_TOKEN_PREFIXES: &[(&str, usize)] = &[
+    ("github_pat_", 4),
+    ("ghp_", 4),
+    ("gho_", 4),
+    ("AIza", 6),
+    ("xoxb-", 4),
+    ("xoxp-", 4),
+    ("AKIA", 6),
+    ("sk-", 6),
+];
+
+/// Returns `true` if a JSON object key name contains any sensitive credential term.
+pub fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_KEY_TERMS.iter().any(|term| lower.contains(term))
+}
+
+/// Recursively redacts sensitive keys and inline secret patterns across a JSON value.
+pub fn redact_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_key(k) {
+                    out.insert(k.clone(), Value::String(REDACTED.to_string()));
+                } else {
+                    out.insert(k.clone(), redact_json(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
+        Value::String(s) => Value::String(redact_str(s)),
+        other => other.clone(),
+    }
+}
+
+/// Redacts inline secret patterns (Bearer tokens, well-known API key prefixes,
+/// and inline sensitive `key=value` / `"key": "value"` pairs) from a string.
+pub fn redact_str(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let step1 = redact_bearer_tokens(input);
+    let step2 = redact_prefixed_tokens(&step1);
+    redact_inline_kv_pairs(&step2)
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+fn is_bearer_value_char(b: u8) -> bool {
+    b.is_ascii_graphic()
+        && !matches!(
+            b,
+            b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
+        )
+}
+
+fn is_word_boundary_before(prev: Option<char>) -> bool {
+    prev.map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn is_sensitive_inline_kv_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    for term in INLINE_KV_SENSITIVE_TERMS {
+        if lower == *term {
+            return true;
+        }
+        if lower.len() > term.len() && lower.ends_with(term) {
+            let sep = lower.as_bytes()[lower.len() - term.len() - 1];
+            if sep == b'_' || sep == b'-' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+
+    while i < bytes.len() {
+        if is_word_boundary_before(prev)
+            && i + 6 < bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+        {
+            let mut ws_end = i + 6;
+            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            }
+            if ws_end > i + 6 && ws_end < bytes.len() {
+                if input[ws_end..].starts_with(REDACTED) {
+                    let end = ws_end + REDACTED.len();
+                    out.push_str(&input[i..end]);
+                    i = end;
+                    prev = Some(']');
+                    continue;
+                }
+                let mut val_end = ws_end;
+                while val_end < bytes.len() && is_bearer_value_char(bytes[val_end]) {
+                    val_end += 1;
+                }
+                if val_end > ws_end {
+                    out.push_str(&input[i..ws_end]);
+                    out.push_str(REDACTED);
+                    i = val_end;
+                    prev = Some(']');
+                    continue;
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        prev = Some(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn redact_prefixed_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+
+    while i < bytes.len() {
+        if is_word_boundary_before(prev) {
+            let rest = &input[i..];
+            let mut matched_end: Option<usize> = None;
+            for (prefix, min_suffix_len) in KNOWN_TOKEN_PREFIXES {
+                if rest.starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && is_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - (i + prefix.len()) >= *min_suffix_len {
+                        matched_end = Some(end);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(end) = matched_end {
+                out.push_str(REDACTED);
+                i = end;
+                prev = Some(']');
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        prev = Some(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn redact_inline_kv_pairs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+
+    while i < bytes.len() {
+        // Case 1: Embedded JSON-like `"sensitive_key": "value"`
+        if bytes[i] == b'"' {
+            if let Some((prefix_end, close_quote)) = match_quoted_kv(input, i) {
+                out.push_str(&input[i..prefix_end]);
+                out.push_str(REDACTED);
+                out.push('"');
+                i = close_quote + 1;
+                prev = Some('"');
+                continue;
+            }
+        }
+
+        // Case 2: Unquoted key followed by `=`, e.g. `api_key=secret` or `password="my secret"`
+        if is_word_boundary_before(prev)
+            && prev != Some('-')
+            && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
+        {
+            let mut key_end = i;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || bytes[key_end] == b'_'
+                    || bytes[key_end] == b'-')
+            {
+                key_end += 1;
+            }
+
+            let key = &input[i..key_end];
+            if is_sensitive_inline_kv_key(key) {
+                let mut eq_pos = key_end;
+                while eq_pos < bytes.len() && matches!(bytes[eq_pos], b' ' | b'\t') {
+                    eq_pos += 1;
+                }
+                if eq_pos < bytes.len() && bytes[eq_pos] == b'=' {
+                    let mut val_start = eq_pos + 1;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+
+                    if val_start < bytes.len() {
+                        if input[val_start..].starts_with(REDACTED) {
+                            let end = val_start + REDACTED.len();
+                            out.push_str(&input[i..end]);
+                            i = end;
+                            prev = Some(']');
+                            continue;
+                        }
+
+                        if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
+                            let quote = bytes[val_start];
+                            if let Some(close_q) = find_closing_quote(input, val_start + 1, quote) {
+                                out.push_str(&input[i..val_start + 1]);
+                                out.push_str(REDACTED);
+                                out.push(quote as char);
+                                i = close_q + 1;
+                                prev = Some(quote as char);
+                                continue;
+                            }
+                        } else {
+                            let val_end = scan_unquoted_kv_value(input, val_start);
+                            if val_end > val_start {
+                                out.push_str(&input[i..val_start]);
+                                out.push_str(REDACTED);
+                                i = val_end;
+                                prev = Some(']');
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        prev = Some(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Attempts to match a quoted JSON-style `"sensitive_key": "value"` starting at `start` (which points to `"`).
+/// Returns `Some((value_content_start, closing_quote_index))` if matched and non-empty.
+fn match_quoted_kv(input: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut k = start + 1;
+    while k < bytes.len()
+        && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'-')
+    {
+        k += 1;
+    }
+    if k == start + 1 || k >= bytes.len() || bytes[k] != b'"' {
+        return None;
+    }
+    let key = &input[start + 1..k];
+    if !is_sensitive_key(key) {
+        return None;
+    }
+
+    let mut pos = k + 1;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b':' {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'"' {
+        return None;
+    }
+
+    let val_content_start = pos + 1;
+    let close_quote = find_closing_quote(input, val_content_start, b'"')?;
+    if close_quote == val_content_start {
+        return None;
+    }
+    Some((val_content_start, close_quote))
+}
+
+fn find_closing_quote(input: &str, start: usize, quote: u8) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut j = start;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            j += 1;
+            if let Some(escaped) = input[j..].chars().next() {
+                j += escaped.len_utf8();
+            }
+            continue;
+        }
+        if b == quote {
+            return Some(j);
+        }
+        let ch = input[j..].chars().next()?;
+        j += ch.len_utf8();
+    }
+    None
+}
+
+fn scan_unquoted_kv_value(input: &str, start: usize) -> usize {
+    let mut j = start;
+    for ch in input[start..].chars() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'' | '<' | '>'
+            )
+        {
+            break;
+        }
+        j += ch.len_utf8();
+    }
+    j
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redacts_nested_json_keys_and_arrays() {
+        let input = json!({
+            "user": "alice",
+            "password": "super-secret-password",
+            "api_key": "raw-key",
+            "apikey": "raw-key-2",
+            "Authorization": "Bearer abc123",
+            "Set-Cookie": "sid=xyz",
+            "webhook_url": "https://prod.logic.azure.com/workflows/secret",
+            "nested": {
+                "client_secret": "cs_123",
+                "private_key": "-----BEGIN KEY-----",
+                "access_key": "ak_999",
+                "credential_id": "cred_1",
+                "passwd": "p",
+                "auth_token": "tok_1",
+                "safe_field": "hello world",
+                "count": 42
+            },
+            "items": [
+                { "cookie": "session=abc", "label": "ok" },
+                "inline token=should_hide and Bearer my.jwt.token"
+            ]
+        });
+
+        let redacted = redact_json(&input);
+        assert_eq!(redacted["user"], "alice");
+        assert_eq!(redacted["password"], "[REDACTED]");
+        assert_eq!(redacted["api_key"], "[REDACTED]");
+        assert_eq!(redacted["apikey"], "[REDACTED]");
+        assert_eq!(redacted["Authorization"], "[REDACTED]");
+        assert_eq!(redacted["Set-Cookie"], "[REDACTED]");
+        assert_eq!(redacted["webhook_url"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["client_secret"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["private_key"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["access_key"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["credential_id"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["passwd"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["auth_token"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["safe_field"], "hello world");
+        assert_eq!(redacted["nested"]["count"], 42);
+        assert_eq!(redacted["items"][0]["cookie"], "[REDACTED]");
+        assert_eq!(redacted["items"][0]["label"], "ok");
+        assert_eq!(
+            redacted["items"][1],
+            "inline token=[REDACTED] and Bearer [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_bearer_tokens_and_is_idempotent() {
+        let raw = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload_123.sig-456";
+        let once = redact_str(raw);
+        assert_eq!(once, "Authorization: Bearer [REDACTED]");
+        assert_eq!(redact_str(&once), once);
+
+        let lower = "header bearer my_secret_token_99, next=ok";
+        assert_eq!(redact_str(lower), "header bearer [REDACTED], next=ok");
+    }
+
+    #[test]
+    fn redacts_well_known_provider_token_prefixes() {
+        let samples = [
+            "ghp_1234567890abcdef123456",
+            "gho_abcdef1234567890",
+            "github_pat_11ABCDEF_xyz123456",
+            "AIzaSyDummyGeminiKey1234567890",
+            "sk-proj-abc1234567890xyz",
+            "sk-ant-api03-abcdef123456",
+            "xoxb-123456-789012-abcdef",
+            "xoxp-123456-789012-fedcba",
+            "AKIAIOSFODNN7EXAMPLE",
+        ];
+
+        for sample in samples {
+            let line = format!("Found key {sample} in output");
+            assert_eq!(
+                redact_str(&line),
+                "Found key [REDACTED] in output",
+                "failed to redact {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_inline_key_value_pairs_and_query_params() {
+        assert_eq!(
+            redact_str("https://api.example.com/v1/data?api_key=abc12345&limit=10"),
+            "https://api.example.com/v1/data?api_key=[REDACTED]&limit=10"
+        );
+        assert_eq!(
+            redact_str("connect with password=\"my secret pass\" and secret=xyz_99"),
+            "connect with password=\"[REDACTED]\" and secret=[REDACTED]"
+        );
+        assert_eq!(
+            redact_str("env: GITHUB_TOKEN=gh_custom_val; db_password=hunter2"),
+            "env: GITHUB_TOKEN=[REDACTED]; db_password=[REDACTED]"
+        );
+        assert_eq!(
+            redact_str("payload: {\"api_key\": \"top_secret_value\", \"name\": \"jarvis\"}"),
+            "payload: {\"api_key\": \"[REDACTED]\", \"name\": \"jarvis\"}"
+        );
+    }
+
+    #[test]
+    fn preserves_normal_text_urls_unicode_and_avoids_false_positives() {
+        let safe_cases = [
+            "Jarvis completed 3 tasks in 1.2s.",
+            "https://github.com/org/repo/pull/42?tab=files&w=1",
+            "Working on task-1234567890 and desk-layout-v2",
+            "cupbearer brought tea to the table",
+            "max_tokens=4096 token_count=128",
+            "Invalid token: please refresh the page",
+            "🚀 Build succeeded for café-service on branch main",
+        ];
+
+        for text in safe_cases {
+            assert_eq!(
+                redact_str(text),
+                text,
+                "unexpected redaction on safe text: {text}"
+            );
+        }
+
+        assert_eq!(
+            redact_str("🚀 Deploy failed for café: Bearer secret_tok_99"),
+            "🚀 Deploy failed for café: Bearer [REDACTED]"
+        );
+    }
+}

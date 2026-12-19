@@ -11,6 +11,12 @@ pub struct JarvisConfig {
     #[serde(default)]
     pub guardrails: GuardrailsConfig,
     #[serde(default)]
+    pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
+    #[serde(default)]
+    pub scheduler: SchedulerConfig,
+    #[serde(default)]
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub docker: DockerConfig,
@@ -23,6 +29,9 @@ impl Default for JarvisConfig {
         Self {
             daemon: DaemonConfig::default(),
             guardrails: GuardrailsConfig::default(),
+            notifications: NotificationsConfig::default(),
+            security: SecurityConfig::default(),
+            scheduler: SchedulerConfig::default(),
             providers: ProvidersConfig::default(),
             docker: DockerConfig::default(),
             mcp_servers: Vec::new(),
@@ -115,6 +124,22 @@ impl JarvisConfig {
                 if !bearer_env.trim().is_empty() {
                     byok.bearer_token_env = Some(bearer_env.trim().to_string());
                 }
+            }
+        }
+
+        if let Ok(ui_base_url) = std::env::var("JARVIS_UI_BASE_URL") {
+            if !ui_base_url.trim().is_empty() {
+                cfg.notifications.ui_base_url = ui_base_url.trim().to_string();
+            }
+        }
+        if let Ok(origins) = std::env::var("JARVIS_ALLOWED_ORIGINS") {
+            let parsed: Vec<String> = origins
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parsed.is_empty() {
+                cfg.security.allowed_origins = parsed;
             }
         }
 
@@ -443,4 +468,152 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_teams_webhook_env")]
+    pub teams_webhook_url_env: String,
+    #[serde(default = "default_true")]
+    pub notify_on_approval: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_clarification: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_auth_required: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_failure: bool,
+    #[serde(default = "default_ui_base_url")]
+    pub ui_base_url: String,
+    /// Optional start hour (0..=23 local time) for notification quiet hours.
+    #[serde(default)]
+    pub quiet_hours_start: Option<u8>,
+    /// Optional end hour (0..=23 local time) for notification quiet hours.
+    #[serde(default)]
+    pub quiet_hours_end: Option<u8>,
+    #[serde(default)]
+    pub weekdays_only: bool,
+    #[serde(default = "default_dedup_window_secs")]
+    pub dedup_window_secs: u64,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            teams_webhook_url_env: default_teams_webhook_env(),
+            notify_on_approval: true,
+            notify_on_clarification: true,
+            notify_on_auth_required: true,
+            notify_on_failure: true,
+            ui_base_url: default_ui_base_url(),
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+            weekdays_only: false,
+            dedup_window_secs: default_dedup_window_secs(),
+        }
+    }
+}
+
+fn default_teams_webhook_env() -> String {
+    "TEAMS_WEBHOOK_URL".to_string()
+}
+
+fn default_ui_base_url() -> String {
+    "http://127.0.0.1:3000".to_string()
+}
+
+fn default_dedup_window_secs() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    #[serde(default = "default_allowed_origins")]
+    pub allowed_origins: Vec<String>,
+    /// Optional env var holding a bearer token to protect `/api/*` and `/ws`.
+    /// When unset or empty, local requests from allowed origins proceed without a token.
+    #[serde(default = "default_api_token_env")]
+    pub api_token_env: String,
+    /// Optional env var holding a shared secret for `POST /api/inbox/:source`.
+    #[serde(default = "default_inbox_secret_env")]
+    pub inbox_secret_env: String,
+    #[serde(default = "default_true")]
+    pub redact_secrets_in_logs: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            allowed_origins: default_allowed_origins(),
+            api_token_env: default_api_token_env(),
+            inbox_secret_env: default_inbox_secret_env(),
+            redact_secrets_in_logs: true,
+        }
+    }
+}
+
+fn default_allowed_origins() -> Vec<String> {
+    vec![
+        "http://127.0.0.1:3000".to_string(),
+        "http://localhost:3000".to_string(),
+        "http://127.0.0.1:5173".to_string(),
+        "http://localhost:5173".to_string(),
+        "http://127.0.0.1:1420".to_string(),
+        "http://localhost:1420".to_string(),
+        "http://127.0.0.1:4789".to_string(),
+        "http://localhost:4789".to_string(),
+        "tauri://localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+    ]
+}
+
+fn default_api_token_env() -> String {
+    "JARVIS_API_TOKEN".to_string()
+}
+
+fn default_inbox_secret_env() -> String {
+    "JARVIS_INBOX_SECRET".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulerConfig {
+    /// Prevent overlapping scheduled runs while an agent already has a running or blocked run.
+    #[serde(default = "default_true")]
+    pub single_flight_per_agent: bool,
+    /// Optional quiet hours start (0..=23 local time) during which cron/interval runs are skipped.
+    #[serde(default)]
+    pub quiet_hours_start: Option<u8>,
+    /// Optional quiet hours end (0..=23 local time) during which cron/interval runs are skipped.
+    #[serde(default)]
+    pub quiet_hours_end: Option<u8>,
+    #[serde(default)]
+    pub weekdays_only: bool,
+    #[serde(default = "default_failure_backoff_base_secs")]
+    pub failure_backoff_base_secs: u64,
+    #[serde(default = "default_failure_backoff_max_secs")]
+    pub failure_backoff_max_secs: u64,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            single_flight_per_agent: true,
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+            weekdays_only: false,
+            failure_backoff_base_secs: default_failure_backoff_base_secs(),
+            failure_backoff_max_secs: default_failure_backoff_max_secs(),
+        }
+    }
+}
+
+fn default_failure_backoff_base_secs() -> u64 {
+    60
+}
+
+fn default_failure_backoff_max_secs() -> u64 {
+    1800
 }

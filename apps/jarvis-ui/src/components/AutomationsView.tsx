@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
 import type {
   AutomationRecord,
@@ -12,6 +12,7 @@ import type {
   UpsertAutomationRequest,
 } from "../types/jarvis";
 import { MarkdownBody } from "./MarkdownBody";
+import "./AutomationsView.css";
 
 interface AutomationsViewProps {
   automations: AutomationRecord[];
@@ -24,6 +25,18 @@ interface AutomationsViewProps {
 }
 
 type FilterMode = "all" | "active" | "paused" | "scheduled" | "event" | "manual";
+type TopViewMode = "automations" | "history";
+type RunHistoryStatusFilter = "all" | "completed" | "running" | "waiting" | "failed";
+type DetailTab = "history" | "overview";
+
+interface AggregatedAutomationRun extends AutomationRunSummary {
+  automationId: string;
+  automationName: string;
+}
+
+function isWaitingRunStatus(status: AutomationRunSummary["status"]): boolean {
+  return status === "waiting_approval" || status === "waiting_input" || status === "waiting_auth";
+}
 
 type ScheduleKind =
   | "daily"
@@ -507,12 +520,20 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   onOpenThread,
   onOpenInStudio,
 }) => {
+  const [viewMode, setViewMode] = useState<TopViewMode>("automations");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
+  const lastAutoSelectedIdRef = useRef<string | null>(null);
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<RunHistoryStatusFilter>("all");
+  const [historyAutomationFilter, setHistoryAutomationFilter] = useState<string>("all");
+  const [historySearch, setHistorySearch] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [replayingRunId, setReplayingRunId] = useState<string | null>(null);
+  const [exportingAuditRunId, setExportingAuditRunId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -559,6 +580,109 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     [automations, selectedId]
   );
 
+  useEffect(() => {
+    if (!selected) {
+      lastAutoSelectedIdRef.current = null;
+      return;
+    }
+    if (lastAutoSelectedIdRef.current !== selected.id) {
+      lastAutoSelectedIdRef.current = selected.id;
+      setDetailTab(
+        selected.total_runs > 0 || selected.recent_runs.length > 0 ? "history" : "overview"
+      );
+    }
+  }, [selected]);
+
+  useEffect(() => {
+    if (
+      historyAutomationFilter !== "all" &&
+      !automations.some((a) => a.id === historyAutomationFilter)
+    ) {
+      setHistoryAutomationFilter("all");
+    }
+  }, [automations, historyAutomationFilter]);
+
+  const selectedRuns = useMemo(() => {
+    if (!selected) return [];
+    const byId = new Map<string, AutomationRunSummary>();
+    const candidates = selected.last_run
+      ? [...selected.recent_runs, selected.last_run]
+      : selected.recent_runs;
+    for (const run of candidates) {
+      if (!byId.has(run.id)) byId.set(run.id, run);
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => (Date.parse(b.started_at) || 0) - (Date.parse(a.started_at) || 0)
+    );
+  }, [selected]);
+
+  const allRuns = useMemo<AggregatedAutomationRun[]>(() => {
+    const byId = new Map<string, AggregatedAutomationRun>();
+    for (const auto of automations) {
+      const candidates = auto.last_run
+        ? [...auto.recent_runs, auto.last_run]
+        : auto.recent_runs;
+      for (const run of candidates) {
+        if (!byId.has(run.id)) {
+          byId.set(run.id, {
+            ...run,
+            automationId: auto.id,
+            automationName: auto.name,
+          });
+        }
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => (Date.parse(b.started_at) || 0) - (Date.parse(a.started_at) || 0)
+    );
+  }, [automations]);
+
+  const historyScopedRuns = useMemo(() => {
+    if (historyAutomationFilter === "all") return allRuns;
+    return allRuns.filter((r) => r.automationId === historyAutomationFilter);
+  }, [allRuns, historyAutomationFilter]);
+
+  const historyStatusCounts = useMemo(() => {
+    let completed = 0;
+    let running = 0;
+    let waiting = 0;
+    let failed = 0;
+    for (const run of historyScopedRuns) {
+      if (run.status === "completed") completed += 1;
+      else if (run.status === "running") running += 1;
+      else if (isWaitingRunStatus(run.status)) waiting += 1;
+      else if (run.status === "failed") failed += 1;
+    }
+    return {
+      all: historyScopedRuns.length,
+      completed,
+      running,
+      waiting,
+      failed,
+    };
+  }, [historyScopedRuns]);
+
+  const filteredRuns = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return historyScopedRuns.filter((run) => {
+      if (historyStatusFilter === "completed" && run.status !== "completed") return false;
+      if (historyStatusFilter === "running" && run.status !== "running") return false;
+      if (historyStatusFilter === "waiting" && !isWaitingRunStatus(run.status)) return false;
+      if (historyStatusFilter === "failed" && run.status !== "failed") return false;
+      if (!q) return true;
+      const pill = statusPillMeta(run.status);
+      return (
+        run.automationName.toLowerCase().includes(q) ||
+        run.automationId.toLowerCase().includes(q) ||
+        run.trigger_source.toLowerCase().includes(q) ||
+        run.id.toLowerCase().includes(q) ||
+        run.thread_id.toLowerCase().includes(q) ||
+        pill.label.toLowerCase().includes(q) ||
+        (run.error ? run.error.toLowerCase().includes(q) : false)
+      );
+    });
+  }, [historyScopedRuns, historyStatusFilter, historySearch]);
+
   const stats = useMemo(() => {
     let active = 0;
     let running = 0;
@@ -572,6 +696,14 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     }
     return { total: automations.length, active, running, totalRuns, failedRuns };
   }, [automations]);
+
+  const totalRunsCount = Math.max(stats.totalRuns, allRuns.length);
+
+  const openRunHistory = (status: RunHistoryStatusFilter = "all", automationId = "all") => {
+    setHistoryStatusFilter(status);
+    setHistoryAutomationFilter(automationId);
+    setViewMode("history");
+  };
 
   const availableModels = useMemo(() => {
     const activeProvider = providersStatus?.providers.find((p) => p.active);
@@ -643,10 +775,74 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     }
   };
 
+  const handleDryRunReplay = async (runId: string, automationName: string) => {
+    if (replayingRunId) return;
+    setReplayingRunId(runId);
+    setBanner(null);
+    try {
+      const replayed = await jarvisClient.replayRun(runId, true);
+      await onRefresh();
+      setBanner({
+        kind: "ok",
+        text: `Started dry-run replay for "${automationName}".`,
+      });
+      onOpenThread(replayed.thread_id);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setReplayingRunId(null);
+    }
+  };
+
+  const handleExportAuditJson = async (runId: string) => {
+    if (exportingAuditRunId) return;
+    setExportingAuditRunId(runId);
+    setBanner(null);
+    try {
+      const bundle = await jarvisClient.getRunAuditBundle(runId);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `jarvis-run-${runId}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setBanner({ kind: "ok", text: `Exported audit JSON for run ${runId}.` });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setExportingAuditRunId(null);
+    }
+  };
+
   const openCreateModal = () => {
     setEditorError(null);
     setAiDraftPrompt("");
     setEditorDraft(createEmptyDraft(harnessStatus?.default_working_directory ?? ""));
+  };
+
+  const [pickingDir, setPickingDir] = useState(false);
+
+  const handleBrowseAutomationDir = async () => {
+    if (!editorDraft || pickingDir) return;
+    setPickingDir(true);
+    try {
+      const res = await jarvisClient.pickWorkspaceFolder(
+        editorDraft.workingDirectory.trim() || harnessStatus?.default_working_directory || null,
+        "Select Automation Working Directory"
+      );
+      if (!res.canceled && res.path) {
+        setEditorDraft((prev) => (prev ? { ...prev, workingDirectory: res.path ?? "" } : prev));
+      }
+    } catch {
+      // ignore if dialog unavailable
+    } finally {
+      setPickingDir(false);
+    }
   };
 
   const openEditModal = (auto: AutomationRecord) => {
@@ -817,8 +1013,64 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
         </div>
       )}
 
+      <div className="automations-mode-bar">
+        <div
+          className="automations-mode-switcher"
+          role="tablist"
+          aria-label="Automations view mode"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "automations"}
+            className={`automations-mode-tab ${viewMode === "automations" ? "active" : ""}`}
+            onClick={() => setViewMode("automations")}
+          >
+            <span>Automations</span>
+            <span className="auto-mode-count">{automations.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "history"}
+            className={`automations-mode-tab ${viewMode === "history" ? "active" : ""}`}
+            onClick={() => setViewMode("history")}
+          >
+            <span>Run History</span>
+            <span className="auto-mode-count">{totalRunsCount}</span>
+            {stats.failedRuns > 0 && (
+              <span
+                className="auto-mode-badge-err"
+                title={`${stats.failedRuns} failed ${stats.failedRuns === 1 ? "run" : "runs"}`}
+              >
+                {stats.failedRuns} failed
+              </span>
+            )}
+          </button>
+        </div>
+
+        <span className="automations-mode-hint">
+          {viewMode === "history"
+            ? "Click any run row to jump straight into its thread"
+            : "Select an automation to inspect runs, schedule, and runbook"}
+        </span>
+      </div>
+
       <div className="automations-kpi-strip">
-        <div className="automation-kpi">
+        <div
+          role="button"
+          tabIndex={0}
+          className={`automation-kpi automation-kpi-clickable ${
+            viewMode === "automations" ? "is-active" : ""
+          }`}
+          onClick={() => setViewMode("automations")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setViewMode("automations");
+            }
+          }}
+        >
           <span className="automation-kpi-label">Automations</span>
           <span className="automation-kpi-value">{stats.total}</span>
         </div>
@@ -826,341 +1078,715 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
           <span className="automation-kpi-label">Active</span>
           <span className="automation-kpi-value kpi-ok">{stats.active}</span>
         </div>
-        <div className="automation-kpi">
+        <div
+          role="button"
+          tabIndex={0}
+          className={`automation-kpi ${stats.running > 0 ? "automation-kpi-clickable" : ""} ${
+            viewMode === "history" && historyStatusFilter === "running" ? "is-active" : ""
+          }`}
+          onClick={() => {
+            if (stats.running > 0) openRunHistory("running", "all");
+          }}
+          onKeyDown={(e) => {
+            if (stats.running > 0 && (e.key === "Enter" || e.key === " ")) {
+              e.preventDefault();
+              openRunHistory("running", "all");
+            }
+          }}
+        >
           <span className="automation-kpi-label">Running Now</span>
           <span className={`automation-kpi-value ${stats.running > 0 ? "kpi-live" : ""}`}>
             {stats.running}
           </span>
         </div>
-        <div className="automation-kpi">
-          <span className="automation-kpi-label">Total Runs</span>
-          <span className="automation-kpi-value">{stats.totalRuns}</span>
+        <div
+          role="button"
+          tabIndex={0}
+          className={`automation-kpi automation-kpi-clickable ${
+            viewMode === "history" && historyStatusFilter === "all" ? "is-active" : ""
+          }`}
+          title="View all automation run history"
+          onClick={() => openRunHistory("all", "all")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openRunHistory("all", "all");
+            }
+          }}
+        >
+          <div className="automation-kpi-label-row">
+            <span className="automation-kpi-label">Total Runs</span>
+            <span className="automation-kpi-cue">History →</span>
+          </div>
+          <span className="automation-kpi-value">{totalRunsCount}</span>
         </div>
-        <div className="automation-kpi">
-          <span className="automation-kpi-label">Failed Runs</span>
+        <div
+          role="button"
+          tabIndex={0}
+          className={`automation-kpi ${stats.failedRuns > 0 ? "automation-kpi-clickable" : ""} ${
+            viewMode === "history" && historyStatusFilter === "failed" ? "is-active" : ""
+          }`}
+          title={stats.failedRuns > 0 ? "View failed automation runs" : undefined}
+          onClick={() => {
+            if (stats.failedRuns > 0) openRunHistory("failed", "all");
+          }}
+          onKeyDown={(e) => {
+            if (stats.failedRuns > 0 && (e.key === "Enter" || e.key === " ")) {
+              e.preventDefault();
+              openRunHistory("failed", "all");
+            }
+          }}
+        >
+          <div className="automation-kpi-label-row">
+            <span className="automation-kpi-label">Failed Runs</span>
+            {stats.failedRuns > 0 && <span className="automation-kpi-cue">Filter →</span>}
+          </div>
           <span className={`automation-kpi-value ${stats.failedRuns > 0 ? "kpi-err" : ""}`}>
             {stats.failedRuns}
           </span>
         </div>
       </div>
 
-      <div className="automations-toolbar">
-        <div className="automations-filter-pills" role="tablist" aria-label="Filter automations">
-          {(
-            [
-              ["all", "All"],
-              ["active", "Active"],
-              ["paused", "Paused"],
-              ["scheduled", "Scheduled"],
-              ["event", "Event-Driven"],
-              ["manual", "Manual"],
-            ] as Array<[FilterMode, string]>
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              className={`auto-filter-pill ${filterMode === key ? "active" : ""}`}
-              onClick={() => setFilterMode(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <input
-          type="text"
-          className="automations-search"
-          placeholder="Search automations or schedules..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          aria-label="Search automations"
-        />
-      </div>
-
-      <div className="automations-layout">
-        <div className="automations-list-pane">
-          {filtered.length === 0 ? (
-            <div className="automations-empty">
-              <p className="muted">
-                {automations.length === 0
-                  ? "No automations configured yet."
-                  : "No automations match the current filter."}
-              </p>
-              <button type="button" className="btn-primary" onClick={openCreateModal}>
-                + Create Your First Automation
-              </button>
+      {viewMode === "history" ? (
+        <div className="auto-history-view">
+          <div className="auto-history-toolbar">
+            <div className="automations-filter-pills" role="tablist" aria-label="Filter runs by status">
+              {(
+                [
+                  ["all", "All", historyStatusCounts.all],
+                  ["completed", "Completed", historyStatusCounts.completed],
+                  ["running", "Running", historyStatusCounts.running],
+                  ["waiting", "Waiting", historyStatusCounts.waiting],
+                  ["failed", "Failed", historyStatusCounts.failed],
+                ] as Array<[RunHistoryStatusFilter, string, number]>
+              ).map(([key, label, count]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={historyStatusFilter === key}
+                  className={`auto-filter-pill ${historyStatusFilter === key ? "active" : ""}`}
+                  onClick={() => setHistoryStatusFilter(key)}
+                >
+                  <span>{label}</span>
+                  <span className="auto-pill-count">{count}</span>
+                </button>
+              ))}
             </div>
-          ) : (
-            filtered.map((auto) => {
-              const isSelected = auto.id === selected?.id;
-              const pill = statusPillMeta(auto.last_run?.status);
-              const countdown = auto.enabled ? formatCountdown(auto.next_run_at, nowMs) : null;
-              return (
-                <div
-                  key={auto.id}
-                  role="button"
-                  tabIndex={0}
-                  className={`automation-card ${isSelected ? "selected" : ""} ${
-                    !auto.enabled ? "paused" : ""
-                  }`}
-                  onClick={() => setSelectedId(auto.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedId(auto.id);
-                    }
+
+            <div className="auto-history-controls">
+              <select
+                className="auto-history-select"
+                aria-label="Filter runs by automation"
+                value={historyAutomationFilter}
+                onChange={(e) => setHistoryAutomationFilter(e.target.value)}
+              >
+                <option value="all">All Automations ({automations.length})</option>
+                {automations.map((auto) => (
+                  <option key={auto.id} value={auto.id}>
+                    {auto.name} ({auto.total_runs})
+                  </option>
+                ))}
+              </select>
+
+              <input
+                type="text"
+                className="automations-search"
+                placeholder="Search runs, triggers, errors..."
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+                aria-label="Search run history"
+              />
+            </div>
+          </div>
+
+          <div className="auto-history-panel">
+            <div className="auto-history-panel-head">
+              <div className="auto-history-panel-meta">
+                <span>
+                  Showing <strong>{filteredRuns.length}</strong> of{" "}
+                  <strong>{allRuns.length}</strong> recent{" "}
+                  {allRuns.length === 1 ? "run" : "runs"}
+                  {totalRunsCount > allRuns.length ? ` (${totalRunsCount} total)` : ""}
+                </span>
+              </div>
+              {(historyStatusFilter !== "all" ||
+                historyAutomationFilter !== "all" ||
+                historySearch.trim() !== "") && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => {
+                    setHistoryStatusFilter("all");
+                    setHistoryAutomationFilter("all");
+                    setHistorySearch("");
                   }}
                 >
-                  <div className="automation-card-top">
-                    <div className="automation-card-title-wrap">
-                      <span className="automation-card-title truncate">{auto.name}</span>
-                      <span className="automation-id-chip">{auto.id}</span>
-                    </div>
-                    <label
-                      className="auto-switch"
-                      title={auto.enabled ? "Pause automation" : "Enable automation"}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={auto.enabled}
-                        disabled={togglingId === auto.id}
-                        onChange={(e) => handleToggle(auto, e.target.checked)}
-                      />
-                      <span className="auto-switch-slider" />
-                    </label>
-                  </div>
-
-                  {auto.description && (
-                    <p className="automation-card-desc">{auto.description}</p>
-                  )}
-
-                  <div className="automation-card-schedule">
-                    <span className="auto-schedule-chip">
-                      {primaryScheduleSummary(auto.triggers)}
-                    </span>
-                    {countdown && (
-                      <span className="auto-next-chip" title={formatDateTime(auto.next_run_at)}>
-                        Next {countdown}
-                      </span>
-                    )}
-                    {!auto.enabled && <span className="auto-paused-chip">Paused</span>}
-                  </div>
-
-                  <div className="automation-card-footer">
-                    <span className={`auto-status-pill tone-${pill.tone}`}>
-                      <span className={`auto-status-dot tone-${pill.tone}`} />
-                      <span>{pill.label}</span>
-                    </span>
-                    <span className="muted auto-runs-meta">
-                      {auto.total_runs} {auto.total_runs === 1 ? "run" : "runs"}
-                      {auto.last_run
-                        ? ` · ${formatRelativeAgo(auto.last_run.started_at, nowMs)}`
-                        : ""}
-                    </span>
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        <div className="automations-detail-pane">
-          {!selected ? (
-            <div className="automations-empty">
-              <p className="muted">Select an automation on the left to inspect its schedule, instructions, and run history.</p>
+                  Reset Filters
+                </button>
+              )}
             </div>
-          ) : (
-            <div className="automation-detail">
-              <div className="automation-detail-header">
-                <div>
-                  <div className="automation-detail-title-row">
-                    <h3>{selected.name}</h3>
-                    <span
-                      className={`auto-status-pill tone-${selected.enabled ? "ok" : "idle"}`}
-                    >
-                      {selected.enabled ? "Active" : "Paused"}
-                    </span>
-                  </div>
-                  <p className="muted" style={{ margin: "4px 0 0" }}>
-                    {selected.description || "No description provided."}
-                  </p>
-                </div>
 
-                <div className="automation-detail-actions">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={runningId === selected.id}
-                    onClick={() => handleRunNow(selected, false)}
-                  >
-                    {runningId === selected.id ? "Starting..." : "Run Now"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={runningId === selected.id}
-                    onClick={() => handleRunNow(selected, true)}
-                  >
-                    Dry Run
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => openEditModal(selected)}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    title="Inspect raw AGENT.md in Studio"
-                    onClick={() => onOpenInStudio(selected.id)}
-                  >
-                    AGENT.md
-                  </button>
-                  {confirmDeleteId === selected.id ? (
-                    <>
-                      <button
-                        type="button"
-                        className="btn-danger-ghost"
-                        disabled={deletingId === selected.id}
-                        onClick={() => handleDelete(selected)}
-                      >
-                        {deletingId === selected.id ? "Deleting..." : "Confirm Delete"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        onClick={() => setConfirmDeleteId(null)}
-                      >
-                        Cancel
-                      </button>
-                    </>
+            {filteredRuns.length === 0 ? (
+              <div className="auto-history-list">
+                <div className="automations-empty">
+                  <p className="muted">
+                    {allRuns.length === 0
+                      ? "No automation runs recorded yet. Trigger an automation to start building run history."
+                      : "No runs match the current filters."}
+                  </p>
+                  {allRuns.length === 0 ? (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => setViewMode("automations")}
+                    >
+                      Go to Automations
+                    </button>
                   ) : (
                     <button
                       type="button"
-                      className="btn-danger-ghost"
-                      onClick={() => setConfirmDeleteId(selected.id)}
+                      className="btn-secondary"
+                      onClick={() => {
+                        setHistoryStatusFilter("all");
+                        setHistoryAutomationFilter("all");
+                        setHistorySearch("");
+                      }}
                     >
-                      Delete
+                      Clear Filters
                     </button>
                   )}
                 </div>
               </div>
-
-              <div className="automation-meta-grid">
-                <div className="automation-meta-cell">
-                  <span className="field-label">Schedule</span>
-                  <div className="automation-meta-val">
-                    {primaryScheduleSummary(selected.triggers)}
-                  </div>
-                  <div className="muted auto-meta-sub">
-                    {selected.enabled && selected.next_run_at
-                      ? `Next run: ${formatDateTime(selected.next_run_at)} (${formatCountdown(selected.next_run_at, nowMs)})`
-                      : selected.enabled
-                        ? "Triggered manually or by event"
-                        : "Paused — toggle switch to resume"}
-                  </div>
-                </div>
-
-                <div className="automation-meta-cell">
-                  <span className="field-label">Thread Behavior</span>
-                  <div className="automation-meta-val">
-                    {selected.fresh_thread_per_run ? "Fresh thread per run" : "Shared default thread"}
-                  </div>
-                  <div className="muted auto-meta-sub">
-                    Mode: {selected.agent_mode} · Permissions: {selected.permission_mode}
-                  </div>
-                </div>
-
-                <div className="automation-meta-cell">
-                  <span className="field-label">Working Directory</span>
-                  <div className="automation-meta-val truncate" title={selected.working_directory ?? "Daemon default"}>
-                    {selected.working_directory || "Daemon default workspace"}
-                  </div>
-                  <div className="muted auto-meta-sub">
-                    Model: {selected.model || "Active default"} · Max steps: {selected.max_steps}
-                  </div>
-                </div>
-
-                <div className="automation-meta-cell">
-                  <span className="field-label">MCP Servers</span>
-                  <div className="automation-meta-val">
-                    {selected.mcp_servers.length > 0 ? selected.mcp_servers.join(", ") : "None"}
-                  </div>
-                  <div className="muted auto-meta-sub">
-                    File: ./agents/{selected.id}/AGENT.md
-                  </div>
-                </div>
-              </div>
-
-              <div className="automation-section">
-                <div className="automation-section-head">
-                  <h4>Run History ({selected.total_runs})</h4>
-                  <span className="muted">Click any run to inspect its dedicated thread</span>
-                </div>
-                {selected.recent_runs.length === 0 ? (
-                  <div className="automation-empty-inline">
-                    No runs yet. Click <strong>Run Now</strong> to execute this automation in a fresh thread.
-                  </div>
-                ) : (
-                  <div className="automation-runs-list">
-                    {selected.recent_runs.map((run) => {
-                      const pill = statusPillMeta(run.status);
-                      return (
-                        <div key={run.id} className="automation-run-row">
-                          <div className="automation-run-main">
-                            <span className={`auto-status-pill tone-${pill.tone}`}>
-                              <span className={`auto-status-dot tone-${pill.tone}`} />
-                              <span>{pill.label}</span>
-                            </span>
-                            <span className="auto-trigger-badge">{run.trigger_source}</span>
+            ) : (
+              <div className="auto-history-list">
+                {filteredRuns.map((run) => {
+                  const pill = statusPillMeta(run.status);
+                  const isReplaying = replayingRunId === run.id;
+                  const isExporting = exportingAuditRunId === run.id;
+                  return (
+                    <div
+                      key={run.id}
+                      role="button"
+                      tabIndex={0}
+                      className="auto-history-row auto-run-row-clickable"
+                      onClick={() => {
+                        if (run.thread_id) onOpenThread(run.thread_id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          if (run.thread_id) onOpenThread(run.thread_id);
+                        }
+                      }}
+                    >
+                      <div className="auto-history-row-top">
+                        <div className="auto-history-row-main">
+                          <span className={`auto-status-pill tone-${pill.tone}`}>
+                            <span className={`auto-status-dot tone-${pill.tone}`} />
+                            <span>{pill.label}</span>
+                          </span>
+                          <span
+                            className="auto-history-name"
+                            title={`${run.automationName} (${run.automationId})`}
+                          >
+                            {run.automationName}
+                          </span>
+                          <span className="auto-trigger-badge">{run.trigger_source}</span>
+                          <span className="auto-history-time-group">
                             <span className="automation-run-time">
                               {formatDateTime(run.started_at)}
                             </span>
-                            <span className="muted">
-                              {formatDurationMs(run.duration_ms)} · {run.steps_taken}{" "}
-                              {run.steps_taken === 1 ? "step" : "steps"}
+                            <span className="auto-run-rel-time">
+                              ({formatRelativeAgo(run.started_at, nowMs)})
                             </span>
-                          </div>
-                          <div className="automation-run-actions">
-                            <button
-                              type="button"
-                              className="btn-ghost btn-xs"
-                              onClick={() => onOpenThread(run.thread_id)}
-                            >
-                              Open Thread →
-                            </button>
-                          </div>
-                          {run.error && (
-                            <div className="automation-run-error">{run.error}</div>
-                          )}
+                          </span>
+                          <span className="auto-run-metrics">
+                            {formatDurationMs(run.duration_ms)} · {run.steps_taken}{" "}
+                            {run.steps_taken === 1 ? "step" : "steps"}
+                          </span>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
 
-              <div className="automation-section">
-                <div className="automation-section-head">
-                  <h4>Instructions / Runbook</h4>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    onClick={() => openEditModal(selected)}
-                  >
-                    Edit Instructions
+                        <div className="auto-run-row-actions">
+                          <button
+                            type="button"
+                            className="auto-run-secondary-btn"
+                            title="Replay this run as a dry run"
+                            disabled={isReplaying}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDryRunReplay(run.id, run.automationName);
+                            }}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            {isReplaying ? "Replaying..." : "Dry Run"}
+                          </button>
+                          <button
+                            type="button"
+                            className="auto-run-secondary-btn"
+                            title="Download full audit JSON bundle for this run"
+                            disabled={isExporting}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleExportAuditJson(run.id);
+                            }}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            {isExporting ? "Exporting..." : "Audit JSON"}
+                          </button>
+                          <span className="auto-open-thread-cue" aria-hidden="true">
+                            <span>Open Thread</span>
+                            <span className="auto-open-thread-arrow">→</span>
+                          </span>
+                        </div>
+                      </div>
+
+                      {run.error && (
+                        <div className="auto-history-error" title={run.error}>
+                          {run.error}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="automations-toolbar">
+            <div className="automations-filter-pills" role="tablist" aria-label="Filter automations">
+              {(
+                [
+                  ["all", "All"],
+                  ["active", "Active"],
+                  ["paused", "Paused"],
+                  ["scheduled", "Scheduled"],
+                  ["event", "Event-Driven"],
+                  ["manual", "Manual"],
+                ] as Array<[FilterMode, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`auto-filter-pill ${filterMode === key ? "active" : ""}`}
+                  onClick={() => setFilterMode(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              className="automations-search"
+              placeholder="Search automations or schedules..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Search automations"
+            />
+          </div>
+
+          <div className="automations-layout">
+            <div className="automations-list-pane">
+              {filtered.length === 0 ? (
+                <div className="automations-empty">
+                  <p className="muted">
+                    {automations.length === 0
+                      ? "No automations configured yet."
+                      : "No automations match the current filter."}
+                  </p>
+                  <button type="button" className="btn-primary" onClick={openCreateModal}>
+                    + Create Your First Automation
                   </button>
                 </div>
-                <div className="automation-instructions-box">
-                  <MarkdownBody content={selected.instructions || "_No instructions set._"} />
-                </div>
-              </div>
+              ) : (
+                filtered.map((auto) => {
+                  const isSelected = auto.id === selected?.id;
+                  const pill = statusPillMeta(auto.last_run?.status);
+                  const countdown = auto.enabled ? formatCountdown(auto.next_run_at, nowMs) : null;
+                  return (
+                    <div
+                      key={auto.id}
+                      role="button"
+                      tabIndex={0}
+                      className={`automation-card ${isSelected ? "selected" : ""} ${
+                        !auto.enabled ? "paused" : ""
+                      }`}
+                      onClick={() => setSelectedId(auto.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedId(auto.id);
+                        }
+                      }}
+                    >
+                      <div className="automation-card-top">
+                        <div className="automation-card-title-wrap">
+                          <span className="automation-card-title truncate">{auto.name}</span>
+                          <span className="automation-id-chip">{auto.id}</span>
+                        </div>
+                        <label
+                          className="auto-switch"
+                          title={auto.enabled ? "Pause automation" : "Enable automation"}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={auto.enabled}
+                            disabled={togglingId === auto.id}
+                            onChange={(e) => handleToggle(auto, e.target.checked)}
+                          />
+                          <span className="auto-switch-slider" />
+                        </label>
+                      </div>
+
+                      {auto.description && (
+                        <p className="automation-card-desc">{auto.description}</p>
+                      )}
+
+                      <div className="automation-card-schedule">
+                        <span className="auto-schedule-chip">
+                          {primaryScheduleSummary(auto.triggers)}
+                        </span>
+                        {countdown && (
+                          <span className="auto-next-chip" title={formatDateTime(auto.next_run_at)}>
+                            Next {countdown}
+                          </span>
+                        )}
+                        {!auto.enabled && <span className="auto-paused-chip">Paused</span>}
+                      </div>
+
+                      <div className="automation-card-footer">
+                        <span className={`auto-status-pill tone-${pill.tone}`}>
+                          <span className={`auto-status-dot tone-${pill.tone}`} />
+                          <span>{pill.label}</span>
+                        </span>
+                        <span
+                          className={`auto-runs-badge ${auto.total_runs > 0 ? "has-runs" : ""}`}
+                        >
+                          <span className="auto-runs-badge-count">
+                            {auto.total_runs} {auto.total_runs === 1 ? "run" : "runs"}
+                          </span>
+                          {auto.last_run && (
+                            <>
+                              <span className="auto-runs-badge-sep">·</span>
+                              <span className="auto-runs-badge-ago">
+                                {formatRelativeAgo(auto.last_run.started_at, nowMs)}
+                              </span>
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
-          )}
-        </div>
-      </div>
+
+            <div className="automations-detail-pane">
+              {!selected ? (
+                <div className="automations-empty">
+                  <p className="muted">
+                    Select an automation on the left to inspect its run history, schedule, and instructions.
+                  </p>
+                </div>
+              ) : (
+                <div className="automation-detail">
+                  <div className="automation-detail-header">
+                    <div>
+                      <div className="automation-detail-title-row">
+                        <h3>{selected.name}</h3>
+                        <span
+                          className={`auto-status-pill tone-${selected.enabled ? "ok" : "idle"}`}
+                        >
+                          {selected.enabled ? "Active" : "Paused"}
+                        </span>
+                      </div>
+                      <p className="muted" style={{ margin: "4px 0 0" }}>
+                        {selected.description || "No description provided."}
+                      </p>
+                    </div>
+
+                    <div className="automation-detail-actions">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={runningId === selected.id}
+                        onClick={() => handleRunNow(selected, false)}
+                      >
+                        {runningId === selected.id ? "Starting..." : "Run Now"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={runningId === selected.id}
+                        onClick={() => handleRunNow(selected, true)}
+                      >
+                        Dry Run
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => openEditModal(selected)}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        title="Inspect raw AGENT.md in Studio"
+                        onClick={() => onOpenInStudio(selected.id)}
+                      >
+                        AGENT.md
+                      </button>
+                      {confirmDeleteId === selected.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-danger-ghost"
+                            disabled={deletingId === selected.id}
+                            onClick={() => handleDelete(selected)}
+                          >
+                            {deletingId === selected.id ? "Deleting..." : "Confirm Delete"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-danger-ghost"
+                          onClick={() => setConfirmDeleteId(selected.id)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    className="automation-detail-tabs"
+                    role="tablist"
+                    aria-label="Automation detail sections"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === "history"}
+                      className={`automation-detail-tab ${detailTab === "history" ? "active" : ""}`}
+                      onClick={() => setDetailTab("history")}
+                    >
+                      <span>Run History</span>
+                      <span className="auto-detail-tab-count">{selected.total_runs}</span>
+                      {selected.failed_runs > 0 && (
+                        <span className="auto-detail-tab-err">
+                          {selected.failed_runs} failed
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === "overview"}
+                      className={`automation-detail-tab ${detailTab === "overview" ? "active" : ""}`}
+                      onClick={() => setDetailTab("overview")}
+                    >
+                      <span>Overview &amp; Runbook</span>
+                    </button>
+                  </div>
+
+                  {detailTab === "history" ? (
+                    <div className="automation-section">
+                      <div className="automation-section-head">
+                        <h4>Recent Runs ({selected.total_runs})</h4>
+                        <span className="muted">
+                          Click any run to inspect its dedicated thread
+                        </span>
+                      </div>
+                      {selectedRuns.length === 0 ? (
+                        <div className="automation-empty-inline automation-empty-inline-row">
+                          <span>
+                            No runs yet. Click <strong>Run Now</strong> to execute this automation
+                            in a fresh thread.
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-primary btn-xs"
+                            disabled={runningId === selected.id}
+                            onClick={() => handleRunNow(selected, false)}
+                          >
+                            {runningId === selected.id ? "Starting..." : "Run Now"}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="automation-runs-list">
+                          {selectedRuns.map((run) => {
+                            const pill = statusPillMeta(run.status);
+                            const isReplaying = replayingRunId === run.id;
+                            const isExporting = exportingAuditRunId === run.id;
+                            return (
+                              <div
+                                key={run.id}
+                                role="button"
+                                tabIndex={0}
+                                className="automation-run-row auto-run-row-clickable"
+                                onClick={() => {
+                                  if (run.thread_id) onOpenThread(run.thread_id);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    if (run.thread_id) onOpenThread(run.thread_id);
+                                  }
+                                }}
+                              >
+                                <div className="automation-run-main">
+                                  <span className={`auto-status-pill tone-${pill.tone}`}>
+                                    <span className={`auto-status-dot tone-${pill.tone}`} />
+                                    <span>{pill.label}</span>
+                                  </span>
+                                  <span className="auto-trigger-badge">{run.trigger_source}</span>
+                                  <span className="auto-history-time-group">
+                                    <span className="automation-run-time">
+                                      {formatDateTime(run.started_at)}
+                                    </span>
+                                    <span className="auto-run-rel-time">
+                                      ({formatRelativeAgo(run.started_at, nowMs)})
+                                    </span>
+                                  </span>
+                                  <span className="auto-run-metrics">
+                                    {formatDurationMs(run.duration_ms)} · {run.steps_taken}{" "}
+                                    {run.steps_taken === 1 ? "step" : "steps"}
+                                  </span>
+                                </div>
+                                <div className="auto-run-row-actions">
+                                  <button
+                                    type="button"
+                                    className="auto-run-secondary-btn"
+                                    title="Replay this run as a dry run"
+                                    disabled={isReplaying}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDryRunReplay(run.id, selected.name);
+                                    }}
+                                    onKeyDown={(e) => e.stopPropagation()}
+                                  >
+                                    {isReplaying ? "Replaying..." : "Dry Run"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="auto-run-secondary-btn"
+                                    title="Download full audit JSON bundle for this run"
+                                    disabled={isExporting}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleExportAuditJson(run.id);
+                                    }}
+                                    onKeyDown={(e) => e.stopPropagation()}
+                                  >
+                                    {isExporting ? "Exporting..." : "Audit JSON"}
+                                  </button>
+                                  <span className="auto-open-thread-cue" aria-hidden="true">
+                                    <span>Open Thread</span>
+                                    <span className="auto-open-thread-arrow">→</span>
+                                  </span>
+                                </div>
+                                {run.error && (
+                                  <div className="automation-run-error">{run.error}</div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="automation-detail-overview">
+                      <div className="automation-meta-grid">
+                        <div className="automation-meta-cell">
+                          <span className="field-label">Schedule</span>
+                          <div className="automation-meta-val">
+                            {primaryScheduleSummary(selected.triggers)}
+                          </div>
+                          <div className="muted auto-meta-sub">
+                            {selected.enabled && selected.next_run_at
+                              ? `Next run: ${formatDateTime(selected.next_run_at)} (${formatCountdown(selected.next_run_at, nowMs)})`
+                              : selected.enabled
+                                ? "Triggered manually or by event"
+                                : "Paused — toggle switch to resume"}
+                          </div>
+                        </div>
+
+                        <div className="automation-meta-cell">
+                          <span className="field-label">Thread Behavior</span>
+                          <div className="automation-meta-val">
+                            {selected.fresh_thread_per_run
+                              ? "Fresh thread per run"
+                              : "Shared default thread"}
+                          </div>
+                          <div className="muted auto-meta-sub">
+                            Mode: {selected.agent_mode} · Permissions: {selected.permission_mode}
+                          </div>
+                        </div>
+
+                        <div className="automation-meta-cell">
+                          <span className="field-label">Working Directory</span>
+                          <div
+                            className="automation-meta-val truncate"
+                            title={selected.working_directory ?? "Daemon default"}
+                          >
+                            {selected.working_directory || "Daemon default workspace"}
+                          </div>
+                          <div className="muted auto-meta-sub">
+                            Model: {selected.model || "Active default"} · Max steps:{" "}
+                            {selected.max_steps}
+                          </div>
+                        </div>
+
+                        <div className="automation-meta-cell">
+                          <span className="field-label">MCP Servers</span>
+                          <div className="automation-meta-val">
+                            {selected.mcp_servers.length > 0
+                              ? selected.mcp_servers.join(", ")
+                              : "None"}
+                          </div>
+                          <div className="muted auto-meta-sub">
+                            File: ./agents/{selected.id}/AGENT.md
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="automation-section">
+                        <div className="automation-section-head">
+                          <h4>Instructions / Runbook</h4>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => openEditModal(selected)}
+                          >
+                            Edit Instructions
+                          </button>
+                        </div>
+                        <div className="automation-instructions-box">
+                          <MarkdownBody
+                            content={selected.instructions || "_No instructions set._"}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      )}
 
       {editorDraft && (
         <div
@@ -1492,17 +2118,28 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                   <label className="field-label" htmlFor="auto-workdir">
                     Working Directory (optional)
                   </label>
-                  <input
-                    id="auto-workdir"
-                    type="text"
-                    placeholder={harnessStatus?.default_working_directory || "Daemon default"}
-                    value={editorDraft.workingDirectory}
-                    onChange={(e) =>
-                      setEditorDraft((prev) =>
-                        prev ? { ...prev, workingDirectory: e.target.value } : prev
-                      )
-                    }
-                  />
+                  <div className="auto-workdir-row">
+                    <input
+                      id="auto-workdir"
+                      type="text"
+                      placeholder={harnessStatus?.default_working_directory || "Daemon default"}
+                      value={editorDraft.workingDirectory}
+                      onChange={(e) =>
+                        setEditorDraft((prev) =>
+                          prev ? { ...prev, workingDirectory: e.target.value } : prev
+                        )
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary auto-dir-browse-btn"
+                      title="Browse for working directory folder…"
+                      disabled={pickingDir}
+                      onClick={() => void handleBrowseAutomationDir()}
+                    >
+                      {pickingDir ? "…" : "Browse…"}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="auto-field">

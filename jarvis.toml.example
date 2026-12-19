@@ -11,6 +11,51 @@ max_event_hops = 3
 default_max_steps = 12
 approval_timeout_secs = 86400
 
+# Proactive notifications (e.g. Teams Adaptive Cards with deep links back to Jarvis)
+[notifications]
+enabled = true
+teams_webhook_url_env = "TEAMS_WEBHOOK_URL"
+notify_on_approval = true
+notify_on_clarification = true
+notify_on_auth_required = true
+notify_on_failure = true
+ui_base_url = "http://127.0.0.1:3000"
+# Optional quiet hours (0..=23 local time) during which non-critical notifications are suppressed
+# quiet_hours_start = 22
+# quiet_hours_end = 7
+weekdays_only = false
+dedup_window_secs = 300
+
+# API/WebSocket origin allowlist, optional bearer auth, webhook secret, and log redaction
+[security]
+allowed_origins = [
+  "http://127.0.0.1:5173",
+  "http://localhost:5173",
+  "http://127.0.0.1:1420",
+  "http://localhost:1420",
+  "http://127.0.0.1:4789",
+  "http://localhost:4789",
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+]
+# Set JARVIS_API_TOKEN in .env to require Bearer auth on /api/* and /ws
+api_token_env = "JARVIS_API_TOKEN"
+# Set JARVIS_INBOX_SECRET in .env to validate X-Jarvis-Inbox-Secret on POST /api/inbox/:source
+inbox_secret_env = "JARVIS_INBOX_SECRET"
+redact_secrets_in_logs = true
+
+# Background cron/interval scheduling guardrails
+[scheduler]
+# Prevent overlapping scheduled runs while an agent already has a running or blocked run
+single_flight_per_agent = true
+# Optional quiet hours (0..=23 local time) during which scheduled cron/interval runs are skipped
+# quiet_hours_start = 22
+# quiet_hours_end = 7
+weekdays_only = false
+failure_backoff_base_secs = 60
+failure_backoff_max_secs = 1800
+
 [providers]
 # Active default provider: "copilot" (native AgentHarness with Copilot SDK + BYOK),
 # "gemini", "openai_compat", or any [providers.custom.<id>] profile.
@@ -94,3 +139,17 @@ name = "playwright"
 command = "npx"
 args = ["-y", "@playwright/mcp@latest", "--user-data-dir", "./data/chromium-profile"]
 enabled = true
+
+# Optional: Atlassian / Jira Remote MCP (enables direct Jira reads & approval-gated updates for jira-autoprep / vuln-triage)
+# [[mcp_servers]]
+# name = "atlassian"
+# command = "npx"
+# args = ["-y", "mcp-remote", "https://mcp.atlassian.com/v1/sse"]
+# enabled = true
+
+# Optional: GitHub MCP server (uses GITHUB_TOKEN / GITHUB_PERSONAL_ACCESS_TOKEN from environment)
+# [[mcp_servers]]
+# name = "github"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-github"]
+# enabled = true

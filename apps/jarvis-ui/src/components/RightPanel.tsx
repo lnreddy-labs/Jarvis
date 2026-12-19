@@ -18,6 +18,7 @@ import { ApprovalQueue } from "./ApprovalQueue";
 import { EventStream } from "./EventStream";
 import { LiveBrowserPanel } from "./LiveBrowserPanel";
 import { SubagentMonitor } from "./SubagentMonitor";
+import "./RightPanelOverrides.css";
 
 interface RightPanelProps {
   activeTab: RightPanelTab;
@@ -25,6 +26,8 @@ interface RightPanelProps {
   onClose: () => void;
   width: number;
   onStartResize: (e: React.MouseEvent) => void;
+  maximized?: boolean;
+  onToggleMaximize?: () => void;
   thread: ThreadRecord | null;
   threads: ThreadRecord[];
   messages: MessageRecord[];
@@ -82,6 +85,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onClose,
   width,
   onStartResize,
+  maximized = false,
+  onToggleMaximize,
   thread,
   threads,
   messages,
@@ -289,14 +294,19 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
   return (
     <aside
-      className="right-panel rp-panel"
-      style={{ width: `${width}px` }}
+      className={`right-panel rp-panel ${maximized ? "rp-maximized" : ""}`}
+      style={maximized ? undefined : { width: `${width}px` }}
       aria-label="Workspace Context Panel"
     >
       <div
         className="rp-resize-handle"
-        title="Drag to resize panel"
-        onMouseDown={onStartResize}
+        title={
+          maximized
+            ? "Double-click to restore split view"
+            : "Drag to resize · Double-click to maximize"
+        }
+        onMouseDown={maximized ? undefined : onStartResize}
+        onDoubleClick={() => onToggleMaximize?.()}
       />
 
       {/* 46px Unified Tab Bar */}
@@ -348,18 +358,67 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          className="rp-close-btn"
-          title="Close panel (Cmd/Ctrl + \)"
-          aria-label="Close panel"
-          onClick={onClose}
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
+        <div className="rp-header-actions">
+          {onToggleMaximize && (
+            <button
+              type="button"
+              className={`rp-header-btn ${maximized ? "active" : ""}`}
+              title={
+                maximized
+                  ? "Restore split view (Ctrl+Shift+\\)"
+                  : "Maximize panel (Ctrl+Shift+\\)"
+              }
+              aria-label={maximized ? "Restore right panel" : "Maximize right panel"}
+              onClick={onToggleMaximize}
+            >
+              {maximized ? (
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="4 14 10 14 10 20" />
+                  <polyline points="20 10 14 10 14 4" />
+                  <line x1="14" y1="10" x2="21" y2="3" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
+                </svg>
+              ) : (
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="15 3 21 3 21 9" />
+                  <polyline points="9 21 3 21 3 15" />
+                  <line x1="21" y1="3" x2="14" y2="10" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
+                </svg>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            className="rp-close-btn"
+            title="Close panel (Cmd/Ctrl + \)"
+            aria-label="Close panel"
+            onClick={onClose}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {/* ==================== TAB 1: FILES & GIT CHANGES ==================== */}
@@ -660,6 +719,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           capturedScreenshots={capturedScreenshots}
           onSendToChat={onSendToChat}
           onOpenLightbox={setPreviewLightbox}
+          isMaximized={Boolean(maximized)}
         />
       )}
 

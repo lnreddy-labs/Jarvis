@@ -11,6 +11,10 @@ import { SubagentMonitor } from "./components/SubagentMonitor";
 import { ThreadChat } from "./components/ThreadChat";
 import { TraceGraph } from "./components/TraceGraph";
 import { jarvisClient, type ApprovalDecisionPayload } from "./lib/client";
+import {
+  notifyJarvisEvent,
+  requestNotificationPermissionIfNeeded,
+} from "./lib/notifications";
 import type {
   A2ATaskRecord,
   AgentSummary,
@@ -67,15 +71,105 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   traces: "Workflow Traces",
 };
 
+const VALID_WORKSPACE_TABS = new Set<WorkspaceTab>([
+  "chat",
+  "automations",
+  "subagents",
+  "approvals",
+  "traces",
+  "studio",
+  "memory",
+  "integrations",
+]);
+
+interface InitialDeepLink {
+  activeTab: WorkspaceTab;
+  threadId: string | null;
+  openBrowser: boolean;
+}
+
+function parseInitialDeepLink(): InitialDeepLink {
+  if (typeof window === "undefined") {
+    return { activeTab: "chat", threadId: null, openBrowser: false };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const threadParam = params.get("thread")?.trim() || null;
+  const tabParam = params.get("tab")?.trim().toLowerCase() || null;
+
+  if (tabParam === "browser") {
+    return {
+      activeTab: "chat",
+      threadId: threadParam,
+      openBrowser: true,
+    };
+  }
+
+  if (tabParam && VALID_WORKSPACE_TABS.has(tabParam as WorkspaceTab)) {
+    return {
+      activeTab: tabParam as WorkspaceTab,
+      threadId: threadParam,
+      openBrowser: false,
+    };
+  }
+
+  return {
+    activeTab: "chat",
+    threadId: threadParam,
+    openBrowser: false,
+  };
+}
+
+function normalizeNotificationSourceKind(raw?: string | null): string {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  switch (normalized) {
+    case "approval":
+    case "approval_requested":
+      return "approval_requested";
+    case "clarification":
+    case "clarification_requested":
+      return "clarification_requested";
+    case "auth":
+    case "waiting_auth":
+    case "agent_waiting_for_auth":
+      return "agent_waiting_for_auth";
+    case "failed":
+    case "run_failed":
+    case "agent_run_failed":
+      return "agent_run_failed";
+    default:
+      return normalized || "notification";
+  }
+}
+
+function buildNotificationDedupeKey(
+  sourceKind?: string | null,
+  threadId?: string | null,
+  runId?: string | null,
+  fallbackId?: string
+): string {
+  const kind = normalizeNotificationSourceKind(sourceKind);
+  const target = threadId || runId || fallbackId || "global";
+  return `${kind}:${target}`;
+}
+
 export const App: React.FC = () => {
   const initialVp = getViewportMode();
+  const initialDeepLinkRef = useRef<InitialDeepLink | null>(null);
+  if (initialDeepLinkRef.current === null) {
+    initialDeepLinkRef.current = parseInitialDeepLink();
+  }
+  const initialDeepLink = initialDeepLinkRef.current;
+
   const [isMobile, setIsMobile] = useState(initialVp.isMobile);
   const [isCompact, setIsCompact] = useState(initialVp.isCompact);
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialDeepLink.activeTab);
   const [sidebarOpen, setSidebarOpen] = useState(!initialVp.isMobile);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(initialDeepLink.openBrowser);
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>(() => {
+    if (initialDeepLink.openBrowser) {
+      return "browser";
+    }
     try {
       const saved = window.localStorage.getItem("jarvis.rightPanel.tab");
       if (saved === "files" || saved === "browser" || saved === "tasks") {
@@ -89,12 +183,15 @@ export const App: React.FC = () => {
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
     try {
       const saved = Number(window.localStorage.getItem("jarvis.rightPanel.width"));
-      if (saved >= 320 && saved <= 720) return saved;
+      const maxWidth = Math.max(720, Math.floor(window.innerWidth * 0.78));
+      if (saved >= 320 && saved <= maxWidth) return saved;
+      if (saved > maxWidth) return maxWidth;
     } catch {
       // ignore
     }
     return 410;
   });
+  const [rightPanelMaximized, setRightPanelMaximized] = useState(false);
   const [splitMode, setSplitMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -107,7 +204,9 @@ export const App: React.FC = () => {
   const [automations, setAutomations] = useState<AutomationRecord[]>([]);
   const [studioSelectedAgentId, setStudioSelectedAgentId] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
+    initialDeepLink.threadId
+  );
   const [secondaryThreadId, setSecondaryThreadId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [secondaryMessages, setSecondaryMessages] = useState<MessageRecord[]>([]);
@@ -133,7 +232,7 @@ export const App: React.FC = () => {
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [replayingRunId, setReplayingRunId] = useState<string | null>(null);
 
-  const selectedThreadIdRef = useRef<string | null>(null);
+  const selectedThreadIdRef = useRef<string | null>(initialDeepLink.threadId);
   const secondaryThreadIdRef = useRef<string | null>(null);
   const splitModeRef = useRef<boolean>(false);
 
@@ -273,20 +372,62 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (Palette), Cmd/Ctrl+\ (Inspector), Cmd/Ctrl+B (Sidebar)
+  // Request OS/browser notification permission cleanly (on mount in Tauri, or on first user gesture)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
+    if (isTauri) {
+      void requestNotificationPermissionIfNeeded();
+    }
+    const onFirstInteraction = () => {
+      void requestNotificationPermissionIfNeeded();
+    };
+    window.addEventListener("pointerdown", onFirstInteraction, { once: true });
+    window.addEventListener("keydown", onFirstInteraction, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", onFirstInteraction);
+      window.removeEventListener("keydown", onFirstInteraction);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!inspectorOpen) {
+      setRightPanelMaximized(false);
+    }
+  }, [inspectorOpen]);
+
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Palette), Cmd/Ctrl+\ (Inspector), Cmd/Ctrl+Shift+\ (Maximize Inspector), Cmd/Ctrl+B (Sidebar)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const isBackslashKey = e.code === "Backslash" || e.key === "\\" || e.key === "|";
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+      } else if ((e.metaKey || e.ctrlKey) && isBackslashKey) {
         e.preventDefault();
-        setInspectorOpen((prev) => !prev);
+        if (e.shiftKey) {
+          if (!inspectorOpen) {
+            if (isMobile) setSidebarOpen(false);
+            setInspectorOpen(true);
+            setRightPanelMaximized(true);
+          } else {
+            setRightPanelMaximized((prev) => !prev);
+          }
+        } else {
+          setInspectorOpen((prev) => {
+            const next = !prev;
+            if (!next) setRightPanelMaximized(false);
+            return next;
+          });
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
       } else if (e.key === "Escape" && (isMobile || isCompact)) {
-        if (inspectorOpen) setInspectorOpen(false);
+        if (inspectorOpen) {
+          setInspectorOpen(false);
+          setRightPanelMaximized(false);
+        }
         if (isMobile && sidebarOpen) setSidebarOpen(false);
       }
     };
@@ -328,6 +469,50 @@ export const App: React.FC = () => {
       }
       if (splitModeRef.current && tid === secondaryThreadIdRef.current) {
         void refreshMessages(tid, true);
+      }
+    };
+
+    const navigateFromNotification = (
+      sourceKind?: string | null,
+      targetThreadId?: string | null,
+      targetTab?: string | null
+    ) => {
+      const normalizedKind = normalizeNotificationSourceKind(sourceKind);
+      const normalizedTab = targetTab?.trim().toLowerCase() ?? null;
+
+      if (normalizedTab === "browser" || normalizedKind === "agent_waiting_for_auth") {
+        if (targetThreadId) setSelectedThreadId(targetThreadId);
+        setActiveTab("chat");
+        setRightPanelTab("browser");
+        try {
+          window.localStorage.setItem("jarvis.rightPanel.tab", "browser");
+        } catch {
+          // ignore
+        }
+        setInspectorOpen(true);
+        return;
+      }
+
+      if (normalizedTab === "approvals" || normalizedKind === "approval_requested") {
+        if (targetThreadId) setSelectedThreadId(targetThreadId);
+        setActiveTab("approvals");
+        return;
+      }
+
+      if (normalizedTab && VALID_WORKSPACE_TABS.has(normalizedTab as WorkspaceTab)) {
+        if (targetThreadId) setSelectedThreadId(targetThreadId);
+        setActiveTab(normalizedTab as WorkspaceTab);
+        return;
+      }
+
+      if (targetThreadId) {
+        setSelectedThreadId(targetThreadId);
+        setActiveTab("chat");
+        return;
+      }
+
+      if (normalizedKind === "agent_run_failed") {
+        setActiveTab("traces");
       }
     };
 
@@ -451,6 +636,29 @@ export const App: React.FC = () => {
 
         setEvents((prev) => [evt, ...prev].slice(0, 120));
 
+        if (evt.kind === "notification_dispatched") {
+          const payload = evt.payload as {
+            title?: string;
+            body?: string;
+            thread_id?: string | null;
+            run_id?: string | null;
+            source_kind?: string | null;
+            tab?: string | null;
+          } | null;
+          const sourceKind = payload?.source_kind ?? "notification";
+          const targetTid = payload?.thread_id ?? tid ?? null;
+          const targetRunId = payload?.run_id ?? evt.run_id ?? null;
+          const title = payload?.title?.trim() || "Jarvis Notification";
+          const body = payload?.body?.trim() || "An event requires your attention.";
+          notifyJarvisEvent({
+            key: buildNotificationDedupeKey(sourceKind, targetTid, targetRunId, evt.id),
+            title,
+            body,
+            onClick: () => navigateFromNotification(sourceKind, targetTid, payload?.tab),
+          });
+          return;
+        }
+
         if (evt.kind === "message_posted") {
           const payload = evt.payload as {
             role?: string;
@@ -542,11 +750,62 @@ export const App: React.FC = () => {
             });
           }
 
+          if (evt.kind === "agent_run_failed" && typeof document !== "undefined" && document.hidden) {
+            const agentLabel = evt.agent_id ?? payload?.run?.agent_id ?? "jarvis";
+            const errMsg = payload?.error ?? payload?.run?.error ?? "An agent run failed and needs review.";
+            notifyJarvisEvent({
+              key: buildNotificationDedupeKey(
+                "agent_run_failed",
+                tid ?? payload?.run?.thread_id,
+                evt.run_id ?? payload?.run?.id,
+                evt.id
+              ),
+              title: `Agent run failed (${agentLabel})`,
+              body: errMsg,
+              onClick: () =>
+                navigateFromNotification(
+                  "agent_run_failed",
+                  tid ?? payload?.run?.thread_id ?? null
+                ),
+            });
+          }
+
           void jarvisClient
             .listRuns()
             .then((list) => setRuns(list))
             .catch(() => {});
           refreshThreadIfVisible(tid);
+          scheduleRefreshAll();
+          return;
+        }
+
+        if (evt.kind === "agent_waiting_for_auth") {
+          const payload = evt.payload as {
+            message?: string;
+            reason?: string;
+            detail?: string;
+          } | null;
+          if (typeof document !== "undefined" && document.hidden) {
+            notifyJarvisEvent({
+              key: buildNotificationDedupeKey(
+                "agent_waiting_for_auth",
+                tid,
+                evt.run_id,
+                evt.id
+              ),
+              title: "Authentication required",
+              body:
+                payload?.message ??
+                payload?.reason ??
+                payload?.detail ??
+                "Open the Live Browser to complete sign-in.",
+              onClick: () => navigateFromNotification("agent_waiting_for_auth", tid),
+            });
+          }
+          void jarvisClient
+            .listRuns()
+            .then((list) => setRuns(list))
+            .catch(() => {});
           scheduleRefreshAll();
           return;
         }
@@ -559,6 +818,27 @@ export const App: React.FC = () => {
               incoming,
               ...prev.filter((a) => a.id !== incoming.id),
             ]);
+          }
+          if (
+            evt.kind === "approval_requested" &&
+            typeof document !== "undefined" &&
+            document.hidden
+          ) {
+            const approval = payload?.approval;
+            const targetTid = tid ?? approval?.thread_id ?? null;
+            notifyJarvisEvent({
+              key: buildNotificationDedupeKey(
+                "approval_requested",
+                targetTid,
+                evt.run_id ?? approval?.run_id,
+                evt.id
+              ),
+              title: approval?.tool_name
+                ? `Approval required: ${approval.tool_name}`
+                : "Approval required",
+              body: approval?.reason || "Jarvis is waiting for your approval to continue.",
+              onClick: () => navigateFromNotification("approval_requested", targetTid),
+            });
           }
           void jarvisClient
             .listApprovals(false)
@@ -580,6 +860,27 @@ export const App: React.FC = () => {
               incoming,
               ...prev.filter((c) => c.id !== incoming.id),
             ]);
+          }
+          if (
+            evt.kind === "clarification_requested" &&
+            typeof document !== "undefined" &&
+            document.hidden
+          ) {
+            const clarification = payload?.clarification;
+            const targetTid = tid ?? clarification?.thread_id ?? null;
+            notifyJarvisEvent({
+              key: buildNotificationDedupeKey(
+                "clarification_requested",
+                targetTid,
+                evt.run_id ?? clarification?.run_id,
+                evt.id
+              ),
+              title: clarification?.agent_name
+                ? `Input needed (${clarification.agent_name})`
+                : "Input needed",
+              body: clarification?.question || "Jarvis needs your input before continuing.",
+              onClick: () => navigateFromNotification("clarification_requested", targetTid),
+            });
           }
           void jarvisClient
             .listClarifications(false)
@@ -673,6 +974,7 @@ export const App: React.FC = () => {
 
   const handleSelectTab = (tab: WorkspaceTab) => {
     setActiveTab(tab);
+    setRightPanelMaximized(false);
     if (isMobile) {
       setSidebarOpen(false);
       setInspectorOpen(false);
@@ -682,6 +984,7 @@ export const App: React.FC = () => {
   const handleSelectThread = (threadId: string) => {
     setSelectedThreadId(threadId);
     setActiveTab("chat");
+    setRightPanelMaximized(false);
     if (isMobile) {
       setSidebarOpen(false);
       setInspectorOpen(false);
@@ -697,6 +1000,8 @@ export const App: React.FC = () => {
         : rawPerm === "assisted"
           ? "assisted"
           : "manual";
+    // New interactive chats always start in "interactive" mode so they never
+    // inherit "autopilot" looping from a previously viewed automation thread.
     const created = await jarvisClient.createThread(agentId, {
       title: agentId === "jarvis" ? "New thread" : undefined,
       working_directory:
@@ -704,8 +1009,9 @@ export const App: React.FC = () => {
         currentThread?.working_directory ??
         harnessStatus?.default_working_directory,
       permission_mode: normalizedPerm,
-      agent_mode: currentThread?.agent_mode ?? "interactive",
+      agent_mode: "interactive",
     });
+    setRightPanelMaximized(false);
     setThreads((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
     setSelectedThreadId(created.id);
     setMessages([]);
@@ -928,7 +1234,11 @@ export const App: React.FC = () => {
 
   const handleToggleInspector = () => {
     if (isMobile) setSidebarOpen(false);
-    setInspectorOpen((prev) => !prev);
+    setInspectorOpen((prev) => {
+      const next = !prev;
+      if (!next) setRightPanelMaximized(false);
+      return next;
+    });
   };
 
   const handleSelectRightPanelTab = (tab: RightPanelTab) => {
@@ -944,14 +1254,15 @@ export const App: React.FC = () => {
     e.preventDefault();
     const startX = e.clientX;
     const startWidth = rightPanelWidth;
+    const getMaxWidth = () => Math.max(720, Math.floor(window.innerWidth * 0.78));
     const onMove = (ev: MouseEvent) => {
       const delta = startX - ev.clientX;
-      const clamped = Math.max(320, Math.min(720, startWidth + delta));
+      const clamped = Math.max(320, Math.min(getMaxWidth(), startWidth + delta));
       setRightPanelWidth(clamped);
     };
     const onUp = (ev: MouseEvent) => {
       const delta = startX - ev.clientX;
-      const clamped = Math.max(320, Math.min(720, startWidth + delta));
+      const clamped = Math.max(320, Math.min(getMaxWidth(), startWidth + delta));
       try {
         window.localStorage.setItem("jarvis.rightPanel.width", String(clamped));
       } catch {
@@ -1003,14 +1314,18 @@ export const App: React.FC = () => {
     ? reasoningByThread[secondaryThreadId] ?? null
     : null;
 
+  const isRightPanelMaximized = inspectorOpen && rightPanelMaximized;
   const showDrawerScrim =
-    (isMobile && (sidebarOpen || inspectorOpen)) || (isCompact && !isMobile && inspectorOpen);
+    (isMobile && (sidebarOpen || (inspectorOpen && !rightPanelMaximized))) ||
+    (isCompact && !isMobile && inspectorOpen && !rightPanelMaximized);
 
   return (
     <div
       className={`shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${
         inspectorOpen ? "" : "inspector-collapsed"
-      } ${isCompact ? "is-compact" : ""} ${isMobile ? "is-mobile" : ""}`}
+      } ${isRightPanelMaximized ? "right-panel-maximized" : ""} ${
+        isCompact ? "is-compact" : ""
+      } ${isMobile ? "is-mobile" : ""}`}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
     >
       {isMobile && (
@@ -1107,7 +1422,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      <main className="center-column">
+      <main
+        className="center-column"
+        style={isRightPanelMaximized ? { display: "none" } : undefined}
+      >
         {activeTab !== "chat" && !isMobile && (
           <header className="view-topbar">
             <div className="chat-header-left">
@@ -1352,9 +1670,17 @@ export const App: React.FC = () => {
         <RightPanel
           activeTab={rightPanelTab}
           onSelectTab={handleSelectRightPanelTab}
-          onClose={() => setInspectorOpen(false)}
+          onClose={() => {
+            setInspectorOpen(false);
+            setRightPanelMaximized(false);
+          }}
           width={rightPanelWidth}
           onStartResize={handleStartRightResize}
+          maximized={rightPanelMaximized}
+          onToggleMaximize={() => {
+            setInspectorOpen(true);
+            setRightPanelMaximized((v) => !v);
+          }}
           thread={selectedThread}
           threads={threads}
           messages={messages}
@@ -1372,6 +1698,7 @@ export const App: React.FC = () => {
             setSelectedSubagentId(id);
             setActiveTab("subagents");
             setInspectorOpen(false);
+            setRightPanelMaximized(false);
           }}
           onDecideApproval={handleDecideApproval}
           onRevokeRule={handleRevokeRule}

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { jarvisClient } from "../lib/client";
 import type {
   AgentSummary,
   ApprovalRecord,
@@ -522,6 +523,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
+  const [pickingFolder, setPickingFolder] = useState(false);
+
+  const handlePickFolderNewThread = async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const activeThread = threads.find((t) => t.id === selectedThreadId);
+      const res = await jarvisClient.pickWorkspaceFolder(
+        activeThread?.working_directory ?? null,
+        "Open Folder in New Thread"
+      );
+      if (!res.canceled && res.path) {
+        onNewSession(res.path);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
   return (
     <aside className="sidebar" aria-label="Workspace sidebar">
       {/* Top Brand & Utility Bar */}
@@ -586,20 +608,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Primary Action + Core Workflow Nav (Clean Single-Column Hierarchy) */}
       <nav className="sb-primary-nav" aria-label="Primary navigation">
-        <button
-          type="button"
-          className="sb-new-thread-btn"
-          title="Start a fresh workspace thread"
-          onClick={() => onNewSession()}
-        >
-          <span className="sb-new-thread-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 5v14" />
-              <path d="M5 12h14" />
+        <div className="sb-new-thread-row">
+          <button
+            type="button"
+            className="sb-new-thread-btn"
+            title="Start a fresh workspace thread"
+            onClick={() => onNewSession()}
+          >
+            <span className="sb-new-thread-icon" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 5v14" />
+                <path d="M5 12h14" />
+              </svg>
+            </span>
+            <span>New thread</span>
+          </button>
+          <button
+            type="button"
+            className="sb-open-folder-btn"
+            title="Pick a folder and start a new thread there…"
+            aria-label="Pick working directory folder for new thread"
+            disabled={pickingFolder}
+            onClick={() => void handlePickFolderNewThread()}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
             </svg>
-          </span>
-          <span>New thread</span>
-        </button>
+          </button>
+        </div>
 
         <button
           type="button"

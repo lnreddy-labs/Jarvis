@@ -6,6 +6,7 @@ interface LiveBrowserPanelProps {
   capturedScreenshots: ImageAttachment[];
   onSendToChat: (prompt: string) => void;
   onOpenLightbox: (shot: ImageAttachment) => void;
+  isMaximized?: boolean;
 }
 
 type ViewportPresetId = "fit" | "desktop" | "wide" | "tablet" | "mobile" | "custom";
@@ -124,10 +125,16 @@ const SPECIAL_KEY_CODES: Record<string, number> = {
   Delete: 46,
 };
 
+function getFitDeviceScaleFactor(): number {
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  return Math.min(Math.max(dpr, 1), 2);
+}
+
 export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   capturedScreenshots,
   onSendToChat,
   onOpenLightbox,
+  isMaximized = false,
 }) => {
   const [status, setStatus] = useState<BrowserStatus | null>(null);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -147,8 +154,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   });
   const [viewportFocused, setViewportFocused] = useState(false);
 
-  // Viewport resolution controls
-  const [presetId, setPresetId] = useState<ViewportPresetId>("desktop");
+  // Viewport resolution controls (default to Auto-Fit Panel)
+  const [presetId, setPresetId] = useState<ViewportPresetId>("fit");
   const [rotated, setRotated] = useState(false);
   const [customW, setCustomW] = useState("1024");
   const [customH, setCustomH] = useState("768");
@@ -175,6 +182,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const lastInspectSentRef = useRef<number>(0);
   const lastFitSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const activeTabUrlRef = useRef<string>("");
+  const lastManualTabSwitchAtRef = useRef<number>(0);
+  const lastServerTargetIdRef = useRef<string | null>(null);
+  const pasteHandledAtRef = useRef<number>(0);
+  const presetIdRef = useRef<ViewportPresetId>(presetId);
+  presetIdRef.current = presetId;
 
   const allCaptures = useMemo(
     () => [...localSnapshots, ...capturedScreenshots],
@@ -200,11 +212,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         if (!el) return;
         const rect = el.getBoundingClientRect();
         const w = Math.max(320, Math.min(2560, Math.floor(rect.width)));
-        const h = Math.max(300, Math.min(2000, Math.floor(rect.height)));
+        const h = Math.max(240, Math.min(2000, Math.floor(rect.height)));
         if (w <= 0 || h <= 0) return;
         lastFitSizeRef.current = { w, h };
         setIsMobileEmulated(false);
-        sendWs({ type: "resize", width: w, height: h, mobile: false, device_scale_factor: 1 });
+        sendWs({
+          type: "resize",
+          width: w,
+          height: h,
+          mobile: false,
+          device_scale_factor: getFitDeviceScaleFactor(),
+        });
         return;
       }
 
@@ -239,10 +257,26 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     try {
       const s = await jarvisClient.getBrowserStatus();
       setStatus(s);
+      const serverTarget = s.active_target_id ?? null;
+      const prevServerTarget = lastServerTargetIdRef.current;
+      lastServerTargetIdRef.current = serverTarget;
+      const recentlySwitchedManually = Date.now() - lastManualTabSwitchAtRef.current < 3500;
+
       setActiveTabId((prev) => {
         if (!s.running || s.tabs.length === 0) return null;
+        const serverTargetValid = Boolean(serverTarget && s.tabs.some((t) => t.id === serverTarget));
+        // Auto-follow when backend active_target_id changes (e.g. agent opens/switches tab in Playwright)
+        if (
+          serverTargetValid &&
+          serverTarget &&
+          serverTarget !== prev &&
+          serverTarget !== prevServerTarget &&
+          !recentlySwitchedManually
+        ) {
+          return serverTarget;
+        }
         if (prev && s.tabs.some((t) => t.id === prev)) return prev;
-        return s.active_target_id ?? s.tabs[0]?.id ?? null;
+        return (serverTargetValid ? serverTarget : null) ?? s.tabs[0]?.id ?? null;
       });
     } catch {
       // ignore transient errors
@@ -265,36 +299,53 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   }, [activeTab?.url, urlFocused]);
 
-  // Auto-Fit ResizeObserver when presetId === "fit"
+  // Auto-Fit ResizeObserver when presetId === "fit" (also re-syncs on wsState === "live" and isMaximized toggle)
   useEffect(() => {
     if (presetId !== "fit" || wsState !== "live") return;
     const el = viewportRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (!el) return;
 
     let timer: number | null = null;
-    const ro = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      const w = Math.max(320, Math.min(2560, Math.floor(entry.contentRect.width)));
-      const h = Math.max(300, Math.min(2000, Math.floor(entry.contentRect.height)));
-      if (
-        Math.abs(w - lastFitSizeRef.current.w) < 10 &&
-        Math.abs(h - lastFitSizeRef.current.h) < 10
-      ) {
-        return;
-      }
-      if (timer) window.clearTimeout(timer);
+    const scheduleFit = (delayMs: number, force = false) => {
+      if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        lastFitSizeRef.current = { w, h };
-        sendWs({ type: "resize", width: w, height: h, mobile: false, device_scale_factor: 1 });
-      }, 180);
+        timer = null;
+        const currentEl = viewportRef.current;
+        if (!currentEl) return;
+        const rect = currentEl.getBoundingClientRect();
+        const w = Math.max(320, Math.min(2560, Math.floor(rect.width)));
+        const h = Math.max(240, Math.min(2000, Math.floor(rect.height)));
+        if (w <= 0 || h <= 0) return;
+        if (
+          !force &&
+          Math.abs(w - lastFitSizeRef.current.w) < 6 &&
+          Math.abs(h - lastFitSizeRef.current.h) < 6
+        ) {
+          return;
+        }
+        applyViewportToCdp("fit", false);
+      }, delayMs);
+    };
+
+    // Immediate sync right after WebSocket connects or maximize state toggles
+    lastFitSizeRef.current = { w: 0, h: 0 };
+    scheduleFit(70, true);
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        if (timer !== null) window.clearTimeout(timer);
+      };
+    }
+
+    const ro = new ResizeObserver(() => {
+      scheduleFit(140, false);
     });
     ro.observe(el);
     return () => {
-      if (timer) window.clearTimeout(timer);
+      if (timer !== null) window.clearTimeout(timer);
       ro.disconnect();
     };
-  }, [presetId, wsState, sendWs]);
+  }, [presetId, wsState, isMaximized, applyViewportToCdp]);
 
   // Connect CDP screencast WebSocket whenever activeTabId changes
   useEffect(() => {
@@ -316,8 +367,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
     ws.onopen = () => {
       setWsState("live");
-      // Apply the user's selected viewport preset immediately upon attaching
-      window.setTimeout(() => applyViewportRef.current(), 80);
+      // For fixed presets, apply viewport immediately upon attaching (fit preset syncs in the live effect above)
+      if (presetIdRef.current !== "fit") {
+        window.setTimeout(() => applyViewportRef.current(), 80);
+      }
     };
 
     ws.onmessage = (event) => {
@@ -480,10 +533,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         if (cleanUrl) {
           const tab = await jarvisClient.newBrowserTab(cleanUrl);
           targetId = tab.id;
+          lastManualTabSwitchAtRef.current = Date.now();
+          lastServerTargetIdRef.current = targetId;
           setUrlInput(cleanUrl);
           await refreshStatus();
         }
       }
+      lastServerTargetIdRef.current = targetId;
       setActiveTabId(targetId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -531,6 +587,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const handleNewTab = async () => {
     try {
       const tab = await jarvisClient.newBrowserTab("about:blank");
+      lastManualTabSwitchAtRef.current = Date.now();
+      lastServerTargetIdRef.current = tab.id;
       setActiveTabId(tab.id);
       setUrlInput("");
       setFrameSrc(null);
@@ -543,6 +601,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleSelectTab = async (id: string) => {
+    lastManualTabSwitchAtRef.current = Date.now();
+    lastServerTargetIdRef.current = id;
     setActiveTabId(id);
     setFrameSrc(null);
     setConsoleLogs([]);
@@ -559,10 +619,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const handleCloseTab = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
+      lastManualTabSwitchAtRef.current = Date.now();
       const s = await jarvisClient.closeBrowserTab(id);
       setStatus(s);
       if (activeTabId === id) {
-        setActiveTabId(s.tabs[0]?.id ?? null);
+        const nextId = s.active_target_id ?? s.tabs[0]?.id ?? null;
+        lastServerTargetIdRef.current = nextId;
+        setActiveTabId(nextId);
         setFrameSrc(null);
       }
     } catch {
@@ -602,20 +665,92 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     window.setTimeout(() => setCopiedFlag((c) => (c === kind ? null : c)), 1400);
   };
 
-  // Map mouse pointer position on the scaled <img> directly to exact CDP viewport coordinates
-  const mapCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
+  // Compute the actual rendered frame rectangle inside <img> (accounting for object-fit: contain)
+  const getRenderedImageRect = useCallback(() => {
     const img = imgRef.current;
     if (!img) return null;
-    const rect = img.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const relX = (clientX - rect.left) / rect.width;
-    const relY = (clientY - rect.top) / rect.height;
-    if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return null;
+    const box = img.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return null;
+    const natW = img.naturalWidth || viewportDims.width;
+    const natH = img.naturalHeight || viewportDims.height;
+    if (natW <= 0 || natH <= 0) {
+      return { left: box.left, top: box.top, width: box.width, height: box.height };
+    }
+    const boxAspect = box.width / box.height;
+    const natAspect = natW / natH;
+    let renderW = box.width;
+    let renderH = box.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (Math.abs(boxAspect - natAspect) > 0.002) {
+      if (boxAspect > natAspect) {
+        renderH = box.height;
+        renderW = box.height * natAspect;
+        offsetX = (box.width - renderW) / 2;
+      } else {
+        renderW = box.width;
+        renderH = box.width / natAspect;
+        offsetY = (box.height - renderH) / 2;
+      }
+    }
     return {
-      x: Math.round(relX * viewportDims.width),
-      y: Math.round(relY * viewportDims.height),
+      left: box.left + offsetX,
+      top: box.top + offsetY,
+      width: renderW,
+      height: renderH,
     };
-  };
+  }, [viewportDims.width, viewportDims.height]);
+
+  // Map mouse pointer position on the scaled <img> directly to exact CDP viewport coordinates
+  const mapCoords = useCallback(
+    (clientX: number, clientY: number): { x: number; y: number } | null => {
+      const rect = getRenderedImageRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+      const relX = (clientX - rect.left) / rect.width;
+      const relY = (clientY - rect.top) / rect.height;
+      if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return null;
+      return {
+        x: Math.round(relX * viewportDims.width),
+        y: Math.round(relY * viewportDims.height),
+      };
+    },
+    [getRenderedImageRect, viewportDims.width, viewportDims.height]
+  );
+
+  const mapCoordsRef = useRef(mapCoords);
+  mapCoordsRef.current = mapCoords;
+
+  // Crisp non-passive wheel scrolling on the viewport stage
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || !status?.running) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      const pt = mapCoordsRef.current(e.clientX, e.clientY);
+      if (!pt) return;
+      e.preventDefault();
+      let dx = e.deltaX;
+      let dy = e.deltaY;
+      if (e.deltaMode === 1) {
+        dx *= 36;
+        dy *= 36;
+      } else if (e.deltaMode === 2) {
+        dx *= 600;
+        dy *= 600;
+      }
+      const deltaX = Math.max(-900, Math.min(900, Math.round(dx)));
+      const deltaY = Math.max(-900, Math.min(900, Math.round(dy)));
+      if (deltaX === 0 && deltaY === 0) return;
+      sendWs({
+        type: "wheel",
+        x: pt.x,
+        y: pt.y,
+        delta_x: deltaX,
+        delta_y: deltaY,
+      });
+    };
+    el.addEventListener("wheel", onNativeWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onNativeWheel);
+  }, [status?.running, sendWs]);
 
   const buttonName = (b: number) => (b === 2 ? "right" : b === 1 ? "middle" : "left");
 
@@ -682,16 +817,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     });
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLImageElement>) => {
-    const pt = mapCoords(e.clientX, e.clientY);
-    if (!pt) return;
-    sendWs({
-      type: "wheel",
-      x: pt.x,
-      y: pt.y,
-      delta_x: Math.round(e.deltaX),
-      delta_y: Math.round(e.deltaY),
-    });
+  const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    if (!text) return;
+    e.preventDefault();
+    pasteHandledAtRef.current = performance.now();
+    sendWs({ type: "text", text });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -700,14 +832,30 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setHoverElement(null);
       return;
     }
+    // Let global panel toggle/maximize shortcuts (Ctrl+\, Ctrl+Shift+\) pass through
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      (e.code === "Backslash" || e.key === "\\" || e.key === "|")
+    ) {
+      return;
+    }
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const modifiers = computeModifiers(e);
 
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
-      e.preventDefault();
-      void navigator.clipboard.readText().then((txt) => {
-        if (txt) sendWs({ type: "text", text: txt });
-      });
+    // Allow native onPaste to fire on Ctrl+V / Cmd+V, with Clipboard API fallback if paste doesn't trigger
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
+      const triggeredAt = performance.now();
+      window.setTimeout(() => {
+        if (pasteHandledAtRef.current >= triggeredAt) return;
+        void navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            if (txt) sendWs({ type: "text", text: txt });
+          })
+          .catch(() => {
+            // ignore permission denial when native paste already handled or unavailable
+          });
+      }, 45);
       return;
     }
 
@@ -748,14 +896,18 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const currentUrl = activeTab?.url || urlInput;
+  const activeUrlNormalized = activeTab?.url === "about:blank" ? "" : activeTab?.url || "";
+  const isUrlDirty =
+    urlInput.trim().length > 0 &&
+    (!status?.running || urlInput.trim() !== activeUrlNormalized.trim());
 
   // Compute highlight box coordinates on the rendered <img>
   const computeOverlayStyle = (elem: InspectedElement | null): React.CSSProperties | null => {
-    if (!elem || !imgRef.current || !viewportRef.current) return null;
+    if (!elem || !viewportRef.current) return null;
     if (elem.rect.width <= 0 || elem.rect.height <= 0) return null;
-    const imgRect = imgRef.current.getBoundingClientRect();
+    const imgRect = getRenderedImageRect();
     const stageRect = viewportRef.current.getBoundingClientRect();
-    if (imgRect.width <= 0 || imgRect.height <= 0) return null;
+    if (!imgRect || imgRect.width <= 0 || imgRect.height <= 0) return null;
 
     const scaleX = imgRect.width / viewportDims.width;
     const scaleY = imgRect.height / viewportDims.height;
@@ -845,9 +997,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   return (
     <div className="rp-body rp-browser-wrap">
-      {/* Shared Browser Tabs Strip */}
+      {/* Row 1: Compact Tab Strip + Live Status Dot */}
       {status?.running && status.tabs.length > 0 && (
-        <div className="rp-btab-strip">
+        <div className="lb-tab-strip">
           <div className="rp-btabs" role="tablist" aria-label="Shared browser tabs">
             {status.tabs.map((tab) => {
               const isSel = tab.id === activeTabId;
@@ -867,7 +1019,23 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                     }
                   }}
                 >
-                  <span className={`rp-btab-dot ${isSel && wsState === "live" ? "on" : ""}`} />
+                  <span className="lb-tab-favicon" aria-hidden="true">
+                    {isSel ? (
+                      <span className={`rp-btab-dot ${wsState === "live" ? "on" : ""}`} />
+                    ) : (
+                      <svg
+                        width="11"
+                        height="11"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                      >
+                        <circle cx="12" cy="12" r="9" />
+                        <line x1="3" y1="12" x2="21" y2="12" />
+                      </svg>
+                    )}
+                  </span>
                   <span className="truncate">{tab.title || "New Tab"}</span>
                   {status.tabs.length > 1 && (
                     <button
@@ -893,131 +1061,108 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               +
             </button>
           </div>
+          <span
+            className={`lb-live-badge ${wsState === "live" ? "live" : ""}`}
+            title={`Shared Chromium CDP · ${viewportDims.width}×${viewportDims.height}`}
+          >
+            <span className={`rp-btab-dot ${wsState === "live" ? "on" : ""}`} />
+            <span>{wsState === "live" ? "Live" : wsState === "connecting" ? "Sync" : "Idle"}</span>
+          </span>
         </div>
       )}
 
-      {/* Row 1: Navigation & Address Bar */}
-      <form className="rp-browser-bar" onSubmit={(e) => void handleNavigateSubmit(e)}>
-        <button
-          type="button"
-          className="rp-mini-icon-btn"
-          title="Back"
-          disabled={wsState !== "live"}
-          onClick={() => sendWs({ type: "back" })}
-        >
-          ←
-        </button>
-        <button
-          type="button"
-          className="rp-mini-icon-btn"
-          title="Forward"
-          disabled={wsState !== "live"}
-          onClick={() => sendWs({ type: "forward" })}
-        >
-          →
-        </button>
-        <button
-          type="button"
-          className="rp-mini-icon-btn"
-          title="Reload page"
-          disabled={wsState !== "live"}
-          onClick={() => sendWs({ type: "reload" })}
-        >
-          ↻
-        </button>
-
-        <input
-          type="text"
-          className="rp-url-input"
-          value={urlInput}
-          onFocus={() => setUrlFocused(true)}
-          onBlur={() => setUrlFocused(false)}
-          onChange={(e) => setUrlInput(e.target.value)}
-          placeholder="Enter URL (GitHub, Jira, SSO, localhost...)"
-          aria-label="Shared browser URL"
-        />
-
-        <button type="submit" className="rp-mini-btn" disabled={starting}>
-          Go
-        </button>
-
-        {status?.running && (
+      {/* Row 2: Unified OmniBar (Nav + URL + Viewport Preset + Pick + Snapshot + Copy URL) */}
+      <form className="lb-omnibar" onSubmit={(e) => void handleNavigateSubmit(e)}>
+        <div className="lb-nav-group">
           <button
             type="button"
-            className="rp-mini-btn rp-mini-btn-accent"
-            title="Ask Jarvis to inspect and act on this live shared page via Playwright"
-            onClick={() =>
-              onSendToChat(
-                currentUrl && currentUrl !== "about:blank"
-                  ? `Inspect the currently open page in our shared browser (${currentUrl}) using Playwright and summarize what you see.`
-                  : "Inspect the currently open tab in our shared browser using Playwright and tell me what's there."
-              )
-            }
+            className="lb-icon-btn"
+            title="Back"
+            aria-label="Back"
+            disabled={wsState !== "live"}
+            onClick={() => sendWs({ type: "back" })}
           >
-            Inspect
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
           </button>
-        )}
-      </form>
+          <button
+            type="button"
+            className="lb-icon-btn"
+            title="Forward"
+            aria-label="Forward"
+            disabled={wsState !== "live"}
+            onClick={() => sendWs({ type: "forward" })}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="lb-icon-btn"
+            title="Reload page"
+            aria-label="Reload page"
+            disabled={wsState !== "live"}
+            onClick={() => sendWs({ type: "reload" })}
+          >
+            <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="23 4 23 10 17 10" />
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+            </svg>
+          </button>
+        </div>
 
-      {/* Row 2: Viewport Presets, Element Picker & Quick Actions */}
-      {status?.running && (
-        <div className="rp-cdp-tools">
-          <div className="rp-cdp-tools-left">
+        <div className={`lb-url-wrap ${isUrlDirty ? "has-go" : ""}`}>
+          <input
+            type="text"
+            className="rp-url-input"
+            value={urlInput}
+            onFocus={() => setUrlFocused(true)}
+            onBlur={() => setUrlFocused(false)}
+            onChange={(e) => setUrlInput(e.target.value)}
+            placeholder="Enter URL (GitHub, Jira, SSO, localhost...)"
+            aria-label="Shared browser URL"
+          />
+          {isUrlDirty && (
+            <button
+              type="submit"
+              className="lb-url-go-btn"
+              title="Navigate (Enter)"
+              aria-label="Navigate to URL"
+              disabled={starting}
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="5" y1="12" x2="19" y2="12" />
+                <polyline points="12 5 19 12 12 19" />
+              </svg>
+            </button>
+          )}
+        </div>
+
+        {status?.running && (
+          <div className="lb-omni-controls">
             <select
-              className="rp-vp-select"
+              className="lb-vp-select"
               value={presetId}
-              aria-label="Browser viewport resolution"
-              title="Switch viewport resolution (Desktop, Tablet, Mobile, Fit Panel, Custom)"
+              aria-label="Browser viewport preset"
+              title={`Viewport: ${viewportDims.width}×${viewportDims.height}${isMobileEmulated ? " · Touch" : ""}`}
               disabled={wsState !== "live"}
               onChange={(e) => handlePresetChange(e.target.value as ViewportPresetId)}
             >
               {VIEWPORT_PRESETS.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.label}
+                  {p.shortLabel}
                 </option>
               ))}
             </select>
 
-            {presetId === "custom" ? (
-              <form
-                className="rp-vp-custom"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  applyViewportToCdp("custom", false, customW, customH);
-                }}
-              >
-                <input
-                  type="number"
-                  min={280}
-                  max={2560}
-                  value={customW}
-                  onChange={(e) => setCustomW(e.target.value)}
-                  onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
-                  aria-label="Custom viewport width"
-                />
-                <span>×</span>
-                <input
-                  type="number"
-                  min={280}
-                  max={2000}
-                  value={customH}
-                  onChange={(e) => setCustomH(e.target.value)}
-                  onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
-                  aria-label="Custom viewport height"
-                />
-              </form>
-            ) : (
-              <span className="rp-vp-dim" title="Active browser viewport dimensions">
-                {viewportDims.width}×{viewportDims.height}
-                {isMobileEmulated ? " · Touch" : ""}
-              </span>
-            )}
-
             {presetId !== "fit" && (
               <button
                 type="button"
-                className={`rp-mini-icon-btn ${rotated ? "active" : ""}`}
+                className={`lb-icon-btn ${rotated ? "active-subtle" : ""}`}
                 title="Rotate orientation (Portrait / Landscape)"
+                aria-label="Rotate viewport orientation"
                 disabled={wsState !== "live"}
                 onClick={handleRotate}
               >
@@ -1027,13 +1172,18 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 </svg>
               </button>
             )}
-          </div>
 
-          <div className="rp-cdp-tools-right">
+            <span className="lb-omni-sep" aria-hidden="true" />
+
             <button
               type="button"
-              className={`rp-mini-btn rp-tool-pill ${pickMode ? "active" : ""}`}
-              title="Pick an element on the page to send its CSS selector & DOM context to Jarvis"
+              className={`lb-icon-btn ${pickMode ? "active" : ""}`}
+              title={
+                pickMode
+                  ? "Cancel element picker (Esc)"
+                  : "Pick an element on the page to send its selector & DOM context to Jarvis"
+              }
+              aria-label="Pick element"
               disabled={wsState !== "live"}
               onClick={() => {
                 setPickMode((prev) => {
@@ -1043,17 +1193,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 });
               }}
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <circle cx="12" cy="12" r="8" />
                 <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
               </svg>
-              <span>{pickMode ? "Picking…" : "Pick"}</span>
             </button>
 
             <button
               type="button"
-              className="rp-mini-icon-btn"
-              title="Capture high-res PNG snapshot of current viewport"
+              className="lb-icon-btn"
+              title="Capture screenshot"
+              aria-label="Capture screenshot"
               disabled={wsState !== "live"}
               onClick={() => sendWs({ type: "snapshot" })}
             >
@@ -1065,19 +1215,58 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
             <button
               type="button"
-              className="rp-mini-icon-btn"
+              className={`lb-icon-btn ${copiedFlag === "url" ? "active-subtle" : ""}`}
               title={copiedFlag === "url" ? "URL copied!" : "Copy current URL"}
+              aria-label="Copy current URL"
               disabled={!currentUrl || currentUrl === "about:blank"}
               onClick={() => handleCopyText("url", currentUrl)}
             >
-              {copiedFlag === "url" ? "✓" : (
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              {copiedFlag === "url" ? (
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              ) : (
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <rect x="9" y="9" width="13" height="13" rx="2" />
                   <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                 </svg>
               )}
             </button>
           </div>
+        )}
+      </form>
+
+      {/* Inline Custom Viewport Inputs (only shown when Custom preset is selected) */}
+      {status?.running && presetId === "custom" && (
+        <div className="lb-vp-custom-row">
+          <span>Custom viewport</span>
+          <form
+            className="rp-vp-custom"
+            onSubmit={(e) => {
+              e.preventDefault();
+              applyViewportToCdp("custom", false, customW, customH);
+            }}
+          >
+            <input
+              type="number"
+              min={280}
+              max={2560}
+              value={customW}
+              onChange={(e) => setCustomW(e.target.value)}
+              onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
+              aria-label="Custom viewport width"
+            />
+            <span>×</span>
+            <input
+              type="number"
+              min={280}
+              max={2000}
+              value={customH}
+              onChange={(e) => setCustomH(e.target.value)}
+              onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
+              aria-label="Custom viewport height"
+            />
+          </form>
         </div>
       )}
 
@@ -1122,11 +1311,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <div
             ref={viewportRef}
             tabIndex={0}
-            className={`rp-cdp-stage ${viewportFocused ? "focused" : ""} ${pickMode ? "picking" : ""}`}
+            className={`rp-cdp-stage ${presetId === "fit" ? "fit-mode" : ""} ${
+              viewportFocused ? "focused" : ""
+            } ${pickMode ? "picking" : ""}`}
             onFocus={() => setViewportFocused(true)}
             onBlur={() => setViewportFocused(false)}
             onKeyDown={handleKeyDown}
             onKeyUp={handleKeyUp}
+            onPaste={handlePaste}
             onMouseLeave={() => {
               if (pickMode) setHoverElement(null);
             }}
@@ -1136,13 +1328,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 ref={imgRef}
                 src={frameSrc}
                 alt="Live shared browser viewport"
-                className="rp-cdp-img"
+                className={`rp-cdp-img ${presetId === "fit" ? "rp-cdp-img-fit" : ""}`}
                 draggable={false}
                 onContextMenu={(e) => e.preventDefault()}
                 onMouseDown={handleMouseDown}
                 onMouseUp={handleMouseUp}
                 onMouseMove={handleMouseMove}
-                onWheel={handleWheel}
               />
             ) : (
               <div className="rp-empty-state">
@@ -1431,6 +1622,24 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             </div>
 
             <div className="rp-cdp-status-right">
+              <span className="lb-status-dim" title="Active browser viewport dimensions">
+                {viewportDims.width}×{viewportDims.height}
+                {isMobileEmulated ? " · Touch" : ""}
+              </span>
+              <button
+                type="button"
+                className="rp-link-btn"
+                title="Ask Jarvis to inspect and act on this live shared page via Playwright"
+                onClick={() =>
+                  onSendToChat(
+                    currentUrl && currentUrl !== "about:blank"
+                      ? `Inspect the currently open page in our shared browser (${currentUrl}) using Playwright and summarize what you see.`
+                      : "Inspect the currently open tab in our shared browser using Playwright and tell me what's there."
+                  )
+                }
+              >
+                Inspect
+              </button>
               {status.managed && (
                 <button
                   type="button"

@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { jarvisClient } from "../lib/client";
 import type { CorrelationTrace, RunRecord } from "../types/jarvis";
 
 interface TraceGraphProps {
@@ -15,8 +16,35 @@ export const TraceGraph: React.FC<TraceGraphProps> = ({
   onOpenThread,
 }) => {
   const [selectedCorrelationId, setSelectedCorrelationId] = useState<string | null>(null);
+  const [exportingRunId, setExportingRunId] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const activeTrace =
     traces.find((t) => t.correlation_id === selectedCorrelationId) ?? traces[0] ?? null;
+  const primaryRun = activeTrace?.runs[0] ?? null;
+
+  const handleExportAuditBundle = async (runId: string) => {
+    setExportingRunId(runId);
+    setExportError(null);
+    try {
+      const bundle = await jarvisClient.getRunAuditBundle(runId);
+      const json = JSON.stringify(bundle, null, 2);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `jarvis-audit-${runId.slice(0, 8)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : "Failed to export audit bundle."
+      );
+    } finally {
+      setExportingRunId((prev) => (prev === runId ? null : prev));
+    }
+  };
 
   const groupByHop = (runs: RunRecord[]) => {
     const map = new Map<number, RunRecord[]>();
@@ -56,7 +84,10 @@ export const TraceGraph: React.FC<TraceGraphProps> = ({
                   key={trace.correlation_id}
                   type="button"
                   className={`trace-list-item ${isSelected ? "active" : ""}`}
-                  onClick={() => setSelectedCorrelationId(trace.correlation_id)}
+                  onClick={() => {
+                    setSelectedCorrelationId(trace.correlation_id);
+                    setExportError(null);
+                  }}
                 >
                   <div className="trace-item-top">
                     <span className="agent-name">{root?.agent_id ?? "unknown"}</span>
@@ -83,12 +114,25 @@ export const TraceGraph: React.FC<TraceGraphProps> = ({
                   <div className="section-label">CORRELATION DAG</div>
                   <div className="mono-id">{activeTrace.correlation_id}</div>
                 </div>
-                <div className="meta-line">
-                  <span>{activeTrace.run_count} node{activeTrace.run_count === 1 ? "" : "s"}</span>
-                  <span>·</span>
-                  <span>{activeTrace.events.length} bus events</span>
+                <div className="btn-row" style={{ alignItems: "center" }}>
+                  <div className="meta-line">
+                    <span>{activeTrace.run_count} node{activeTrace.run_count === 1 ? "" : "s"}</span>
+                    <span>·</span>
+                    <span>{activeTrace.events.length} bus events</span>
+                  </div>
+                  {primaryRun && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs-pad"
+                      disabled={exportingRunId === primaryRun.id}
+                      onClick={() => void handleExportAuditBundle(primaryRun.id)}
+                    >
+                      {exportingRunId === primaryRun.id ? "Exporting..." : "Export Audit Bundle"}
+                    </button>
+                  )}
                 </div>
               </div>
+              {exportError && <div className="error-inline">{exportError}</div>}
 
               <div className="dag-columns">
                 {groupByHop(activeTrace.runs).map(([hop, hopRuns], idx) => (
@@ -137,6 +181,14 @@ export const TraceGraph: React.FC<TraceGraphProps> = ({
                               onClick={() => onReplayRun(run.id)}
                             >
                               {replayingRunId === run.id ? "Replaying..." : "Replay (Dry Run)"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              disabled={exportingRunId === run.id}
+                              onClick={() => void handleExportAuditBundle(run.id)}
+                            >
+                              {exportingRunId === run.id ? "Exporting..." : "Export Audit Bundle"}
                             </button>
                           </div>
                         </div>

@@ -3,7 +3,9 @@ mod browser;
 mod bus;
 mod db;
 mod harness;
+mod notifications;
 mod providers;
+mod redact;
 mod runtime;
 mod scheduler;
 mod tools;
@@ -76,15 +78,30 @@ pub async fn run_daemon(
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let db = Arc::new(db::Database::open(Path::new(&cfg.daemon.db_path))?);
+    if let Ok(recovered) = db.recover_orphaned_runs() {
+        if recovered > 0 {
+            info!(
+                recovered,
+                "Recovered orphaned in-progress runs from previous daemon session"
+            );
+        }
+    }
     if let Ok(backfilled) = db.backfill_generic_thread_titles() {
         if backfilled > 0 {
             info!(backfilled, "Backfilled descriptive titles for existing generic threads");
         }
     }
-    let bus = Arc::new(bus::EventBus::new(
+    let bus = Arc::new(bus::EventBus::with_redaction(
         db.clone(),
         cfg.guardrails.max_event_hops,
+        cfg.security.redact_secrets_in_logs,
     ));
+
+    notifications::NotificationRouter::spawn(
+        cfg.notifications.clone(),
+        bus.clone(),
+        shutdown_rx.clone(),
+    );
 
     let agents = load_agents_from_dir(Path::new(&cfg.daemon.agents_dir))?;
     info!(count = agents.len(), dir = %cfg.daemon.agents_dir, "Loaded AGENT.md definitions");

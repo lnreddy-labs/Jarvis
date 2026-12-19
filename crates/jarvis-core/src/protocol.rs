@@ -426,3 +426,79 @@ fn default_automation_enabled() -> bool {
 pub struct ToggleAutomationRequest {
     pub enabled: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalThreadRecord {
+    pub id: String,
+    pub source: String,
+    pub external_id: String,
+    pub thread_id: String,
+    pub run_id: Option<String>,
+    pub agent_id: String,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxEventRequest {
+    /// Stable external conversation/entity identifier (e.g. "PROJ-123", "org/repo#42", Teams thread ID).
+    #[serde(default)]
+    pub external_id: Option<String>,
+    /// Optional event type (e.g. "issue_assigned", "pr_commented", "reply", "approval_decision").
+    #[serde(default)]
+    pub event_type: Option<String>,
+    /// Optional explicit bus topic override (defaults to `inbox.<source>.<event_type>`).
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Optional target agent ID when starting a new thread; falls back to source defaults or "jarvis".
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Optional thread title when creating a new thread.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional human or system sender display name.
+    #[serde(default)]
+    pub sender: Option<String>,
+    /// Main event or human reply body.
+    #[serde(default)]
+    pub message: String,
+    /// Optional approval ID + decision to resolve a paused approval directly from an external channel.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub approval_decision: Option<bool>,
+    /// Optional clarification ID to answer a paused clarification directly from an external channel.
+    #[serde(default)]
+    pub clarification_id: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxEventResponse {
+    pub accepted: bool,
+    pub action: String,
+    pub topic: String,
+    pub correlation_id: String,
+    pub thread_id: Option<String>,
+    pub run_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub external_thread: Option<ExternalThreadRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunAuditBundle {
+    pub exported_at: DateTime<Utc>,
+    pub run: RunRecord,
+    pub thread: Option<ThreadRecord>,
+    pub messages: Vec<MessageRecord>,
+    pub approvals: Vec<ApprovalRecord>,
+    pub clarifications: Vec<ClarificationRecord>,
+    pub events: Vec<crate::events::BusEvent>,
+    pub subagents: Vec<SubagentRunRecord>,
+}

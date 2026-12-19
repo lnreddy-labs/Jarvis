@@ -156,10 +156,34 @@ export interface StandingRule {
   note?: string | null;
 }
 
+export type EventKind =
+  | "agent_triggered"
+  | "agent_run_started"
+  | "agent_run_completed"
+  | "agent_run_failed"
+  | "agent_run_canceled"
+  | "agent_waiting_for_auth"
+  | "message_posted"
+  | "message_delta"
+  | "assistant_stream_delta"
+  | "reasoning_delta"
+  | "tool_call_started"
+  | "tool_call_completed"
+  | "approval_requested"
+  | "approval_decided"
+  | "clarification_requested"
+  | "clarification_answered"
+  | "subagent_event"
+  | "a2a_task_updated"
+  | "notification_dispatched"
+  | "inbox_event_received"
+  | "custom_topic"
+  | (string & {});
+
 export interface BusEvent {
   id: string;
   topic: string;
-  kind: string;
+  kind: EventKind;
   agent_id?: string | null;
   thread_id?: string | null;
   run_id?: string | null;
@@ -484,4 +508,54 @@ export interface BrowserStatus {
   viewport_height: number;
   tabs: BrowserTabInfo[];
   active_target_id: string | null;
+}
+
+export interface ExternalThreadRecord {
+  id: string;
+  source: string;
+  external_id: string;
+  thread_id: string;
+  run_id?: string | null;
+  agent_id: string;
+  title?: string | null;
+  metadata?: unknown;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InboxEventRequest {
+  external_id?: string | null;
+  event_type?: string | null;
+  topic?: string | null;
+  agent_id?: string | null;
+  title?: string | null;
+  sender?: string | null;
+  message?: string;
+  approval_id?: string | null;
+  approval_decision?: boolean | null;
+  clarification_id?: string | null;
+  metadata?: unknown;
+  dry_run?: boolean;
+}
+
+export interface InboxEventResponse {
+  accepted: boolean;
+  action: string;
+  topic: string;
+  correlation_id: string;
+  thread_id?: string | null;
+  run_id?: string | null;
+  agent_id?: string | null;
+  external_thread?: ExternalThreadRecord | null;
+}
+
+export interface RunAuditBundle {
+  exported_at: string;
+  run: RunRecord;
+  thread?: ThreadRecord | null;
+  messages: MessageRecord[];
+  approvals: ApprovalRecord[];
+  clarifications: ClarificationRecord[];
+  events: BusEvent[];
+  subagents: SubagentRunRecord[];
 }

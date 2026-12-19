@@ -15,8 +15,8 @@ use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
     AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord, AutomationRunSummary,
     BusEvent, ClarificationRecord, CorrelationContext, EventKind, HarnessStatusResponse,
-    JarvisConfig, PolicyDecision, PolicyEvaluator, RunRecord, RunStatus, SubagentRunRecord,
-    SubagentToolCallRecord, ThreadRecord,
+    InboxEventRequest, InboxEventResponse, JarvisConfig, PolicyDecision, PolicyEvaluator,
+    RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord, SubagentToolCallRecord, ThreadRecord,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -822,6 +822,52 @@ impl AgentRuntime {
             return Ok(decided);
         }
 
+        // Durable restart-safe wakeup: if this approval belonged to a Copilot SDK harness thread
+        // whose live RPC handle was lost across a daemon restart, resume the persisted session
+        // by injecting the human's decision as a follow-up turn instead of failing in the legacy tool runner.
+        if let Ok(Some(thread)) = self.db.get_thread(&decided.thread_id) {
+            if thread.harness.eq_ignore_ascii_case("copilot") || thread.harness_session_id.is_some() {
+                let agent = self.get_agent(&decided.agent_id)?;
+                let note_suffix = note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" Note from user: {s}"))
+                    .unwrap_or_default();
+                let resume_prompt = if approved {
+                    format!(
+                        "Durable approval wakeup (approval `{}`): The user APPROVED the previously paused action `{}` (scope: `{}`).{} Resume and proceed cleanly with this approved decision.",
+                        decided.id, decided.tool_name, scope, note_suffix
+                    )
+                } else {
+                    format!(
+                        "Durable approval wakeup (approval `{}`): The user REJECTED the previously paused action `{}`.{} Do NOT execute that action; acknowledge the rejection and summarize any next steps.",
+                        decided.id, decided.tool_name, note_suffix
+                    )
+                };
+                let _ = self
+                    .db
+                    .update_run(&decided.run_id, RunStatus::Completed, 0, None);
+                let _ = self.db.append_message(
+                    &decided.thread_id,
+                    "user",
+                    &resume_prompt,
+                    None,
+                    None,
+                );
+                let _ = self.spawn_run(
+                    agent,
+                    thread,
+                    resume_prompt,
+                    Vec::new(),
+                    false,
+                    "approval_resumed".to_string(),
+                    correlation,
+                );
+                return Ok(decided);
+            }
+        }
+
         // Legacy non-harness provider path: execute tool in Rust and resume run
         let agent = self.get_agent(&decided.agent_id)?;
         if approved {
@@ -982,9 +1028,436 @@ impl AgentRuntime {
             self.harness
                 .respond_user_input(clarification_id, answer_str, was_freeform, dismissed)
                 .await?;
+        } else if !dismissed {
+            // Durable restart-safe wakeup: resume sleeping thread cleanly if daemon restarted
+            // while waiting for the human's clarification answer.
+            if let Some(answer_str) = clean_answer {
+                if let Ok(Some(thread)) = self.db.get_thread(&updated.thread_id) {
+                    if let Ok(agent) = self.get_agent(&updated.agent_id) {
+                        let resume_prompt = format!(
+                            "Answer to your clarification question \"{}\": {}",
+                            updated.question, answer_str
+                        );
+                        let _ = self
+                            .db
+                            .update_run(&updated.run_id, RunStatus::Completed, 0, None);
+                        let _ = self.db.append_message(
+                            &updated.thread_id,
+                            "user",
+                            &resume_prompt,
+                            None,
+                            None,
+                        );
+                        let _ = self.spawn_run(
+                            agent,
+                            thread,
+                            resume_prompt,
+                            Vec::new(),
+                            false,
+                            "clarification_resumed".to_string(),
+                            CorrelationContext {
+                                correlation_id: updated.correlation_id.clone(),
+                                hop_count: 0,
+                                causation_event_id: None,
+                            },
+                        );
+                    }
+                }
+            }
         }
 
         Ok((updated, memory_key))
+    }
+
+    /// Unified headless inbox entrypoint (`POST /api/inbox/:source`).
+    /// Routes external events or human replies to:
+    /// 1. Direct approval/clarification resolution (by ID),
+    /// 2. An existing sleeping Jarvis thread mapped in `external_threads`, or
+    /// 3. A newly created thread for the matching specialist agent.
+    pub async fn ingest_inbox_event(
+        self: &Arc<Self>,
+        source: &str,
+        req: InboxEventRequest,
+    ) -> Result<InboxEventResponse> {
+        let normalized_source = source
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect::<String>();
+        let source_key = if normalized_source.is_empty() {
+            "external".to_string()
+        } else {
+            normalized_source
+        };
+        let event_type = req
+            .event_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("message")
+            .to_ascii_lowercase();
+        let topic = req
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("inbox.{source_key}.{event_type}"));
+        let correlation = CorrelationContext::root();
+
+        // 1. Direct approval decision via external channel (e.g. Teams/Slack reply)
+        if let (Some(approval_id), Some(approved)) = (
+            req.approval_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            req.approval_decision,
+        ) {
+            let note = if req.message.trim().is_empty() {
+                req.sender.as_ref().map(|s| format!("Decided via {source_key} by {s}"))
+            } else {
+                Some(req.message.trim().to_string())
+            };
+            let decided = self
+                .resolve_approval(approval_id, approved, "once", note)
+                .await?;
+            let _ = self.bus.publish(BusEvent::new(
+                topic.clone(),
+                EventKind::InboxEventReceived,
+                Some(decided.agent_id.clone()),
+                Some(decided.thread_id.clone()),
+                Some(decided.run_id.clone()),
+                correlation.clone(),
+                json!({
+                    "source": source_key,
+                    "action": "approval_resolved",
+                    "approval_id": decided.id,
+                    "approved": approved,
+                    "sender": req.sender,
+                }),
+            ));
+            return Ok(InboxEventResponse {
+                accepted: true,
+                action: "approval_resolved".to_string(),
+                topic,
+                correlation_id: correlation.correlation_id,
+                thread_id: Some(decided.thread_id),
+                run_id: Some(decided.run_id),
+                agent_id: Some(decided.agent_id),
+                external_thread: None,
+            });
+        }
+
+        // 2. Direct clarification answer via external channel
+        if let Some(clarification_id) = req
+            .clarification_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let answer = if req.message.trim().is_empty() {
+                None
+            } else {
+                Some(req.message.trim().to_string())
+            };
+            let (updated, _) = self
+                .resolve_clarification(clarification_id, answer, false, false)
+                .await?;
+            let _ = self.bus.publish(BusEvent::new(
+                topic.clone(),
+                EventKind::InboxEventReceived,
+                Some(updated.agent_id.clone()),
+                Some(updated.thread_id.clone()),
+                Some(updated.run_id.clone()),
+                correlation.clone(),
+                json!({
+                    "source": source_key,
+                    "action": "clarification_answered",
+                    "clarification_id": updated.id,
+                    "sender": req.sender,
+                }),
+            ));
+            return Ok(InboxEventResponse {
+                accepted: true,
+                action: "clarification_answered".to_string(),
+                topic,
+                correlation_id: correlation.correlation_id,
+                thread_id: Some(updated.thread_id),
+                run_id: Some(updated.run_id),
+                agent_id: Some(updated.agent_id),
+                external_thread: None,
+            });
+        }
+
+        let clean_external_id = req
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let sender_prefix = req
+            .sender
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" from {s}"))
+            .unwrap_or_default();
+        let ext_suffix = clean_external_id
+            .as_deref()
+            .map(|id| format!(" ({id})"))
+            .unwrap_or_default();
+        let formatted_message = if req.message.trim().is_empty() {
+            format!(
+                "[Inbox event: {topic}{ext_suffix}{sender_prefix}]\n{}",
+                serde_json::to_string_pretty(&req.metadata).unwrap_or_default()
+            )
+        } else {
+            format!(
+                "[Inbox {source_key}/{event_type}{ext_suffix}{sender_prefix}]\n{}",
+                req.message.trim()
+            )
+        };
+
+        // 3. Wake an existing sleeping thread mapped in `external_threads`
+        if let Some(ref ext_id) = clean_external_id {
+            if let Ok(Some(existing)) = self.db.get_external_thread(&source_key, ext_id) {
+                if self.db.get_thread(&existing.thread_id)?.is_some() {
+                    let run = self
+                        .handle_user_reply(
+                            &existing.thread_id,
+                            &formatted_message,
+                            req.dry_run,
+                            Vec::new(),
+                        )
+                        .await?;
+                    let updated_ext = self.db.upsert_external_thread(
+                        &source_key,
+                        ext_id,
+                        &existing.thread_id,
+                        Some(&run.id),
+                        &existing.agent_id,
+                        req.title.as_deref().or(existing.title.as_deref()),
+                        &req.metadata,
+                    )?;
+                    let _ = self.bus.publish(BusEvent::new(
+                        topic.clone(),
+                        EventKind::InboxEventReceived,
+                        Some(existing.agent_id.clone()),
+                        Some(existing.thread_id.clone()),
+                        Some(run.id.clone()),
+                        correlation.clone(),
+                        json!({
+                            "source": source_key,
+                            "external_id": ext_id,
+                            "action": "thread_woken",
+                            "sender": req.sender,
+                            "metadata": req.metadata,
+                        }),
+                    ));
+                    return Ok(InboxEventResponse {
+                        accepted: true,
+                        action: "thread_woken".to_string(),
+                        topic,
+                        correlation_id: correlation.correlation_id,
+                        thread_id: Some(existing.thread_id),
+                        run_id: Some(run.id),
+                        agent_id: Some(existing.agent_id),
+                        external_thread: Some(updated_ext),
+                    });
+                }
+            }
+        }
+
+        // 4. Resolve target specialist agent and start a new thread
+        let target_agent_id = self.resolve_inbox_agent_id(&source_key, req.agent_id.as_deref())?;
+        let agent = self.get_agent(&target_agent_id)?;
+        let thread_title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                clean_external_id
+                    .as_deref()
+                    .map(|id| format!("[{source_key}] {id}"))
+            })
+            .unwrap_or_else(|| format!("[{source_key}] {}", derive_thread_title_from_prompt(&req.message)));
+
+        let default_mcp = self.default_enabled_mcp_names();
+        let thread = self.db.create_thread_with_options(
+            &agent.meta.id,
+            &thread_title,
+            CreateThreadOptions {
+                harness: None,
+                working_directory: agent.meta.working_directory.clone(),
+                permission_mode: agent.meta.permission_mode.clone(),
+                agent_mode: agent.meta.agent_mode.clone(),
+                enabled_mcp_servers: if agent.meta.mcp_servers.is_empty() {
+                    None
+                } else {
+                    Some(agent.meta.mcp_servers.clone())
+                },
+                model: agent.meta.model.clone(),
+            },
+            Some(&self.default_working_directory),
+            &default_mcp,
+        )?;
+
+        let run = self
+            .trigger_agent(
+                &agent.meta.id,
+                Some(formatted_message),
+                Some(thread.id.clone()),
+                &format!("inbox:{source_key}"),
+                correlation.clone(),
+                req.dry_run,
+                Vec::new(),
+            )
+            .await?;
+
+        let ext_record = if let Some(ref ext_id) = clean_external_id {
+            Some(self.db.upsert_external_thread(
+                &source_key,
+                ext_id,
+                &thread.id,
+                Some(&run.id),
+                &agent.meta.id,
+                Some(&thread_title),
+                &req.metadata,
+            )?)
+        } else {
+            None
+        };
+
+        let _ = self.bus.publish(BusEvent::new(
+            topic.clone(),
+            EventKind::InboxEventReceived,
+            Some(agent.meta.id.clone()),
+            Some(thread.id.clone()),
+            Some(run.id.clone()),
+            correlation.clone(),
+            json!({
+                "source": source_key,
+                "external_id": clean_external_id,
+                "action": "thread_created",
+                "sender": req.sender,
+                "metadata": req.metadata,
+            }),
+        ));
+
+        Ok(InboxEventResponse {
+            accepted: true,
+            action: "thread_created".to_string(),
+            topic,
+            correlation_id: correlation.correlation_id,
+            thread_id: Some(thread.id),
+            run_id: Some(run.id),
+            agent_id: Some(agent.meta.id),
+            external_thread: ext_record,
+        })
+    }
+
+    fn resolve_inbox_agent_id(&self, source: &str, requested: Option<&str>) -> Result<String> {
+        let guard = self.agents.read().expect("agents rwlock poisoned");
+        if let Some(req_id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            if guard.contains_key(req_id) {
+                return Ok(req_id.to_string());
+            }
+            return Err(anyhow!("requested agent `{req_id}` not found"));
+        }
+        let preferred: &[&str] = match source {
+            "jira" | "linear" => &["jira-autoprep", "jarvis"],
+            "github" | "gitlab" => &["github-reviewer", "jarvis"],
+            "wiz" | "armorcode" | "security" => &["vuln-triage", "security-triage", "jarvis"],
+            "file_monitor" | "file-monitor" | "ops" => &["prod-file-monitor", "jarvis"],
+            "timesheet" => &["friday-timesheet", "jarvis"],
+            _ => &["jarvis"],
+        };
+        for cand in preferred {
+            if guard.contains_key(*cand) {
+                return Ok((*cand).to_string());
+            }
+        }
+        guard
+            .keys()
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow!("no agents loaded to handle inbox event"))
+    }
+
+    /// Assemble a self-contained, secret-redacted compliance/audit bundle for a run.
+    pub fn build_run_audit_bundle(&self, run_id: &str) -> Result<Option<RunAuditBundle>> {
+        let Some(mut run) = self.db.get_run(run_id)? else {
+            return Ok(None);
+        };
+        let thread = self.db.get_thread(&run.thread_id)?;
+        let mut messages = self.db.list_messages(&run.thread_id, 500)?;
+        let mut approvals = self.db.list_approvals_for_run(run_id)?;
+        let mut clarifications = self.db.list_clarifications_for_run(run_id)?;
+        let mut events = self.db.list_events_for_run(run_id, 500)?;
+        let mut subagents = self.db.list_subagent_runs_for_run(run_id)?;
+
+        if self.cfg.security.redact_secrets_in_logs {
+            if let Some(ref err) = run.error {
+                run.error = Some(crate::redact::redact_str(err));
+            }
+            for m in &mut messages {
+                m.content = crate::redact::redact_str(&m.content);
+                if let Some(ref args) = m.tool_args {
+                    m.tool_args = Some(crate::redact::redact_json(args));
+                }
+            }
+            for a in &mut approvals {
+                a.tool_args = crate::redact::redact_json(&a.tool_args);
+                a.reason = crate::redact::redact_str(&a.reason);
+                if let Some(ref note) = a.decision_note {
+                    a.decision_note = Some(crate::redact::redact_str(note));
+                }
+            }
+            for c in &mut clarifications {
+                c.question = crate::redact::redact_str(&c.question);
+                if let Some(ref ctx) = c.context {
+                    c.context = Some(crate::redact::redact_str(ctx));
+                }
+                if let Some(ref ans) = c.answer {
+                    c.answer = Some(crate::redact::redact_str(ans));
+                }
+            }
+            for e in &mut events {
+                e.payload = crate::redact::redact_json(&e.payload);
+            }
+            for s in &mut subagents {
+                if let Some(ref p) = s.prompt {
+                    s.prompt = Some(crate::redact::redact_str(p));
+                }
+                if let Some(ref out) = s.output_text {
+                    s.output_text = Some(crate::redact::redact_str(out));
+                }
+                if let Some(ref err) = s.error {
+                    s.error = Some(crate::redact::redact_str(err));
+                }
+                for tc in &mut s.tool_calls {
+                    tc.arguments = crate::redact::redact_json(&tc.arguments);
+                    if let Some(ref prev) = tc.result_preview {
+                        tc.result_preview = Some(crate::redact::redact_str(prev));
+                    }
+                    if let Some(ref err) = tc.error {
+                        tc.error = Some(crate::redact::redact_str(err));
+                    }
+                }
+            }
+        }
+
+        Ok(Some(RunAuditBundle {
+            exported_at: Utc::now(),
+            run,
+            thread,
+            messages,
+            approvals,
+            clarifications,
+            events,
+            subagents,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1144,6 +1617,9 @@ impl AgentRuntime {
         let c_thread_id = thread.id.clone();
         let c_run_id = run.id.clone();
         let c_corr = correlation.clone();
+        let latest_task_complete: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let consumer_task_complete = Arc::clone(&latest_task_complete);
 
         let consumer_handle = tokio::spawn(async move {
             let mut subagent_states: HashMap<String, SubagentRunRecord> = HashMap::new();
@@ -1323,17 +1799,36 @@ impl AgentRuntime {
                         parent_tool_call_id,
                         spawned_subagent_id,
                     } => {
+                        let lowered = tool_name.trim().to_ascii_lowercase();
+                        let normalized_tool =
+                            lowered.strip_prefix("tool.").unwrap_or(&lowered);
+                        let is_task_complete = normalized_tool == "task_complete";
+
                         let summary_text = if success {
                             let trimmed = result_preview.trim();
                             if trimmed.is_empty() {
                                 format!("Tool `{tool_name}` completed.")
                             } else {
-                                truncate_preview(trimmed, 2000)
+                                let max_chars = if is_task_complete {
+                                    32_000
+                                } else {
+                                    2_000
+                                };
+                                truncate_preview(trimmed, max_chars)
                             }
                         } else {
                             let err_msg = error.as_deref().unwrap_or("Tool execution failed");
                             format!("Tool `{tool_name}` failed: {err_msg}")
                         };
+
+                        if is_task_complete && success && subagent_id.is_none() {
+                            let trimmed = result_preview.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(mut guard) = consumer_task_complete.lock() {
+                                    *guard = Some(truncate_preview(trimmed, 32_000));
+                                }
+                            }
+                        }
 
                         if let Some(sid) = subagent_id.clone() {
                             if let Some(rec) = subagent_states.get_mut(&sid) {
@@ -1425,25 +1920,29 @@ impl AgentRuntime {
                                 }
                             }
 
-                            if let Ok(tool_msg) = consumer_db.append_message(
-                                &c_thread_id,
-                                "tool",
-                                &summary_text,
-                                Some(tool_name.clone()),
-                                Some(json!({
-                                    "tool_call_id": tool_call_id,
-                                    "success": success,
-                                })),
-                            ) {
-                                let _ = consumer_bus.publish(BusEvent::new(
-                                    format!("thread.{c_thread_id}.message"),
-                                    EventKind::MessagePosted,
-                                    Some(c_agent_id.clone()),
-                                    Some(c_thread_id.clone()),
-                                    Some(c_run_id.clone()),
-                                    c_corr.clone(),
-                                    json!({ "message": tool_msg }),
-                                ));
+                            // Skip appending `task_complete` as a duplicate tool message in chat;
+                            // its summary is merged cleanly into the single final assistant message below.
+                            if !is_task_complete {
+                                if let Ok(tool_msg) = consumer_db.append_message(
+                                    &c_thread_id,
+                                    "tool",
+                                    &summary_text,
+                                    Some(tool_name.clone()),
+                                    Some(json!({
+                                        "tool_call_id": tool_call_id,
+                                        "success": success,
+                                    })),
+                                ) {
+                                    let _ = consumer_bus.publish(BusEvent::new(
+                                        format!("thread.{c_thread_id}.message"),
+                                        EventKind::MessagePosted,
+                                        Some(c_agent_id.clone()),
+                                        Some(c_thread_id.clone()),
+                                        Some(c_run_id.clone()),
+                                        c_corr.clone(),
+                                        json!({ "message": tool_msg }),
+                                    ));
+                                }
                             }
                         }
 
@@ -1843,10 +2342,24 @@ impl AgentRuntime {
                         .set_thread_harness_session_id(&thread.id, Some(&result.session_id));
                 }
                 let total_steps = steps_taken.max(result.tool_executions.len()).max(1);
-                let final_text = if result.content.trim().is_empty() {
-                    "(completed)".to_string()
-                } else {
-                    result.content
+                let task_complete_summary = latest_task_complete
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let raw_content = result.content.trim();
+                let final_text = match (raw_content.is_empty(), task_complete_summary) {
+                    (true, Some(summary)) => summary,
+                    (true, None) => "(completed)".to_string(),
+                    (false, Some(summary))
+                        if summary.chars().count() > raw_content.chars().count() + 80 =>
+                    {
+                        // Autopilot runs often stream a brief opening preamble ("I'll open...")
+                        // and place the complete report in `task_complete`; emit only that single final report.
+                        summary
+                    }
+                    (false, _) => result.content,
                 };
                 if let Ok(msg) =
                     self.db

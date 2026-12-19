@@ -3,9 +3,10 @@ use crate::providers::ChatMessage;
 use crate::runtime::AgentRuntime;
 use crate::scheduler::validate_triggers;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -13,9 +14,9 @@ use futures_util::{SinkExt, StreamExt};
 use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalStatus,
-    BusEvent, CorrelationContext, CreateMessageRequest, HealthResponse, RunRecord, RunStatus,
-    ToggleAutomationRequest, TriggerAgentRequest, TriggerSpec, UpdateThreadRequest,
-    UpsertAutomationRequest,
+    BusEvent, CorrelationContext, CreateMessageRequest, HealthResponse, InboxEventRequest,
+    RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest, TriggerSpec,
+    UpdateThreadRequest, UpsertAutomationRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,7 +24,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 #[derive(Debug, Deserialize)]
 struct ApprovalQuery {
@@ -142,10 +143,24 @@ struct CorrelationTrace {
 }
 
 pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let parsed_origins: Vec<HeaderValue> = runtime
+        .cfg
+        .security
+        .allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+        .collect();
+    let cors = if parsed_origins.is_empty() {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+    } else {
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(parsed_origins))
+            .allow_methods(Any)
+            .allow_headers(Any)
+    };
 
     Router::new()
         .route("/api/health", get(health))
@@ -191,11 +206,15 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/events", get(list_events))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/runs/:id/audit-bundle", get(get_run_audit_bundle))
+        .route("/api/inbox/:source", post(ingest_inbox_event))
+        .route("/api/external-threads", get(list_external_threads))
         .route("/api/subagents", get(list_subagents))
         .route("/api/subagents/:id", get(get_subagent))
         .route("/api/workspace/tree", get(workspace_tree))
         .route("/api/workspace/file", get(workspace_file))
         .route("/api/workspace/diff", get(workspace_diff))
+        .route("/api/workspace/pick-folder", post(workspace_pick_folder))
         .route("/api/browser/status", get(browser_status))
         .route("/api/browser/start", post(browser_start))
         .route("/api/browser/stop", post(browser_stop))
@@ -204,6 +223,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/browser/tabs/:id", delete(browser_close_tab))
         .route("/ws/browser/:id", get(ws_browser_handler))
         .route("/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&runtime),
+            api_auth_middleware,
+        ))
         .layer(cors)
         .with_state(runtime)
 }
@@ -2470,7 +2493,7 @@ async fn handle_browser_cdp_socket(
         "Page.startScreencast",
         json!({
             "format": "jpeg",
-            "quality": 78,
+            "quality": 90,
             "maxWidth": vw,
             "maxHeight": vh,
             "everyNthFrame": 1
@@ -2480,7 +2503,7 @@ async fn handle_browser_cdp_socket(
         &cdp_tx,
         &next_id,
         "Page.captureScreenshot",
-        json!({ "format": "jpeg", "quality": 78 }),
+        json!({ "format": "jpeg", "quality": 90 }),
     );
     let history_req_ids = Arc::new(std::sync::Mutex::new(HashMap::<u64, &'static str>::new()));
     let inspect_req_ids = Arc::new(std::sync::Mutex::new(HashMap::<u64, String>::new()));
@@ -2948,7 +2971,7 @@ async fn handle_browser_cdp_socket(
                             &cdp_tx,
                             &next_id,
                             "Page.captureScreenshot",
-                            json!({ "format": "jpeg", "quality": 78 }),
+                            json!({ "format": "jpeg", "quality": 90 }),
                         );
                     }
                     BrowserClientMsg::Snapshot => {
@@ -2970,7 +2993,13 @@ async fn handle_browser_cdp_socket(
                     } => {
                         let w = width.clamp(280, 2560);
                         let h = height.clamp(280, 2000);
-                        let dsf = device_scale_factor.clamp(1.0, 3.0);
+                        let dpr = if device_scale_factor.is_finite() && device_scale_factor > 0.0 {
+                            device_scale_factor.clamp(1.0, 2.0)
+                        } else {
+                            1.0
+                        };
+                        let max_w = ((w as f64 * dpr).round() as u32).clamp(320, 2560);
+                        let max_h = ((h as f64 * dpr).round() as u32).clamp(240, 1600);
                         cur_vw.store(w, std::sync::atomic::Ordering::Relaxed);
                         cur_vh.store(h, std::sync::atomic::Ordering::Relaxed);
                         send_cdp(
@@ -2980,7 +3009,7 @@ async fn handle_browser_cdp_socket(
                             json!({
                                 "width": w,
                                 "height": h,
-                                "deviceScaleFactor": dsf,
+                                "deviceScaleFactor": dpr,
                                 "mobile": mobile,
                             }),
                         );
@@ -3000,9 +3029,9 @@ async fn handle_browser_cdp_socket(
                             "Page.startScreencast",
                             json!({
                                 "format": "jpeg",
-                                "quality": 78,
-                                "maxWidth": w,
-                                "maxHeight": h,
+                                "quality": 90,
+                                "maxWidth": max_w,
+                                "maxHeight": max_h,
                                 "everyNthFrame": 1
                             }),
                         );
@@ -3010,7 +3039,7 @@ async fn handle_browser_cdp_socket(
                             &cdp_tx,
                             &next_id,
                             "Page.captureScreenshot",
-                            json!({ "format": "jpeg", "quality": 78 }),
+                            json!({ "format": "jpeg", "quality": 90 }),
                         );
                         let _ = ui_tx.send(
                             json!({
@@ -3044,7 +3073,7 @@ async fn handle_browser_cdp_socket(
                             "Page.startScreencast",
                             json!({
                                 "format": "jpeg",
-                                "quality": 78,
+                                "quality": 90,
                                 "maxWidth": vw,
                                 "maxHeight": vh,
                                 "everyNthFrame": 1
@@ -3054,7 +3083,7 @@ async fn handle_browser_cdp_socket(
                             &cdp_tx,
                             &next_id,
                             "Page.captureScreenshot",
-                            json!({ "format": "jpeg", "quality": 78 }),
+                            json!({ "format": "jpeg", "quality": 90 }),
                         );
                         let _ = ui_tx.send(
                             json!({
@@ -3159,4 +3188,314 @@ async fn handle_browser_cdp_socket(
     cdp_reader.abort();
     cdp_writer.abort();
     ui_writer.abort();
+}
+
+#[derive(Debug, Deserialize)]
+struct ExternalThreadsQuery {
+    #[serde(default = "default_external_threads_limit")]
+    limit: usize,
+}
+
+fn default_external_threads_limit() -> usize {
+    50
+}
+
+fn extract_bearer_or_header(headers: &HeaderMap, alt_header: &str) -> Option<String> {
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        let trimmed = auth.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let token = rest.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    headers
+        .get(alt_header)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn api_auth_middleware(
+    State(rt): State<Arc<AgentRuntime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    // Always allow health checks and CORS preflights; `/api/inbox/*` enforces its own secret check.
+    if req.method() == axum::http::Method::OPTIONS
+        || path == "/api/health"
+        || path.starts_with("/api/inbox/")
+    {
+        return next.run(req).await;
+    }
+
+    let expected_token = std::env::var(&rt.cfg.security.api_token_env)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(expected) = expected_token {
+        let provided = extract_bearer_or_header(req.headers(), "x-jarvis-token")
+            .or_else(|| extract_query_token(req.uri().query()));
+        if provided.as_deref() != Some(expected.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized: valid Jarvis API token required" })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+async fn ingest_inbox_event(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(source): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<InboxEventRequest>,
+) -> impl IntoResponse {
+    let expected_inbox = std::env::var(&rt.cfg.security.inbox_secret_env)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let expected_api = std::env::var(&rt.cfg.security.api_token_env)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if expected_inbox.is_some() || expected_api.is_some() {
+        let provided = extract_bearer_or_header(&headers, "x-jarvis-inbox-secret")
+            .or_else(|| extract_bearer_or_header(&headers, "x-jarvis-token"));
+        let authorized = match provided.as_deref() {
+            Some(tok) => {
+                expected_inbox.as_deref() == Some(tok) || expected_api.as_deref() == Some(tok)
+            }
+            None => false,
+        };
+        if !authorized {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized: valid inbox secret or API token required" })),
+            )
+                .into_response();
+        }
+    }
+
+    match rt.ingest_inbox_event(&source, req).await {
+        Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_external_threads(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<ExternalThreadsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.clamp(1, 500);
+    match rt.db.list_external_threads(limit) {
+        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_run_audit_bundle(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(run_id): Path<String>,
+) -> impl IntoResponse {
+    match rt.build_run_audit_bundle(&run_id) {
+        Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("run `{run_id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PickFolderRequest {
+    #[serde(default)]
+    initial_dir: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn workspace_pick_folder(
+    State(rt): State<Arc<AgentRuntime>>,
+    body: Option<Json<PickFolderRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let initial_dir = req
+        .initial_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| Some(rt.default_working_directory.clone()));
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Select Working Directory")
+        .to_string();
+
+    let result = tokio::task::spawn_blocking(move || pick_folder_native(initial_dir, &title)).await;
+    match result {
+        Ok(Ok(Some(path))) => (
+            StatusCode::OK,
+            Json(json!({ "path": path, "canceled": false })),
+        )
+            .into_response(),
+        Ok(Ok(None)) => (
+            StatusCode::OK,
+            Json(json!({ "path": serde_json::Value::Null, "canceled": true })),
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("folder picker task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_native(initial_dir: Option<String>, title: &str) -> Result<Option<String>, String> {
+    use std::process::Command;
+
+    let safe_title = title.replace('\'', "''");
+    let safe_init = initial_dir
+        .as_deref()
+        .filter(|p| std::path::Path::new(p).is_dir())
+        .map(|p| p.replace('\'', "''"))
+        .unwrap_or_default();
+
+    // Use modern Windows Explorer file/folder picker dialog via System.Windows.Forms in STA mode
+    let ps_script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         [System.Windows.Forms.Application]::EnableVisualStyles(); \
+         $owner = New-Object System.Windows.Forms.Form; \
+         $owner.TopMost = $true; \
+         $owner.StartPosition = 'CenterScreen'; \
+         $owner.ShowInTaskbar = $false; \
+         $owner.Opacity = 0; \
+         $owner.Show(); \
+         $owner.Activate(); \
+         $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
+         $dlg.Title = '{safe_title}'; \
+         $dlg.ValidateNames = $false; \
+         $dlg.CheckFileExists = $false; \
+         $dlg.CheckPathExists = $true; \
+         $dlg.FileName = 'Select Folder'; \
+         $init = '{safe_init}'; \
+         if ($init -and (Test-Path -LiteralPath $init -PathType Container)) {{ $dlg.InitialDirectory = $init }}; \
+         $res = $dlg.ShowDialog($owner); \
+         $owner.Close(); \
+         $owner.Dispose(); \
+         if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+           $chosen = [System.IO.Path]::GetDirectoryName($dlg.FileName); \
+           if ($chosen) {{ Write-Output $chosen }} \
+         }}"
+    );
+
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &ps_script])
+        .output()
+        .map_err(|e| format!("failed to launch native folder picker: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "native folder picker exited with error".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if picked.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(picked))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_native(initial_dir: Option<String>, title: &str) -> Result<Option<String>, String> {
+    use std::process::Command;
+    let safe_title = title.replace('"', "\\\"");
+    let script = match initial_dir.filter(|p| std::path::Path::new(p).is_dir()) {
+        Some(dir) => format!(
+            "POSIX path of (choose folder with prompt \"{}\" default location POSIX file \"{}\")",
+            safe_title,
+            dir.replace('"', "\\\"")
+        ),
+        None => format!("POSIX path of (choose folder with prompt \"{}\")", safe_title),
+    };
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("failed to launch folder picker: {e}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!picked.is_empty()).then_some(picked))
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn pick_folder_native(initial_dir: Option<String>, title: &str) -> Result<Option<String>, String> {
+    use std::process::Command;
+    let mut cmd = Command::new("zenity");
+    cmd.args(["--file-selection", "--directory", "--title", title]);
+    if let Some(dir) = initial_dir.filter(|p| std::path::Path::new(p).is_dir()) {
+        cmd.arg(format!("--filename={dir}/"));
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to launch folder picker (zenity): {e}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!picked.is_empty()).then_some(picked))
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { ApprovalDecisionPayload } from "../lib/client";
+import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
 import type {
   A2ATaskRecord,
   ApprovalRecord,
@@ -248,6 +248,35 @@ type StreamSegment =
   | { kind: "message"; message: MessageRecord }
   | { kind: "tool-group"; id: string; tools: MessageRecord[]; isTrailing: boolean };
 
+function isTaskCompleteTool(m: MessageRecord): boolean {
+  if (m.role !== "tool") return false;
+  const name = (m.tool_name || "").replace(/^tool\./, "").toLowerCase();
+  return name === "task_complete";
+}
+
+function shouldPromoteLegacyTaskComplete(
+  messages: MessageRecord[],
+  idx: number
+): boolean {
+  const cur = messages[idx];
+  if (!isTaskCompleteTool(cur)) return false;
+  const tcText = cur.content.trim();
+  if (!tcText) return false;
+  // Look ahead within the same user turn for a final assistant message.
+  // Only promote legacy `task_complete` tool messages when there is no assistant
+  // message after it, or when the assistant message is just a short preamble
+  // strictly shorter than `task_complete` by >80 chars (so greetings never duplicate).
+  for (let k = idx + 1; k < messages.length; k += 1) {
+    const next = messages[k];
+    if (next.role === "user") break;
+    if (next.role === "assistant") {
+      const nextLen = next.content.trim().length;
+      return tcText.length > nextLen + 80;
+    }
+  }
+  return true;
+}
+
 function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
   const segments: StreamSegment[] = [];
   let i = 0;
@@ -258,9 +287,21 @@ function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
       i += 1;
       continue;
     }
+    if (isTaskCompleteTool(cur)) {
+      if (shouldPromoteLegacyTaskComplete(messages, i)) {
+        segments.push({ kind: "message", message: { ...cur, role: "assistant" } });
+      }
+      // Otherwise suppress redundant legacy `task_complete` meta-summary so only the real assistant reply renders.
+      i += 1;
+      continue;
+    }
     const group: MessageRecord[] = [cur];
     let j = i + 1;
-    while (j < messages.length && messages[j].role === "tool") {
+    while (
+      j < messages.length &&
+      messages[j].role === "tool" &&
+      !isTaskCompleteTool(messages[j])
+    ) {
       group.push(messages[j]);
       j += 1;
     }
@@ -721,10 +762,39 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     }
   };
 
+  const [pickingDir, setPickingDir] = useState(false);
+
   const startEditingDir = () => {
     if (!onUpdateThread || !thread) return;
     setDirDraft(effectiveWorkingDir);
     setEditingDir(true);
+  };
+
+  const handleBrowseWorkingDir = async () => {
+    if (!onUpdateThread || !thread || pickingDir) return;
+    setPickingDir(true);
+    try {
+      const res = await jarvisClient.pickWorkspaceFolder(
+        dirDraft.trim() || effectiveWorkingDir || null,
+        "Select Working Directory"
+      );
+      if (!res.canceled && res.path) {
+        setDirDraft(res.path);
+        setEditingDir(false);
+        setSavingWorkspace(true);
+        try {
+          await onUpdateThread(thread.id, { working_directory: res.path });
+        } finally {
+          setSavingWorkspace(false);
+        }
+      }
+    } catch {
+      // Fall back to inline text input if OS dialog is unavailable
+      setDirDraft(effectiveWorkingDir);
+      setEditingDir(true);
+    } finally {
+      setPickingDir(false);
+    }
   };
 
   const commitWorkingDir = async () => {
@@ -927,24 +997,49 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   }
                 }}
               />
+              <button
+                type="button"
+                className="mc-dir-browse-btn"
+                title="Browse for folder…"
+                disabled={pickingDir}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleBrowseWorkingDir()}
+              >
+                {pickingDir ? "…" : "Browse…"}
+              </button>
             </div>
           ) : (
-            <button
-              type="button"
-              className="mc-folder-chip"
-              title={
-                effectiveWorkingDir
-                  ? `Workspace: ${effectiveWorkingDir} (click to change)`
-                  : "Click to set working directory"
-              }
-              disabled={!onUpdateThread || savingWorkspace}
-              onClick={startEditingDir}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-              </svg>
-              <span className="truncate">{workingDirBasename}</span>
-            </button>
+            <div className="mc-folder-group">
+              <button
+                type="button"
+                className="mc-folder-chip"
+                title={
+                  effectiveWorkingDir
+                    ? `Workspace: ${effectiveWorkingDir} (click to edit path)`
+                    : "Click to set working directory"
+                }
+                disabled={!onUpdateThread || savingWorkspace}
+                onClick={startEditingDir}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+                <span className="truncate">{workingDirBasename}</span>
+              </button>
+              <button
+                type="button"
+                className="mc-folder-browse-icon"
+                title="Browse working directory folder…"
+                aria-label="Browse working directory folder"
+                disabled={!onUpdateThread || savingWorkspace || pickingDir}
+                onClick={() => void handleBrowseWorkingDir()}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+              </button>
+            </div>
           )}
 
           {isAutomationThread && (
@@ -1051,13 +1146,18 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 <button
                   type="button"
                   className="mc-empty-dir-pill"
-                  title={effectiveWorkingDir || "Click to change working directory"}
-                  onClick={startEditingDir}
+                  title={
+                    effectiveWorkingDir
+                      ? `${effectiveWorkingDir} — click to browse folder`
+                      : "Click to pick working directory folder"
+                  }
+                  disabled={!onUpdateThread || pickingDir}
+                  onClick={() => void handleBrowseWorkingDir()}
                 >
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
                   </svg>
-                  <span>{workingDirBasename}</span>
+                  <span>{pickingDir ? "Choosing folder…" : workingDirBasename}</span>
                 </button>
                 <span className="mc-empty-meta-dot" aria-hidden="true">·</span>
                 <span className="mc-empty-harness">{harnessLabel}</span>

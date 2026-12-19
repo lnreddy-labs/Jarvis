@@ -11,12 +11,23 @@ pub struct EventBus {
     tx: broadcast::Sender<BusEvent>,
     db: Arc<Database>,
     max_hops: u8,
+    redact_secrets: bool,
 }
 
 impl EventBus {
+    #[allow(dead_code)]
     pub fn new(db: Arc<Database>, max_hops: u8) -> Self {
+        Self::with_redaction(db, max_hops, true)
+    }
+
+    pub fn with_redaction(db: Arc<Database>, max_hops: u8, redact_secrets: bool) -> Self {
         let (tx, _) = broadcast::channel(2048);
-        Self { tx, db, max_hops }
+        Self {
+            tx,
+            db,
+            max_hops,
+            redact_secrets,
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
@@ -25,11 +36,14 @@ impl EventBus {
 
     /// Broadcasts a high-frequency transient event (such as streaming token deltas)
     /// directly to WebSocket subscribers without writing to SQLite.
-    pub fn publish_ephemeral(&self, event: BusEvent) {
+    pub fn publish_ephemeral(&self, mut event: BusEvent) {
+        if self.redact_secrets {
+            event.payload = crate::redact::redact_json(&event.payload);
+        }
         let _ = self.tx.send(event);
     }
 
-    pub fn publish(&self, event: BusEvent) -> Result<()> {
+    pub fn publish(&self, mut event: BusEvent) -> Result<()> {
         if event.correlation.hop_count > self.max_hops {
             warn!(
                 correlation_id = %event.correlation.correlation_id,
@@ -43,6 +57,10 @@ impl EventBus {
                 event.correlation.hop_count,
                 self.max_hops
             ));
+        }
+
+        if self.redact_secrets {
+            event.payload = crate::redact::redact_json(&event.payload);
         }
 
         self.db.insert_event(&event)?;

@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use jarvis_core::{
     ApprovalRecord, ApprovalStatus, BusEvent, ClarificationRecord, CorrelationContext, EventKind,
-    MessageRecord, RunRecord, RunStatus, SubagentRunRecord, SubagentToolCallRecord, ThreadRecord,
-    UpdateThreadRequest,
+    ExternalThreadRecord, MessageRecord, RunRecord, RunStatus, SubagentRunRecord,
+    SubagentToolCallRecord, ThreadRecord, UpdateThreadRequest,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -1237,6 +1237,263 @@ impl Database {
         }
         Ok(updated)
     }
+
+    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at
+             FROM runs
+             WHERE id = ?1",
+        )?;
+        let res = stmt
+            .query_row(params![run_id], |row| {
+                let finished_str: Option<String> = row.get(9)?;
+                Ok(RunRecord {
+                    id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    correlation_id: row.get(3)?,
+                    trigger_source: row.get(4)?,
+                    status: RunStatus::from_db(&row.get::<_, String>(5)?),
+                    steps_taken: row.get::<_, i64>(6)?.max(0) as usize,
+                    error: row.get(7)?,
+                    started_at: parse_dt(&row.get::<_, String>(8)?),
+                    finished_at: finished_str.map(|s| parse_dt(&s)),
+                })
+            })
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn has_active_or_blocked_run_for_agent(&self, agent_id: &str) -> Result<Option<RunRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at
+             FROM runs
+             WHERE agent_id = ?1 AND status IN ('running', 'waiting_approval', 'waiting_input', 'waiting_auth')
+             ORDER BY started_at DESC
+             LIMIT 1",
+        )?;
+        let res = stmt
+            .query_row(params![agent_id], |row| {
+                let finished_str: Option<String> = row.get(9)?;
+                Ok(RunRecord {
+                    id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    correlation_id: row.get(3)?,
+                    trigger_source: row.get(4)?,
+                    status: RunStatus::from_db(&row.get::<_, String>(5)?),
+                    steps_taken: row.get::<_, i64>(6)?.max(0) as usize,
+                    error: row.get(7)?,
+                    started_at: parse_dt(&row.get::<_, String>(8)?),
+                    finished_at: finished_str.map(|s| parse_dt(&s)),
+                })
+            })
+            .optional()?;
+        Ok(res)
+    }
+
+    /// Startup crash recovery: mark orphaned `running` runs and subagents as failed/interrupted
+    /// so single-flight scheduler locks and UI badges do not get stuck after a daemon restart.
+    pub fn recover_orphaned_runs(&self) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let reason = "Daemon restarted while run was in progress";
+        let recovered = conn.execute(
+            "UPDATE runs
+             SET status = 'failed',
+                 error = COALESCE(error, ?1),
+                 finished_at = COALESCE(finished_at, ?2)
+             WHERE status = 'running'",
+            params![reason, now],
+        )?;
+        let _ = conn.execute(
+            "UPDATE subagent_runs
+             SET status = 'failed',
+                 error = COALESCE(error, ?1),
+                 finished_at = COALESCE(finished_at, ?2)
+             WHERE status = 'running'",
+            params![reason, now],
+        );
+        Ok(recovered)
+    }
+
+    pub fn get_external_thread(
+        &self,
+        source: &str,
+        external_id: &str,
+    ) -> Result<Option<ExternalThreadRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
+             FROM external_threads
+             WHERE source = ?1 AND external_id = ?2",
+        )?;
+        let res = stmt
+            .query_row(params![source, external_id], row_to_external_thread)
+            .optional()?;
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_external_thread(
+        &self,
+        source: &str,
+        external_id: &str,
+        thread_id: &str,
+        run_id: Option<&str>,
+        agent_id: &str,
+        title: Option<&str>,
+        metadata: &Value,
+    ) -> Result<ExternalThreadRecord> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let meta_json = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".to_string());
+        let id = Uuid::new_v4().to_string();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO external_threads (id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(source, external_id) DO UPDATE SET
+               thread_id = excluded.thread_id,
+               run_id = COALESCE(excluded.run_id, external_threads.run_id),
+               agent_id = excluded.agent_id,
+               title = COALESCE(excluded.title, external_threads.title),
+               metadata_json = excluded.metadata_json,
+               updated_at = excluded.updated_at",
+            params![id, source, external_id, thread_id, run_id, agent_id, title, meta_json, now_str],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
+             FROM external_threads
+             WHERE source = ?1 AND external_id = ?2",
+        )?;
+        let rec = stmt.query_row(params![source, external_id], row_to_external_thread)?;
+        Ok(rec)
+    }
+
+    pub fn list_external_threads(&self, limit: usize) -> Result<Vec<ExternalThreadRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
+             FROM external_threads
+             ORDER BY updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_external_thread)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_approvals_for_run(&self, run_id: &str) -> Result<Vec<ApprovalRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, thread_id, agent_id, tool_name, tool_args_json, reason, status, decision_note, created_at, decided_at
+             FROM approvals
+             WHERE run_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            let args_str: String = row.get(5)?;
+            let decided_str: Option<String> = row.get(10)?;
+            Ok(ApprovalRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                thread_id: row.get(2)?,
+                agent_id: row.get(3)?,
+                tool_name: row.get(4)?,
+                tool_args: serde_json::from_str(&args_str).unwrap_or(Value::Null),
+                reason: row.get(6)?,
+                status: ApprovalStatus::from_db(&row.get::<_, String>(7)?),
+                decision_note: row.get(8)?,
+                created_at: parse_dt(&row.get::<_, String>(9)?),
+                decided_at: decided_str.map(|s| parse_dt(&s)),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_clarifications_for_run(&self, run_id: &str) -> Result<Vec<ClarificationRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, thread_id, parent_thread_id, parent_run_id, correlation_id,
+                    agent_id, agent_name, question, context, options_json, remember_key,
+                    status, answer, remembered, created_at, answered_at
+             FROM clarifications
+             WHERE run_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], row_to_clarification)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_events_for_run(&self, run_id: &str, limit: usize) -> Result<Vec<BusEvent>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, topic, kind, agent_id, thread_id, run_id, correlation_id, hop_count, causation_event_id, payload_json, created_at
+             FROM events
+             WHERE run_id = ?1
+             ORDER BY created_at ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![run_id, limit as i64], |row| {
+            let kind_str: String = row.get(2)?;
+            let kind: EventKind = serde_json::from_str(&format!("\"{kind_str}\""))
+                .unwrap_or(EventKind::CustomTopic);
+            let payload_str: String = row.get(9)?;
+            Ok(BusEvent {
+                id: row.get(0)?,
+                topic: row.get(1)?,
+                kind,
+                agent_id: row.get(3)?,
+                thread_id: row.get(4)?,
+                run_id: row.get(5)?,
+                correlation: CorrelationContext {
+                    correlation_id: row.get(6)?,
+                    hop_count: row.get::<_, i64>(7)?.clamp(0, 255) as u8,
+                    causation_event_id: row.get(8)?,
+                },
+                payload: serde_json::from_str(&payload_str).unwrap_or(Value::Null),
+                created_at: parse_dt(&row.get::<_, String>(10)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_subagent_runs_for_run(&self, run_id: &str) -> Result<Vec<SubagentRunRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                    name, display_name, agent_type, execution_mode, model,
+                    description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                    error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+             FROM subagent_runs
+             WHERE run_id = ?1
+             ORDER BY started_at ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], row_to_subagent_run)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
 }
 
 fn apply_additive_migrations(conn: &Connection) -> Result<()> {
@@ -1319,10 +1576,42 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_subagent_runs_thread_started
             ON subagent_runs (thread_id, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_subagent_runs_status_started
-            ON subagent_runs (status, started_at DESC);",
+            ON subagent_runs (status, started_at DESC);
+        CREATE TABLE IF NOT EXISTS external_threads (
+            id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            external_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            agent_id TEXT NOT NULL,
+            title TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(source, external_id),
+            FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_external_threads_thread
+            ON external_threads (thread_id, updated_at DESC);",
     )?;
 
     Ok(())
+}
+
+fn row_to_external_thread(row: &Row<'_>) -> rusqlite::Result<ExternalThreadRecord> {
+    let meta_str: String = row.get(7)?;
+    Ok(ExternalThreadRecord {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        external_id: row.get(2)?,
+        thread_id: row.get(3)?,
+        run_id: row.get(4)?,
+        agent_id: row.get(5)?,
+        title: row.get(6)?,
+        metadata: serde_json::from_str(&meta_str).unwrap_or(Value::Object(Default::default())),
+        created_at: parse_dt(&row.get::<_, String>(8)?),
+        updated_at: parse_dt(&row.get::<_, String>(9)?),
+    })
 }
 
 fn normalize_permission_mode(raw: Option<&str>) -> String {
@@ -1579,4 +1868,96 @@ pub fn sanitize_llm_thread_title(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jarvis_core::agent::load_agents_from_dir;
+    use jarvis_core::JarvisConfig;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn temp_db_path(label: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("jarvis-test-{label}-{}.db", Uuid::new_v4()));
+        p
+    }
+
+    #[test]
+    fn external_threads_and_crash_recovery_round_trip() {
+        let path = temp_db_path("inbox-recovery");
+        let db = Database::open(&path).expect("open temp db");
+
+        let thread = db
+            .create_thread("jira-autoprep", "[jira] PROJ-101")
+            .expect("create thread");
+        let run = db
+            .create_run("jira-autoprep", &thread.id, "corr-1", "inbox:jira")
+            .expect("create run");
+
+        // Single-flight lock sees active running run
+        let blocker = db
+            .has_active_or_blocked_run_for_agent("jira-autoprep")
+            .expect("check blocker");
+        assert_eq!(blocker.as_ref().map(|r| r.id.as_str()), Some(run.id.as_str()));
+
+        // External thread upsert + lookup
+        let ext = db
+            .upsert_external_thread(
+                "jira",
+                "PROJ-101",
+                &thread.id,
+                Some(&run.id),
+                "jira-autoprep",
+                Some("[jira] PROJ-101"),
+                &json!({ "priority": "High" }),
+            )
+            .expect("upsert external thread");
+        assert_eq!(ext.external_id, "PROJ-101");
+
+        let fetched = db
+            .get_external_thread("jira", "PROJ-101")
+            .expect("get external thread")
+            .expect("record exists");
+        assert_eq!(fetched.thread_id, thread.id);
+        assert_eq!(fetched.run_id.as_deref(), Some(run.id.as_str()));
+
+        // Startup crash recovery marks running run as failed and clears single-flight lock
+        let recovered = db.recover_orphaned_runs().expect("recover runs");
+        assert_eq!(recovered, 1);
+        let after = db.get_run(&run.id).expect("get run").expect("run exists");
+        assert_eq!(after.status, RunStatus::Failed);
+        assert!(db
+            .has_active_or_blocked_run_for_agent("jira-autoprep")
+            .expect("recheck blocker")
+            .is_none());
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn all_shipped_agents_and_example_config_parse_cleanly() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+
+        let agents =
+            load_agents_from_dir(&workspace_root.join("agents")).expect("load agents directory");
+        let ids: Vec<&str> = agents.iter().map(|a| a.meta.id.as_str()).collect();
+        assert!(ids.contains(&"jarvis"), "missing jarvis agent");
+        assert!(ids.contains(&"prod-file-monitor"), "missing prod-file-monitor agent");
+        assert!(ids.contains(&"vuln-triage"), "missing vuln-triage agent");
+        assert!(ids.contains(&"jira-autoprep"), "missing jira-autoprep agent");
+
+        let cfg = JarvisConfig::load(&workspace_root.join("jarvis.toml.example"))
+            .expect("parse jarvis.toml.example");
+        assert!(cfg.notifications.enabled);
+        assert!(cfg.scheduler.single_flight_per_agent);
+        assert!(cfg.security.redact_secrets_in_logs);
+    }
 }

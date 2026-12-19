@@ -1,7 +1,7 @@
 use crate::runtime::AgentRuntime;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Timelike, Utc, Weekday};
 use cron::Schedule;
-use jarvis_core::{AgentDefinition, CorrelationContext, TriggerSpec};
+use jarvis_core::{AgentDefinition, CorrelationContext, SchedulerConfig, TriggerSpec};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -208,6 +208,75 @@ pub fn validate_triggers(triggers: &[TriggerSpec]) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` if scheduled proactive runs (`cron` / `interval`) should be skipped
+/// at `now` according to `weekdays_only` and `quiet_hours_start`..`quiet_hours_end`.
+pub fn is_within_quiet_hours(now: DateTime<Local>, cfg: &SchedulerConfig) -> bool {
+    if cfg.weekdays_only && matches!(now.weekday(), Weekday::Sat | Weekday::Sun) {
+        return true;
+    }
+
+    if let (Some(start), Some(end)) = (cfg.quiet_hours_start, cfg.quiet_hours_end) {
+        let start = start.min(23);
+        let end = end.min(23);
+        if start == end {
+            return false;
+        }
+        let hour = now.hour() as u8;
+        if start < end {
+            return hour >= start && hour < end;
+        }
+        // Overnight wrap (e.g., 22..7)
+        return hour >= start || hour < end;
+    }
+
+    false
+}
+
+/// Computes exponential backoff delay (in seconds) for consecutive interval failures.
+/// `0` failures -> `0`; `1` failure -> `base_secs`, doubling each failure capped at `max_secs`.
+pub fn compute_backoff_secs(consecutive_failures: u32, base_secs: u64, max_secs: u64) -> u64 {
+    if consecutive_failures == 0 || base_secs == 0 || max_secs == 0 {
+        return 0;
+    }
+    let shift = (consecutive_failures - 1).min(63);
+    let factor = 1u64 << shift;
+    base_secs.saturating_mul(factor).min(max_secs)
+}
+
+/// Returns `true` if `single_flight_per_agent` is enabled and the agent already has an
+/// active or blocked run (`running`, `waiting_approval`, `waiting_input`, `waiting_auth`).
+fn has_single_flight_blocker(
+    runtime: &AgentRuntime,
+    agent_id: &str,
+    trigger_kind: &str,
+) -> bool {
+    if !runtime.cfg.scheduler.single_flight_per_agent {
+        return false;
+    }
+    match runtime.db.has_active_or_blocked_run_for_agent(agent_id) {
+        Ok(Some(existing)) => {
+            info!(
+                agent_id = %agent_id,
+                trigger = trigger_kind,
+                existing_run_id = %existing.id,
+                existing_status = %existing.status.as_str(),
+                "Skipping scheduled trigger because agent already has an active or blocked run"
+            );
+            true
+        }
+        Ok(None) => false,
+        Err(err) => {
+            warn!(
+                agent_id = %agent_id,
+                trigger = trigger_kind,
+                %err,
+                "Failed to query active/blocked runs for single-flight check; proceeding"
+            );
+            false
+        }
+    }
+}
+
 fn spawn_cron_trigger(
     agent_id: String,
     expression: String,
@@ -238,6 +307,16 @@ fn spawn_cron_trigger(
                 _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {
                     if *shutdown_rx.borrow() || *gen_rx.borrow() {
                         break;
+                    }
+                    if is_within_quiet_hours(Local::now(), &runtime.cfg.scheduler) {
+                        info!(
+                            agent_id = %agent_id,
+                            "Skipping scheduled cron trigger during quiet hours"
+                        );
+                        continue;
+                    }
+                    if has_single_flight_blocker(&runtime, &agent_id, "cron") {
+                        continue;
                     }
                     info!(agent_id = %agent_id, "Firing scheduled cron trigger");
                     let rt = runtime.clone();
@@ -274,38 +353,79 @@ fn spawn_interval_trigger(
 ) {
     tokio::spawn(async move {
         info!(agent_id = %agent_id, every_secs, "Interval polling trigger active");
-        if let Ok(mut map) = interval_next_runs.write() {
-            map.insert(
-                key.clone(),
-                Utc::now() + ChronoDuration::seconds(every_secs as i64),
-            );
-        }
-        let mut ticker = tokio::time::interval(Duration::from_secs(every_secs));
-        // Skip the immediate startup tick so the daemon finishes booting cleanly first
-        ticker.tick().await;
+        let mut consecutive_failures: u32 = 0;
+
+        // Wait one full interval on startup so the daemon finishes booting cleanly first
         loop {
             if *shutdown_rx.borrow() || *gen_rx.borrow() {
                 break;
             }
+            let backoff_secs = compute_backoff_secs(
+                consecutive_failures,
+                runtime.cfg.scheduler.failure_backoff_base_secs,
+                runtime.cfg.scheduler.failure_backoff_max_secs,
+            );
+            let sleep_secs = every_secs.saturating_add(backoff_secs);
+            let next_run_at = Utc::now()
+                + ChronoDuration::seconds(sleep_secs.min(i64::MAX as u64) as i64);
+            if let Ok(mut map) = interval_next_runs.write() {
+                map.insert(key.clone(), next_run_at);
+            }
+
             tokio::select! {
-                _ = ticker.tick() => {
+                _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
                     if *shutdown_rx.borrow() || *gen_rx.borrow() {
                         break;
                     }
-                    if let Ok(mut map) = interval_next_runs.write() {
-                        map.insert(
-                            key.clone(),
-                            Utc::now() + ChronoDuration::seconds(every_secs as i64),
+                    if is_within_quiet_hours(Local::now(), &runtime.cfg.scheduler) {
+                        info!(
+                            agent_id = %agent_id,
+                            "Skipping interval polling trigger during quiet hours"
                         );
+                        continue;
+                    }
+                    if has_single_flight_blocker(&runtime, &agent_id, "interval") {
+                        continue;
                     }
                     info!(agent_id = %agent_id, "Firing interval polling trigger");
-                    let rt = runtime.clone();
-                    let id = agent_id.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = rt.trigger_agent(&id, None, None, "interval", CorrelationContext::root(), false, Vec::new()).await {
-                            error!(agent_id = %id, %err, "Interval agent run failed");
+                    match runtime
+                        .trigger_agent(
+                            &agent_id,
+                            None,
+                            None,
+                            "interval",
+                            CorrelationContext::root(),
+                            false,
+                            Vec::new(),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            if consecutive_failures > 0 {
+                                info!(
+                                    agent_id = %agent_id,
+                                    previous_failures = consecutive_failures,
+                                    "Interval agent trigger recovered; resetting failure backoff"
+                                );
+                            }
+                            consecutive_failures = 0;
                         }
-                    });
+                        Err(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let next_backoff = compute_backoff_secs(
+                                consecutive_failures,
+                                runtime.cfg.scheduler.failure_backoff_base_secs,
+                                runtime.cfg.scheduler.failure_backoff_max_secs,
+                            );
+                            error!(
+                                agent_id = %agent_id,
+                                consecutive_failures,
+                                backoff_secs = next_backoff,
+                                %err,
+                                "Interval agent run failed; applying exponential backoff"
+                            );
+                        }
+                    }
                 }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -378,4 +498,126 @@ fn spawn_event_trigger(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{NaiveDate, TimeZone};
+
+    fn local_dt(year: i32, month: u32, day: u32, hour: u32) -> DateTime<Local> {
+        let naive = NaiveDate::from_ymd_opt(year, month, day)
+            .expect("valid date")
+            .and_hms_opt(hour, 15, 0)
+            .expect("valid time");
+        Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .expect("valid local datetime")
+    }
+
+    #[test]
+    fn quiet_hours_normal_range() {
+        let cfg = SchedulerConfig {
+            quiet_hours_start: Some(9),
+            quiet_hours_end: Some(17),
+            weekdays_only: false,
+            ..SchedulerConfig::default()
+        };
+        let mon = |hour| local_dt(2026, 1, 5, hour);
+        assert_eq!(mon(12).weekday(), Weekday::Mon);
+
+        assert!(!is_within_quiet_hours(mon(8), &cfg));
+        assert!(is_within_quiet_hours(mon(9), &cfg));
+        assert!(is_within_quiet_hours(mon(12), &cfg));
+        assert!(is_within_quiet_hours(mon(16), &cfg));
+        assert!(!is_within_quiet_hours(mon(17), &cfg));
+        assert!(!is_within_quiet_hours(mon(23), &cfg));
+    }
+
+    #[test]
+    fn quiet_hours_overnight_wrap() {
+        let cfg = SchedulerConfig {
+            quiet_hours_start: Some(22),
+            quiet_hours_end: Some(7),
+            weekdays_only: false,
+            ..SchedulerConfig::default()
+        };
+        let mon = |hour| local_dt(2026, 1, 5, hour);
+
+        assert!(!is_within_quiet_hours(mon(21), &cfg));
+        assert!(is_within_quiet_hours(mon(22), &cfg));
+        assert!(is_within_quiet_hours(mon(23), &cfg));
+        assert!(is_within_quiet_hours(mon(0), &cfg));
+        assert!(is_within_quiet_hours(mon(6), &cfg));
+        assert!(!is_within_quiet_hours(mon(7), &cfg));
+        assert!(!is_within_quiet_hours(mon(12), &cfg));
+    }
+
+    #[test]
+    fn quiet_hours_equal_bounds_disabled() {
+        let cfg = SchedulerConfig {
+            quiet_hours_start: Some(10),
+            quiet_hours_end: Some(10),
+            weekdays_only: false,
+            ..SchedulerConfig::default()
+        };
+        let mon = |hour| local_dt(2026, 1, 5, hour);
+
+        assert!(!is_within_quiet_hours(mon(10), &cfg));
+        assert!(!is_within_quiet_hours(mon(0), &cfg));
+        assert!(!is_within_quiet_hours(mon(23), &cfg));
+    }
+
+    #[test]
+    fn quiet_hours_weekdays_only() {
+        let cfg = SchedulerConfig {
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+            weekdays_only: true,
+            ..SchedulerConfig::default()
+        };
+        let mon = local_dt(2026, 1, 5, 14);
+        let sat = local_dt(2026, 1, 10, 14);
+        let sun = local_dt(2026, 1, 11, 14);
+        assert_eq!(mon.weekday(), Weekday::Mon);
+        assert_eq!(sat.weekday(), Weekday::Sat);
+        assert_eq!(sun.weekday(), Weekday::Sun);
+
+        assert!(!is_within_quiet_hours(mon, &cfg));
+        assert!(is_within_quiet_hours(sat, &cfg));
+        assert!(is_within_quiet_hours(sun, &cfg));
+    }
+
+    #[test]
+    fn quiet_hours_clamps_out_of_range_hours() {
+        let cfg = SchedulerConfig {
+            quiet_hours_start: Some(25), // clamped to 23
+            quiet_hours_end: Some(7),
+            weekdays_only: false,
+            ..SchedulerConfig::default()
+        };
+        let mon = |hour| local_dt(2026, 1, 5, hour);
+
+        assert!(!is_within_quiet_hours(mon(22), &cfg));
+        assert!(is_within_quiet_hours(mon(23), &cfg));
+        assert!(is_within_quiet_hours(mon(3), &cfg));
+        assert!(!is_within_quiet_hours(mon(7), &cfg));
+    }
+
+    #[test]
+    fn backoff_computes_exponential_and_caps() {
+        assert_eq!(compute_backoff_secs(0, 60, 1800), 0);
+        assert_eq!(compute_backoff_secs(1, 60, 1800), 60);
+        assert_eq!(compute_backoff_secs(2, 60, 1800), 120);
+        assert_eq!(compute_backoff_secs(3, 60, 1800), 240);
+        assert_eq!(compute_backoff_secs(4, 60, 1800), 480);
+        assert_eq!(compute_backoff_secs(5, 60, 1800), 960);
+        assert_eq!(compute_backoff_secs(6, 60, 1800), 1800);
+        assert_eq!(compute_backoff_secs(100, 60, 1800), 1800);
+        assert_eq!(compute_backoff_secs(u32::MAX, 60, 1800), 1800);
+        assert_eq!(compute_backoff_secs(2, 0, 1800), 0);
+        assert_eq!(compute_backoff_secs(2, 60, 0), 0);
+        assert_eq!(compute_backoff_secs(1, 500, 100), 100);
+    }
 }

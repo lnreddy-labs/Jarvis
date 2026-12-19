@@ -1,0 +1,487 @@
+/* --------------------------------------------------------------------------
+   Right Panel Maximize / Restore & Integrated Live Browser Refinements
+   -------------------------------------------------------------------------- */
+
+/* Full-canvas layout when Right Panel is maximized */
+.shell.right-panel-maximized {
+  grid-template-columns: 276px 1fr;
+}
+
+.shell.right-panel-maximized.sidebar-collapsed {
+  grid-template-columns: 1fr;
+}
+
+.right-panel.rp-maximized {
+  flex: 1;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0;
+}
+
+.shell.right-panel-maximized.sidebar-collapsed .right-panel.rp-maximized {
+  border-left: none;
+}
+
+/* Header action group (Maximize/Restore + Close) */
+.rp-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.rp-header-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.rp-header-btn:hover {
+  color: var(--text-0);
+  background: var(--bg-hover);
+}
+
+.rp-header-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(129, 140, 248, 0.35);
+}
+
+/* Resize handle polish when maximized (still double-clickable to restore) */
+.rp-panel.rp-maximized .rp-resize-handle {
+  cursor: pointer;
+}
+
+.rp-panel.rp-maximized .rp-resize-handle:hover {
+  background: rgba(129, 140, 248, 0.25);
+}
+
+@media (max-width: 1099px) {
+  .shell.right-panel-maximized {
+    grid-template-columns: 256px 1fr;
+  }
+
+  .shell.right-panel-maximized.sidebar-collapsed {
+    grid-template-columns: 1fr;
+  }
+
+  .shell.right-panel-maximized:not(.is-mobile) .right-panel.rp-maximized {
+    position: relative;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    box-shadow: none;
+    width: 100% !important;
+    max-width: none !important;
+  }
+}
+
+@media (max-width: 767px) {
+  .right-panel.rp-maximized {
+    position: fixed;
+    inset: 0;
+    width: 100% !important;
+    max-width: none !important;
+    z-index: 50;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Live Browser: Sleek 2-Row Chrome (Row 1 Tab Strip + Row 2 Unified OmniBar)
+   -------------------------------------------------------------------------- */
+
+.lb-tab-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(12, 12, 16, 0.94);
+  flex-shrink: 0;
+}
+
+.lb-tab-strip .rp-btabs {
+  flex: 1;
+  min-width: 0;
+  gap: 3px;
+  scrollbar-width: none;
+}
+
+.lb-tab-strip .rp-btabs::-webkit-scrollbar {
+  display: none;
+}
+
+.lb-tab-strip .rp-btab {
+  height: 22px;
+  max-width: 168px;
+  padding: 0 5px 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  gap: 5px;
+}
+
+.lb-tab-favicon {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+
+.rp-btab.active .lb-tab-favicon {
+  color: var(--text-1);
+}
+
+.lb-tab-strip .rp-btab-add {
+  width: 21px;
+  height: 21px;
+  border-radius: 5px;
+  font-size: 13px;
+  border-color: transparent;
+  color: var(--text-2);
+}
+
+.lb-tab-strip .rp-btab-add:hover {
+  border-color: var(--border);
+}
+
+.lb-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px;
+  height: 20px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 550;
+  letter-spacing: 0.02em;
+  color: var(--text-2);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.lb-live-badge.live {
+  color: var(--ok);
+  border-color: rgba(52, 211, 153, 0.25);
+  background: rgba(52, 211, 153, 0.08);
+}
+
+/* Row 2: Unified OmniBar */
+.lb-omnibar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 7px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.lb-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.lb-icon-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.lb-icon-btn:hover:not(:disabled) {
+  color: var(--text-0);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.lb-icon-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.lb-icon-btn.active {
+  color: #ffffff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.lb-icon-btn.active-subtle {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(129, 140, 248, 0.35);
+}
+
+.lb-url-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 90px;
+  display: flex;
+  align-items: center;
+}
+
+.lb-url-wrap .rp-url-input {
+  width: 100%;
+  height: 25px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  background: var(--bg-canvas);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.lb-url-wrap.has-go .rp-url-input {
+  padding-right: 26px;
+}
+
+.lb-url-go-btn {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 19px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.lb-url-go-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.lb-omni-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.lb-omni-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.lb-vp-select {
+  height: 24px;
+  max-width: 84px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-1);
+  font-size: 11px;
+  font-family: inherit;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease;
+}
+
+.lb-vp-select:hover:not(:disabled) {
+  color: var(--text-0);
+  border-color: var(--border-strong);
+}
+
+.lb-vp-select:focus {
+  border-color: var(--accent);
+}
+
+.lb-vp-custom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(14, 14, 19, 0.92);
+  font-size: 11px;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Live Browser Viewport: Edge-to-Edge Auto-Fit & Crisp Focus Border
+   -------------------------------------------------------------------------- */
+
+.rp-cdp-stage {
+  padding: 0;
+  border: 1.5px solid transparent;
+  box-shadow: inset 0 0 0 1px transparent;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.rp-cdp-stage.focused {
+  border-color: rgba(129, 140, 248, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.18);
+}
+
+.rp-cdp-stage.fit-mode {
+  background: #09090d;
+}
+
+.rp-cdp-img.rp-cdp-img-fit {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  background: transparent;
+}
+
+.rp-cdp-statusbar {
+  padding: 3px 8px;
+  min-height: 26px;
+}
+
+.lb-status-dim {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+/* ============================================================================
+   Native Working Directory Folder Picker Controls
+   ============================================================================ */
+
+.sb-new-thread-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.sb-new-thread-row .sb-new-thread-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.sb-open-folder-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.sb-open-folder-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-0);
+  border-color: rgba(129, 140, 248, 0.42);
+}
+
+.sb-open-folder-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.mc-folder-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mc-folder-browse-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.mc-folder-browse-icon:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-0);
+  border-color: var(--border);
+}
+
+.mc-dir-browse-btn {
+  padding: 2px 8px;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-0);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.mc-dir-browse-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: rgba(129, 140, 248, 0.45);
+}
+
+.auto-workdir-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.auto-workdir-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.auto-dir-browse-btn {
+  flex-shrink: 0;
+  padding: 0 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
