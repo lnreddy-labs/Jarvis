@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { AgentSummary, ApprovalRecord, ThreadRecord } from "../types/jarvis";
+import type { AgentSummary, ApprovalRecord, ThreadRecord, WorkspaceTab } from "../types/jarvis";
 
 export interface CommandItem {
   id: string;
@@ -15,7 +15,7 @@ interface CommandPaletteProps {
   agents: AgentSummary[];
   threads: ThreadRecord[];
   pendingApprovals: ApprovalRecord[];
-  onNavigate: (tab: "chat" | "approvals" | "traces" | "studio" | "memory" | "integrations") => void;
+  onNavigate: (tab: WorkspaceTab) => void;
   onSelectThread: (threadId: string) => void;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => void;
   onApproveNext: (approvalId: string) => void;
@@ -61,6 +61,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         label: "Open Agent Sessions",
         hint: "Threads",
         run: () => onNavigate("chat"),
+      },
+      {
+        id: "nav-automations",
+        group: "Navigation",
+        label: "Open Automations & Schedules",
+        hint: "Cron, intervals & run history",
+        run: () => onNavigate("automations"),
+      },
+      {
+        id: "nav-subagents",
+        group: "Navigation",
+        label: "Open Subagent Monitor",
+        hint: "Live subagents & logs",
+        run: () => onNavigate("subagents"),
       },
       {
         id: "nav-approvals",

@@ -1,0 +1,161 @@
+pub mod copilot;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessMcpServer {
+    #[serde(rename = "type")]
+    pub transport_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessTurnRequest {
+    pub session_id: String,
+    pub thread_id: String,
+    pub run_id: String,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub attachments: Vec<String>,
+    pub system_instruction: Option<String>,
+    pub working_directory: Option<String>,
+    pub additional_directories: Vec<String>,
+    pub permission_mode: String,
+    pub agent_mode: String,
+    pub mcp_servers: HashMap<String, HarnessMcpServer>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HarnessEvent {
+    Delta {
+        delta: String,
+        subagent_id: Option<String>,
+    },
+    ReasoningDelta {
+        delta: String,
+        subagent_id: Option<String>,
+    },
+    ToolStart {
+        tool_call_id: String,
+        tool_name: String,
+        arguments: Value,
+        subagent_id: Option<String>,
+        parent_tool_call_id: Option<String>,
+    },
+    ToolComplete {
+        tool_call_id: String,
+        tool_name: String,
+        success: bool,
+        result_preview: String,
+        error: Option<String>,
+        subagent_id: Option<String>,
+        parent_tool_call_id: Option<String>,
+        spawned_subagent_id: Option<String>,
+    },
+    Subagent {
+        event_type: String,
+        agent_id: Option<String>,
+        agent_name: Option<String>,
+        summary: Option<String>,
+        raw: Value,
+    },
+    PermissionRequest {
+        approval_id: String,
+        kind: String,
+        tool_name: String,
+        tool_args: Value,
+        reason: String,
+    },
+    UserInputRequest {
+        clarification_id: String,
+        question: String,
+        choices: Vec<String>,
+        allow_freeform: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessToolExecution {
+    #[serde(default)]
+    pub tool_call_id: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: Value,
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub result_preview: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessTurnResult {
+    pub session_id: String,
+    pub content: String,
+    pub tool_executions: Vec<HarnessToolExecution>,
+}
+
+/// Pluggable agent execution harness (Copilot SDK now; AGY or other runtimes later).
+#[async_trait]
+pub trait AgentHarness: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn capabilities(&self) -> HarnessCapabilities;
+
+    async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>>;
+
+    async fn send_turn(
+        &self,
+        req: HarnessTurnRequest,
+        event_tx: mpsc::UnboundedSender<HarnessEvent>,
+    ) -> Result<HarnessTurnResult>;
+
+    async fn respond_permission(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        scope: &str,
+        note: Option<String>,
+    ) -> Result<()>;
+
+    async fn configure_session(
+        &self,
+        session_id: &str,
+        permission_mode: Option<&str>,
+        agent_mode: Option<&str>,
+    ) -> Result<()>;
+
+    async fn respond_user_input(
+        &self,
+        clarification_id: &str,
+        answer: String,
+        was_freeform: bool,
+        dismissed: bool,
+    ) -> Result<()>;
+
+    async fn cancel_session(&self, session_id: &str, request_id: Option<&str>) -> Result<()>;
+
+    async fn delete_session(&self, session_id: &str) -> Result<()>;
+}

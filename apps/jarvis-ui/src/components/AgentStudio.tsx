@@ -6,6 +6,7 @@ import { ToolStepCard } from "./ToolStepCard";
 
 interface AgentStudioProps {
   agents: AgentSummary[];
+  initialAgentId?: string | null;
   onSaved: (agentId: string) => Promise<void>;
   onOpenThread: (threadId: string) => void;
 }
@@ -46,10 +47,11 @@ permissions:
 
 export const AgentStudio: React.FC<AgentStudioProps> = ({
   agents,
+  initialAgentId,
   onSaved,
   onOpenThread,
 }) => {
-  const [selectedId, setSelectedId] = useState<string>("__new__");
+  const [selectedId, setSelectedId] = useState<string>(initialAgentId || "__new__");
   const [agentId, setAgentId] = useState<string>("release-watcher");
   const [rawContent, setRawContent] = useState<string>(DEFAULT_TEMPLATE);
   const [nlPrompt, setNlPrompt] = useState<string>("");
@@ -60,6 +62,12 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
   const [previewRun, setPreviewRun] = useState<RunRecord | null>(null);
   const [previewMessages, setPreviewMessages] = useState<MessageRecord[]>([]);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (initialAgentId) {
+      setSelectedId(initialAgentId);
+    }
+  }, [initialAgentId]);
 
   useEffect(() => {
     if (selectedId === "__new__") return;

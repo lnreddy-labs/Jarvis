@@ -1,12 +1,13 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { ActivityRail, type WorkspaceTab } from "./components/ActivityRail";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AgentStudio } from "./components/AgentStudio";
 import { ApprovalQueue } from "./components/ApprovalQueue";
+import { AutomationsView } from "./components/AutomationsView";
 import { CommandPalette } from "./components/CommandPalette";
 import { EventStream } from "./components/EventStream";
 import { IntegrationsPanel } from "./components/IntegrationsPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
 import { Sidebar } from "./components/Sidebar";
+import { SubagentMonitor } from "./components/SubagentMonitor";
 import { ThreadChat } from "./components/ThreadChat";
 import { TraceGraph } from "./components/TraceGraph";
 import { jarvisClient, type ApprovalDecisionPayload } from "./lib/client";
@@ -14,17 +15,23 @@ import type {
   A2ATaskRecord,
   AgentSummary,
   ApprovalRecord,
+  AutomationRecord,
   BusEvent,
   ClarificationRecord,
   CorrelationTrace,
   EvaluatorMetrics,
+  HarnessStatusResponse,
   ImageAttachment,
   McpIntegration,
   MemoryRecord,
   MessageRecord,
+  ProvidersStatusResponse,
   RunRecord,
   StandingRule,
+  SubagentRunRecord,
   ThreadRecord,
+  ThreadWorkspacePatch,
+  WorkspaceTab,
 } from "./types/jarvis";
 
 function getViewportMode() {
@@ -37,6 +44,28 @@ function getViewportMode() {
   };
 }
 
+const ACTIVE_RUN_STATUSES = new Set<RunRecord["status"]>([
+  "running",
+  "waiting_approval",
+  "waiting_input",
+  "waiting_auth",
+]);
+
+function isActiveRunStatus(status: RunRecord["status"]): boolean {
+  return ACTIVE_RUN_STATUSES.has(status);
+}
+
+const TAB_LABELS: Record<WorkspaceTab, string> = {
+  chat: "Sessions",
+  automations: "Automations",
+  subagents: "Subagent Monitor",
+  approvals: "Approvals",
+  studio: "Agent Studio",
+  memory: "Semantic Memory",
+  integrations: "MCP & Evaluators",
+  traces: "Workflow Traces",
+};
+
 export const App: React.FC = () => {
   const initialVp = getViewportMode();
   const [isMobile, setIsMobile] = useState(initialVp.isMobile);
@@ -44,13 +73,18 @@ export const App: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
   const [sidebarOpen, setSidebarOpen] = useState(!initialVp.isMobile);
-  const [inspectorOpen, setInspectorOpen] = useState(!initialVp.isCompact);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [splitMode, setSplitMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   const [connected, setConnected] = useState(false);
   const [providerName, setProviderName] = useState("...");
+  const [providersStatus, setProvidersStatus] = useState<ProvidersStatusResponse | null>(null);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
+  const [refreshingProviders, setRefreshingProviders] = useState(false);
   const [agents, setAgents] = useState<AgentSummary[]>([]);
+  const [automations, setAutomations] = useState<AutomationRecord[]>([]);
+  const [studioSelectedAgentId, setStudioSelectedAgentId] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [secondaryThreadId, setSecondaryThreadId] = useState<string | null>(null);
@@ -60,17 +94,39 @@ export const App: React.FC = () => {
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [clarifications, setClarifications] = useState<ClarificationRecord[]>([]);
   const [streamingByThread, setStreamingByThread] = useState<Record<string, string>>({});
+  const [reasoningByThread, setReasoningByThread] = useState<Record<string, string>>({});
+  const [harnessStatus, setHarnessStatus] = useState<HarnessStatusResponse | null>(null);
   const [rules, setRules] = useState<StandingRule[]>([]);
   const [events, setEvents] = useState<BusEvent[]>([]);
   const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [subagents, setSubagents] = useState<SubagentRunRecord[]>([]);
+  const [subagentStreamingById, setSubagentStreamingById] = useState<Record<string, string>>({});
+  const [subagentReasoningById, setSubagentReasoningById] = useState<Record<string, string>>({});
+  const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
   const [a2aTasks, setA2aTasks] = useState<A2ATaskRecord[]>([]);
   const [traces, setTraces] = useState<CorrelationTrace[]>([]);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
   const [integrations, setIntegrations] = useState<McpIntegration[]>([]);
   const [metrics, setMetrics] = useState<EvaluatorMetrics | null>(null);
-  const [sending, setSending] = useState(false);
+  const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [replayingRunId, setReplayingRunId] = useState<string | null>(null);
+
+  const selectedThreadIdRef = useRef<string | null>(null);
+  const secondaryThreadIdRef = useRef<string | null>(null);
+  const splitModeRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    selectedThreadIdRef.current = selectedThreadId;
+  }, [selectedThreadId]);
+
+  useEffect(() => {
+    secondaryThreadIdRef.current = secondaryThreadId;
+  }, [secondaryThreadId]);
+
+  useEffect(() => {
+    splitModeRef.current = splitMode;
+  }, [splitMode]);
 
   // Sync responsive breakpoints on resize
   useEffect(() => {
@@ -101,48 +157,70 @@ export const App: React.FC = () => {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [
-        health,
-        agentList,
-        threadList,
-        approvalList,
-        clarificationList,
-        ruleList,
-        eventList,
-        runList,
-        a2aTaskList,
-        traceList,
-        memoryList,
-        mcpList,
-        metricsData,
-      ] = await Promise.all([
-        jarvisClient.health(),
-        jarvisClient.listAgents(),
-        jarvisClient.listThreads(),
-        jarvisClient.listApprovals(false),
-        jarvisClient.listClarifications(false),
-        jarvisClient.listStandingRules(),
-        jarvisClient.listEvents(),
-        jarvisClient.listRuns(),
-        jarvisClient.listA2ATasks(),
-        jarvisClient.listTraces(),
-        jarvisClient.listMemory(),
-        jarvisClient.listMcpIntegrations(),
-        jarvisClient.getMetrics(),
-      ]);
+      const health = await jarvisClient.health();
+      setConnected(true);
       setProviderName(health.default_provider);
-      setAgents(agentList);
+    } catch {
+      setConnected(false);
+      return;
+    }
+
+    const [
+      agentList,
+      threadList,
+      approvalList,
+      clarificationList,
+      ruleList,
+      eventList,
+      runList,
+      a2aTaskList,
+      traceList,
+      memoryList,
+      mcpList,
+      metricsData,
+      providersData,
+      harnessData,
+      subagentList,
+      automationList,
+    ] = await Promise.all([
+      jarvisClient.listAgents().catch(() => null),
+      jarvisClient.listThreads().catch(() => null),
+      jarvisClient.listApprovals(false).catch(() => null),
+      jarvisClient.listClarifications(false).catch(() => [] as ClarificationRecord[]),
+      jarvisClient.listStandingRules().catch(() => [] as StandingRule[]),
+      jarvisClient.listEvents().catch(() => null),
+      jarvisClient.listRuns().catch(() => null),
+      jarvisClient.listA2ATasks().catch(() => [] as A2ATaskRecord[]),
+      jarvisClient.listTraces().catch(() => [] as CorrelationTrace[]),
+      jarvisClient.listMemory().catch(() => [] as MemoryRecord[]),
+      jarvisClient.listMcpIntegrations().catch(() => [] as McpIntegration[]),
+      jarvisClient.getMetrics().catch(() => null),
+      jarvisClient.listProviders().catch(() => null),
+      jarvisClient.getHarnessStatus().catch(() => null),
+      jarvisClient.listSubagents().catch(() => null),
+      jarvisClient.listAutomations().catch(() => null),
+    ]);
+
+    if (agentList) setAgents(agentList);
+    if (automationList) setAutomations(automationList);
+    if (approvalList) setApprovals(approvalList);
+    setClarifications(clarificationList);
+    setRules(ruleList);
+    if (eventList) setEvents(eventList);
+    if (runList) setRuns(runList);
+    if (subagentList) setSubagents(subagentList);
+    setA2aTasks(a2aTaskList);
+    setTraces(traceList);
+    setMemories(memoryList);
+    setIntegrations(mcpList);
+    if (metricsData) setMetrics(metricsData);
+    if (harnessData) setHarnessStatus(harnessData);
+    if (providersData) {
+      setProvidersStatus(providersData);
+      setProviderName(providersData.active_label || providersData.active_provider);
+    }
+    if (threadList) {
       setThreads(threadList);
-      setApprovals(approvalList);
-      setClarifications(clarificationList);
-      setRules(ruleList);
-      setEvents(eventList);
-      setRuns(runList);
-      setA2aTasks(a2aTaskList);
-      setTraces(traceList);
-      setMemories(memoryList);
-      setIntegrations(mcpList);
-      setMetrics(metricsData);
       setSelectedThreadId((prev) => {
         if (prev && threadList.some((t) => t.id === prev)) return prev;
         return threadList.find((t) => t.agent_id === "jarvis")?.id ?? threadList[0]?.id ?? null;
@@ -156,8 +234,6 @@ export const App: React.FC = () => {
           null
         );
       });
-    } catch {
-      setConnected(false);
     }
   }, []);
 
@@ -176,7 +252,7 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Cmd/Ctrl+\ (Inspector)
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Palette), Cmd/Ctrl+\ (Inspector), Cmd/Ctrl+B (Sidebar)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -185,6 +261,9 @@ export const App: React.FC = () => {
       } else if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
         e.preventDefault();
         setInspectorOpen((prev) => !prev);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarOpen((prev) => !prev);
       } else if (e.key === "Escape" && (isMobile || isCompact)) {
         if (inspectorOpen) setInspectorOpen(false);
         if (isMobile && sidebarOpen) setSidebarOpen(false);
@@ -196,46 +275,329 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void refreshAll();
+    let refreshTimer: number | undefined;
+
+    const scheduleRefreshAll = () => {
+      if (refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        void refreshAll();
+      }, 220);
+    };
+
+    const clearThreadStreams = (tid: string) => {
+      setStreamingByThread((prev) => {
+        if (!(tid in prev)) return prev;
+        const next = { ...prev };
+        delete next[tid];
+        return next;
+      });
+      setReasoningByThread((prev) => {
+        if (!(tid in prev)) return prev;
+        const next = { ...prev };
+        delete next[tid];
+        return next;
+      });
+    };
+
+    const refreshThreadIfVisible = (tid?: string | null) => {
+      if (!tid) return;
+      if (tid === selectedThreadIdRef.current) {
+        void refreshMessages(tid, false);
+      }
+      if (splitModeRef.current && tid === secondaryThreadIdRef.current) {
+        void refreshMessages(tid, true);
+      }
+    };
+
     const disconnect = jarvisClient.connectEventStream(
       (evt) => {
-        if (evt.kind === "assistant_stream_delta") {
-          const tid = evt.thread_id;
+        const tid = evt.thread_id;
+
+        if (evt.kind === "message_delta") {
           const payload = evt.payload as {
+            delta?: string;
+            full_text?: string;
+            done?: boolean;
+            clear?: boolean;
+            subagent_record_id?: string;
+          } | null;
+          if (payload?.subagent_record_id) {
+            const subRecId = payload.subagent_record_id;
+            if (typeof payload.delta === "string" && payload.delta.length > 0) {
+              setSubagentStreamingById((prev) => ({
+                ...prev,
+                [subRecId]: (prev[subRecId] ?? "") + payload.delta,
+              }));
+            }
+            return;
+          }
+          if (tid && payload) {
+            setStreamingByThread((prev) => {
+              if (payload.clear || payload.done) {
+                if (!(tid in prev)) return prev;
+                const next = { ...prev };
+                delete next[tid];
+                return next;
+              }
+              if (typeof payload.delta === "string") {
+                return { ...prev, [tid]: (prev[tid] ?? "") + payload.delta };
+              }
+              if (typeof payload.full_text === "string") {
+                return { ...prev, [tid]: payload.full_text };
+              }
+              return prev;
+            });
+          }
+          return;
+        }
+
+        if (evt.kind === "assistant_stream_delta") {
+          const payload = evt.payload as {
+            delta?: string;
             full_text?: string;
             done?: boolean;
             clear?: boolean;
           } | null;
           if (tid && payload) {
             setStreamingByThread((prev) => {
-              if (payload.clear || payload.done || !payload.full_text) {
+              if (payload.clear || payload.done) {
                 if (!(tid in prev)) return prev;
                 const next = { ...prev };
                 delete next[tid];
                 return next;
               }
-              return { ...prev, [tid]: payload.full_text };
+              if (typeof payload.full_text === "string") {
+                return { ...prev, [tid]: payload.full_text };
+              }
+              if (typeof payload.delta === "string") {
+                return { ...prev, [tid]: (prev[tid] ?? "") + payload.delta };
+              }
+              return prev;
             });
           }
           return;
         }
 
-        if (
-          evt.thread_id &&
-          (evt.kind === "message_posted" ||
-            evt.kind === "agent_run_completed" ||
-            evt.kind === "agent_run_canceled" ||
-            evt.kind === "agent_run_failed")
-        ) {
-          const tid = evt.thread_id;
-          setStreamingByThread((prev) => {
-            if (!(tid in prev)) return prev;
-            const next = { ...prev };
-            delete next[tid];
-            return next;
-          });
+        if (evt.kind === "reasoning_delta") {
+          const payload = evt.payload as {
+            delta?: string;
+            text?: string;
+            done?: boolean;
+            clear?: boolean;
+            subagent_record_id?: string;
+          } | null;
+          if (payload?.subagent_record_id) {
+            const subRecId = payload.subagent_record_id;
+            if (typeof payload.delta === "string" && payload.delta.length > 0) {
+              setSubagentReasoningById((prev) => ({
+                ...prev,
+                [subRecId]: (prev[subRecId] ?? "") + payload.delta,
+              }));
+            }
+            return;
+          }
+          if (tid && payload) {
+            setReasoningByThread((prev) => {
+              if (payload.clear || payload.done) {
+                if (!(tid in prev)) return prev;
+                const next = { ...prev };
+                delete next[tid];
+                return next;
+              }
+              if (typeof payload.delta === "string") {
+                return { ...prev, [tid]: (prev[tid] ?? "") + payload.delta };
+              }
+              if (typeof payload.text === "string") {
+                return { ...prev, [tid]: payload.text };
+              }
+              return prev;
+            });
+          }
+          return;
         }
 
         setEvents((prev) => [evt, ...prev].slice(0, 120));
+
+        if (evt.kind === "message_posted") {
+          const payload = evt.payload as {
+            role?: string;
+            message?: MessageRecord;
+          } | null;
+          const msg = payload?.message;
+          const role = msg?.role ?? payload?.role;
+
+          if (tid && role !== "user") {
+            clearThreadStreams(tid);
+          }
+
+          if (msg && msg.id && msg.thread_id) {
+            if (msg.thread_id === selectedThreadIdRef.current) {
+              setMessages((prev) =>
+                prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+              );
+            }
+            if (splitModeRef.current && msg.thread_id === secondaryThreadIdRef.current) {
+              setSecondaryMessages((prev) =>
+                prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+              );
+            }
+          }
+          refreshThreadIfVisible(tid);
+          scheduleRefreshAll();
+          return;
+        }
+
+        if (
+          evt.kind === "agent_run_started" ||
+          evt.kind === "agent_run_completed" ||
+          evt.kind === "agent_run_failed" ||
+          evt.kind === "agent_run_canceled"
+        ) {
+          const payload = evt.payload as {
+            run?: RunRecord;
+            error?: string;
+          } | null;
+          const nextStatus: RunRecord["status"] =
+            evt.kind === "agent_run_started"
+              ? "running"
+              : evt.kind === "agent_run_completed"
+                ? "completed"
+                : evt.kind === "agent_run_failed"
+                  ? "failed"
+                  : "canceled";
+
+          if (tid && evt.kind !== "agent_run_started") {
+            clearThreadStreams(tid);
+          }
+
+          if (payload?.run) {
+            const incoming = payload.run;
+            setRuns((prev) => [incoming, ...prev.filter((r) => r.id !== incoming.id)]);
+          } else if (evt.run_id) {
+            const runId = evt.run_id;
+            setRuns((prev) => {
+              const exists = prev.some((r) => r.id === runId);
+              if (exists) {
+                return prev.map((r) =>
+                  r.id === runId
+                    ? {
+                        ...r,
+                        status: nextStatus,
+                        error: payload?.error ?? r.error,
+                        finished_at:
+                          evt.kind === "agent_run_started"
+                            ? r.finished_at
+                            : evt.created_at,
+                      }
+                    : r
+                );
+              }
+              if (evt.kind === "agent_run_started" && tid) {
+                const synthesized: RunRecord = {
+                  id: runId,
+                  agent_id: evt.agent_id ?? "jarvis",
+                  thread_id: tid,
+                  correlation_id: evt.correlation?.correlation_id ?? runId,
+                  trigger_source: "chat",
+                  status: "running",
+                  steps_taken: 0,
+                  started_at: evt.created_at,
+                };
+                return [synthesized, ...prev];
+              }
+              return prev;
+            });
+          }
+
+          void jarvisClient
+            .listRuns()
+            .then((list) => setRuns(list))
+            .catch(() => {});
+          refreshThreadIfVisible(tid);
+          scheduleRefreshAll();
+          return;
+        }
+
+        if (evt.kind === "approval_requested" || evt.kind === "approval_decided") {
+          const payload = evt.payload as { approval?: ApprovalRecord } | null;
+          if (payload?.approval) {
+            const incoming = payload.approval;
+            setApprovals((prev) => [
+              incoming,
+              ...prev.filter((a) => a.id !== incoming.id),
+            ]);
+          }
+          void jarvisClient
+            .listApprovals(false)
+            .then((list) => setApprovals(list))
+            .catch(() => {});
+          void jarvisClient
+            .listRuns()
+            .then((list) => setRuns(list))
+            .catch(() => {});
+          scheduleRefreshAll();
+          return;
+        }
+
+        if (evt.kind === "clarification_requested" || evt.kind === "clarification_answered") {
+          const payload = evt.payload as { clarification?: ClarificationRecord } | null;
+          if (payload?.clarification) {
+            const incoming = payload.clarification;
+            setClarifications((prev) => [
+              incoming,
+              ...prev.filter((c) => c.id !== incoming.id),
+            ]);
+          }
+          void jarvisClient
+            .listClarifications(false)
+            .then((list) => setClarifications(list))
+            .catch(() => {});
+          void jarvisClient
+            .listRuns()
+            .then((list) => setRuns(list))
+            .catch(() => {});
+          scheduleRefreshAll();
+          return;
+        }
+
+        if (
+          evt.kind === "tool_call_started" ||
+          evt.kind === "tool_call_completed" ||
+          evt.kind === "subagent_event"
+        ) {
+          if (evt.kind === "subagent_event") {
+            const payload = evt.payload as { subagent?: SubagentRunRecord | null } | null;
+            const incoming = payload?.subagent;
+            if (incoming && incoming.id) {
+              setSubagents((prev) => {
+                const idx = prev.findIndex((s) => s.id === incoming.id);
+                if (idx === -1) return [incoming, ...prev];
+                const next = prev.slice();
+                next[idx] = incoming;
+                return next;
+              });
+              if (incoming.status !== "running") {
+                setSubagentStreamingById((prev) => {
+                  if (!(incoming.id in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[incoming.id];
+                  return next;
+                });
+                setSubagentReasoningById((prev) => {
+                  if (!(incoming.id in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[incoming.id];
+                  return next;
+                });
+              }
+            }
+          }
+          if (evt.kind === "tool_call_completed") {
+            refreshThreadIfVisible(tid);
+          }
+          return;
+        }
 
         if (evt.kind === "a2a_task_updated") {
           const payload = evt.payload as { task?: A2ATaskRecord } | null;
@@ -249,17 +611,9 @@ export const App: React.FC = () => {
               return next;
             });
           }
-        } else if (evt.kind === "clarification_requested") {
-          const payload = evt.payload as { clarification?: ClarificationRecord } | null;
-          if (payload?.clarification) {
-            const incoming = payload.clarification;
-            setClarifications((prev) => [
-              incoming,
-              ...prev.filter((c) => c.id !== incoming.id),
-            ]);
-          }
         }
-        void refreshAll();
+
+        scheduleRefreshAll();
       },
       (isConnected) => {
         setConnected(isConnected);
@@ -268,18 +622,22 @@ export const App: React.FC = () => {
         }
       }
     );
-    return disconnect;
-  }, [refreshAll]);
+
+    return () => {
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      disconnect();
+    };
+  }, [refreshAll, refreshMessages]);
 
   useEffect(() => {
     void refreshMessages(selectedThreadId, false);
-  }, [selectedThreadId, events.length, refreshMessages]);
+  }, [selectedThreadId, refreshMessages]);
 
   useEffect(() => {
     if (splitMode) {
       void refreshMessages(secondaryThreadId, true);
     }
-  }, [splitMode, secondaryThreadId, events.length, refreshMessages]);
+  }, [splitMode, secondaryThreadId, refreshMessages]);
 
   const handleSelectTab = (tab: WorkspaceTab) => {
     setActiveTab(tab);
@@ -299,15 +657,78 @@ export const App: React.FC = () => {
   };
 
   const handleNewChat = async (agentId: string) => {
-    const created = await jarvisClient.createThread(agentId);
-    await refreshAll();
+    const currentThread = threads.find((t) => t.id === selectedThreadId);
+    const rawPerm = currentThread?.permission_mode;
+    const normalizedPerm =
+      rawPerm === "autopilot" || rawPerm === "allow-all"
+        ? "allow-all"
+        : rawPerm === "assisted"
+          ? "assisted"
+          : "manual";
+    const created = await jarvisClient.createThread(agentId, {
+      working_directory:
+        currentThread?.working_directory ?? harnessStatus?.default_working_directory,
+      permission_mode: normalizedPerm,
+      agent_mode: currentThread?.agent_mode ?? "interactive",
+    });
+    setThreads((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
     setSelectedThreadId(created.id);
     setMessages([]);
     setActiveTab("chat");
+    if (isMobile) setSidebarOpen(false);
+    void refreshAll();
+  };
+
+  const handleNewSession = () => {
+    const defaultAgentId =
+      agents.find((a) => a.id === "jarvis")?.id ??
+      selectedThread?.agent_id ??
+      agents[0]?.id ??
+      "jarvis";
+    void handleNewChat(defaultAgentId);
+  };
+
+  const handleUpdateThread = async (threadId: string, patch: ThreadWorkspacePatch) => {
+    const updated = await jarvisClient.updateThread(threadId, patch);
+    setThreads((prev) => prev.map((t) => (t.id === threadId ? updated : t)));
+  };
+
+  const handleDeleteThread = async (threadId: string) => {
+    await jarvisClient.deleteThread(threadId);
+    const remaining = threads.filter((t) => t.id !== threadId);
+    setThreads(remaining);
+    setStreamingByThread((prev) => {
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+    setReasoningByThread((prev) => {
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+    if (selectedThreadId === threadId) {
+      const fallback =
+        remaining.find((t) => t.agent_id === "jarvis")?.id ?? remaining[0]?.id ?? null;
+      setSelectedThreadId(fallback);
+      if (!fallback) setMessages([]);
+    }
+    if (secondaryThreadId === threadId) {
+      const fallback =
+        remaining.find((t) => t.id !== selectedThreadId)?.id ?? remaining[0]?.id ?? null;
+      setSecondaryThreadId(fallback);
+      if (!fallback) {
+        setSecondaryMessages([]);
+        setSplitMode(false);
+      }
+    }
+    void refreshAll();
   };
 
   const handleTriggerAgent = async (agentId: string, dryRun = false) => {
-    setSending(true);
+    setSendingThreadId(selectedThreadId ?? "__trigger__");
     if (isMobile) setSidebarOpen(false);
     try {
       const run = await jarvisClient.triggerAgent(agentId, undefined, undefined, dryRun);
@@ -317,7 +738,7 @@ export const App: React.FC = () => {
       void refreshAll();
       void refreshMessages(run.thread_id, false);
     } finally {
-      setSending(false);
+      setSendingThreadId(null);
     }
   };
 
@@ -327,29 +748,44 @@ export const App: React.FC = () => {
     dryRun = false,
     attachments?: ImageAttachment[]
   ) => {
-    setSending(true);
+    setSendingThreadId(threadId);
     try {
       const run = await jarvisClient.postMessage(threadId, content, dryRun, attachments);
       setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
-      void refreshAll();
-      void refreshMessages(selectedThreadId, false);
-      if (splitMode && secondaryThreadId) {
-        void refreshMessages(secondaryThreadId, true);
+      if (threadId === selectedThreadId) {
+        void refreshMessages(threadId, false);
       }
+      if (splitMode && threadId === secondaryThreadId) {
+        void refreshMessages(threadId, true);
+      }
+      void refreshAll();
     } finally {
-      setSending(false);
+      setSendingThreadId((prev) => (prev === threadId ? null : prev));
     }
   };
 
-  const handleCancelRun = async (runId: string) => {
-    setCancellingRunId(runId);
+  const handleCancelRun = async (runId: string, threadId?: string) => {
+    const cancelKey = runId || threadId || "active";
+    setCancellingRunId(cancelKey);
     try {
-      await jarvisClient.cancelRun(runId, "Stopped by user.");
+      if (runId) {
+        await jarvisClient.cancelRun(runId, "Stopped by user.");
+      } else if (threadId) {
+        await jarvisClient.cancelThreadRuns(threadId, "Stopped by user.");
+      }
+      setSendingThreadId(null);
       await refreshAll();
       await refreshMessages(selectedThreadId, false);
       if (splitMode && secondaryThreadId) {
         await refreshMessages(secondaryThreadId, true);
       }
+    } catch {
+      // Even if a thread-level fallback is needed, try canceling the thread runs
+      if (runId && threadId) {
+        await jarvisClient.cancelThreadRuns(threadId, "Stopped by user.").catch(() => {});
+      }
+      setSendingThreadId(null);
+      await refreshAll();
     } finally {
       setCancellingRunId(null);
     }
@@ -391,6 +827,29 @@ export const App: React.FC = () => {
     await refreshAll();
   };
 
+  const handleSelectProvider = async (provider: string, model?: string) => {
+    setSwitchingProvider(true);
+    try {
+      const updated = await jarvisClient.selectProvider(provider, model);
+      setProvidersStatus(updated);
+      setProviderName(updated.active_label || updated.active_provider);
+      void refreshAll();
+    } finally {
+      setSwitchingProvider(false);
+    }
+  };
+
+  const handleRefreshProviders = useCallback(async () => {
+    setRefreshingProviders(true);
+    try {
+      const updated = await jarvisClient.listProviders(true);
+      setProvidersStatus(updated);
+      setProviderName(updated.active_label || updated.active_provider);
+    } finally {
+      setRefreshingProviders(false);
+    }
+  }, []);
+
   const handleReplayRun = async (runId: string) => {
     setReplayingRunId(runId);
     try {
@@ -427,6 +886,16 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleToggleSidebar = () => {
+    if (isMobile) setInspectorOpen(false);
+    setSidebarOpen((prev) => !prev);
+  };
+
+  const handleToggleInspector = () => {
+    if (isMobile) setSidebarOpen(false);
+    setInspectorOpen((prev) => !prev);
+  };
+
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
   const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
@@ -444,12 +913,16 @@ export const App: React.FC = () => {
     (c) => c.thread_id === secondaryThreadId || c.parent_thread_id === secondaryThreadId
   );
   const primaryActiveRun =
-    runs.find((r) => r.thread_id === selectedThreadId && r.status === "running") ?? null;
+    runs.find((r) => r.thread_id === selectedThreadId && isActiveRunStatus(r.status)) ?? null;
   const secondaryActiveRun =
-    runs.find((r) => r.thread_id === secondaryThreadId && r.status === "running") ?? null;
+    runs.find((r) => r.thread_id === secondaryThreadId && isActiveRunStatus(r.status)) ?? null;
   const primaryStreamingText = selectedThreadId ? streamingByThread[selectedThreadId] ?? null : null;
   const secondaryStreamingText = secondaryThreadId
     ? streamingByThread[secondaryThreadId] ?? null
+    : null;
+  const primaryReasoningText = selectedThreadId ? reasoningByThread[selectedThreadId] ?? null : null;
+  const secondaryReasoningText = secondaryThreadId
+    ? reasoningByThread[secondaryThreadId] ?? null
     : null;
 
   const showDrawerScrim =
@@ -466,13 +939,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="mobile-icon-btn"
-            aria-label="Open agent sessions"
-            onClick={() => {
-              setInspectorOpen(false);
-              setSidebarOpen((prev) => !prev);
-            }}
+            aria-label="Open navigation and sessions"
+            onClick={handleToggleSidebar}
           >
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <line x1="3" y1="6" x2="21" y2="6" />
               <line x1="3" y1="12" x2="21" y2="12" />
               <line x1="3" y1="18" x2="21" y2="18" />
@@ -482,7 +952,9 @@ export const App: React.FC = () => {
           <div className="mobile-topbar-center">
             <span className={`dot ${connected ? "online" : "offline"}`} />
             <span className="mobile-topbar-title">
-              {activeTab === "chat" && selectedThread ? selectedThread.title : "JARVIS"}
+              {activeTab === "chat" && selectedThread
+                ? selectedThread.title
+                : TAB_LABELS[activeTab]}
             </span>
           </div>
 
@@ -493,7 +965,7 @@ export const App: React.FC = () => {
               aria-label="Command Palette"
               onClick={() => setPaletteOpen(true)}
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <circle cx="11" cy="11" r="8" />
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
@@ -502,12 +974,9 @@ export const App: React.FC = () => {
               type="button"
               className={`mobile-icon-btn ${inspectorOpen ? "active" : ""}`}
               aria-label="Toggle telemetry inspector"
-              onClick={() => {
-                setSidebarOpen(false);
-                setInspectorOpen((prev) => !prev);
-              }}
+              onClick={handleToggleInspector}
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <rect x="3" y="3" width="18" height="18" rx="2" />
                 <line x1="15" y1="3" x2="15" y2="21" />
               </svg>
@@ -527,41 +996,91 @@ export const App: React.FC = () => {
         />
       )}
 
-      <ActivityRail
-        activeTab={activeTab}
-        pendingApprovalCount={pendingApprovals.length}
-        inspectorOpen={inspectorOpen}
-        sidebarOpen={sidebarOpen}
-        isMobile={isMobile}
-        onSelectTab={handleSelectTab}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onToggleInspector={() => {
-          if (isMobile) setSidebarOpen(false);
-          setInspectorOpen((prev) => !prev);
-        }}
-        onToggleSidebar={() => {
-          if (isMobile) setInspectorOpen(false);
-          setSidebarOpen((prev) => !prev);
-        }}
-      />
-
       {sidebarOpen && (
         <Sidebar
+          activeTab={activeTab}
+          pendingApprovalCount={pendingApprovals.length}
+          activeAutomationCount={automations.filter((a) => a.enabled).length}
+          runningAutomationCount={automations.filter((a) => Boolean(a.active_run_id)).length}
+          runningSubagentCount={
+            subagents.filter((s) => s.status.toLowerCase() === "running").length
+          }
+          subagents={subagents}
+          inspectorOpen={inspectorOpen}
           agents={agents}
           threads={threads}
           runs={runs}
           approvals={approvals}
+          clarifications={clarifications}
           selectedThreadId={selectedThreadId}
           connected={connected}
           providerName={providerName}
+          providersStatus={providersStatus}
+          onSelectTab={handleSelectTab}
           onSelectThread={handleSelectThread}
+          onNewSession={handleNewSession}
+          onDeleteThread={handleDeleteThread}
           onTriggerAgent={handleTriggerAgent}
           onOpenStudio={() => handleSelectTab("studio")}
           onOpenPalette={() => setPaletteOpen(true)}
+          onToggleSidebar={handleToggleSidebar}
+          onToggleInspector={handleToggleInspector}
         />
       )}
 
       <main className="center-column">
+        {activeTab !== "chat" && !isMobile && (
+          <header className="view-topbar">
+            <div className="chat-header-left">
+              {!sidebarOpen && (
+                <button
+                  type="button"
+                  className="header-icon-btn"
+                  title="Show sidebar (Cmd/Ctrl + B)"
+                  aria-label="Show sidebar"
+                  onClick={handleToggleSidebar}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2" />
+                    <line x1="9" y1="3" x2="9" y2="21" />
+                  </svg>
+                </button>
+              )}
+              <span className="chat-header-title-text">{TAB_LABELS[activeTab]}</span>
+            </div>
+            <div className="chat-header-right">
+              <button
+                type="button"
+                className="header-ghost-btn"
+                onClick={() => handleSelectTab("chat")}
+              >
+                Back to Canvas
+              </button>
+              <button
+                type="button"
+                className={`header-ghost-btn ${inspectorOpen ? "active" : ""}`}
+                title="Toggle Telemetry Inspector (Cmd/Ctrl + \)"
+                onClick={handleToggleInspector}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <line x1="15" y1="3" x2="15" y2="21" />
+                </svg>
+                <span>Inspector</span>
+              </button>
+            </div>
+          </header>
+        )}
+
         <div className="workspace-body">
           {activeTab === "chat" && (
             <div className={`threads-stage ${splitMode && !isMobile ? "split-active" : ""}`}>
@@ -571,11 +1090,32 @@ export const App: React.FC = () => {
                 pendingApprovals={primaryPending}
                 pendingClarifications={primaryClarifications}
                 streamingText={primaryStreamingText}
-                sending={sending}
+                reasoningText={primaryReasoningText}
+                sending={Boolean(sendingThreadId && sendingThreadId === selectedThread?.id)}
                 activeRun={primaryActiveRun}
                 liveTasks={a2aTasks}
                 liveEvents={events}
-                cancelling={Boolean(primaryActiveRun && cancellingRunId === primaryActiveRun.id)}
+                subagents={
+                  selectedThread
+                    ? subagents.filter((s) => s.thread_id === selectedThread.id)
+                    : []
+                }
+                onInspectSubagent={(subId) => {
+                  setSelectedSubagentId(subId);
+                  if (isMobile) {
+                    setActiveTab("subagents");
+                  } else {
+                    setInspectorOpen(true);
+                  }
+                }}
+                onOpenSubagentMonitor={() => setActiveTab("subagents")}
+                harnessStatus={harnessStatus}
+                integrations={integrations}
+                cancelling={Boolean(
+                  cancellingRunId &&
+                    (cancellingRunId === primaryActiveRun?.id ||
+                      cancellingRunId === selectedThread?.id)
+                )}
                 onCancelRun={handleCancelRun}
                 onOpenThread={handleSelectThread}
                 onSendMessage={handleSendMessage}
@@ -583,10 +1123,22 @@ export const App: React.FC = () => {
                 onDecideApproval={handleDecideApproval}
                 onAnswerClarification={handleAnswerClarification}
                 onNewChat={handleNewChat}
+                onUpdateThread={handleUpdateThread}
                 allThreads={threads}
                 onChangeThread={setSelectedThreadId}
                 splitMode={splitMode}
                 onToggleSplit={isMobile ? undefined : handleToggleSplit}
+                sidebarOpen={sidebarOpen}
+                onToggleSidebar={isMobile ? undefined : handleToggleSidebar}
+                inspectorOpen={inspectorOpen}
+                onToggleInspector={isMobile ? undefined : handleToggleInspector}
+                connected={connected}
+                providerName={providerName}
+                providersStatus={providersStatus}
+                switchingProvider={switchingProvider}
+                refreshingProviders={refreshingProviders}
+                onSelectProvider={handleSelectProvider}
+                onRefreshProviders={handleRefreshProviders}
               />
               {splitMode && !isMobile && (
                 <ThreadChat
@@ -595,10 +1147,23 @@ export const App: React.FC = () => {
                   pendingApprovals={secondaryPending}
                   pendingClarifications={secondaryClarifications}
                   streamingText={secondaryStreamingText}
-                  sending={sending}
+                  reasoningText={secondaryReasoningText}
+                  sending={Boolean(sendingThreadId && sendingThreadId === secondaryThread?.id)}
                   activeRun={secondaryActiveRun}
                   liveTasks={a2aTasks}
                   liveEvents={events}
+                  subagents={
+                    secondaryThread
+                      ? subagents.filter((s) => s.thread_id === secondaryThread.id)
+                      : []
+                  }
+                  onInspectSubagent={(subId) => {
+                    setSelectedSubagentId(subId);
+                    setInspectorOpen(true);
+                  }}
+                  onOpenSubagentMonitor={() => setActiveTab("subagents")}
+                  harnessStatus={harnessStatus}
+                  integrations={integrations}
                   cancelling={Boolean(secondaryActiveRun && cancellingRunId === secondaryActiveRun.id)}
                   onCancelRun={handleCancelRun}
                   onOpenThread={handleSelectThread}
@@ -606,13 +1171,50 @@ export const App: React.FC = () => {
                   onTriggerAgent={handleTriggerAgent}
                   onDecideApproval={handleDecideApproval}
                   onAnswerClarification={handleAnswerClarification}
+                  onUpdateThread={handleUpdateThread}
                   isSecondaryPane
                   allThreads={threads}
                   onChangeThread={setSecondaryThreadId}
                   onCloseSplit={() => setSplitMode(false)}
+                  connected={connected}
+                  providerName={providerName}
+                  providersStatus={providersStatus}
+                  switchingProvider={switchingProvider}
+                  refreshingProviders={refreshingProviders}
+                  onSelectProvider={handleSelectProvider}
+                  onRefreshProviders={handleRefreshProviders}
                 />
               )}
             </div>
+          )}
+
+          {activeTab === "automations" && (
+            <AutomationsView
+              automations={automations}
+              integrations={integrations}
+              harnessStatus={harnessStatus}
+              providersStatus={providersStatus}
+              onRefresh={refreshAll}
+              onOpenThread={handleSelectThread}
+              onOpenInStudio={(agentId) => {
+                setStudioSelectedAgentId(agentId);
+                setActiveTab("studio");
+              }}
+            />
+          )}
+
+          {activeTab === "subagents" && (
+            <SubagentMonitor
+              mode="page"
+              subagents={subagents}
+              threads={threads}
+              activeThreadId={selectedThreadId}
+              selectedSubagentId={selectedSubagentId}
+              streamingById={subagentStreamingById}
+              reasoningById={subagentReasoningById}
+              onSelectSubagent={setSelectedSubagentId}
+              onOpenThread={handleSelectThread}
+            />
           )}
 
           {activeTab === "approvals" && (
@@ -638,6 +1240,7 @@ export const App: React.FC = () => {
           {activeTab === "studio" && (
             <AgentStudio
               agents={agents}
+              initialAgentId={studioSelectedAgentId}
               onSaved={handleStudioSaved}
               onOpenThread={handleSelectThread}
             />
@@ -665,10 +1268,12 @@ export const App: React.FC = () => {
       </main>
 
       {inspectorOpen && (
-        <aside className="right-panel">
+        <aside className="right-panel" aria-label="Telemetry Inspector">
           <div className="inspector-header">
             <span className="section-label" style={{ marginBottom: 0 }}>
-              TRIAGE & TELEMETRY
+              {selectedSubagentId && subagents.some((s) => s.id === selectedSubagentId)
+                ? "SUBAGENT INSPECTOR"
+                : "TRIAGE & TELEMETRY"}
             </span>
             <button
               type="button"
@@ -679,20 +1284,41 @@ export const App: React.FC = () => {
               Hide
             </button>
           </div>
-          <ApprovalQueue
-            approvals={approvals}
-            rules={rules}
-            onDecide={handleDecideApproval}
-            onRevokeRule={handleRevokeRule}
-            onOpenThread={handleSelectThread}
-          />
-          <EventStream
-            events={events}
-            runs={runs}
-            activeThreadId={selectedThreadId}
-            activeAgentId={selectedThread?.agent_id ?? null}
-            onReplayRun={handleReplayRun}
-          />
+          {selectedSubagentId && subagents.some((s) => s.id === selectedSubagentId) ? (
+            <SubagentMonitor
+              mode="drawer"
+              subagents={subagents}
+              threads={threads}
+              activeThreadId={selectedThreadId}
+              selectedSubagentId={selectedSubagentId}
+              streamingById={subagentStreamingById}
+              reasoningById={subagentReasoningById}
+              onSelectSubagent={setSelectedSubagentId}
+              onOpenThread={handleSelectThread}
+              onExpandFullMonitor={(id) => {
+                setSelectedSubagentId(id);
+                setActiveTab("subagents");
+                setInspectorOpen(false);
+              }}
+            />
+          ) : (
+            <>
+              <ApprovalQueue
+                approvals={approvals}
+                rules={rules}
+                onDecide={handleDecideApproval}
+                onRevokeRule={handleRevokeRule}
+                onOpenThread={handleSelectThread}
+              />
+              <EventStream
+                events={events}
+                runs={runs}
+                activeThreadId={selectedThreadId}
+                activeAgentId={selectedThread?.agent_id ?? null}
+                onReplayRun={handleReplayRun}
+              />
+            </>
+          )}
         </aside>
       )}
 
@@ -706,7 +1332,7 @@ export const App: React.FC = () => {
         onSelectThread={handleSelectThread}
         onTriggerAgent={handleTriggerAgent}
         onApproveNext={(id) => void handleDecideApproval(id, { approved: true })}
-        onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+        onToggleInspector={handleToggleInspector}
         onToggleSplitView={handleToggleSplit}
       />
     </div>

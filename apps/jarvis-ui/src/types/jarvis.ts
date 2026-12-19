@@ -1,3 +1,13 @@
+export type WorkspaceTab =
+  | "chat"
+  | "automations"
+  | "subagents"
+  | "approvals"
+  | "traces"
+  | "studio"
+  | "memory"
+  | "integrations";
+
 export interface HealthResponse {
   status: string;
   version: string;
@@ -5,6 +15,25 @@ export interface HealthResponse {
   loaded_agents: number;
   pending_approvals: number;
   uptime_secs: number;
+}
+
+export interface ProviderInfo {
+  id: string;
+  label: string;
+  kind: string;
+  default_model: string;
+  available_models: string[];
+  models_live?: boolean;
+  configured: boolean;
+  active: boolean;
+  status_note?: string | null;
+}
+
+export interface ProvidersStatusResponse {
+  active_provider: string;
+  active_model: string;
+  active_label: string;
+  providers: ProviderInfo[];
 }
 
 export type TriggerSpec =
@@ -32,13 +61,53 @@ export interface AgentRawResponse {
   runbook?: string;
 }
 
+export type ThreadPermissionMode = "manual" | "assisted" | "allow-all";
+export type ThreadAgentMode = "interactive" | "plan" | "autopilot";
+
 export interface ThreadRecord {
   id: string;
   agent_id: string;
   title: string;
   status: string;
+  harness?: string;
+  harness_session_id?: string | null;
+  working_directory?: string | null;
+  permission_mode?: ThreadPermissionMode | "ask" | "autopilot";
+  agent_mode?: ThreadAgentMode;
+  enabled_mcp_servers?: string[];
+  model?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ThreadWorkspacePatch {
+  title?: string;
+  working_directory?: string;
+  permission_mode?: ThreadPermissionMode;
+  agent_mode?: ThreadAgentMode;
+  enabled_mcp_servers?: string[];
+  model?: string;
+}
+
+export interface HarnessToolSummary {
+  name: string;
+  description: string;
+}
+
+export interface HarnessStatusResponse {
+  active_harness: string;
+  capabilities: {
+    filesystem: boolean;
+    shell: boolean;
+    mcp: boolean;
+    subagents: boolean;
+    streaming: boolean;
+    approvals: boolean;
+    clarifications: boolean;
+    infinite_sessions: boolean;
+  };
+  builtin_tools: HarnessToolSummary[];
+  default_working_directory: string;
 }
 
 export interface ImageAttachment {
@@ -265,4 +334,96 @@ export interface EvaluatorMetrics {
     failed: number;
     avg_steps: number;
   }>;
+}
+
+export type SubagentStatus = "running" | "completed" | "failed" | "canceled";
+
+export interface SubagentToolCallRecord {
+  tool_call_id: string;
+  tool_name: string;
+  arguments: unknown;
+  status: "running" | "completed" | "failed" | string;
+  result_preview?: string | null;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface SubagentRunRecord {
+  id: string;
+  subagent_id: string;
+  run_id: string;
+  thread_id: string;
+  parent_subagent_id?: string | null;
+  tool_call_id?: string | null;
+  name: string;
+  display_name: string;
+  agent_type?: string | null;
+  execution_mode?: string | null;
+  model?: string | null;
+  description?: string | null;
+  prompt?: string | null;
+  status: SubagentStatus | string;
+  tool_calls: SubagentToolCallRecord[];
+  output_text?: string | null;
+  reasoning_text?: string | null;
+  error?: string | null;
+  total_tool_calls: number;
+  total_tokens?: number | null;
+  duration_ms?: number | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface AutomationRunSummary {
+  id: string;
+  thread_id: string;
+  trigger_source: string;
+  status: RunRecord["status"];
+  steps_taken: number;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+}
+
+export interface AutomationRecord {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  instructions: string;
+  triggers: TriggerSpec[];
+  provider: string | null;
+  model: string | null;
+  working_directory: string | null;
+  permission_mode: ThreadPermissionMode | string;
+  agent_mode: ThreadAgentMode | string;
+  fresh_thread_per_run: boolean;
+  max_steps: number;
+  mcp_servers: string[];
+  tools: string[];
+  next_run_at: string | null;
+  last_run: AutomationRunSummary | null;
+  recent_runs: AutomationRunSummary[];
+  total_runs: number;
+  failed_runs: number;
+  active_run_id: string | null;
+}
+
+export interface UpsertAutomationRequest {
+  id?: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  instructions: string;
+  triggers: TriggerSpec[];
+  working_directory?: string | null;
+  permission_mode?: ThreadPermissionMode | string;
+  agent_mode?: ThreadAgentMode | string;
+  fresh_thread_per_run?: boolean;
+  model?: string | null;
+  mcp_servers: string[];
+  max_steps?: number;
 }

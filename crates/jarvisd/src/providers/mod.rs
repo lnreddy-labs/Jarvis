@@ -1,13 +1,15 @@
 pub mod copilot_sidecar;
+pub mod gemini;
 pub mod openai_compat;
 
+use crate::harness::AgentHarness;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use jarvis_core::config::ProvidersConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -43,9 +45,41 @@ pub struct ProviderResponse {
     pub model: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderMetadata {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub default_model: String,
+    pub available_models: Vec<String>,
+    pub configured: bool,
+    pub status_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    #[serde(flatten)]
+    pub meta: ProviderMetadata,
+    pub active: bool,
+    pub models_live: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvidersStatusResponse {
+    pub active_provider: String,
+    pub active_model: String,
+    pub active_label: String,
+    pub providers: Vec<ProviderInfo>,
+}
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn name(&self) -> &str;
+    fn metadata(&self) -> ProviderMetadata;
+
+    async fn fetch_models(&self) -> Result<Vec<String>> {
+        Ok(self.metadata().available_models)
+    }
 
     async fn complete(
         &self,
@@ -55,17 +89,29 @@ pub trait ModelProvider: Send + Sync {
     ) -> Result<ProviderResponse>;
 }
 
+#[derive(Debug, Clone)]
+struct ActiveProviderState {
+    provider_id: String,
+    model: Option<String>,
+}
+
 pub struct ProviderRegistry {
-    default_provider: String,
+    active: RwLock<ActiveProviderState>,
     providers: HashMap<String, Arc<dyn ModelProvider>>,
+    discovered_models: RwLock<HashMap<String, Vec<String>>>,
 }
 
 impl ProviderRegistry {
-    pub fn from_config(cfg: &ProvidersConfig) -> Self {
+    pub fn from_config(cfg: &ProvidersConfig, harness: Arc<dyn AgentHarness>) -> Self {
         let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert(
+            "gemini".to_string(),
+            Arc::new(gemini::GeminiProvider::new(cfg.gemini.clone())),
+        );
         providers.insert(
             "openai_compat".to_string(),
             Arc::new(openai_compat::OpenAiCompatProvider::new(
+                "openai_compat".to_string(),
                 cfg.openai_compat.clone(),
             )),
         );
@@ -73,23 +119,235 @@ impl ProviderRegistry {
             "copilot".to_string(),
             Arc::new(copilot_sidecar::CopilotSidecarProvider::new(
                 cfg.copilot.clone(),
+                harness,
             )),
         );
+        for (id, custom_cfg) in &cfg.custom {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            providers.insert(
+                trimmed.to_string(),
+                Arc::new(openai_compat::OpenAiCompatProvider::new(
+                    trimmed.to_string(),
+                    custom_cfg.clone(),
+                )),
+            );
+        }
+
+        let (initial_provider, initial_model) = match cfg.default.split_once(':') {
+            Some((p, m)) => (
+                p.trim().to_string(),
+                Some(m.trim().to_string()).filter(|s| !s.is_empty()),
+            ),
+            None => (cfg.default.trim().to_string(), None),
+        };
+        let (provider_id, model) = if providers.contains_key(&initial_provider) {
+            (initial_provider, initial_model)
+        } else {
+            ("gemini".to_string(), None)
+        };
+
         Self {
-            default_provider: cfg.default.clone(),
+            active: RwLock::new(ActiveProviderState { provider_id, model }),
+            providers,
+            discovered_models: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn default_name(&self) -> String {
+        self.active
+            .read()
+            .expect("active provider rwlock poisoned")
+            .provider_id
+            .clone()
+    }
+
+    pub fn active_label(&self) -> String {
+        let state = self
+            .active
+            .read()
+            .expect("active provider rwlock poisoned");
+        let active_model = state
+            .model
+            .clone()
+            .or_else(|| {
+                self.providers
+                    .get(&state.provider_id)
+                    .map(|p| p.metadata().default_model)
+            })
+            .unwrap_or_default();
+        format!("{} ({})", state.provider_id, active_model)
+    }
+
+    pub async fn status_with_refresh(&self, force_refresh: bool) -> ProvidersStatusResponse {
+        let candidates: Vec<(String, Arc<dyn ModelProvider>)> = {
+            let cache = self
+                .discovered_models
+                .read()
+                .expect("discovered models rwlock poisoned");
+            self.providers
+                .iter()
+                .filter(|(id, provider)| {
+                    provider.metadata().configured
+                        && (force_refresh || !cache.contains_key(id.as_str()))
+                })
+                .map(|(id, provider)| (id.clone(), Arc::clone(provider)))
+                .collect()
+        };
+
+        let fetches = candidates.into_iter().map(|(id, provider)| async move {
+            match provider.fetch_models().await {
+                Ok(models) if !models.is_empty() => Some((id, models)),
+                Ok(_) => {
+                    tracing::debug!(
+                        provider = %id,
+                        "live model discovery returned empty list; keeping fallback"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        provider = %id,
+                        error = %err,
+                        "live model discovery failed; keeping fallback"
+                    );
+                    None
+                }
+            }
+        });
+
+        let results = futures_util::future::join_all(fetches).await;
+
+        if results.iter().any(|r| r.is_some()) {
+            let mut cache = self
+                .discovered_models
+                .write()
+                .expect("discovered models rwlock poisoned");
+            for (id, models) in results.into_iter().flatten() {
+                cache.insert(id, models);
+            }
+        }
+
+        self.status()
+    }
+
+    pub fn status(&self) -> ProvidersStatusResponse {
+        let state = self
+            .active
+            .read()
+            .expect("active provider rwlock poisoned")
+            .clone();
+        let discovered = self
+            .discovered_models
+            .read()
+            .expect("discovered models rwlock poisoned")
+            .clone();
+        let active_provider = state.provider_id;
+        let active_model = state
+            .model
+            .or_else(|| {
+                self.providers
+                    .get(&active_provider)
+                    .map(|p| p.metadata().default_model)
+            })
+            .unwrap_or_default();
+        let active_label = format!("{} ({})", active_provider, active_model);
+
+        let mut providers: Vec<ProviderInfo> = self
+            .providers
+            .values()
+            .map(|p| {
+                let mut meta = p.metadata();
+                let active = meta.id == active_provider;
+                let models_live = match discovered.get(&meta.id) {
+                    Some(live_models) if !live_models.is_empty() => {
+                        meta.available_models = live_models.clone();
+                        true
+                    }
+                    _ => false,
+                };
+                ProviderInfo {
+                    meta,
+                    active,
+                    models_live,
+                }
+            })
+            .collect();
+
+        providers.sort_by(|a, b| {
+            let rank = |id: &str| -> u8 {
+                match id {
+                    "gemini" => 0,
+                    "openai_compat" => 1,
+                    "copilot" => 3,
+                    _ => 2,
+                }
+            };
+            rank(&a.meta.id)
+                .cmp(&rank(&b.meta.id))
+                .then_with(|| a.meta.id.cmp(&b.meta.id))
+        });
+
+        ProvidersStatusResponse {
+            active_provider,
+            active_model,
+            active_label,
             providers,
         }
     }
 
-    pub fn default_name(&self) -> &str {
-        &self.default_provider
+    pub fn set_active(
+        &self,
+        provider_id: &str,
+        model: Option<String>,
+    ) -> Result<ProvidersStatusResponse> {
+        let key = provider_id.trim();
+        if !self.providers.contains_key(key) {
+            return Err(anyhow!("unknown model provider `{key}`"));
+        }
+        let normalized_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        {
+            let mut guard = self
+                .active
+                .write()
+                .expect("active provider rwlock poisoned");
+            guard.provider_id = key.to_string();
+            guard.model = normalized_model;
+        }
+        Ok(self.status())
     }
 
-    pub fn resolve(&self, override_name: Option<&str>) -> Result<Arc<dyn ModelProvider>> {
-        let key = override_name.unwrap_or(&self.default_provider);
-        self.providers
-            .get(key)
+    pub fn resolve(
+        &self,
+        override_name: Option<&str>,
+    ) -> Result<(Arc<dyn ModelProvider>, Option<String>)> {
+        let trimmed_override = override_name.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let (key, model_override) = if let Some(raw) = trimmed_override {
+            match raw.split_once(':') {
+                Some((prov, model)) => (
+                    prov.trim().to_string(),
+                    Some(model.trim().to_string()).filter(|m| !m.is_empty()),
+                ),
+                None => (raw.to_string(), None),
+            }
+        } else {
+            let state = self
+                .active
+                .read()
+                .expect("active provider rwlock poisoned");
+            (state.provider_id.clone(), state.model.clone())
+        };
+
+        let provider = self
+            .providers
+            .get(&key)
             .cloned()
-            .ok_or_else(|| anyhow!("unknown model provider `{key}`"))
+            .ok_or_else(|| anyhow!("unknown model provider `{key}`"))?;
+
+        Ok((provider, model_override))
     }
 }

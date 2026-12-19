@@ -1,6 +1,7 @@
 mod api;
 mod bus;
 mod db;
+mod harness;
 mod providers;
 mod runtime;
 mod scheduler;
@@ -82,19 +83,41 @@ pub async fn run_daemon(
     let agents = load_agents_from_dir(Path::new(&cfg.daemon.agents_dir))?;
     info!(count = agents.len(), dir = %cfg.daemon.agents_dir, "Loaded AGENT.md definitions");
 
-    // Ensure each loaded agent has a default workspace thread ready in the UI
-    for agent in &agents {
-        let _ = db.get_or_create_default_thread(&agent.meta.id, &agent.meta.name);
+    let default_workdir = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let default_mcp_servers: Vec<String> = cfg
+        .mcp_servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.name.clone())
+        .collect();
+
+    // Ensure the primary interactive Jarvis session has a default workspace thread ready
+    if let Some(primary) = agents.iter().find(|a| a.meta.id == "jarvis") {
+        let _ = db.get_or_create_default_thread_with_defaults(
+            &primary.meta.id,
+            &primary.meta.name,
+            default_workdir.as_deref(),
+            &default_mcp_servers,
+        );
     }
+
+    let copilot_harness: Arc<dyn harness::AgentHarness> = Arc::new(
+        harness::copilot::CopilotSdkHarness::new(cfg.providers.copilot.clone()),
+    );
 
     let runtime = Arc::new(runtime::AgentRuntime::new(
         cfg.clone(),
         db,
         bus,
-        agents.clone(),
+        copilot_harness,
+        agents,
     ));
 
-    scheduler::spawn_schedulers(agents, runtime.clone(), shutdown_rx.clone());
+    runtime
+        .scheduler
+        .start(Arc::clone(&runtime), shutdown_rx.clone());
 
     let app = api::build_router(runtime);
     let listener = TcpListener::bind(&cfg.daemon.bind_addr)

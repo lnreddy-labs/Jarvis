@@ -15,7 +15,7 @@ tools:
   - memory_search
   - memory_write
 permissions:
-  network: unrestricted
+  network: open
   filesystem: read-only
   execution: sandbox-only
   auto_approve_tools:

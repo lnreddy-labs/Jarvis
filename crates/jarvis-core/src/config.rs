@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -53,6 +54,67 @@ impl JarvisConfig {
         if let Ok(model) = std::env::var("JARVIS_OPENAI_MODEL") {
             if !model.trim().is_empty() {
                 cfg.providers.openai_compat.model = model;
+            }
+        }
+        if let Ok(model) = std::env::var("JARVIS_GEMINI_MODEL") {
+            if !model.trim().is_empty() {
+                cfg.providers.gemini.model = model;
+            }
+        }
+        if let Ok(base_url) = std::env::var("JARVIS_GEMINI_BASE_URL") {
+            if !base_url.trim().is_empty() {
+                cfg.providers.gemini.base_url = base_url;
+            }
+        }
+        if let Ok(model) = std::env::var("JARVIS_COPILOT_MODEL") {
+            if !model.trim().is_empty() {
+                cfg.providers.copilot.model = model;
+            }
+        }
+        if let Ok(mock) = std::env::var("JARVIS_COPILOT_MOCK") {
+            let v = mock.trim().to_ascii_lowercase();
+            if v == "1" || v == "true" {
+                cfg.providers.copilot.mock_mode = true;
+            }
+        }
+        if let Ok(base_url) = std::env::var("JARVIS_COPILOT_BYOK_BASE_URL") {
+            let trimmed = base_url.trim().to_string();
+            if !trimmed.is_empty() {
+                let byok = cfg
+                    .providers
+                    .copilot
+                    .byok
+                    .get_or_insert_with(|| CopilotByokConfig {
+                        provider_type: default_copilot_byok_type(),
+                        wire_api: default_copilot_byok_wire_api(),
+                        base_url: trimmed.clone(),
+                        api_key_env: default_gemini_key_env(),
+                        bearer_token_env: None,
+                        azure_api_version: None,
+                    });
+                byok.base_url = trimmed;
+            }
+        }
+        if let Some(byok) = cfg.providers.copilot.byok.as_mut() {
+            if let Ok(provider_type) = std::env::var("JARVIS_COPILOT_BYOK_TYPE") {
+                if !provider_type.trim().is_empty() {
+                    byok.provider_type = provider_type.trim().to_string();
+                }
+            }
+            if let Ok(wire_api) = std::env::var("JARVIS_COPILOT_BYOK_WIRE_API") {
+                if !wire_api.trim().is_empty() {
+                    byok.wire_api = wire_api.trim().to_string();
+                }
+            }
+            if let Ok(key_env) = std::env::var("JARVIS_COPILOT_BYOK_API_KEY_ENV") {
+                if !key_env.trim().is_empty() {
+                    byok.api_key_env = key_env.trim().to_string();
+                }
+            }
+            if let Ok(bearer_env) = std::env::var("JARVIS_COPILOT_BYOK_BEARER_TOKEN_ENV") {
+                if !bearer_env.trim().is_empty() {
+                    byok.bearer_token_env = Some(bearer_env.trim().to_string());
+                }
             }
         }
 
@@ -136,41 +198,106 @@ pub struct ProvidersConfig {
     #[serde(default = "default_provider_name")]
     pub default: String,
     #[serde(default)]
+    pub gemini: GeminiConfig,
+    #[serde(default)]
     pub openai_compat: OpenAiCompatConfig,
     #[serde(default)]
     pub copilot: CopilotSidecarConfig,
+    /// Additional user-defined OpenAI-compatible provider profiles (e.g. ollama, openrouter, groq, azure).
+    #[serde(default)]
+    pub custom: HashMap<String, OpenAiCompatConfig>,
 }
 
 impl Default for ProvidersConfig {
     fn default() -> Self {
         Self {
             default: default_provider_name(),
+            gemini: GeminiConfig::default(),
             openai_compat: OpenAiCompatConfig::default(),
             copilot: CopilotSidecarConfig::default(),
+            custom: HashMap::new(),
         }
     }
 }
 
 fn default_provider_name() -> String {
-    "openai_compat".to_string()
+    "gemini".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiConfig {
+    #[serde(default = "default_gemini_base")]
+    pub base_url: String,
+    #[serde(default = "default_gemini_model")]
+    pub model: String,
+    #[serde(default = "default_gemini_key_env")]
+    pub api_key_env: String,
+    #[serde(default = "default_gemini_models")]
+    pub available_models: Vec<String>,
+}
+
+impl Default for GeminiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_gemini_base(),
+            model: default_gemini_model(),
+            api_key_env: default_gemini_key_env(),
+            available_models: default_gemini_models(),
+        }
+    }
+}
+
+fn default_gemini_base() -> String {
+    "https://generativelanguage.googleapis.com/v1beta".to_string()
+}
+
+fn default_gemini_model() -> String {
+    "gemini-2.5-flash".to_string()
+}
+
+fn default_gemini_key_env() -> String {
+    "GEMINI_API_KEY".to_string()
+}
+
+fn default_gemini_models() -> Vec<String> {
+    vec![
+        "gemini-2.5-flash".to_string(),
+        "gemini-2.5-pro".to_string(),
+        "gemini-3.1-pro-preview".to_string(),
+        "gemini-3.5-flash-lite".to_string(),
+        "gemini-3.8-flash".to_string(),
+        "gemini-4-hydrogen".to_string(),
+        "gemini-4-neon".to_string(),
+        "gemini-4-carbon".to_string(),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiCompatConfig {
+    #[serde(default)]
+    pub label: Option<String>,
     #[serde(default = "default_openai_base")]
     pub base_url: String,
     #[serde(default = "default_openai_model")]
     pub model: String,
     #[serde(default = "default_openai_key_env")]
     pub api_key_env: String,
+    #[serde(default)]
+    pub available_models: Vec<String>,
 }
 
 impl Default for OpenAiCompatConfig {
     fn default() -> Self {
         Self {
+            label: None,
             base_url: default_openai_base(),
             model: default_openai_model(),
             api_key_env: default_openai_key_env(),
+            available_models: vec![
+                "gpt-4o-mini".to_string(),
+                "gpt-4o".to_string(),
+                "gpt-4.1".to_string(),
+            ],
         }
     }
 }
@@ -188,7 +315,39 @@ fn default_openai_key_env() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopilotByokConfig {
+    /// Copilot SDK BYOK provider type: "openai", "azure", or "anthropic"
+    #[serde(rename = "type", default = "default_copilot_byok_type")]
+    pub provider_type: String,
+    /// Wire API format for openai/azure providers: "completions" (default) or "responses"
+    #[serde(default = "default_copilot_byok_wire_api")]
+    pub wire_api: String,
+    /// OpenAI-compatible or provider API base URL
+    /// (e.g. "https://generativelanguage.googleapis.com/v1beta/openai")
+    pub base_url: String,
+    /// Environment variable holding the BYOK API key (e.g. "GEMINI_API_KEY")
+    #[serde(default)]
+    pub api_key_env: String,
+    /// Optional environment variable holding a bearer token (takes precedence over api_key_env)
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+    /// Optional Azure OpenAI API version (only applies when type = "azure")
+    #[serde(default)]
+    pub azure_api_version: Option<String>,
+}
+
+fn default_copilot_byok_type() -> String {
+    "openai".to_string()
+}
+
+fn default_copilot_byok_wire_api() -> String {
+    "completions".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CopilotSidecarConfig {
+    #[serde(default)]
+    pub label: Option<String>,
     #[serde(default = "default_node_cmd")]
     pub command: String,
     #[serde(default = "default_copilot_args")]
@@ -196,16 +355,24 @@ pub struct CopilotSidecarConfig {
     #[serde(default = "default_copilot_model")]
     pub model: String,
     #[serde(default)]
+    pub available_models: Vec<String>,
+    #[serde(default)]
     pub mock_mode: bool,
+    /// Optional BYOK provider passed through to `@github/copilot-sdk` `createSession({ provider })`.
+    #[serde(default)]
+    pub byok: Option<CopilotByokConfig>,
 }
 
 impl Default for CopilotSidecarConfig {
     fn default() -> Self {
         Self {
+            label: None,
             command: default_node_cmd(),
             args: default_copilot_args(),
             model: default_copilot_model(),
+            available_models: Vec::new(),
             mock_mode: false,
+            byok: None,
         }
     }
 }
@@ -219,7 +386,7 @@ fn default_copilot_args() -> Vec<String> {
 }
 
 fn default_copilot_model() -> String {
-    "gpt-4.1".to_string()
+    "gemini-4-hydrogen".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

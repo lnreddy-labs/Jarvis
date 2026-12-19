@@ -3,29 +3,28 @@ id: daily-briefing
 name: Daily Morning Briefing
 version: 1.0.0
 description: Synthesizes overnight runs, pending approvals, cross-agent semantic memories, and active priorities into a concise 8:30 AM briefing.
-enabled: true
+enabled: false
 max_steps: 6
 triggers:
-  - type: cron
-    # Every day at 03:00 UTC (8:30 AM IST)
-    expression: "0 0 3 * * *"
-  - type: manual
+- type: cron
+  expression: 0 0 3 * * *
+- type: manual
 mcp_servers: []
 tools:
-  - get_workspace_digest
-  - memory_search
-  - memory_write
-  - teams_post_message
+- get_workspace_digest
+- memory_search
+- memory_write
+- teams_post_message
 permissions:
   network: restricted
   filesystem: read-only
   execution: sandbox-only
   auto_approve_tools:
-    - get_workspace_digest
-    - memory_search
-    - memory_write
+  - get_workspace_digest
+  - memory_search
+  - memory_write
   require_approval_tools:
-    - teams_post_message
+  - teams_post_message
 ---
 
 # Daily Morning Briefing Runbook

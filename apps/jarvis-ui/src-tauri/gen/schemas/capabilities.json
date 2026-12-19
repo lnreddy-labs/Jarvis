@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capabilities for Jarvis desktop control plane","local":true,"windows":["main"],"permissions":["core:default","notification:default"]}}

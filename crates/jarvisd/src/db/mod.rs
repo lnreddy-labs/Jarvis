@@ -1,17 +1,41 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use jarvis_core::{
-    ApprovalRecord, ApprovalStatus, BusEvent, CorrelationContext, EventKind, MessageRecord,
-    RunRecord, RunStatus, ThreadRecord,
+    ApprovalRecord, ApprovalStatus, BusEvent, ClarificationRecord, CorrelationContext, EventKind,
+    MessageRecord, RunRecord, RunStatus, SubagentRunRecord, SubagentToolCallRecord, ThreadRecord,
+    UpdateThreadRequest,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
 const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateThreadOptions {
+    pub harness: Option<String>,
+    pub working_directory: Option<String>,
+    pub permission_mode: Option<String>,
+    pub agent_mode: Option<String>,
+    pub enabled_mcp_servers: Option<Vec<String>>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub id: String,
+    pub scope: String,
+    pub key: String,
+    pub value: String,
+    pub embedding_model: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -40,30 +64,102 @@ impl Database {
         conn.execute_batch(MIGRATION_001)
             .context("failed to apply 001_initial.sql migration")?;
 
+        apply_additive_migrations(&conn).context("failed to apply additive schema migrations")?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
+    #[allow(dead_code)]
     pub fn create_thread(&self, agent_id: &str, title: &str) -> Result<ThreadRecord> {
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        self.create_thread_with_options(
+            agent_id,
+            title,
+            CreateThreadOptions::default(),
+            cwd.as_deref(),
+            &[],
+        )
+    }
+
+    pub fn create_thread_with_options(
+        &self,
+        agent_id: &str,
+        title: &str,
+        opts: CreateThreadOptions,
+        default_workdir: Option<&str>,
+        default_mcp_servers: &[String],
+    ) -> Result<ThreadRecord> {
         let now = Utc::now();
+        let harness = opts
+            .harness
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "copilot".to_string());
+        let permission_mode = normalize_permission_mode(opts.permission_mode.as_deref());
+        let agent_mode = normalize_agent_mode(opts.agent_mode.as_deref());
+        let working_directory = opts
+            .working_directory
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                default_workdir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            });
+        let enabled_mcp_servers = opts
+            .enabled_mcp_servers
+            .unwrap_or_else(|| default_mcp_servers.to_vec());
+        let model = opts
+            .model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let record = ThreadRecord {
             id: Uuid::new_v4().to_string(),
             agent_id: agent_id.to_string(),
             title: title.to_string(),
             status: "active".to_string(),
+            harness,
+            harness_session_id: None,
+            working_directory,
+            permission_mode,
+            agent_mode,
+            enabled_mcp_servers,
+            model,
             created_at: now,
             updated_at: now,
         };
+        let mcp_json = serde_json::to_string(&record.enabled_mcp_servers)?;
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO threads (id, agent_id, title, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO threads (
+                id, agent_id, title, status, harness, harness_session_id,
+                working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 record.id,
                 record.agent_id,
                 record.title,
                 record.status,
+                record.harness,
+                record.harness_session_id,
+                record.working_directory,
+                record.permission_mode,
+                record.agent_mode,
+                mcp_json,
+                record.model,
                 record.created_at.to_rfc3339(),
                 record.updated_at.to_rfc3339(),
             ],
@@ -71,56 +167,67 @@ impl Database {
         Ok(record)
     }
 
+    #[allow(dead_code)]
     pub fn get_or_create_default_thread(
         &self,
         agent_id: &str,
         default_title: &str,
     ) -> Result<ThreadRecord> {
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        self.get_or_create_default_thread_with_defaults(
+            agent_id,
+            default_title,
+            cwd.as_deref(),
+            &[],
+        )
+    }
+
+    pub fn get_or_create_default_thread_with_defaults(
+        &self,
+        agent_id: &str,
+        default_title: &str,
+        default_workdir: Option<&str>,
+        default_mcp_servers: &[String],
+    ) -> Result<ThreadRecord> {
         {
             let conn = self.conn.lock().expect("db mutex poisoned");
             let mut stmt = conn.prepare(
-                "SELECT id, agent_id, title, status, created_at, updated_at
+                "SELECT id, agent_id, title, status, harness, harness_session_id,
+                        working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                        created_at, updated_at
                  FROM threads
                  WHERE agent_id = ?1
                  ORDER BY updated_at DESC
                  LIMIT 1",
             )?;
             let existing = stmt
-                .query_row(params![agent_id], |row| {
-                    Ok(ThreadRecord {
-                        id: row.get(0)?,
-                        agent_id: row.get(1)?,
-                        title: row.get(2)?,
-                        status: row.get(3)?,
-                        created_at: parse_dt(&row.get::<_, String>(4)?),
-                        updated_at: parse_dt(&row.get::<_, String>(5)?),
-                    })
-                })
+                .query_row(params![agent_id], row_to_thread)
                 .optional()?;
             if let Some(thread) = existing {
                 return Ok(thread);
             }
         }
-        self.create_thread(agent_id, default_title)
+        self.create_thread_with_options(
+            agent_id,
+            default_title,
+            CreateThreadOptions::default(),
+            default_workdir,
+            default_mcp_servers,
+        )
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, status, created_at, updated_at
+            "SELECT id, agent_id, title, status, harness, harness_session_id,
+                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                    created_at, updated_at
              FROM threads WHERE id = ?1",
         )?;
         let res = stmt
-            .query_row(params![thread_id], |row| {
-                Ok(ThreadRecord {
-                    id: row.get(0)?,
-                    agent_id: row.get(1)?,
-                    title: row.get(2)?,
-                    status: row.get(3)?,
-                    created_at: parse_dt(&row.get::<_, String>(4)?),
-                    updated_at: parse_dt(&row.get::<_, String>(5)?),
-                })
-            })
+            .query_row(params![thread_id], row_to_thread)
             .optional()?;
         Ok(res)
     }
@@ -128,26 +235,112 @@ impl Database {
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, status, created_at, updated_at
+            "SELECT id, agent_id, title, status, harness, harness_session_id,
+                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                    created_at, updated_at
              FROM threads
              ORDER BY updated_at DESC
              LIMIT 100",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ThreadRecord {
-                id: row.get(0)?,
-                agent_id: row.get(1)?,
-                title: row.get(2)?,
-                status: row.get(3)?,
-                created_at: parse_dt(&row.get::<_, String>(4)?),
-                updated_at: parse_dt(&row.get::<_, String>(5)?),
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_thread)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn update_thread(
+        &self,
+        thread_id: &str,
+        patch: &UpdateThreadRequest,
+    ) -> Result<Option<ThreadRecord>> {
+        let Some(mut current) = self.get_thread(thread_id)? else {
+            return Ok(None);
+        };
+
+        if let Some(title) = patch.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            current.title = title.to_string();
+        }
+        if let Some(workdir) = patch.working_directory.as_deref() {
+            let trimmed = workdir.trim();
+            current.working_directory = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(mode) = patch.permission_mode.as_deref() {
+            current.permission_mode = normalize_permission_mode(Some(mode));
+        }
+        if let Some(mode) = patch.agent_mode.as_deref() {
+            current.agent_mode = normalize_agent_mode(Some(mode));
+        }
+        if let Some(servers) = patch.enabled_mcp_servers.as_ref() {
+            current.enabled_mcp_servers = servers.clone();
+        }
+        if let Some(model) = patch.model.as_deref() {
+            let trimmed = model.trim();
+            current.model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+
+        current.updated_at = Utc::now();
+        let mcp_json = serde_json::to_string(&current.enabled_mcp_servers)?;
+
+        {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            conn.execute(
+                "UPDATE threads
+                 SET title = ?1,
+                     working_directory = ?2,
+                     permission_mode = ?3,
+                     agent_mode = ?4,
+                     enabled_mcp_servers_json = ?5,
+                     model = ?6,
+                     updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    current.title,
+                    current.working_directory,
+                    current.permission_mode,
+                    current.agent_mode,
+                    mcp_json,
+                    current.model,
+                    current.updated_at.to_rfc3339(),
+                    thread_id,
+                ],
+            )?;
+        }
+
+        Ok(Some(current))
+    }
+
+    pub fn delete_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
+        let existing = self.get_thread(thread_id)?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        Ok(existing)
+    }
+
+    pub fn set_thread_harness_session_id(
+        &self,
+        thread_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE threads SET harness_session_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![session_id, now, thread_id],
+        )?;
+        Ok(())
     }
 
     pub fn append_message(
@@ -268,7 +461,9 @@ impl Database {
         error: Option<String>,
     ) -> Result<()> {
         let finished_at = match status {
-            RunStatus::Completed | RunStatus::Failed => Some(Utc::now().to_rfc3339()),
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Canceled => {
+                Some(Utc::now().to_rfc3339())
+            }
             _ => None,
         };
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -326,9 +521,24 @@ impl Database {
         tool_args: Value,
         reason: &str,
     ) -> Result<ApprovalRecord> {
+        let id = Uuid::new_v4().to_string();
+        self.create_approval_with_id(&id, run_id, thread_id, agent_id, tool_name, tool_args, reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_approval_with_id(
+        &self,
+        id: &str,
+        run_id: &str,
+        thread_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+        tool_args: Value,
+        reason: &str,
+    ) -> Result<ApprovalRecord> {
         let now = Utc::now();
         let record = ApprovalRecord {
-            id: Uuid::new_v4().to_string(),
+            id: id.to_string(),
             run_id: run_id.to_string(),
             thread_id: thread_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -539,6 +749,618 @@ impl Database {
         }
         Ok(out)
     }
+
+    pub fn list_all_memories(&self, limit: usize) -> Result<Vec<MemoryRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, key, value, updated_at
+             FROM memories
+             ORDER BY updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let updated_at = parse_dt(&row.get::<_, String>(4)?);
+            Ok(MemoryRecord {
+                id: row.get(0)?,
+                scope: row.get(1)?,
+                key: row.get(2)?,
+                value: row.get(3)?,
+                embedding_model: None,
+                created_at: updated_at,
+                updated_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_memory_record(
+        &self,
+        scope: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<MemoryRecord> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let new_id = Uuid::new_v4().to_string();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO memories (id, scope, key, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![new_id, scope, key, value, now_str],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, key, value, updated_at
+             FROM memories
+             WHERE scope = ?1 AND key = ?2",
+        )?;
+        let record = stmt.query_row(params![scope, key], |row| {
+            let updated_at = parse_dt(&row.get::<_, String>(4)?);
+            Ok(MemoryRecord {
+                id: row.get(0)?,
+                scope: row.get(1)?,
+                key: row.get(2)?,
+                value: row.get(3)?,
+                embedding_model: None,
+                created_at: updated_at,
+                updated_at,
+            })
+        })?;
+        Ok(record)
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let affected = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn search_memories(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        let pattern = format!("%{}%", query.trim().to_ascii_lowercase());
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut out = Vec::new();
+        if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, key, value, updated_at
+                 FROM memories
+                 WHERE (scope = ?1 OR scope = 'global')
+                   AND (LOWER(key) LIKE ?2 OR LOWER(value) LIKE ?2)
+                 ORDER BY updated_at DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![sc, pattern, limit as i64], |row| {
+                let updated_at = parse_dt(&row.get::<_, String>(4)?);
+                Ok(MemoryRecord {
+                    id: row.get(0)?,
+                    scope: row.get(1)?,
+                    key: row.get(2)?,
+                    value: row.get(3)?,
+                    embedding_model: None,
+                    created_at: updated_at,
+                    updated_at,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, key, value, updated_at
+                 FROM memories
+                 WHERE LOWER(key) LIKE ?1 OR LOWER(value) LIKE ?1
+                 ORDER BY updated_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, limit as i64], |row| {
+                let updated_at = parse_dt(&row.get::<_, String>(4)?);
+                Ok(MemoryRecord {
+                    id: row.get(0)?,
+                    scope: row.get(1)?,
+                    key: row.get(2)?,
+                    value: row.get(3)?,
+                    embedding_model: None,
+                    created_at: updated_at,
+                    updated_at,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn count_memories(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn create_clarification(
+        &self,
+        record: ClarificationRecord,
+    ) -> Result<ClarificationRecord> {
+        let options_json = serde_json::to_string(&record.options)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO clarifications (
+                id, run_id, thread_id, parent_thread_id, parent_run_id, correlation_id,
+                agent_id, agent_name, question, context, options_json, remember_key,
+                status, answer, remembered, created_at, answered_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                record.id,
+                record.run_id,
+                record.thread_id,
+                record.parent_thread_id,
+                record.parent_run_id,
+                record.correlation_id,
+                record.agent_id,
+                record.agent_name,
+                record.question,
+                record.context,
+                options_json,
+                record.remember_key,
+                record.status,
+                record.answer,
+                if record.remembered { 1i64 } else { 0i64 },
+                record.created_at.to_rfc3339(),
+                record.answered_at.map(|dt| dt.to_rfc3339()),
+            ],
+        )?;
+        Ok(record)
+    }
+
+    pub fn get_clarification(&self, id: &str) -> Result<Option<ClarificationRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, thread_id, parent_thread_id, parent_run_id, correlation_id,
+                    agent_id, agent_name, question, context, options_json, remember_key,
+                    status, answer, remembered, created_at, answered_at
+             FROM clarifications WHERE id = ?1",
+        )?;
+        let res = stmt
+            .query_row(params![id], row_to_clarification)
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn list_clarifications(&self, pending_only: bool) -> Result<Vec<ClarificationRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let sql = if pending_only {
+            "SELECT id, run_id, thread_id, parent_thread_id, parent_run_id, correlation_id,
+                    agent_id, agent_name, question, context, options_json, remember_key,
+                    status, answer, remembered, created_at, answered_at
+             FROM clarifications WHERE status = 'pending' ORDER BY created_at DESC LIMIT 100"
+        } else {
+            "SELECT id, run_id, thread_id, parent_thread_id, parent_run_id, correlation_id,
+                    agent_id, agent_name, question, context, options_json, remember_key,
+                    status, answer, remembered, created_at, answered_at
+             FROM clarifications ORDER BY created_at DESC LIMIT 100"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_clarification)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn answer_clarification(
+        &self,
+        id: &str,
+        answer: Option<String>,
+        remembered: bool,
+        dismissed: bool,
+    ) -> Result<Option<ClarificationRecord>> {
+        let status = if dismissed { "dismissed" } else { "answered" };
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            let updated = conn.execute(
+                "UPDATE clarifications
+                 SET status = ?1, answer = ?2, remembered = ?3, answered_at = ?4
+                 WHERE id = ?5 AND status = 'pending'",
+                params![
+                    status,
+                    answer,
+                    if remembered { 1i64 } else { 0i64 },
+                    now,
+                    id,
+                ],
+            )?;
+            if updated == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_clarification(id)
+    }
+
+    pub fn upsert_subagent_run(&self, record: &SubagentRunRecord) -> Result<()> {
+        let tool_calls_json = serde_json::to_string(&record.tool_calls)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO subagent_runs (
+                id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                name, display_name, agent_type, execution_mode, model,
+                description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+             )
+             VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                parent_subagent_id = COALESCE(excluded.parent_subagent_id, subagent_runs.parent_subagent_id),
+                tool_call_id = COALESCE(excluded.tool_call_id, subagent_runs.tool_call_id),
+                name = excluded.name,
+                display_name = excluded.display_name,
+                agent_type = COALESCE(excluded.agent_type, subagent_runs.agent_type),
+                execution_mode = COALESCE(excluded.execution_mode, subagent_runs.execution_mode),
+                model = COALESCE(excluded.model, subagent_runs.model),
+                description = COALESCE(excluded.description, subagent_runs.description),
+                prompt = COALESCE(excluded.prompt, subagent_runs.prompt),
+                status = excluded.status,
+                tool_calls_json = excluded.tool_calls_json,
+                output_text = COALESCE(excluded.output_text, subagent_runs.output_text),
+                reasoning_text = COALESCE(excluded.reasoning_text, subagent_runs.reasoning_text),
+                error = COALESCE(excluded.error, subagent_runs.error),
+                total_tool_calls = excluded.total_tool_calls,
+                total_tokens = COALESCE(excluded.total_tokens, subagent_runs.total_tokens),
+                duration_ms = COALESCE(excluded.duration_ms, subagent_runs.duration_ms),
+                finished_at = COALESCE(excluded.finished_at, subagent_runs.finished_at)",
+            params![
+                record.id,
+                record.subagent_id,
+                record.run_id,
+                record.thread_id,
+                record.parent_subagent_id,
+                record.tool_call_id,
+                record.name,
+                record.display_name,
+                record.agent_type,
+                record.execution_mode,
+                record.model,
+                record.description,
+                record.prompt,
+                record.status,
+                tool_calls_json,
+                record.output_text,
+                record.reasoning_text,
+                record.error,
+                record.total_tool_calls as i64,
+                record.total_tokens.map(|v| v as i64),
+                record.duration_ms.map(|v| v as i64),
+                record.started_at.to_rfc3339(),
+                record.finished_at.map(|dt| dt.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_subagent_runs(
+        &self,
+        thread_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SubagentRunRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let capped = limit.clamp(1, 500) as i64;
+        let mut out = Vec::new();
+        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                        name, display_name, agent_type, execution_mode, model,
+                        description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                        error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                 FROM subagent_runs
+                 WHERE thread_id = ?1
+                 ORDER BY started_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![tid, capped], row_to_subagent_run)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                        name, display_name, agent_type, execution_mode, model,
+                        description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                        error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                 FROM subagent_runs
+                 ORDER BY started_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![capped], row_to_subagent_run)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_subagent_run(&self, id: &str) -> Result<Option<SubagentRunRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                    name, display_name, agent_type, execution_mode, model,
+                    description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                    error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+             FROM subagent_runs
+             WHERE id = ?1",
+            params![id],
+            row_to_subagent_run,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn finalize_running_subagents_for_run(
+        &self,
+        run_id: &str,
+        final_status: &str,
+        error: Option<&str>,
+    ) -> Result<Vec<SubagentRunRecord>> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                    name, display_name, agent_type, execution_mode, model,
+                    description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                    error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+             FROM subagent_runs
+             WHERE run_id = ?1 AND status = 'running'",
+        )?;
+        let rows = stmt.query_map(params![run_id], row_to_subagent_run)?;
+        let mut updated = Vec::new();
+        for r in rows {
+            let mut rec = r?;
+            rec.status = final_status.to_string();
+            if let Some(err) = error {
+                if rec.error.is_none() {
+                    rec.error = Some(err.to_string());
+                }
+            }
+            rec.finished_at = Some(now);
+            if rec.duration_ms.is_none() {
+                let elapsed = (now - rec.started_at).num_milliseconds().max(0) as u64;
+                rec.duration_ms = Some(elapsed);
+            }
+            for tc in &mut rec.tool_calls {
+                if tc.status == "running" {
+                    tc.status = if final_status == "completed" {
+                        "completed".to_string()
+                    } else {
+                        "failed".to_string()
+                    };
+                    tc.finished_at = Some(now);
+                }
+            }
+            let tc_json = serde_json::to_string(&rec.tool_calls)?;
+            conn.execute(
+                "UPDATE subagent_runs
+                 SET status = ?2, error = ?3, tool_calls_json = ?4, duration_ms = ?5, finished_at = ?6
+                 WHERE id = ?1",
+                params![
+                    rec.id,
+                    rec.status,
+                    rec.error,
+                    tc_json,
+                    rec.duration_ms.map(|v| v as i64),
+                    now_str,
+                ],
+            )?;
+            updated.push(rec);
+        }
+        Ok(updated)
+    }
+}
+
+fn apply_additive_migrations(conn: &Connection) -> Result<()> {
+    let mut cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for r in rows {
+            cols.insert(r?);
+        }
+    }
+
+    let thread_columns: &[(&str, &str)] = &[
+        ("harness", "ALTER TABLE threads ADD COLUMN harness TEXT NOT NULL DEFAULT 'copilot'"),
+        ("harness_session_id", "ALTER TABLE threads ADD COLUMN harness_session_id TEXT"),
+        ("working_directory", "ALTER TABLE threads ADD COLUMN working_directory TEXT"),
+        ("permission_mode", "ALTER TABLE threads ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'manual'"),
+        ("agent_mode", "ALTER TABLE threads ADD COLUMN agent_mode TEXT NOT NULL DEFAULT 'interactive'"),
+        ("enabled_mcp_servers_json", "ALTER TABLE threads ADD COLUMN enabled_mcp_servers_json TEXT NOT NULL DEFAULT '[]'"),
+        ("model", "ALTER TABLE threads ADD COLUMN model TEXT"),
+    ];
+
+    for (col_name, ddl) in thread_columns {
+        if !cols.contains(*col_name) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clarifications (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            parent_thread_id TEXT,
+            parent_run_id TEXT,
+            correlation_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            agent_name TEXT NOT NULL,
+            question TEXT NOT NULL,
+            context TEXT,
+            options_json TEXT NOT NULL DEFAULT '[]',
+            remember_key TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            answer TEXT,
+            remembered INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            answered_at TEXT,
+            FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
+            FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_clarifications_status_created
+            ON clarifications (status, created_at DESC);
+        CREATE TABLE IF NOT EXISTS subagent_runs (
+            id TEXT PRIMARY KEY,
+            subagent_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            parent_subagent_id TEXT,
+            tool_call_id TEXT,
+            name TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            agent_type TEXT,
+            execution_mode TEXT,
+            model TEXT,
+            description TEXT,
+            prompt TEXT,
+            status TEXT NOT NULL DEFAULT 'running',
+            tool_calls_json TEXT NOT NULL DEFAULT '[]',
+            output_text TEXT,
+            reasoning_text TEXT,
+            error TEXT,
+            total_tool_calls INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER,
+            duration_ms INTEGER,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
+            FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_subagent_runs_thread_started
+            ON subagent_runs (thread_id, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_subagent_runs_status_started
+            ON subagent_runs (status, started_at DESC);",
+    )?;
+
+    Ok(())
+}
+
+fn normalize_permission_mode(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("allow-all") | Some("allow_all") | Some("autopilot") | Some("auto") => {
+            "allow-all".to_string()
+        }
+        Some("assisted") => "assisted".to_string(),
+        _ => "manual".to_string(),
+    }
+}
+
+fn normalize_agent_mode(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("plan") => "plan".to_string(),
+        Some("autopilot") => "autopilot".to_string(),
+        _ => "interactive".to_string(),
+    }
+}
+
+fn row_to_thread(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
+    let mcp_json: String = row.get(9)?;
+    let enabled_mcp_servers: Vec<String> =
+        serde_json::from_str(&mcp_json).unwrap_or_default();
+    let harness: String = row.get(4)?;
+    let permission_mode: String = row.get(7)?;
+    let agent_mode: String = row.get(8)?;
+    Ok(ThreadRecord {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        title: row.get(2)?,
+        status: row.get(3)?,
+        harness: if harness.trim().is_empty() {
+            "copilot".to_string()
+        } else {
+            harness
+        },
+        harness_session_id: row.get(5)?,
+        working_directory: row.get(6)?,
+        permission_mode: normalize_permission_mode(Some(&permission_mode)),
+        agent_mode: normalize_agent_mode(Some(&agent_mode)),
+        enabled_mcp_servers,
+        model: row.get(10)?,
+        created_at: parse_dt(&row.get::<_, String>(11)?),
+        updated_at: parse_dt(&row.get::<_, String>(12)?),
+    })
+}
+
+fn row_to_clarification(row: &Row<'_>) -> rusqlite::Result<ClarificationRecord> {
+    let options_json: String = row.get(10)?;
+    let options: Vec<String> = serde_json::from_str(&options_json).unwrap_or_default();
+    let remembered_int: i64 = row.get(14)?;
+    let answered_str: Option<String> = row.get(16)?;
+    Ok(ClarificationRecord {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        thread_id: row.get(2)?,
+        parent_thread_id: row.get(3)?,
+        parent_run_id: row.get(4)?,
+        correlation_id: row.get(5)?,
+        agent_id: row.get(6)?,
+        agent_name: row.get(7)?,
+        question: row.get(8)?,
+        context: row.get(9)?,
+        options,
+        remember_key: row.get(11)?,
+        status: row.get(12)?,
+        answer: row.get(13)?,
+        remembered: remembered_int != 0,
+        created_at: parse_dt(&row.get::<_, String>(15)?),
+        answered_at: answered_str.map(|s| parse_dt(&s)),
+    })
+}
+
+fn row_to_subagent_run(row: &Row<'_>) -> rusqlite::Result<SubagentRunRecord> {
+    let tool_calls_json: String = row.get(14)?;
+    let tool_calls: Vec<SubagentToolCallRecord> =
+        serde_json::from_str(&tool_calls_json).unwrap_or_default();
+    let total_tool_calls: i64 = row.get(18)?;
+    let total_tokens: Option<i64> = row.get(19)?;
+    let duration_ms: Option<i64> = row.get(20)?;
+    let finished_str: Option<String> = row.get(22)?;
+    Ok(SubagentRunRecord {
+        id: row.get(0)?,
+        subagent_id: row.get(1)?,
+        run_id: row.get(2)?,
+        thread_id: row.get(3)?,
+        parent_subagent_id: row.get(4)?,
+        tool_call_id: row.get(5)?,
+        name: row.get(6)?,
+        display_name: row.get(7)?,
+        agent_type: row.get(8)?,
+        execution_mode: row.get(9)?,
+        model: row.get(10)?,
+        description: row.get(11)?,
+        prompt: row.get(12)?,
+        status: row.get(13)?,
+        tool_calls,
+        output_text: row.get(15)?,
+        reasoning_text: row.get(16)?,
+        error: row.get(17)?,
+        total_tool_calls: total_tool_calls.max(0) as usize,
+        total_tokens: total_tokens.map(|v| v.max(0) as u64),
+        duration_ms: duration_ms.map(|v| v.max(0) as u64),
+        started_at: parse_dt(&row.get::<_, String>(21)?),
+        finished_at: finished_str.map(|s| parse_dt(&s)),
+    })
 }
 
 fn parse_dt(s: &str) -> DateTime<Utc> {

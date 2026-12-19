@@ -26,12 +26,38 @@ pub struct AgentSummary {
     pub mcp_servers: Vec<String>,
 }
 
+fn default_harness() -> String {
+    "copilot".to_string()
+}
+
+fn default_permission_mode() -> String {
+    "manual".to_string()
+}
+
+fn default_agent_mode() -> String {
+    "interactive".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadRecord {
     pub id: String,
     pub agent_id: String,
     pub title: String,
     pub status: String,
+    #[serde(default = "default_harness")]
+    pub harness: String,
+    #[serde(default)]
+    pub harness_session_id: Option<String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
+    #[serde(default = "default_agent_mode")]
+    pub agent_mode: String,
+    #[serde(default)]
+    pub enabled_mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -96,9 +122,11 @@ pub struct ApprovalRecord {
 pub enum RunStatus {
     Running,
     WaitingApproval,
+    WaitingInput,
     WaitingAuth,
     Completed,
     Failed,
+    Canceled,
 }
 
 impl RunStatus {
@@ -106,18 +134,22 @@ impl RunStatus {
         match self {
             Self::Running => "running",
             Self::WaitingApproval => "waiting_approval",
+            Self::WaitingInput => "waiting_input",
             Self::WaitingAuth => "waiting_auth",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Canceled => "canceled",
         }
     }
 
     pub fn from_db(s: &str) -> Self {
         match s {
             "waiting_approval" => Self::WaitingApproval,
+            "waiting_input" => Self::WaitingInput,
             "waiting_auth" => Self::WaitingAuth,
             "completed" => Self::Completed,
             "failed" => Self::Failed,
+            "canceled" => Self::Canceled,
             _ => Self::Running,
         }
     }
@@ -138,16 +170,71 @@ pub struct RunRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClarificationRecord {
+    pub id: String,
+    pub run_id: String,
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub correlation_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub question: String,
+    pub context: Option<String>,
+    pub options: Vec<String>,
+    pub remember_key: Option<String>,
+    pub status: String, // "pending" | "answered" | "dismissed"
+    pub answer: Option<String>,
+    pub remembered: bool,
+    pub created_at: DateTime<Utc>,
+    pub answered_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriggerAgentRequest {
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub fresh_thread: Option<bool>,
+    #[serde(default)]
+    pub attachments: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateMessageRequest {
     pub content: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub attachments: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateThreadRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub agent_mode: Option<String>,
+    #[serde(default)]
+    pub enabled_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApprovalGrantRule {
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub ttl_hours: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,4 +242,187 @@ pub struct ApprovalDecisionRequest {
     pub approved: bool,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub grant_rule: Option<ApprovalGrantRule>,
+}
+
+impl ApprovalDecisionRequest {
+    pub fn resolved_scope(&self) -> &'static str {
+        let candidate = self
+            .scope
+            .as_deref()
+            .or_else(|| self.grant_rule.as_ref().and_then(|r| r.scope.as_deref()))
+            .map(str::trim)
+            .unwrap_or("once");
+        if candidate.eq_ignore_ascii_case("session")
+            || candidate.eq_ignore_ascii_case("agent_tool")
+            || candidate.eq_ignore_ascii_case("approve-for-session")
+        {
+            "session"
+        } else {
+            "once"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessCapabilities {
+    pub filesystem: bool,
+    pub shell: bool,
+    pub mcp: bool,
+    pub subagents: bool,
+    pub streaming: bool,
+    pub approvals: bool,
+    pub clarifications: bool,
+    pub infinite_sessions: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessToolSummary {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessStatusResponse {
+    pub active_harness: String,
+    pub capabilities: HarnessCapabilities,
+    pub builtin_tools: Vec<HarnessToolSummary>,
+    pub default_working_directory: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentToolCallRecord {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: Value,
+    pub status: String,
+    #[serde(default)]
+    pub result_preview: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentRunRecord {
+    pub id: String,
+    pub subagent_id: String,
+    pub run_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub parent_subagent_id: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    pub name: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    #[serde(default)]
+    pub execution_mode: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub tool_calls: Vec<SubagentToolCallRecord>,
+    #[serde(default)]
+    pub output_text: Option<String>,
+    #[serde(default)]
+    pub reasoning_text: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub total_tool_calls: usize,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationRunSummary {
+    pub id: String,
+    pub thread_id: String,
+    pub trigger_source: String,
+    pub status: RunStatus,
+    pub steps_taken: usize,
+    pub error: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationRecord {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub enabled: bool,
+    pub instructions: String,
+    pub triggers: Vec<TriggerSpec>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub working_directory: Option<String>,
+    pub permission_mode: String,
+    pub agent_mode: String,
+    pub fresh_thread_per_run: bool,
+    pub max_steps: usize,
+    pub mcp_servers: Vec<String>,
+    pub tools: Vec<String>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_run: Option<AutomationRunSummary>,
+    pub recent_runs: Vec<AutomationRunSummary>,
+    pub total_runs: usize,
+    pub failed_runs: usize,
+    pub active_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertAutomationRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_automation_enabled")]
+    pub enabled: bool,
+    pub instructions: String,
+    #[serde(default)]
+    pub triggers: Vec<TriggerSpec>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub agent_mode: Option<String>,
+    #[serde(default)]
+    pub fresh_thread_per_run: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+}
+
+fn default_automation_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToggleAutomationRequest {
+    pub enabled: bool,
 }

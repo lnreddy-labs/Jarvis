@@ -115,11 +115,23 @@ pub struct AgentFrontmatter {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     /// Optional provider override ("openai_compat" or "copilot")
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Optional model override
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional working directory for automation runs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+    /// Optional permission mode ("manual" | "assisted" | "allow-all")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Optional agent mode ("interactive" | "plan" | "autopilot")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_mode: Option<String>,
+    /// Whether each triggered automation run should start in a fresh thread (defaults to true)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_thread_per_run: Option<bool>,
     /// Maximum tool-call loop steps per run
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
@@ -196,6 +208,19 @@ impl AgentDefinition {
             instructions: markdown_body,
             source_path,
         })
+    }
+
+    /// Serialize this agent definition back to a valid `AGENT.md` file with YAML frontmatter.
+    pub fn to_markdown_string(&self) -> Result<String> {
+        let yaml = serde_yaml::to_string(&self.meta)
+            .context("failed to serialize AGENT.md frontmatter to YAML")?;
+        let yaml_trimmed = yaml.trim_start_matches("---\n").trim();
+        let body = self.instructions.trim();
+        if body.is_empty() {
+            Ok(format!("---\n{yaml_trimmed}\n---\n"))
+        } else {
+            Ok(format!("---\n{yaml_trimmed}\n---\n\n{body}\n"))
+        }
     }
 }
 

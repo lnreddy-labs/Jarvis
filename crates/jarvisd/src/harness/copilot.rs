@@ -1,0 +1,1046 @@
+use crate::harness::{
+    AgentHarness, HarnessEvent, HarnessToolExecution, HarnessTurnRequest, HarnessTurnResult,
+};
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use jarvis_core::config::{CopilotByokConfig, CopilotSidecarConfig};
+use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use uuid::Uuid;
+
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+type StreamMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<HarnessEvent>>>>;
+
+struct HarnessWorker {
+    _child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: PendingMap,
+    request_streams: StreamMap,
+    session_streams: StreamMap,
+    alive: Arc<AtomicBool>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+}
+
+impl HarnessWorker {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn stderr_summary(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .ok()
+            .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default()
+    }
+}
+
+/// Drop guard that cancels an in-flight Copilot SDK session turn if the caller future is dropped.
+struct CancelSessionTurnGuard {
+    rpc_id: String,
+    session_id: String,
+    armed: bool,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: PendingMap,
+    request_streams: StreamMap,
+    session_streams: StreamMap,
+    alive: Arc<AtomicBool>,
+}
+
+impl CancelSessionTurnGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelSessionTurnGuard {
+    fn drop(&mut self) {
+        let rpc_id = self.rpc_id.clone();
+        let session_id = self.session_id.clone();
+        let armed = self.armed;
+        let stdin = Arc::clone(&self.stdin);
+        let pending = Arc::clone(&self.pending);
+        let request_streams = Arc::clone(&self.request_streams);
+        let session_streams = Arc::clone(&self.session_streams);
+        let alive = Arc::clone(&self.alive);
+
+        tokio::spawn(async move {
+            pending.lock().await.remove(&rpc_id);
+            request_streams.lock().await.remove(&rpc_id);
+            session_streams.lock().await.remove(&session_id);
+
+            if !armed || !alive.load(Ordering::Acquire) {
+                return;
+            }
+
+            let cancel_req = json!({
+                "jsonrpc": "2.0",
+                "method": "session.cancel",
+                "params": {
+                    "request_id": rpc_id,
+                    "session_id": session_id,
+                }
+            });
+            if let Ok(mut line) = serde_json::to_string(&cancel_req) {
+                line.push('\n');
+                let mut guard = stdin.lock().await;
+                let _ = guard.write_all(line.as_bytes()).await;
+                let _ = guard.flush().await;
+            }
+        });
+    }
+}
+
+/// Session-native `@github/copilot-sdk` harness communicating with `sidecars/copilot-bridge`
+/// over persistent newline-delimited JSON-RPC 2.0 on stdio.
+pub struct CopilotSdkHarness {
+    cfg: CopilotSidecarConfig,
+    worker: Mutex<Option<Arc<HarnessWorker>>>,
+    cached_tools: RwLock<Option<Vec<HarnessToolSummary>>>,
+}
+
+impl CopilotSdkHarness {
+    pub fn new(cfg: CopilotSidecarConfig) -> Self {
+        Self {
+            cfg,
+            worker: Mutex::new(None),
+            cached_tools: RwLock::new(None),
+        }
+    }
+
+    fn is_local_byok(byok: &CopilotByokConfig) -> bool {
+        byok.base_url.contains("localhost") || byok.base_url.contains("127.0.0.1")
+    }
+
+    fn resolve_byok_credentials(byok: &CopilotByokConfig) -> (Option<String>, Option<String>) {
+        let api_key = if !byok.api_key_env.trim().is_empty() {
+            std::env::var(byok.api_key_env.trim())
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
+        let bearer_token = byok
+            .bearer_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| std::env::var(name).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        (api_key, bearer_token)
+    }
+
+    fn build_byok_payload(&self) -> Result<Option<Value>> {
+        if self.cfg.mock_mode {
+            return Ok(None);
+        }
+        let Some(byok) = self.cfg.byok.as_ref() else {
+            return Ok(None);
+        };
+        let base_url = byok.base_url.trim();
+        if base_url.is_empty() {
+            return Ok(None);
+        }
+
+        let (api_key, bearer_token) = Self::resolve_byok_credentials(byok);
+        if api_key.is_none() && bearer_token.is_none() && !Self::is_local_byok(byok) {
+            let env_hint = byok
+                .bearer_token_env
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(if byok.api_key_env.trim().is_empty() {
+                    "GEMINI_API_KEY"
+                } else {
+                    byok.api_key_env.trim()
+                });
+            return Err(anyhow!(
+                "missing BYOK credentials in env var `{env_hint}` for Copilot SDK harness — set it in .env and restart jarvisd"
+            ));
+        }
+
+        let provider_type = if byok.provider_type.trim().is_empty() {
+            "openai"
+        } else {
+            byok.provider_type.trim()
+        };
+        let wire_api = if byok.wire_api.trim().is_empty() {
+            "completions"
+        } else {
+            byok.wire_api.trim()
+        };
+
+        let mut obj = json!({
+            "type": provider_type,
+            "baseUrl": base_url,
+        });
+        if provider_type.eq_ignore_ascii_case("openai")
+            || provider_type.eq_ignore_ascii_case("azure")
+        {
+            obj["wireApi"] = json!(wire_api);
+        }
+        if let Some(token) = bearer_token {
+            obj["bearerToken"] = json!(token);
+        } else if let Some(key) = api_key {
+            obj["apiKey"] = json!(key);
+        }
+        if provider_type.eq_ignore_ascii_case("azure") {
+            if let Some(ver) = byok
+                .azure_api_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj["azure"] = json!({ "apiVersion": ver });
+            }
+        }
+
+        Ok(Some(obj))
+    }
+
+    async fn get_existing_worker(&self) -> Option<Arc<HarnessWorker>> {
+        let guard = self.worker.lock().await;
+        guard.as_ref().filter(|w| w.is_alive()).cloned()
+    }
+
+    async fn get_or_spawn_worker(&self) -> Result<Arc<HarnessWorker>> {
+        let mut guard = self.worker.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let mut cmd = Command::new(&self.cfg.command);
+        cmd.args(&self.cfg.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if self.cfg.mock_mode {
+            cmd.env("JARVIS_COPILOT_MOCK", "1");
+        }
+        if let Some(byok) = &self.cfg.byok {
+            if !byok.base_url.trim().is_empty() {
+                cmd.env("JARVIS_COPILOT_BYOK_BASE_URL", byok.base_url.trim());
+                cmd.env("JARVIS_COPILOT_BYOK_TYPE", byok.provider_type.trim());
+                cmd.env("JARVIS_COPILOT_BYOK_WIRE_API", byok.wire_api.trim());
+                if !byok.api_key_env.trim().is_empty() {
+                    cmd.env("JARVIS_COPILOT_BYOK_API_KEY_ENV", byok.api_key_env.trim());
+                }
+            }
+        }
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn Copilot SDK harness sidecar (`{} {:?}`). Run `npm run sidecar:build` first.",
+                self.cfg.command, self.cfg.args
+            )
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("failed to open Copilot harness stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("failed to open Copilot harness stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("failed to open Copilot harness stderr"))?;
+
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let request_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let session_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let stderr_tail: Arc<StdMutex<VecDeque<String>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(32)));
+
+        // Capture sidecar stderr for diagnostics
+        {
+            let stderr_tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    tracing::debug!(
+                        target: "copilot_harness",
+                        stderr = %trimmed,
+                        "Copilot harness stderr"
+                    );
+                    if let Ok(mut buf) = stderr_tail.lock() {
+                        if buf.len() >= 30 {
+                            buf.pop_front();
+                        }
+                        buf.push_back(trimmed.to_string());
+                    }
+                }
+            });
+        }
+
+        // Route JSON-RPC responses and streaming notifications from stdout
+        {
+            let pending = Arc::clone(&pending);
+            let request_streams = Arc::clone(&request_streams);
+            let session_streams = Arc::clone(&session_streams);
+            let alive = Arc::clone(&alive);
+            let stderr_tail = Arc::clone(&stderr_tail);
+
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(raw_line)) = reader.next_line().await {
+                    let trimmed = raw_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let frame: Value = match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                line = %trimmed,
+                                "Ignoring non-JSON line from Copilot harness stdout"
+                            );
+                            continue;
+                        }
+                    };
+
+                    if let Some(id) = frame.get("id").and_then(|v| v.as_str()) {
+                        let tx = pending.lock().await.remove(id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Ok(frame));
+                        }
+                        continue;
+                    }
+
+                    if let Some(method) = frame.get("method").and_then(|v| v.as_str()) {
+                        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                        if let Some(event) = parse_notification_event(method, &params) {
+                            let req_id = params.get("request_id").and_then(|v| v.as_str());
+                            let sess_id = params.get("session_id").and_then(|v| v.as_str());
+
+                            let sender = if let Some(rid) = req_id {
+                                request_streams.lock().await.get(rid).cloned()
+                            } else {
+                                None
+                            };
+                            let sender = match sender {
+                                Some(s) => Some(s),
+                                None => {
+                                    if let Some(sid) = sess_id {
+                                        session_streams.lock().await.get(sid).cloned()
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+
+                            if let Some(tx) = sender {
+                                let _ = tx.send(event);
+                            }
+                        }
+                    }
+                }
+
+                alive.store(false, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let stderr_msg = stderr_tail
+                    .lock()
+                    .ok()
+                    .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default();
+
+                request_streams.lock().await.clear();
+                session_streams.lock().await.clear();
+
+                let mut pending_guard = pending.lock().await;
+                for (_, tx) in pending_guard.drain() {
+                    let err = if stderr_msg.is_empty() {
+                        anyhow!("Copilot harness sidecar closed stdout unexpectedly")
+                    } else {
+                        anyhow!("Copilot harness sidecar exited unexpectedly: {stderr_msg}")
+                    };
+                    let _ = tx.send(Err(err));
+                }
+            });
+        }
+
+        let worker = Arc::new(HarnessWorker {
+            _child: child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            pending,
+            request_streams,
+            session_streams,
+            alive,
+            stderr_tail,
+        });
+        *guard = Some(Arc::clone(&worker));
+        Ok(worker)
+    }
+
+    async fn call_rpc(
+        &self,
+        worker: &Arc<HarnessWorker>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let rpc_id = Uuid::new_v4().to_string();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": method,
+            "params": params,
+        });
+
+        let mut line = serde_json::to_string(&request)?;
+        line.push('\n');
+
+        let (tx, rx) = oneshot::channel();
+        worker.pending.lock().await.insert(rpc_id.clone(), tx);
+
+        {
+            let mut stdin_guard = worker.stdin.lock().await;
+            if let Err(err) = stdin_guard.write_all(line.as_bytes()).await {
+                worker.pending.lock().await.remove(&rpc_id);
+                worker.alive.store(false, Ordering::Release);
+                return Err(anyhow!("failed writing `{method}` to Copilot harness: {err}"));
+            }
+            if let Err(err) = stdin_guard.flush().await {
+                worker.pending.lock().await.remove(&rpc_id);
+                worker.alive.store(false, Ordering::Release);
+                return Err(anyhow!("failed flushing Copilot harness stdin: {err}"));
+            }
+        }
+
+        let frame = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(frame))) => frame,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(_)) => {
+                let tail = worker.stderr_summary();
+                return Err(anyhow!(
+                    "Copilot harness closed before replying to `{method}`{}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                ));
+            }
+            Err(_) => {
+                worker.pending.lock().await.remove(&rpc_id);
+                return Err(anyhow!(
+                    "Copilot harness timed out after {}s on `{method}`",
+                    timeout.as_secs()
+                ));
+            }
+        };
+
+        if let Some(err) = frame.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            return Err(anyhow!("Copilot harness `{method}` error: {msg}"));
+        }
+
+        frame
+            .get("result")
+            .cloned()
+            .ok_or_else(|| anyhow!("missing `result` in Copilot harness `{method}` response"))
+    }
+}
+
+fn opt_nonempty_str(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent> {
+    match method {
+        "session.delta" => {
+            let delta = params.get("delta").and_then(|v| v.as_str())?.to_string();
+            if delta.is_empty() {
+                None
+            } else {
+                Some(HarnessEvent::Delta {
+                    delta,
+                    subagent_id: opt_nonempty_str(params, "subagent_id"),
+                })
+            }
+        }
+        "session.reasoning_delta" => {
+            let delta = params.get("delta").and_then(|v| v.as_str())?.to_string();
+            if delta.is_empty() {
+                None
+            } else {
+                Some(HarnessEvent::ReasoningDelta {
+                    delta,
+                    subagent_id: opt_nonempty_str(params, "subagent_id"),
+                })
+            }
+        }
+        "session.tool_start" => Some(HarnessEvent::ToolStart {
+            tool_call_id: params
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            tool_name: params
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string(),
+            arguments: params.get("arguments").cloned().unwrap_or(Value::Null),
+            subagent_id: opt_nonempty_str(params, "subagent_id"),
+            parent_tool_call_id: opt_nonempty_str(params, "parent_tool_call_id"),
+        }),
+        "session.tool_complete" => Some(HarnessEvent::ToolComplete {
+            tool_call_id: params
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            tool_name: params
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string(),
+            success: params
+                .get("success")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            result_preview: params
+                .get("result_preview")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            error: params
+                .get("error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string()),
+            subagent_id: opt_nonempty_str(params, "subagent_id"),
+            parent_tool_call_id: opt_nonempty_str(params, "parent_tool_call_id"),
+            spawned_subagent_id: opt_nonempty_str(params, "spawned_subagent_id"),
+        }),
+        "session.subagent" => Some(HarnessEvent::Subagent {
+            event_type: params
+                .get("event_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("subagent")
+                .to_string(),
+            agent_id: params
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            agent_name: params
+                .get("agent_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            summary: params
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            raw: params.clone(),
+        }),
+        "session.permission_request" => {
+            let approval_id = params
+                .get("approval_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let tool_name = params
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&kind)
+                .to_string();
+            let tool_args = params.get("tool_args").cloned().unwrap_or(Value::Null);
+            let reason = params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Permission requested by Copilot SDK session")
+                .to_string();
+            Some(HarnessEvent::PermissionRequest {
+                approval_id,
+                kind,
+                tool_name,
+                tool_args,
+                reason,
+            })
+        }
+        "session.user_input_request" => {
+            let clarification_id = params
+                .get("clarification_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let question = params
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Please provide input to continue.")
+                .to_string();
+            let choices = params
+                .get("choices")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let allow_freeform = params
+                .get("allow_freeform")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Some(HarnessEvent::UserInputRequest {
+                clarification_id,
+                question,
+                choices,
+                allow_freeform,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn default_copilot_builtin_tools() -> Vec<HarnessToolSummary> {
+    vec![
+        ("powershell", "Execute PowerShell commands in the session working directory"),
+        ("view", "Read files and directory listings"),
+        ("create", "Create new files"),
+        ("edit", "Apply targeted edits to existing files"),
+        ("glob", "Find files matching glob patterns"),
+        ("grep", "Search file contents with regex"),
+        ("web_fetch", "Fetch web content from URLs"),
+        ("task", "Delegate tasks to specialized subagents"),
+        ("skill", "Invoke installed Copilot skills"),
+    ]
+    .into_iter()
+    .map(|(name, desc)| HarnessToolSummary {
+        name: name.to_string(),
+        description: desc.to_string(),
+    })
+    .collect()
+}
+
+#[async_trait]
+impl AgentHarness for CopilotSdkHarness {
+    fn name(&self) -> &str {
+        "copilot"
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            filesystem: true,
+            shell: true,
+            mcp: true,
+            subagents: true,
+            streaming: true,
+            approvals: true,
+            clarifications: true,
+            infinite_sessions: true,
+        }
+    }
+
+    async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+        if let Some(cached) = self.cached_tools.read().await.clone() {
+            if !cached.is_empty() {
+                return Ok(cached);
+            }
+        }
+
+        let byok = match self.build_byok_payload() {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::debug!(error = %err, "Skipping live harness.tools query; returning defaults");
+                return Ok(default_copilot_builtin_tools());
+            }
+        };
+
+        let worker = match self.get_or_spawn_worker().await {
+            Ok(w) => w,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to spawn Copilot harness for tools listing; returning defaults");
+                return Ok(default_copilot_builtin_tools());
+            }
+        };
+
+        let mut params = json!({});
+        if let Some(provider_cfg) = byok {
+            params["provider"] = provider_cfg;
+        }
+
+        match self
+            .call_rpc(&worker, "harness.tools", params, Duration::from_secs(20))
+            .await
+        {
+            Ok(result) => {
+                let tools: Vec<HarnessToolSummary> = result
+                    .get("tools")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let name = item.get("name").and_then(|v| v.as_str())?;
+                                let description = item
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                Some(HarnessToolSummary {
+                                    name: name.to_string(),
+                                    description: description.to_string(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !tools.is_empty() {
+                    *self.cached_tools.write().await = Some(tools.clone());
+                    Ok(tools)
+                } else {
+                    Ok(default_copilot_builtin_tools())
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "harness.tools RPC failed; returning default tool list");
+                Ok(default_copilot_builtin_tools())
+            }
+        }
+    }
+
+    async fn send_turn(
+        &self,
+        req: HarnessTurnRequest,
+        event_tx: mpsc::UnboundedSender<HarnessEvent>,
+    ) -> Result<HarnessTurnResult> {
+        let model = req
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(&self.cfg.model)
+            .to_string();
+
+        let byok_payload = self.build_byok_payload()?;
+        let worker = self.get_or_spawn_worker().await?;
+        let rpc_id = Uuid::new_v4().to_string();
+        let timeout_ms = req.timeout_ms.unwrap_or(300_000);
+
+        let mut params = json!({
+            "session_id": req.session_id,
+            "thread_id": req.thread_id,
+            "run_id": req.run_id,
+            "model": model,
+            "prompt": req.prompt,
+            "permission_mode": req.permission_mode,
+            "agent_mode": req.agent_mode,
+            "timeout_ms": timeout_ms,
+        });
+
+        if !req.attachments.is_empty() {
+            params["attachments"] = json!(req.attachments);
+        }
+        if let Some(sys) = req
+            .system_instruction
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            params["system_instruction"] = json!(sys);
+        }
+        if let Some(wd) = req
+            .working_directory
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            params["working_directory"] = json!(wd);
+        }
+        if !req.additional_directories.is_empty() {
+            params["additional_directories"] = json!(req.additional_directories);
+        }
+        if !req.mcp_servers.is_empty() {
+            params["mcp_servers"] = serde_json::to_value(&req.mcp_servers)?;
+        }
+        if let Some(provider_cfg) = byok_payload {
+            params["provider"] = provider_cfg;
+        }
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "session.send",
+            "params": params,
+        });
+
+        let mut line = serde_json::to_string(&request)?;
+        line.push('\n');
+
+        let (tx, rx) = oneshot::channel();
+        worker.pending.lock().await.insert(rpc_id.clone(), tx);
+        worker
+            .request_streams
+            .lock()
+            .await
+            .insert(rpc_id.clone(), event_tx.clone());
+        worker
+            .session_streams
+            .lock()
+            .await
+            .insert(req.session_id.clone(), event_tx);
+
+        let mut cancel_guard = CancelSessionTurnGuard {
+            rpc_id: rpc_id.clone(),
+            session_id: req.session_id.clone(),
+            armed: true,
+            stdin: Arc::clone(&worker.stdin),
+            pending: Arc::clone(&worker.pending),
+            request_streams: Arc::clone(&worker.request_streams),
+            session_streams: Arc::clone(&worker.session_streams),
+            alive: Arc::clone(&worker.alive),
+        };
+
+        {
+            let mut stdin_guard = worker.stdin.lock().await;
+            if let Err(err) = stdin_guard.write_all(line.as_bytes()).await {
+                cancel_guard.disarm();
+                worker.alive.store(false, Ordering::Release);
+                let tail = worker.stderr_summary();
+                return Err(anyhow!(
+                    "failed writing session.send to Copilot harness: {err}{}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({tail})")
+                    }
+                ));
+            }
+            if let Err(err) = stdin_guard.flush().await {
+                cancel_guard.disarm();
+                worker.alive.store(false, Ordering::Release);
+                return Err(anyhow!("failed flushing Copilot harness stdin: {err}"));
+            }
+        }
+
+        let rust_timeout = Duration::from_millis(timeout_ms.saturating_add(30_000));
+        let parsed = match tokio::time::timeout(rust_timeout, rx).await {
+            Ok(Ok(Ok(frame))) => {
+                cancel_guard.disarm();
+                worker.request_streams.lock().await.remove(&rpc_id);
+                worker.session_streams.lock().await.remove(&req.session_id);
+                frame
+            }
+            Ok(Ok(Err(err))) => {
+                cancel_guard.disarm();
+                worker.request_streams.lock().await.remove(&rpc_id);
+                worker.session_streams.lock().await.remove(&req.session_id);
+                return Err(err);
+            }
+            Ok(Err(_)) => {
+                cancel_guard.disarm();
+                worker.request_streams.lock().await.remove(&rpc_id);
+                worker.session_streams.lock().await.remove(&req.session_id);
+                let tail = worker.stderr_summary();
+                return Err(anyhow!(
+                    "Copilot harness closed before completing session turn{}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                ));
+            }
+            Err(_) => {
+                // Leave cancel_guard armed so Drop sends session.cancel
+                worker.request_streams.lock().await.remove(&rpc_id);
+                worker.session_streams.lock().await.remove(&req.session_id);
+                return Err(anyhow!(
+                    "Copilot harness session timed out after {}s waiting for `{model}`",
+                    rust_timeout.as_secs()
+                ));
+            }
+        };
+
+        if let Some(err) = parsed.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            return Err(anyhow!("Copilot harness error: {msg}"));
+        }
+
+        let result = parsed
+            .get("result")
+            .ok_or_else(|| anyhow!("missing `result` in Copilot harness session.send response"))?;
+
+        let session_id = result
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&req.session_id)
+            .to_string();
+
+        let content = result
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        let tool_executions: Vec<HarnessToolExecution> = result
+            .get("tool_executions")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        Ok(HarnessTurnResult {
+            session_id,
+            content,
+            tool_executions,
+        })
+    }
+
+    async fn respond_permission(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        scope: &str,
+        note: Option<String>,
+    ) -> Result<()> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Err(anyhow!(
+                "Copilot harness worker is not running; cannot respond to permission `{approval_id}`"
+            ));
+        };
+        let mut params = json!({
+            "approval_id": approval_id,
+            "approved": approved,
+            "scope": scope,
+        });
+        if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
+            params["note"] = json!(n);
+        }
+        let _ = self
+            .call_rpc(
+                &worker,
+                "permission.respond",
+                params,
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn configure_session(
+        &self,
+        session_id: &str,
+        permission_mode: Option<&str>,
+        agent_mode: Option<&str>,
+    ) -> Result<()> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Ok(());
+        };
+        let mut params = json!({
+            "session_id": session_id,
+        });
+        if let Some(pm) = permission_mode.filter(|s| !s.trim().is_empty()) {
+            params["permission_mode"] = json!(pm);
+        }
+        if let Some(am) = agent_mode.filter(|s| !s.trim().is_empty()) {
+            params["agent_mode"] = json!(am);
+        }
+        let _ = self
+            .call_rpc(
+                &worker,
+                "session.configure",
+                params,
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn respond_user_input(
+        &self,
+        clarification_id: &str,
+        answer: String,
+        was_freeform: bool,
+        dismissed: bool,
+    ) -> Result<()> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Err(anyhow!(
+                "Copilot harness worker is not running; cannot respond to clarification `{clarification_id}`"
+            ));
+        };
+        let params = json!({
+            "clarification_id": clarification_id,
+            "answer": answer,
+            "was_freeform": was_freeform,
+            "dismissed": dismissed,
+        });
+        let _ = self
+            .call_rpc(
+                &worker,
+                "user_input.respond",
+                params,
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_session(&self, session_id: &str, request_id: Option<&str>) -> Result<()> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Ok(());
+        };
+        let mut params = json!({
+            "session_id": session_id,
+        });
+        if let Some(rid) = request_id {
+            params["request_id"] = json!(rid);
+        }
+        let _ = self
+            .call_rpc(&worker, "session.cancel", params, Duration::from_secs(10))
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_session(&self, session_id: &str) -> Result<()> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Ok(());
+        };
+        let _ = self
+            .call_rpc(
+                &worker,
+                "session.delete",
+                json!({ "session_id": session_id }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(())
+    }
+}

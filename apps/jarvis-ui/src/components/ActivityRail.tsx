@@ -1,12 +1,7 @@
 import React from "react";
 
-export type WorkspaceTab =
-  | "chat"
-  | "approvals"
-  | "traces"
-  | "studio"
-  | "memory"
-  | "integrations";
+import type { WorkspaceTab } from "../types/jarvis";
+export type { WorkspaceTab };
 
 interface ActivityRailProps {
   activeTab: WorkspaceTab;
@@ -58,6 +53,20 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
           </svg>
           <span className="rail-mobile-label">Sessions</span>
+        </button>
+
+        <button
+          type="button"
+          className={`rail-btn ${activeTab === "automations" ? "active" : ""}`}
+          title="Automations & Schedules"
+          aria-label="Automations"
+          onClick={() => onSelectTab("automations")}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <polyline points="12 7 12 12 15.5 14" />
+          </svg>
+          <span className="rail-mobile-label">Auto</span>
         </button>
 
         <button

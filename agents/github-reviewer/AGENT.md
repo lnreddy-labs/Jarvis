@@ -3,28 +3,28 @@ id: github-reviewer
 name: GitHub Code Review Monitor
 version: 1.0.0
 description: Polls a configured GitHub repo on an interval, checks open PRs against team rules, alerts Microsoft Teams, and gates any fix PRs.
-enabled: true
+enabled: false
 max_steps: 8
 triggers:
-  - type: interval
-    every_secs: 300
-  - type: manual
+- type: interval
+  every_secs: 300
+- type: manual
 mcp_servers: []
 tools:
-  - github_list_recent_prs
-  - teams_post_message
-  - docker_run_python
-  - memory_write
-  - publish_bus_event
+- github_list_recent_prs
+- teams_post_message
+- docker_run_python
+- memory_write
+- publish_bus_event
 permissions:
   network: restricted
   filesystem: read-only
   execution: sandbox-only
   auto_approve_tools:
-    - github_list_recent_prs
-    - memory_write
+  - github_list_recent_prs
+  - memory_write
   require_approval_tools:
-    - teams_post_message
+  - teams_post_message
 ---
 
 # GitHub Code Review Monitor Runbook

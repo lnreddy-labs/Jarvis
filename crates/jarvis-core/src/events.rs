@@ -35,12 +35,18 @@ pub enum EventKind {
     AgentRunStarted,
     AgentRunCompleted,
     AgentRunFailed,
+    AgentRunCanceled,
     AgentWaitingForAuth,
     MessagePosted,
+    MessageDelta,
+    ReasoningDelta,
     ToolCallStarted,
     ToolCallCompleted,
     ApprovalRequested,
     ApprovalDecided,
+    ClarificationRequested,
+    ClarificationAnswered,
+    SubagentEvent,
     CustomTopic,
 }
 

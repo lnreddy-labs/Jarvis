@@ -15,12 +15,18 @@ pub struct EventBus {
 
 impl EventBus {
     pub fn new(db: Arc<Database>, max_hops: u8) -> Self {
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(2048);
         Self { tx, db, max_hops }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
         self.tx.subscribe()
+    }
+
+    /// Broadcasts a high-frequency transient event (such as streaming token deltas)
+    /// directly to WebSocket subscribers without writing to SQLite.
+    pub fn publish_ephemeral(&self, event: BusEvent) {
+        let _ = self.tx.send(event);
     }
 
     pub fn publish(&self, event: BusEvent) -> Result<()> {

@@ -3,30 +3,29 @@ id: friday-timesheet
 name: Friday Timesheet Assistant
 version: 1.1.0
 description: Checks every Friday whether the current week's timesheet is submitted, inspects screenshots visually, asks clarifying questions for missing fields, and asks before submitting.
-enabled: true
+enabled: false
 max_steps: 8
 triggers:
-  - type: cron
-    # Every Friday at 10:30 UTC (4:00 PM IST)
-    expression: "0 30 10 * * Fri"
-  - type: manual
+- type: cron
+  expression: 0 30 10 * * Fri
+- type: manual
 mcp_servers:
-  - playwright
+- playwright
 tools:
-  - playwright_check_page
-  - playwright_screenshot
-  - playwright_submit_form
-  - memory_write
+- playwright_check_page
+- playwright_screenshot
+- playwright_submit_form
+- memory_write
 permissions:
   network: restricted
   filesystem: read-only
   execution: sandbox-only
   auto_approve_tools:
-    - playwright_check_page
-    - playwright_screenshot
-    - memory_write
+  - playwright_check_page
+  - playwright_screenshot
+  - memory_write
   require_approval_tools:
-    - playwright_submit_form
+  - playwright_submit_form
 ---
 
 # Friday Timesheet Runbook

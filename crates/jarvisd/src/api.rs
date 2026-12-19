@@ -1,17 +1,27 @@
+use crate::db::CreateThreadOptions;
+use crate::providers::ChatMessage;
 use crate::runtime::AgentRuntime;
+use crate::scheduler::validate_triggers;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
-    ApprovalDecisionRequest, CorrelationContext, CreateMessageRequest, HealthResponse,
-    TriggerAgentRequest,
+    AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalStatus,
+    BusEvent, CorrelationContext, CreateMessageRequest, HealthResponse, RunRecord, RunStatus,
+    ToggleAutomationRequest, TriggerAgentRequest, TriggerSpec, UpdateThreadRequest,
+    UpsertAutomationRequest,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -19,6 +29,116 @@ use tower_http::cors::{Any, CorsLayer};
 struct ApprovalQuery {
     #[serde(default)]
     pending_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubagentsQuery {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default = "default_subagent_limit")]
+    limit: usize,
+}
+
+fn default_subagent_limit() -> usize {
+    120
+}
+
+#[derive(Debug, Deserialize)]
+struct ProvidersQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectProviderRequest {
+    provider: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveAgentRequest {
+    raw: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateAgentRequest {
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateThreadRequest {
+    agent_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    working_directory: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
+    agent_mode: Option<String>,
+    #[serde(default)]
+    enabled_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnswerClarificationRequest {
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    remember: bool,
+    #[serde(default)]
+    dismissed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToggleMcpRequest {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveMemoryRequest {
+    #[serde(default = "default_memory_scope")]
+    scope: String,
+    key: String,
+    value: String,
+}
+
+fn default_memory_scope() -> String {
+    "global".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchMemoryRequest {
+    query: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+fn default_search_limit() -> usize {
+    8
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelRunRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CorrelationTrace {
+    correlation_id: String,
+    started_at: String,
+    max_hop: u8,
+    run_count: usize,
+    runs: Vec<RunRecord>,
+    events: Vec<BusEvent>,
 }
 
 pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
@@ -29,14 +149,50 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/harness/status", get(harness_status))
+        .route("/api/providers", get(list_providers))
+        .route("/api/providers/select", post(select_provider))
         .route("/api/agents", get(list_agents))
+        .route("/api/agents/generate", post(generate_agent))
+        .route("/api/agents/:id", put(save_agent).delete(delete_agent))
+        .route("/api/agents/:id/raw", get(get_agent_raw))
         .route("/api/agents/:id/trigger", post(trigger_agent))
-        .route("/api/threads", get(list_threads))
+        .route(
+            "/api/automations",
+            get(list_automations).post(create_automation),
+        )
+        .route(
+            "/api/automations/:id",
+            get(get_automation)
+                .put(update_automation)
+                .delete(delete_automation),
+        )
+        .route("/api/automations/:id/toggle", patch(toggle_automation))
+        .route("/api/threads", get(list_threads).post(create_thread))
+        .route("/api/threads/:id", patch(update_thread).delete(delete_thread))
         .route("/api/threads/:id/messages", get(list_messages).post(post_message))
+        .route("/api/threads/:id/cancel", post(cancel_thread_runs))
         .route("/api/approvals", get(list_approvals))
         .route("/api/approvals/:id/decide", post(decide_approval))
+        .route("/api/memory", get(list_memory).post(save_memory))
+        .route("/api/memory/search", post(search_memory))
+        .route("/api/memory/:id", delete(delete_memory))
+        .route("/api/integrations", get(list_integrations))
+        .route("/api/mcp", get(list_integrations))
+        .route("/api/mcp/:id", patch(toggle_mcp_integration))
+        .route("/api/mcp/:id/check", post(check_mcp_integration))
+        .route("/api/traces", get(list_traces))
+        .route("/api/clarifications", get(list_clarifications))
+        .route("/api/clarifications/:id/answer", post(answer_clarification))
+        .route("/api/rules", get(list_rules))
+        .route("/api/a2a/tasks", get(list_a2a_tasks))
+        .route("/api/a2a/agents", get(list_a2a_agents))
+        .route("/api/metrics", get(get_metrics))
         .route("/api/events", get(list_events))
         .route("/api/runs", get(list_runs))
+        .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/subagents", get(list_subagents))
+        .route("/api/subagents/:id", get(get_subagent))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(runtime)
@@ -47,7 +203,7 @@ async fn health(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     let resp = HealthResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        default_provider: rt.providers.default_name().to_string(),
+        default_provider: rt.providers.active_label(),
         loaded_agents: rt.list_agent_summaries().len(),
         pending_approvals: pending,
         uptime_secs: rt.started_at.elapsed().as_secs(),
@@ -55,8 +211,277 @@ async fn health(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     Json(resp)
 }
 
+async fn harness_status(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    Json(rt.harness_status().await)
+}
+
+async fn list_providers(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<ProvidersQuery>,
+) -> impl IntoResponse {
+    Json(rt.providers.status_with_refresh(q.refresh).await)
+}
+
+async fn select_provider(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<SelectProviderRequest>,
+) -> impl IntoResponse {
+    match rt.providers.set_active(&req.provider, req.model) {
+        Ok(status) => (StatusCode::OK, Json(json!(status))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn list_agents(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     Json(rt.list_agent_summaries())
+}
+
+async fn get_agent_raw(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(agent_id): Path<String>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&agent_id);
+    if sanitized.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid agent id" })),
+        )
+            .into_response();
+    }
+
+    let path = PathBuf::from(&rt.cfg.daemon.agents_dir)
+        .join(&sanitized)
+        .join("AGENT.md");
+
+    let raw = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("AGENT.md not found for `{sanitized}`") })),
+            )
+                .into_response();
+        }
+    };
+
+    match AgentDefinition::from_markdown_str(&raw, path) {
+        Ok(def) => (StatusCode::OK, Json(agent_raw_payload(&rt, &def, raw))).into_response(),
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_agent(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<SaveAgentRequest>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&agent_id);
+    if sanitized.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "agent id must contain [a-z0-9_-]" })),
+        )
+            .into_response();
+    }
+
+    let dir = PathBuf::from(&rt.cfg.daemon.agents_dir).join(&sanitized);
+    let path = dir.join("AGENT.md");
+
+    let parsed = match AgentDefinition::from_markdown_str(&req.raw, path.clone()) {
+        Ok(def) => def,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to create agent dir: {err}") })),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = fs::write(&path, &req.raw) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to write AGENT.md: {err}") })),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = rt.reload_agents() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("saved file but failed to reload agents: {err}") })),
+        )
+            .into_response();
+    }
+
+    let agent_summary = rt
+        .list_agent_summaries()
+        .into_iter()
+        .find(|a| a.id == sanitized || a.id == parsed.meta.id);
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "saved": true,
+            "id": sanitized,
+            "agent": agent_summary,
+        })),
+    )
+        .into_response()
+}
+
+async fn delete_agent(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(agent_id): Path<String>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&agent_id);
+    if sanitized.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid agent id" })),
+        )
+            .into_response();
+    }
+
+    let dir = PathBuf::from(&rt.cfg.daemon.agents_dir).join(&sanitized);
+    if dir.exists() {
+        if let Err(err) = fs::remove_dir_all(&dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to delete agent directory: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    let _ = rt.reload_agents();
+    (
+        StatusCode::OK,
+        Json(json!({ "deleted": true, "id": sanitized })),
+    )
+        .into_response()
+}
+
+async fn generate_agent(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<GenerateAgentRequest>,
+) -> impl IntoResponse {
+    let desc = req.description.trim();
+    if desc.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "description is required" })),
+        )
+            .into_response();
+    }
+
+    let (provider, model_override) = match rt.providers.resolve(None) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let system_prompt = r#"You are the Jarvis Agent Studio generator.
+Given a user's plain-English description, output ONLY a valid Jarvis AGENT.md file starting with YAML frontmatter delimited by `---` and followed by a concise Markdown runbook.
+Do NOT wrap the response in markdown code fences.
+
+Required YAML frontmatter fields:
+- id: lowercase kebab-case identifier (letters, digits, hyphens only)
+- name: human-readable agent title
+- version: "1.0.0"
+- description: one-sentence summary
+- enabled: true
+- max_steps: 10
+- triggers: list of trigger objects, e.g. `[{ type: manual }]`
+- tools: list of Jarvis tool names from [memory_save, emit_event, http_request, run_python_sandbox, playwright_screenshot, github_list_prs, post_teams_webhook]
+- mcp_servers: list of MCP servers (e.g. `[playwright]` or `[]`)
+- permissions:
+    network: none | restricted | open
+    filesystem: read-only | isolated-write | full-access
+    execution: sandbox-only | host-allowed
+    auto_approve_tools: [...]
+    require_approval_tools: [...]
+"#;
+
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: system_prompt.to_string(),
+            images: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("Create a Jarvis AGENT.md for this agent:\n{desc}"),
+            images: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        },
+    ];
+
+    let response = match provider
+        .complete(model_override.as_deref(), &messages, &[])
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("provider generation failed: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let raw_candidate = strip_code_fences(response.content.as_deref().unwrap_or_default());
+    let virtual_path = PathBuf::from("generated/AGENT.md");
+
+    match AgentDefinition::from_markdown_str(&raw_candidate, virtual_path.clone()) {
+        Ok(def) => {
+            (StatusCode::OK, Json(agent_raw_payload(&rt, &def, raw_candidate))).into_response()
+        }
+        Err(_) => {
+            let fallback_id = derive_agent_id(desc);
+            let escaped_desc = desc.replace('"', "'");
+            let fallback_raw = format!(
+                "---\nid: {fallback_id}\nname: \"Generated Agent\"\nversion: \"1.0.0\"\ndescription: \"{escaped_desc}\"\nenabled: true\nmax_steps: 10\ntriggers:\n  - type: manual\ntools:\n  - memory_save\nmcp_servers: []\npermissions:\n  network: restricted\n  filesystem: read-only\n  execution: sandbox-only\n  auto_approve_tools:\n    - memory_save\n  require_approval_tools: []\n---\n\n# Runbook\n\n{raw_candidate}\n"
+            );
+            match AgentDefinition::from_markdown_str(&fallback_raw, virtual_path) {
+                Ok(def) => (
+                    StatusCode::OK,
+                    Json(agent_raw_payload(&rt, &def, fallback_raw)),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": format!("generated AGENT.md was invalid: {err}") })),
+                )
+                    .into_response(),
+            }
+        }
+    }
 }
 
 async fn trigger_agent(
@@ -65,12 +490,15 @@ async fn trigger_agent(
     Json(req): Json<TriggerAgentRequest>,
 ) -> impl IntoResponse {
     match rt
-        .trigger_agent(
+        .trigger_agent_with_fresh_thread(
             &agent_id,
             req.prompt,
             req.thread_id,
+            req.fresh_thread,
             "manual",
             CorrelationContext::root(),
+            req.dry_run,
+            req.attachments,
         )
         .await
     {
@@ -83,9 +511,542 @@ async fn trigger_agent(
     }
 }
 
+fn slugify_automation_id(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn normalize_opt_string(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn normalize_automation_permission_mode(mode: Option<String>) -> Option<String> {
+    let raw = normalize_opt_string(mode)?;
+    let normalized = match raw.to_lowercase().as_str() {
+        "allow-all" | "allow_all" | "autopilot" => "allow-all",
+        "assisted" => "assisted",
+        _ => "manual",
+    };
+    Some(normalized.to_string())
+}
+
+fn normalize_automation_agent_mode(mode: Option<String>) -> Option<String> {
+    let raw = normalize_opt_string(mode)?;
+    let normalized = match raw.to_lowercase().as_str() {
+        "plan" => "plan",
+        "interactive" => "interactive",
+        _ => "autopilot",
+    };
+    Some(normalized.to_string())
+}
+
+async fn list_automations(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    Json(rt.list_automations())
+}
+
+async fn get_automation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(automation_id): Path<String>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&automation_id);
+    if sanitized.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid automation id" })),
+        )
+            .into_response();
+    }
+    match rt.get_automation(&sanitized) {
+        Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_automation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<UpsertAutomationRequest>,
+) -> impl IntoResponse {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "automation name is required" })),
+        )
+            .into_response();
+    }
+    if req.instructions.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "automation instructions/prompt are required" })),
+        )
+            .into_response();
+    }
+
+    let candidate_id = req
+        .id
+        .as_deref()
+        .map(sanitize_agent_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| slugify_automation_id(name));
+
+    if candidate_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "could not derive a valid id (use letters, digits, hyphens)" })),
+        )
+            .into_response();
+    }
+    if candidate_id == "jarvis" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "`jarvis` is reserved for the primary assistant" })),
+        )
+            .into_response();
+    }
+
+    let triggers = if req.triggers.is_empty() {
+        vec![TriggerSpec::Manual]
+    } else {
+        req.triggers
+    };
+    if let Err(err) = validate_triggers(&triggers) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+    }
+
+    let dir = PathBuf::from(&rt.cfg.daemon.agents_dir).join(&candidate_id);
+    let path = dir.join("AGENT.md");
+    if path.exists() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("automation `{candidate_id}` already exists") })),
+        )
+            .into_response();
+    }
+
+    let def = AgentDefinition {
+        meta: AgentFrontmatter {
+            id: candidate_id.clone(),
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: req.description.trim().to_string(),
+            enabled: req.enabled,
+            provider: None,
+            model: normalize_opt_string(req.model),
+            working_directory: normalize_opt_string(req.working_directory),
+            permission_mode: normalize_automation_permission_mode(req.permission_mode),
+            agent_mode: normalize_automation_agent_mode(req.agent_mode)
+                .or_else(|| Some("autopilot".to_string())),
+            fresh_thread_per_run: Some(req.fresh_thread_per_run.unwrap_or(true)),
+            max_steps: req.max_steps.unwrap_or(10).clamp(1, 50),
+            triggers,
+            mcp_servers: req
+                .mcp_servers
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            tools: Vec::new(),
+            permissions: AgentPermissions::default(),
+        },
+        instructions: req.instructions.trim().to_string(),
+        source_path: path.clone(),
+    };
+
+    let markdown = match def.to_markdown_string() {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to create automation dir: {err}") })),
+        )
+            .into_response();
+    }
+    if let Err(err) = fs::write(&path, markdown) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to write AGENT.md: {err}") })),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = rt.reload_agents() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("saved automation but failed to reload: {err}") })),
+        )
+            .into_response();
+    }
+
+    match rt.get_automation(&candidate_id) {
+        Ok(record) => (StatusCode::CREATED, Json(json!(record))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_automation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(automation_id): Path<String>,
+    Json(req): Json<UpsertAutomationRequest>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&automation_id);
+    if sanitized.is_empty() || sanitized == "jarvis" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid automation id" })),
+        )
+            .into_response();
+    }
+
+    let name = req.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "automation name is required" })),
+        )
+            .into_response();
+    }
+    if req.instructions.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "automation instructions/prompt are required" })),
+        )
+            .into_response();
+    }
+
+    let triggers = if req.triggers.is_empty() {
+        vec![TriggerSpec::Manual]
+    } else {
+        req.triggers
+    };
+    if let Err(err) = validate_triggers(&triggers) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+    }
+
+    let dir = PathBuf::from(&rt.cfg.daemon.agents_dir).join(&sanitized);
+    let path = dir.join("AGENT.md");
+    let existing = rt.get_agent(&sanitized).ok();
+
+    let def = AgentDefinition {
+        meta: AgentFrontmatter {
+            id: sanitized.clone(),
+            name: name.to_string(),
+            version: existing
+                .as_ref()
+                .map(|a| a.meta.version.clone())
+                .unwrap_or_else(|| "1.0.0".to_string()),
+            description: req.description.trim().to_string(),
+            enabled: req.enabled,
+            provider: existing.as_ref().and_then(|a| a.meta.provider.clone()),
+            model: normalize_opt_string(req.model),
+            working_directory: normalize_opt_string(req.working_directory),
+            permission_mode: normalize_automation_permission_mode(req.permission_mode),
+            agent_mode: normalize_automation_agent_mode(req.agent_mode)
+                .or_else(|| Some("autopilot".to_string())),
+            fresh_thread_per_run: Some(req.fresh_thread_per_run.unwrap_or(true)),
+            max_steps: req
+                .max_steps
+                .or_else(|| existing.as_ref().map(|a| a.meta.max_steps))
+                .unwrap_or(10)
+                .clamp(1, 50),
+            triggers,
+            mcp_servers: req
+                .mcp_servers
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            tools: existing
+                .as_ref()
+                .map(|a| a.meta.tools.clone())
+                .unwrap_or_default(),
+            permissions: existing
+                .as_ref()
+                .map(|a| a.meta.permissions.clone())
+                .unwrap_or_default(),
+        },
+        instructions: req.instructions.trim().to_string(),
+        source_path: path.clone(),
+    };
+
+    let markdown = match def.to_markdown_string() {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to create automation dir: {err}") })),
+        )
+            .into_response();
+    }
+    if let Err(err) = fs::write(&path, markdown) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to write AGENT.md: {err}") })),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = rt.reload_agents() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("saved automation but failed to reload: {err}") })),
+        )
+            .into_response();
+    }
+
+    match rt.get_automation(&sanitized) {
+        Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn toggle_automation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(automation_id): Path<String>,
+    Json(req): Json<ToggleAutomationRequest>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&automation_id);
+    if sanitized.is_empty() || sanitized == "jarvis" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid automation id" })),
+        )
+            .into_response();
+    }
+
+    let mut def = match rt.get_agent(&sanitized) {
+        Ok(agent) => agent,
+        Err(err) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    def.meta.enabled = req.enabled;
+    let markdown = match def.to_markdown_string() {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let path = PathBuf::from(&rt.cfg.daemon.agents_dir)
+        .join(&sanitized)
+        .join("AGENT.md");
+    if let Err(err) = fs::write(&path, markdown) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to write AGENT.md: {err}") })),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = rt.reload_agents() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to reload agents: {err}") })),
+        )
+            .into_response();
+    }
+
+    match rt.get_automation(&sanitized) {
+        Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_automation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(automation_id): Path<String>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&automation_id);
+    if sanitized.is_empty() || sanitized == "jarvis" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid automation id" })),
+        )
+            .into_response();
+    }
+
+    let dir = PathBuf::from(&rt.cfg.daemon.agents_dir).join(&sanitized);
+    if dir.exists() {
+        if let Err(err) = fs::remove_dir_all(&dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to delete automation directory: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    let _ = rt.reload_agents();
+    (
+        StatusCode::OK,
+        Json(json!({ "deleted": true, "id": sanitized })),
+    )
+        .into_response()
+}
+
 async fn list_threads(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     match rt.db.list_threads() {
         Ok(threads) => (StatusCode::OK, Json(json!(threads))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_thread(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<CreateThreadRequest>,
+) -> impl IntoResponse {
+    let agent_id = req.agent_id.trim();
+    if agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "agent_id is required" })),
+        )
+            .into_response();
+    }
+
+    let title = req
+        .title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            rt.get_agent(agent_id)
+                .map(|a| a.meta.name)
+                .unwrap_or_else(|_| format!("{agent_id} session"))
+        });
+
+    let opts = CreateThreadOptions {
+        harness: req.harness,
+        working_directory: req.working_directory,
+        permission_mode: req.permission_mode,
+        agent_mode: req.agent_mode,
+        enabled_mcp_servers: req.enabled_mcp_servers,
+        model: req.model,
+    };
+    let default_mcp = rt.default_enabled_mcp_names();
+
+    match rt.db.create_thread_with_options(
+        agent_id,
+        &title,
+        opts,
+        Some(&rt.default_working_directory),
+        &default_mcp,
+    ) {
+        Ok(thread) => (StatusCode::OK, Json(json!(thread))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_thread(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<UpdateThreadRequest>,
+) -> impl IntoResponse {
+    let mode_changed = req.permission_mode.is_some() || req.agent_mode.is_some();
+    match rt.db.update_thread(&thread_id, &req) {
+        Ok(Some(thread)) => {
+            if mode_changed {
+                if let Some(session_id) = thread.harness_session_id.as_deref() {
+                    let _ = rt
+                        .harness
+                        .configure_session(
+                            session_id,
+                            Some(&thread.permission_mode),
+                            Some(&thread.agent_mode),
+                        )
+                        .await;
+                }
+            }
+            (StatusCode::OK, Json(json!(thread))).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("thread `{thread_id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_thread(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(thread_id): Path<String>,
+) -> impl IntoResponse {
+    match rt.delete_thread(&thread_id).await {
+        Ok(Some(_)) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "id": thread_id })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "deleted": false, "id": thread_id, "error": format!("thread `{thread_id}` not found") })),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -113,7 +1074,10 @@ async fn post_message(
     Path(thread_id): Path<String>,
     Json(req): Json<CreateMessageRequest>,
 ) -> impl IntoResponse {
-    match rt.handle_user_reply(&thread_id, &req.content).await {
+    match rt
+        .handle_user_reply(&thread_id, &req.content, req.dry_run, req.attachments)
+        .await
+    {
         Ok(run) => (StatusCode::OK, Json(json!(run))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -142,7 +1106,11 @@ async fn decide_approval(
     Path(approval_id): Path<String>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> impl IntoResponse {
-    match rt.resolve_approval(&approval_id, req.approved, req.note).await {
+    let scope = req.resolved_scope();
+    match rt
+        .resolve_approval(&approval_id, req.approved, scope, req.note)
+        .await
+    {
         Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -150,6 +1118,428 @@ async fn decide_approval(
         )
             .into_response(),
     }
+}
+
+async fn list_memory(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.db.list_all_memories(200) {
+        Ok(records) => (StatusCode::OK, Json(json!(records))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_memory(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<SaveMemoryRequest>,
+) -> impl IntoResponse {
+    let key = req.key.trim();
+    if key.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "memory key is required" })),
+        )
+            .into_response();
+    }
+    let scope = if req.scope.trim().is_empty() {
+        "global"
+    } else {
+        req.scope.trim()
+    };
+    match rt.db.upsert_memory_record(scope, key, &req.value) {
+        Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn search_memory(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<SearchMemoryRequest>,
+) -> impl IntoResponse {
+    let limit = req.limit.clamp(1, 50);
+    match rt
+        .db
+        .search_memories(&req.query, req.scope.as_deref(), limit)
+    {
+        Ok(entries) => {
+            let results: Vec<_> = entries
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "entry": entry,
+                        "score": 1.0,
+                        "mode": "lexical",
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "query": req.query,
+                    "model": "lexical",
+                    "results": results,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_memory(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match rt.db.delete_memory(&id) {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": deleted, "id": id })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn mcp_server_to_json(srv: &McpServerConfig, last_checked_at: Option<String>) -> serde_json::Value {
+    let category = if srv.name.to_ascii_lowercase().contains("playwright") {
+        "browser"
+    } else {
+        "mcp"
+    };
+    let status = if srv.enabled { "ready" } else { "disabled" };
+    let health_detail = if srv.enabled {
+        "Configured in jarvis.toml (passed natively to harness sessions)"
+    } else {
+        "Disabled"
+    };
+    json!({
+        "id": srv.name,
+        "name": srv.name,
+        "category": category,
+        "description": format!("MCP stdio server ({} {})", srv.command, srv.args.join(" ")),
+        "command": srv.command,
+        "args": srv.args,
+        "enabled": srv.enabled,
+        "status": status,
+        "last_checked_at": last_checked_at,
+        "health_detail": health_detail,
+        "env_vars": Vec::<String>::new(),
+    })
+}
+
+async fn list_integrations(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let items: Vec<_> = rt
+        .mcp_servers_snapshot()
+        .iter()
+        .map(|srv| mcp_server_to_json(srv, None))
+        .collect();
+    Json(items)
+}
+
+async fn toggle_mcp_integration(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleMcpRequest>,
+) -> impl IntoResponse {
+    match rt.toggle_mcp_server(&id, req.enabled) {
+        Some(updated) => (StatusCode::OK, Json(mcp_server_to_json(&updated, None))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("MCP server `{id}` not found") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn check_mcp_integration(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let found = rt
+        .mcp_servers_snapshot()
+        .into_iter()
+        .find(|s| s.name == id);
+    match found {
+        Some(srv) => (
+            StatusCode::OK,
+            Json(mcp_server_to_json(&srv, Some(Utc::now().to_rfc3339()))),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("MCP server `{id}` not found") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let runs = rt.db.list_runs(100).unwrap_or_default();
+    let events = rt.db.list_events(250).unwrap_or_default();
+
+    let mut grouped: HashMap<String, (Vec<RunRecord>, Vec<BusEvent>)> = HashMap::new();
+    for run in runs {
+        grouped
+            .entry(run.correlation_id.clone())
+            .or_insert_with(|| (Vec::new(), Vec::new()))
+            .0
+            .push(run);
+    }
+    for ev in events {
+        grouped
+            .entry(ev.correlation.correlation_id.clone())
+            .or_insert_with(|| (Vec::new(), Vec::new()))
+            .1
+            .push(ev);
+    }
+
+    let mut traces: Vec<CorrelationTrace> = grouped
+        .into_iter()
+        .map(|(correlation_id, (mut c_runs, mut c_events))| {
+            c_runs.sort_by_key(|r| r.started_at);
+            c_events.sort_by_key(|e| e.created_at);
+
+            let max_hop = c_events
+                .iter()
+                .map(|e| e.correlation.hop_count)
+                .max()
+                .unwrap_or(0);
+
+            let started_at = c_runs
+                .first()
+                .map(|r| r.started_at)
+                .into_iter()
+                .chain(c_events.first().map(|e| e.created_at))
+                .min()
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_default();
+
+            let run_count = c_runs.len();
+            CorrelationTrace {
+                correlation_id,
+                started_at,
+                max_hop,
+                run_count,
+                runs: c_runs,
+                events: c_events,
+            }
+        })
+        .collect();
+
+    traces.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    traces.truncate(50);
+
+    Json(traces)
+}
+
+async fn list_clarifications(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<ApprovalQuery>,
+) -> impl IntoResponse {
+    match rt.db.list_clarifications(q.pending_only) {
+        Ok(items) => (StatusCode::OK, Json(json!(items))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn answer_clarification(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(clarification_id): Path<String>,
+    Json(req): Json<AnswerClarificationRequest>,
+) -> impl IntoResponse {
+    match rt
+        .resolve_clarification(&clarification_id, req.answer, req.remember, req.dismissed)
+        .await
+    {
+        Ok((clarification, memory_key)) => (
+            StatusCode::OK,
+            Json(json!({
+                "clarification": clarification,
+                "memory_key": memory_key,
+                "resumed_run": serde_json::Value::Null,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_rules() -> impl IntoResponse {
+    Json(json!([]))
+}
+
+async fn list_a2a_tasks() -> impl IntoResponse {
+    Json(json!([]))
+}
+
+async fn list_a2a_agents(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let cards: Vec<_> = rt
+        .list_agent_summaries()
+        .into_iter()
+        .map(|agent| {
+            json!({
+                "id": agent.id,
+                "name": agent.name,
+                "description": agent.description,
+                "version": agent.version,
+                "protocolVersion": "a2a/1.0",
+                "url": format!("http://{}/api/agents/{}/trigger", rt.cfg.daemon.bind_addr, agent.id),
+                "capabilities": {
+                    "streaming": false,
+                    "pushNotifications": false,
+                    "stateTransitionHistory": true,
+                },
+                "skills": agent.tools.iter().map(|t| json!({
+                    "id": t,
+                    "name": t,
+                    "description": format!("Jarvis tool `{t}`"),
+                    "tags": [agent.id],
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Json(cards)
+}
+
+async fn get_metrics(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let runs = rt.db.list_runs(500).unwrap_or_default();
+    let approvals = rt.db.list_approvals(false).unwrap_or_default();
+    let semantic_memories = rt.db.count_memories().unwrap_or(0);
+    let agent_names: HashMap<String, String> = rt
+        .list_agent_summaries()
+        .into_iter()
+        .map(|a| (a.id, a.name))
+        .collect();
+
+    let total_runs = runs.len();
+    let mut completed = 0usize;
+    let mut failed = 0usize;
+    let mut waiting_approval = 0usize;
+    let mut total_duration_ms = 0i64;
+    let mut finished_count = 0usize;
+
+    // (total, completed, failed, total_steps)
+    let mut per_agent_acc: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+
+    for run in &runs {
+        let entry = per_agent_acc
+            .entry(run.agent_id.clone())
+            .or_insert((0, 0, 0, 0));
+        entry.0 += 1;
+        entry.3 += run.steps_taken;
+
+        match run.status {
+            RunStatus::Completed => {
+                completed += 1;
+                entry.1 += 1;
+            }
+            RunStatus::Failed => {
+                failed += 1;
+                entry.2 += 1;
+            }
+            RunStatus::WaitingApproval => {
+                waiting_approval += 1;
+            }
+            _ => {}
+        }
+
+        if let Some(fin) = run.finished_at {
+            let ms = (fin - run.started_at).num_milliseconds().max(0);
+            total_duration_ms += ms;
+            finished_count += 1;
+        }
+    }
+
+    let avg_duration_ms = if finished_count > 0 {
+        (total_duration_ms as f64 / finished_count as f64).round() as u64
+    } else {
+        0
+    };
+
+    let mut approved_count = 0usize;
+    let mut decided_approvals = 0usize;
+    for app in &approvals {
+        match app.status {
+            ApprovalStatus::Approved => {
+                approved_count += 1;
+                decided_approvals += 1;
+            }
+            ApprovalStatus::Rejected => {
+                decided_approvals += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let approval_rate_pct = if decided_approvals > 0 {
+        Some(((approved_count as f64 / decided_approvals as f64) * 1000.0).round() / 10.0)
+    } else {
+        None
+    };
+
+    let mut per_agent: Vec<_> = per_agent_acc
+        .into_iter()
+        .map(|(agent_id, (total, comp, fail, total_steps))| {
+            let avg_steps = if total > 0 {
+                ((total_steps as f64 / total as f64) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let name = agent_names
+                .get(&agent_id)
+                .cloned()
+                .unwrap_or_else(|| agent_id.clone());
+            json!({
+                "agent_id": agent_id,
+                "name": name,
+                "total_runs": total,
+                "completed": comp,
+                "failed": fail,
+                "avg_steps": avg_steps,
+            })
+        })
+        .collect();
+    per_agent.sort_by(|a, b| {
+        b.get("total_runs")
+            .and_then(|v| v.as_u64())
+            .cmp(&a.get("total_runs").and_then(|v| v.as_u64()))
+    });
+
+    Json(json!({
+        "total_runs": total_runs,
+        "completed": completed,
+        "failed": failed,
+        "waiting_approval": waiting_approval,
+        "dry_runs": 0,
+        "avg_duration_ms": avg_duration_ms,
+        "approval_rate_pct": approval_rate_pct,
+        "decided_approvals": decided_approvals,
+        "semantic_memories": semantic_memories,
+        "active_standing_rules": 0,
+        "per_agent": per_agent,
+    }))
 }
 
 async fn list_events(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
@@ -202,4 +1592,142 @@ async fn handle_ws(socket: WebSocket, rt: Arc<AgentRuntime>) {
     }
 
     forward_task.abort();
+}
+
+async fn cancel_run(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(run_id): Path<String>,
+    body: Option<Json<CancelRunRequest>>,
+) -> impl IntoResponse {
+    let reason = body.and_then(|Json(r)| r.reason);
+    let canceled_run_ids = rt.cancel_run(&run_id, reason);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "run_id": run_id,
+            "status": "canceled",
+            "canceled_run_ids": canceled_run_ids,
+            "canceled_task_ids": [],
+        })),
+    )
+}
+
+async fn cancel_thread_runs(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(thread_id): Path<String>,
+    body: Option<Json<CancelRunRequest>>,
+) -> impl IntoResponse {
+    let reason = body.and_then(|Json(r)| r.reason);
+    let canceled_run_ids = rt.cancel_thread_runs(&thread_id, reason);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "thread_id": thread_id,
+            "status": "canceled",
+            "canceled_run_ids": canceled_run_ids,
+            "canceled_task_ids": [],
+        })),
+    )
+}
+
+fn sanitize_agent_id(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
+        .collect()
+}
+
+fn derive_agent_id(description: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in description.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 28 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "custom-agent".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn strip_code_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = match rest.find('\n') {
+            Some(idx) => &rest[idx + 1..],
+            None => rest,
+        };
+        let without_end = after_lang.strip_suffix("```").unwrap_or(after_lang);
+        return without_end.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+async fn list_subagents(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<SubagentsQuery>,
+) -> impl IntoResponse {
+    match rt.db.list_subagent_runs(q.thread_id.as_deref(), q.limit) {
+        Ok(list) => (StatusCode::OK, Json(json!(list))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_subagent(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match rt.db.get_subagent_run(&id) {
+        Ok(Some(record)) => (StatusCode::OK, Json(json!(record))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("subagent `{id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn agent_raw_payload(rt: &AgentRuntime, def: &AgentDefinition, raw: String) -> serde_json::Value {
+    let provider = def
+        .meta
+        .provider
+        .clone()
+        .unwrap_or_else(|| rt.providers.default_name());
+    json!({
+        "id": def.meta.id,
+        "raw": raw,
+        "meta": {
+            "id": def.meta.id,
+            "name": def.meta.name,
+            "version": def.meta.version,
+            "description": def.meta.description,
+            "enabled": def.meta.enabled,
+            "provider": provider,
+            "triggers": def.meta.triggers,
+            "tools": def.meta.tools,
+            "mcp_servers": def.meta.mcp_servers,
+            "max_steps": def.meta.max_steps,
+        },
+        "runbook": def.instructions,
+    })
 }

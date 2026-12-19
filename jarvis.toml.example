@@ -12,20 +12,74 @@ default_max_steps = 12
 approval_timeout_secs = 86400
 
 [providers]
-# "openai_compat" or "copilot"
-default = "openai_compat"
+# Active default provider: "copilot" (native AgentHarness with Copilot SDK + BYOK),
+# "gemini", "openai_compat", or any [providers.custom.<id>] profile.
+# Can also be switched live from the Jarvis UI header without restarting jarvisd.
+default = "copilot"
+
+[providers.gemini]
+model = "gemini-2.5-flash"
+api_key_env = "GEMINI_API_KEY"
+available_models = [
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+  "gemini-3.1-pro-preview",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+]
 
 [providers.openai_compat]
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 api_key_env = "JARVIS_OPENAI_API_KEY"
+available_models = ["gpt-4o-mini", "gpt-4o", "gpt-4.1"]
 
+# GitHub Copilot SDK stdio sidecar (sidecars/copilot-bridge) with BYOK support.
+# Uses Gemini's OpenAI-compatible API endpoint via Copilot SDK BYOK (`type = "openai"`).
+# Remove [providers.copilot.byok] to use a GitHub Copilot subscription directly instead.
 [providers.copilot]
+label = "Copilot SDK (Gemini BYOK)"
 command = "node"
 args = ["./sidecars/copilot-bridge/dist/index.js"]
-model = "gpt-4.1"
-# Set to true to test the sidecar protocol without an active Copilot subscription
+model = "gemini-4-hydrogen"
+available_models = [
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-4-argon",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-pro-preview",
+]
+# Set to true to test the sidecar protocol offline without calling any LLM API
 mock_mode = false
+
+[providers.copilot.byok]
+type = "openai"
+wire_api = "completions"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+
+# --- Custom OpenAI-compatible provider profiles (uncomment to enable) ---
+# Any [providers.custom.<id>] entry automatically appears in the UI provider switcher.
+#
+# [providers.custom.ollama]
+# label = "Ollama (Local)"
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "llama3.1"
+# api_key_env = "OLLAMA_API_KEY"
+# available_models = ["llama3.1", "qwen2.5-coder", "deepseek-r1"]
+#
+# [providers.custom.openrouter]
+# label = "OpenRouter"
+# base_url = "https://openrouter.ai/api/v1"
+# model = "anthropic/claude-3.7-sonnet"
+# api_key_env = "OPENROUTER_API_KEY"
+# available_models = ["anthropic/claude-3.7-sonnet", "openai/gpt-4.1", "google/gemini-2.5-pro"]
 
 [docker]
 enabled = true

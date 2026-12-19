@@ -1,25 +1,91 @@
 use crate::bus::EventBus;
-use crate::db::Database;
-use crate::providers::{ChatMessage, ProviderRegistry};
+use crate::db::{CreateThreadOptions, Database};
+use crate::harness::{AgentHarness, HarnessEvent, HarnessMcpServer, HarnessTurnRequest};
+use crate::providers::{ChatMessage, ModelProvider, ProviderRegistry};
+use crate::scheduler::SchedulerManager;
 use crate::tools::ToolRegistry;
 use anyhow::{anyhow, Result};
+use chrono::{Local, Utc};
+use jarvis_core::agent::load_agents_from_dir;
+use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
-    AgentDefinition, AgentSummary, ApprovalRecord, BusEvent, CorrelationContext, EventKind,
-    JarvisConfig, PolicyDecision, PolicyEvaluator, RunRecord, RunStatus,
+    AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord, AutomationRunSummary,
+    BusEvent, ClarificationRecord, CorrelationContext, EventKind, HarnessStatusResponse,
+    JarvisConfig, PolicyDecision, PolicyEvaluator, RunRecord, RunStatus, SubagentRunRecord,
+    SubagentToolCallRecord, ThreadRecord,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
+
+pub struct ActiveRunCancel {
+    pub thread_id: String,
+    pub session_id: Option<String>,
+    pub cancel_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingHarnessApproval {
+    pub run_id: String,
+    #[allow(dead_code)]
+    pub thread_id: String,
+    #[allow(dead_code)]
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingHarnessClarification {
+    pub run_id: String,
+    #[allow(dead_code)]
+    pub thread_id: String,
+    #[allow(dead_code)]
+    pub agent_id: String,
+}
+
+struct CancelGuard {
+    map: Arc<RwLock<HashMap<String, ActiveRunCancel>>>,
+    run_id: String,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.write() {
+            guard.remove(&self.run_id);
+        }
+    }
+}
+
+async fn wait_canceled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
 
 pub struct AgentRuntime {
     pub cfg: JarvisConfig,
+    pub mcp_servers: RwLock<Vec<McpServerConfig>>,
     pub db: Arc<Database>,
     pub bus: Arc<EventBus>,
     pub providers: Arc<ProviderRegistry>,
+    pub harness: Arc<dyn AgentHarness>,
     pub tools: Arc<ToolRegistry>,
+    pub scheduler: Arc<SchedulerManager>,
     pub agents: RwLock<HashMap<String, AgentDefinition>>,
+    pub active_cancels: Arc<RwLock<HashMap<String, ActiveRunCancel>>>,
+    pub pending_harness_approvals: Arc<RwLock<HashMap<String, PendingHarnessApproval>>>,
+    pub pending_harness_clarifications: Arc<RwLock<HashMap<String, PendingHarnessClarification>>>,
+    pub default_working_directory: String,
     pub started_at: Instant,
 }
 
@@ -28,22 +94,213 @@ impl AgentRuntime {
         cfg: JarvisConfig,
         db: Arc<Database>,
         bus: Arc<EventBus>,
+        harness: Arc<dyn AgentHarness>,
         agents_list: Vec<AgentDefinition>,
     ) -> Self {
-        let providers = Arc::new(ProviderRegistry::from_config(&cfg.providers));
+        let providers = Arc::new(ProviderRegistry::from_config(
+            &cfg.providers,
+            Arc::clone(&harness),
+        ));
         let tools = Arc::new(ToolRegistry::new(cfg.clone(), db.clone(), bus.clone()));
+        let mcp_servers = RwLock::new(cfg.mcp_servers.clone());
         let mut map = HashMap::new();
         for a in agents_list {
             map.insert(a.meta.id.clone(), a);
         }
+        let default_working_directory = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+
         Self {
             cfg,
+            mcp_servers,
             db,
             bus,
             providers,
+            harness,
             tools,
+            scheduler: Arc::new(SchedulerManager::new()),
             agents: RwLock::new(map),
+            active_cancels: Arc::new(RwLock::new(HashMap::new())),
+            pending_harness_approvals: Arc::new(RwLock::new(HashMap::new())),
+            pending_harness_clarifications: Arc::new(RwLock::new(HashMap::new())),
+            default_working_directory,
             started_at: Instant::now(),
+        }
+    }
+
+    pub fn default_enabled_mcp_names(&self) -> Vec<String> {
+        self.mcp_servers
+            .read()
+            .expect("mcp_servers rwlock poisoned")
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    pub fn mcp_servers_snapshot(&self) -> Vec<McpServerConfig> {
+        self.mcp_servers
+            .read()
+            .expect("mcp_servers rwlock poisoned")
+            .clone()
+    }
+
+    pub fn toggle_mcp_server(&self, id: &str, enabled: bool) -> Option<McpServerConfig> {
+        let mut guard = self
+            .mcp_servers
+            .write()
+            .expect("mcp_servers rwlock poisoned");
+        let srv = guard.iter_mut().find(|s| s.name == id)?;
+        srv.enabled = enabled;
+        Some(srv.clone())
+    }
+
+    pub async fn harness_status(&self) -> HarnessStatusResponse {
+        let builtin_tools = self.harness.list_builtin_tools().await.unwrap_or_default();
+        HarnessStatusResponse {
+            active_harness: self.harness.name().to_string(),
+            capabilities: self.harness.capabilities(),
+            builtin_tools,
+            default_working_directory: self.default_working_directory.clone(),
+        }
+    }
+
+    pub fn cancel_run(&self, run_id: &str, reason: Option<String>) -> Vec<String> {
+        let note = reason
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Stopped by user.".to_string());
+
+        let (signaled, session_to_cancel) = if let Ok(guard) = self.active_cancels.read() {
+            if let Some(entry) = guard.get(run_id) {
+                let _ = entry.cancel_tx.send(true);
+                (true, entry.session_id.clone())
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
+
+        if let Some(sid) = session_to_cancel {
+            let harness = Arc::clone(&self.harness);
+            tokio::spawn(async move {
+                let _ = harness.cancel_session(&sid, None).await;
+            });
+        }
+
+        if !signaled {
+            // Also clear stale/paused runs in SQLite so the UI immediately unlocks
+            if let Ok(runs) = self.db.list_runs(200) {
+                if let Some(run) = runs.into_iter().find(|r| r.id == run_id) {
+                    if matches!(
+                        run.status,
+                        RunStatus::Running
+                            | RunStatus::WaitingApproval
+                            | RunStatus::WaitingInput
+                            | RunStatus::WaitingAuth
+                    ) {
+                        if let Ok(Some(thread)) = self.db.get_thread(&run.thread_id) {
+                            if let Some(sid) = thread.harness_session_id {
+                                let harness = Arc::clone(&self.harness);
+                                tokio::spawn(async move {
+                                    let _ = harness.cancel_session(&sid, None).await;
+                                });
+                            }
+                        }
+                        self.clear_pending_for_run(run_id);
+                        let _ = self.db.update_run(
+                            run_id,
+                            RunStatus::Canceled,
+                            run.steps_taken,
+                            Some(note.clone()),
+                        );
+                        let _ = self.bus.publish(BusEvent::new(
+                            format!("agent.{}.canceled", run.agent_id),
+                            EventKind::AgentRunCanceled,
+                            Some(run.agent_id),
+                            Some(run.thread_id),
+                            Some(run.id),
+                            CorrelationContext {
+                                correlation_id: run.correlation_id,
+                                hop_count: 0,
+                                causation_event_id: None,
+                            },
+                            json!({ "reason": note }),
+                        ));
+                        return vec![run_id.to_string()];
+                    }
+                }
+            }
+            return Vec::new();
+        }
+
+        vec![run_id.to_string()]
+    }
+
+    pub fn cancel_thread_runs(&self, thread_id: &str, reason: Option<String>) -> Vec<String> {
+        let mut target_ids: Vec<String> = Vec::new();
+        if let Ok(guard) = self.active_cancels.read() {
+            for (run_id, entry) in guard.iter() {
+                if entry.thread_id == thread_id {
+                    target_ids.push(run_id.clone());
+                }
+            }
+        }
+        if let Ok(runs) = self.db.list_runs(200) {
+            for run in runs {
+                if run.thread_id == thread_id
+                    && matches!(
+                        run.status,
+                        RunStatus::Running
+                            | RunStatus::WaitingApproval
+                            | RunStatus::WaitingInput
+                            | RunStatus::WaitingAuth
+                    )
+                    && !target_ids.contains(&run.id)
+                {
+                    target_ids.push(run.id);
+                }
+            }
+        }
+
+        // Also send a direct session cancel if the thread has an active harness session
+        if let Ok(Some(thread)) = self.db.get_thread(thread_id) {
+            if let Some(sid) = thread.harness_session_id {
+                let harness = Arc::clone(&self.harness);
+                tokio::spawn(async move {
+                    let _ = harness.cancel_session(&sid, None).await;
+                });
+            }
+        }
+
+        let mut canceled = Vec::new();
+        for rid in target_ids {
+            canceled.extend(self.cancel_run(&rid, reason.clone()));
+        }
+        canceled
+    }
+
+    pub async fn delete_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
+        let _ = self.cancel_thread_runs(thread_id, Some("Thread deleted.".to_string()));
+        let deleted = self.db.delete_thread(thread_id)?;
+        if let Some(ref thread) = deleted {
+            if let Some(ref sid) = thread.harness_session_id {
+                if let Err(err) = self.harness.delete_session(sid).await {
+                    warn!(session_id = %sid, %err, "Failed to delete harness session for deleted thread");
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    fn clear_pending_for_run(&self, run_id: &str) {
+        if let Ok(mut guard) = self.pending_harness_approvals.write() {
+            guard.retain(|_, v| v.run_id != run_id);
+        }
+        if let Ok(mut guard) = self.pending_harness_clarifications.write() {
+            guard.retain(|_, v| v.run_id != run_id);
         }
     }
 
@@ -61,7 +318,7 @@ impl AgentRuntime {
                     .meta
                     .provider
                     .clone()
-                    .unwrap_or_else(|| self.providers.default_name().to_string()),
+                    .unwrap_or_else(|| self.providers.default_name()),
                 triggers: a.meta.triggers.clone(),
                 tools: a.meta.tools.clone(),
                 mcp_servers: a.meta.mcp_servers.clone(),
@@ -79,23 +336,233 @@ impl AgentRuntime {
             .ok_or_else(|| anyhow!("agent `{agent_id}` not found"))
     }
 
-    pub async fn trigger_agent(
+    pub fn reload_agents(&self) -> Result<usize> {
+        let loaded = load_agents_from_dir(Path::new(&self.cfg.daemon.agents_dir))?;
+        let default_mcp = self.default_enabled_mcp_names();
+        if let Some(primary) = loaded.iter().find(|a| a.meta.id == "jarvis") {
+            let _ = self.db.get_or_create_default_thread_with_defaults(
+                &primary.meta.id,
+                &primary.meta.name,
+                Some(&self.default_working_directory),
+                &default_mcp,
+            );
+        }
+        let count = loaded.len();
+        let mut map = HashMap::new();
+        for agent in loaded {
+            map.insert(agent.meta.id.clone(), agent);
+        }
+        {
+            let mut guard = self.agents.write().expect("agents rwlock poisoned");
+            *guard = map;
+        }
+        self.scheduler.reconcile();
+        info!(count, dir = %self.cfg.daemon.agents_dir, "Reloaded AGENT.md definitions and reconciled scheduler");
+        Ok(count)
+    }
+
+    pub fn build_automation_record(
         &self,
+        agent: &AgentDefinition,
+        all_runs: &[RunRecord],
+    ) -> AutomationRecord {
+        let agent_runs: Vec<&RunRecord> = all_runs
+            .iter()
+            .filter(|r| r.agent_id == agent.meta.id)
+            .collect();
+
+        let total_runs = agent_runs.len();
+        let failed_runs = agent_runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Failed)
+            .count();
+
+        let active_run_id = agent_runs
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.status,
+                    RunStatus::Running
+                        | RunStatus::WaitingApproval
+                        | RunStatus::WaitingInput
+                        | RunStatus::WaitingAuth
+                )
+            })
+            .map(|r| r.id.clone());
+
+        let recent_runs: Vec<AutomationRunSummary> = agent_runs
+            .into_iter()
+            .take(15)
+            .map(|r| {
+                let duration_ms = r.finished_at.map(|fin| {
+                    (fin - r.started_at).num_milliseconds().max(0) as u64
+                });
+                AutomationRunSummary {
+                    id: r.id.clone(),
+                    thread_id: r.thread_id.clone(),
+                    trigger_source: r.trigger_source.clone(),
+                    status: r.status.clone(),
+                    steps_taken: r.steps_taken,
+                    error: r.error.clone(),
+                    started_at: r.started_at,
+                    finished_at: r.finished_at,
+                    duration_ms,
+                }
+            })
+            .collect();
+
+        let last_run = recent_runs.first().cloned();
+        let next_run_at = self.scheduler.next_run_for_agent(agent);
+
+        AutomationRecord {
+            id: agent.meta.id.clone(),
+            name: agent.meta.name.clone(),
+            version: agent.meta.version.clone(),
+            description: agent.meta.description.clone(),
+            enabled: agent.meta.enabled,
+            instructions: agent.instructions.clone(),
+            triggers: agent.meta.triggers.clone(),
+            provider: agent.meta.provider.clone(),
+            model: agent.meta.model.clone(),
+            working_directory: agent.meta.working_directory.clone(),
+            permission_mode: agent
+                .meta
+                .permission_mode
+                .clone()
+                .unwrap_or_else(|| "manual".to_string()),
+            agent_mode: agent
+                .meta
+                .agent_mode
+                .clone()
+                .unwrap_or_else(|| "autopilot".to_string()),
+            fresh_thread_per_run: agent.meta.fresh_thread_per_run.unwrap_or(true),
+            max_steps: agent.meta.max_steps,
+            mcp_servers: agent.meta.mcp_servers.clone(),
+            tools: agent.meta.tools.clone(),
+            next_run_at,
+            last_run,
+            recent_runs,
+            total_runs,
+            failed_runs,
+            active_run_id,
+        }
+    }
+
+    pub fn list_automations(&self) -> Vec<AutomationRecord> {
+        let all_runs = self.db.list_runs(500).unwrap_or_default();
+        let agents: Vec<AgentDefinition> = {
+            let guard = self.agents.read().expect("agents rwlock poisoned");
+            guard
+                .values()
+                .filter(|a| a.meta.id != "jarvis")
+                .cloned()
+                .collect()
+        };
+        let mut records: Vec<AutomationRecord> = agents
+            .iter()
+            .map(|a| self.build_automation_record(a, &all_runs))
+            .collect();
+        records.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        records
+    }
+
+    pub fn get_automation(&self, agent_id: &str) -> Result<AutomationRecord> {
+        let agent = self.get_agent(agent_id)?;
+        let all_runs = self.db.list_runs(500).unwrap_or_default();
+        Ok(self.build_automation_record(&agent, &all_runs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn trigger_agent(
+        self: &Arc<Self>,
         agent_id: &str,
         prompt: Option<String>,
         thread_id: Option<String>,
         trigger_source: &str,
         correlation: CorrelationContext,
+        dry_run: bool,
+        attachments: Vec<Value>,
+    ) -> Result<RunRecord> {
+        self.trigger_agent_with_fresh_thread(
+            agent_id,
+            prompt,
+            thread_id,
+            None,
+            trigger_source,
+            correlation,
+            dry_run,
+            attachments,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn trigger_agent_with_fresh_thread(
+        self: &Arc<Self>,
+        agent_id: &str,
+        prompt: Option<String>,
+        thread_id: Option<String>,
+        fresh_thread_override: Option<bool>,
+        trigger_source: &str,
+        correlation: CorrelationContext,
+        dry_run: bool,
+        attachments: Vec<Value>,
     ) -> Result<RunRecord> {
         let agent = self.get_agent(agent_id)?;
+        let default_mcp = self.default_enabled_mcp_names();
+        let use_fresh_thread = fresh_thread_override
+            .unwrap_or_else(|| agent.meta.fresh_thread_per_run.unwrap_or(true));
+
         let thread = match thread_id {
             Some(tid) => self
                 .db
                 .get_thread(&tid)?
                 .ok_or_else(|| anyhow!("thread `{tid}` not found"))?,
-            None => self
-                .db
-                .get_or_create_default_thread(&agent.meta.id, &agent.meta.name)?,
+            None if use_fresh_thread => {
+                let stamp = Local::now().format("%b %d, %H:%M");
+                let title = if dry_run {
+                    format!("[Dry Run] {} · {}", agent.meta.name, stamp)
+                } else {
+                    format!("{} · {}", agent.meta.name, stamp)
+                };
+                let opts = CreateThreadOptions {
+                    harness: None,
+                    working_directory: agent.meta.working_directory.clone(),
+                    permission_mode: agent.meta.permission_mode.clone(),
+                    agent_mode: agent
+                        .meta
+                        .agent_mode
+                        .clone()
+                        .or_else(|| Some("autopilot".to_string())),
+                    enabled_mcp_servers: Some(agent.meta.mcp_servers.clone()),
+                    model: agent.meta.model.clone(),
+                };
+                self.db.create_thread_with_options(
+                    &agent.meta.id,
+                    &title,
+                    opts,
+                    Some(&self.default_working_directory),
+                    &default_mcp,
+                )?
+            }
+            None => self.db.get_or_create_default_thread_with_defaults(
+                &agent.meta.id,
+                &agent.meta.name,
+                agent
+                    .meta
+                    .working_directory
+                    .as_deref()
+                    .or(Some(&self.default_working_directory)),
+                if agent.meta.mcp_servers.is_empty() {
+                    &default_mcp
+                } else {
+                    &agent.meta.mcp_servers
+                },
+            )?,
         };
 
         let trigger_prompt = prompt.unwrap_or_else(|| {
@@ -119,11 +586,24 @@ impl AgentRuntime {
             json!({ "message": user_msg }),
         ));
 
-        self.execute_run(&agent, &thread.id, trigger_source, correlation)
-            .await
+        self.spawn_run(
+            agent,
+            thread,
+            trigger_prompt,
+            extract_attachment_data_urls(&attachments),
+            dry_run,
+            trigger_source.to_string(),
+            correlation,
+        )
     }
 
-    pub async fn handle_user_reply(&self, thread_id: &str, content: &str) -> Result<RunRecord> {
+    pub async fn handle_user_reply(
+        self: &Arc<Self>,
+        thread_id: &str,
+        content: &str,
+        dry_run: bool,
+        attachments: Vec<Value>,
+    ) -> Result<RunRecord> {
         let thread = self
             .db
             .get_thread(thread_id)?
@@ -144,14 +624,72 @@ impl AgentRuntime {
             json!({ "message": msg }),
         ));
 
-        self.execute_run(&agent, thread_id, "user_reply", correlation)
-            .await
+        self.spawn_run(
+            agent,
+            thread,
+            content.to_string(),
+            extract_attachment_data_urls(&attachments),
+            dry_run,
+            "user_reply".to_string(),
+            correlation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_run(
+        self: &Arc<Self>,
+        agent: AgentDefinition,
+        thread: ThreadRecord,
+        user_prompt: String,
+        attachments: Vec<String>,
+        dry_run: bool,
+        trigger_source: String,
+        correlation: CorrelationContext,
+    ) -> Result<RunRecord> {
+        let run = self.db.create_run(
+            &agent.meta.id,
+            &thread.id,
+            &correlation.correlation_id,
+            &trigger_source,
+        )?;
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        if let Ok(mut guard) = self.active_cancels.write() {
+            guard.insert(
+                run.id.clone(),
+                ActiveRunCancel {
+                    thread_id: thread.id.clone(),
+                    session_id: thread.harness_session_id.clone(),
+                    cancel_tx,
+                },
+            );
+        }
+
+        let rt = Arc::clone(self);
+        let run_for_task = run.clone();
+        tokio::spawn(async move {
+            rt.execute_started_run(
+                agent,
+                thread,
+                run_for_task,
+                user_prompt,
+                attachments,
+                dry_run,
+                trigger_source,
+                correlation,
+                cancel_rx,
+            )
+            .await;
+        });
+
+        Ok(run)
     }
 
     pub async fn resolve_approval(
-        &self,
+        self: &Arc<Self>,
         approval_id: &str,
         approved: bool,
+        scope: &str,
         note: Option<String>,
     ) -> Result<ApprovalRecord> {
         let decided = self
@@ -175,6 +713,24 @@ impl AgentRuntime {
             }),
         ));
 
+        // If this approval belongs to a live Copilot SDK harness turn, resume it directly via RPC.
+        let harness_pending = self
+            .pending_harness_approvals
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(approval_id));
+
+        if let Some(pending) = harness_pending {
+            let _ = self
+                .db
+                .update_run(&pending.run_id, RunStatus::Running, 0, None);
+            self.harness
+                .respond_permission(approval_id, approved, scope, note)
+                .await?;
+            return Ok(decided);
+        }
+
+        // Legacy non-harness provider path: execute tool in Rust and resume run
         let agent = self.get_agent(&decided.agent_id)?;
         if approved {
             let exec_result = self
@@ -195,10 +751,7 @@ impl AgentRuntime {
                     decided.tool_name,
                     serde_json::to_string_pretty(&val).unwrap_or_default()
                 ),
-                Err(err) => format!(
-                    "Approved tool `{}` failed: {}",
-                    decided.tool_name, err
-                ),
+                Err(err) => format!("Approved tool `{}` failed: {}", decided.tool_name, err),
             };
 
             let tool_msg = self.db.append_message(
@@ -219,10 +772,17 @@ impl AgentRuntime {
                 json!({ "message": tool_msg }),
             ));
 
-            // Resume agent so it can summarize the outcome for the user
-            let _ = self
-                .execute_run(&agent, &decided.thread_id, "approval_resumed", correlation)
-                .await;
+            if let Ok(Some(thread)) = self.db.get_thread(&decided.thread_id) {
+                let _ = self.spawn_run(
+                    agent,
+                    thread,
+                    summary,
+                    Vec::new(),
+                    false,
+                    "approval_resumed".to_string(),
+                    correlation,
+                );
+            }
         } else {
             let reason_txt = note.unwrap_or_else(|| "Rejected by user".to_string());
             let reject_msg = self.db.append_message(
@@ -252,41 +812,1136 @@ impl AgentRuntime {
         Ok(decided)
     }
 
-    async fn execute_run(
-        &self,
-        agent: &AgentDefinition,
-        thread_id: &str,
-        trigger_source: &str,
+    pub async fn resolve_clarification(
+        self: &Arc<Self>,
+        clarification_id: &str,
+        answer: Option<String>,
+        remember: bool,
+        dismissed: bool,
+    ) -> Result<(ClarificationRecord, Option<String>)> {
+        let clean_answer = answer
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let updated = self
+            .db
+            .answer_clarification(
+                clarification_id,
+                clean_answer.clone(),
+                remember && !dismissed && clean_answer.is_some(),
+                dismissed,
+            )?
+            .ok_or_else(|| {
+                anyhow!("clarification `{clarification_id}` not found or already answered")
+            })?;
+
+        let mut memory_key: Option<String> = None;
+        if remember && !dismissed {
+            if let Some(ref ans) = clean_answer {
+                let key = updated
+                    .remember_key
+                    .clone()
+                    .filter(|k| !k.trim().is_empty())
+                    .unwrap_or_else(|| format!("clarification:{}", derive_memory_slug(&updated.question)));
+                let _ = self
+                    .db
+                    .upsert_memory_record(&updated.agent_id, &key, ans);
+                memory_key = Some(key);
+            }
+        }
+
+        let correlation = CorrelationContext {
+            correlation_id: updated.correlation_id.clone(),
+            hop_count: 0,
+            causation_event_id: None,
+        };
+        let _ = self.bus.publish(BusEvent::new(
+            format!("clarification.{}", updated.id),
+            EventKind::ClarificationAnswered,
+            Some(updated.agent_id.clone()),
+            Some(updated.thread_id.clone()),
+            Some(updated.run_id.clone()),
+            correlation,
+            json!({
+                "clarification_id": updated.id,
+                "answer": updated.answer,
+                "dismissed": dismissed,
+                "remembered": updated.remembered,
+                "memory_key": memory_key,
+            }),
+        ));
+
+        let harness_pending = self
+            .pending_harness_clarifications
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(clarification_id));
+
+        if let Some(pending) = harness_pending {
+            let _ = self
+                .db
+                .update_run(&pending.run_id, RunStatus::Running, 0, None);
+            let answer_str = clean_answer.unwrap_or_default();
+            let was_freeform = dismissed
+                || !updated
+                    .options
+                    .iter()
+                    .any(|opt| opt.eq_ignore_ascii_case(&answer_str));
+            self.harness
+                .respond_user_input(clarification_id, answer_str, was_freeform, dismissed)
+                .await?;
+        }
+
+        Ok((updated, memory_key))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_started_run(
+        self: Arc<Self>,
+        agent: AgentDefinition,
+        thread: ThreadRecord,
+        mut run: RunRecord,
+        user_prompt: String,
+        attachments: Vec<String>,
+        dry_run: bool,
+        trigger_source: String,
         correlation: CorrelationContext,
-    ) -> Result<RunRecord> {
-        let mut run = self.db.create_run(
-            &agent.meta.id,
-            thread_id,
-            &correlation.correlation_id,
-            trigger_source,
-        )?;
+        cancel_rx: watch::Receiver<bool>,
+    ) {
+        let _cancel_guard = CancelGuard {
+            map: Arc::clone(&self.active_cancels),
+            run_id: run.id.clone(),
+        };
 
         let _ = self.bus.publish(BusEvent::new(
             format!("agent.{}.started", agent.meta.id),
             EventKind::AgentRunStarted,
             Some(agent.meta.id.clone()),
-            Some(thread_id.to_string()),
+            Some(thread.id.clone()),
             Some(run.id.clone()),
             correlation.clone(),
             json!({ "trigger_source": trigger_source }),
         ));
 
-        let provider = match self.providers.resolve(agent.meta.provider.as_deref()) {
-            Ok(p) => p,
+        let (provider, resolved_model) = match self.providers.resolve(agent.meta.provider.as_deref())
+        {
+            Ok(resolved) => resolved,
             Err(err) => {
                 let msg = err.to_string();
                 let _ = self
                     .db
                     .update_run(&run.id, RunStatus::Failed, 0, Some(msg.clone()));
-                run.status = RunStatus::Failed;
-                run.error = Some(msg);
-                return Ok(run);
+                let _ = self.bus.publish(BusEvent::new(
+                    format!("agent.{}.failed", agent.meta.id),
+                    EventKind::AgentRunFailed,
+                    Some(agent.meta.id.clone()),
+                    Some(thread.id.clone()),
+                    Some(run.id.clone()),
+                    correlation,
+                    json!({ "error": msg }),
+                ));
+                return;
             }
+        };
+
+        let effective_model = thread
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| agent.meta.model.clone())
+            .or(resolved_model);
+
+        if provider.name() == self.harness.name() {
+            self.execute_harness_run(
+                &agent,
+                &thread,
+                &mut run,
+                user_prompt,
+                attachments,
+                dry_run,
+                effective_model,
+                correlation,
+                cancel_rx,
+            )
+            .await;
+        } else {
+            self.execute_legacy_provider_run(
+                &agent,
+                &thread.id,
+                &mut run,
+                provider,
+                effective_model.as_deref(),
+                correlation,
+                cancel_rx,
+            )
+            .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_harness_run(
+        &self,
+        agent: &AgentDefinition,
+        thread: &ThreadRecord,
+        run: &mut RunRecord,
+        user_prompt: String,
+        attachments: Vec<String>,
+        dry_run: bool,
+        effective_model: Option<String>,
+        correlation: CorrelationContext,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let session_id = match thread
+            .harness_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) => existing.to_string(),
+            None => {
+                let generated = format!("jarvis-{}", thread.id);
+                let _ = self
+                    .db
+                    .set_thread_harness_session_id(&thread.id, Some(&generated));
+                generated
+            }
+        };
+
+        if let Ok(mut guard) = self.active_cancels.write() {
+            if let Some(entry) = guard.get_mut(&run.id) {
+                entry.session_id = Some(session_id.clone());
+            }
+        }
+
+        let system_instruction = self.build_harness_system_instruction(agent, dry_run);
+        let working_directory = thread
+            .working_directory
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.default_working_directory.clone());
+
+        let mcp_servers = self.build_thread_mcp_servers(thread);
+
+        let req = HarnessTurnRequest {
+            session_id: session_id.clone(),
+            thread_id: thread.id.clone(),
+            run_id: run.id.clone(),
+            model: effective_model,
+            prompt: user_prompt,
+            attachments,
+            system_instruction: Some(system_instruction),
+            working_directory: Some(working_directory),
+            additional_directories: Vec::new(),
+            permission_mode: thread.permission_mode.clone(),
+            agent_mode: thread.agent_mode.clone(),
+            mcp_servers,
+            timeout_ms: Some(300_000),
+        };
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<HarnessEvent>();
+        let steps_counter = Arc::new(AtomicUsize::new(0));
+
+        // Spawn live HarnessEvent consumer task
+        let consumer_db = Arc::clone(&self.db);
+        let consumer_bus = Arc::clone(&self.bus);
+        let consumer_approvals = Arc::clone(&self.pending_harness_approvals);
+        let consumer_clarifications = Arc::clone(&self.pending_harness_clarifications);
+        let consumer_steps = Arc::clone(&steps_counter);
+        let c_agent_id = agent.meta.id.clone();
+        let c_agent_name = agent.meta.name.clone();
+        let c_thread_id = thread.id.clone();
+        let c_run_id = run.id.clone();
+        let c_corr = correlation.clone();
+
+        let consumer_handle = tokio::spawn(async move {
+            let mut subagent_states: HashMap<String, SubagentRunRecord> = HashMap::new();
+            let make_subagent_record_id = |sid: &str| format!("{c_run_id}:{sid}");
+
+            while let Some(ev) = event_rx.recv().await {
+                match ev {
+                    HarnessEvent::Delta { delta, subagent_id } => {
+                        if let Some(sid) = subagent_id {
+                            let rec_id = make_subagent_record_id(&sid);
+                            if let Some(rec) = subagent_states.get_mut(&sid) {
+                                let buf = rec.output_text.get_or_insert_with(String::new);
+                                if buf.len() < 65_536 {
+                                    buf.push_str(&delta);
+                                }
+                            }
+                            consumer_bus.publish_ephemeral(BusEvent::new(
+                                format!("thread.{c_thread_id}.subagent_delta"),
+                                EventKind::MessageDelta,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({
+                                    "delta": delta,
+                                    "subagent_id": sid,
+                                    "subagent_record_id": rec_id,
+                                }),
+                            ));
+                        } else {
+                            consumer_bus.publish_ephemeral(BusEvent::new(
+                                format!("thread.{c_thread_id}.delta"),
+                                EventKind::MessageDelta,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({ "delta": delta }),
+                            ));
+                        }
+                    }
+                    HarnessEvent::ReasoningDelta { delta, subagent_id } => {
+                        if let Some(sid) = subagent_id {
+                            let rec_id = make_subagent_record_id(&sid);
+                            if let Some(rec) = subagent_states.get_mut(&sid) {
+                                let buf = rec.reasoning_text.get_or_insert_with(String::new);
+                                if buf.len() < 32_768 {
+                                    buf.push_str(&delta);
+                                }
+                            }
+                            consumer_bus.publish_ephemeral(BusEvent::new(
+                                format!("thread.{c_thread_id}.subagent_reasoning"),
+                                EventKind::ReasoningDelta,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({
+                                    "delta": delta,
+                                    "subagent_id": sid,
+                                    "subagent_record_id": rec_id,
+                                }),
+                            ));
+                        } else {
+                            consumer_bus.publish_ephemeral(BusEvent::new(
+                                format!("thread.{c_thread_id}.reasoning"),
+                                EventKind::ReasoningDelta,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({ "delta": delta }),
+                            ));
+                        }
+                    }
+                    HarnessEvent::ToolStart {
+                        tool_call_id,
+                        tool_name,
+                        arguments,
+                        subagent_id,
+                        parent_tool_call_id,
+                    } => {
+                        let step_num = consumer_steps.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = consumer_db.update_run(&c_run_id, RunStatus::Running, step_num, None);
+
+                        if let Some(sid) = subagent_id.clone() {
+                            let rec = subagent_states.entry(sid.clone()).or_insert_with(|| {
+                                SubagentRunRecord {
+                                    id: make_subagent_record_id(&sid),
+                                    subagent_id: sid.clone(),
+                                    run_id: c_run_id.clone(),
+                                    thread_id: c_thread_id.clone(),
+                                    parent_subagent_id: None,
+                                    tool_call_id: parent_tool_call_id.clone(),
+                                    name: sid.clone(),
+                                    display_name: sid.clone(),
+                                    agent_type: None,
+                                    execution_mode: None,
+                                    model: None,
+                                    description: None,
+                                    prompt: None,
+                                    status: "running".to_string(),
+                                    tool_calls: Vec::new(),
+                                    output_text: None,
+                                    reasoning_text: None,
+                                    error: None,
+                                    total_tool_calls: 0,
+                                    total_tokens: None,
+                                    duration_ms: None,
+                                    started_at: Utc::now(),
+                                    finished_at: None,
+                                }
+                            });
+                            if let Some(existing_tc) = rec
+                                .tool_calls
+                                .iter_mut()
+                                .find(|tc| tc.tool_call_id == tool_call_id)
+                            {
+                                existing_tc.tool_name = tool_name.clone();
+                                existing_tc.arguments = arguments.clone();
+                                existing_tc.status = "running".to_string();
+                            } else {
+                                rec.tool_calls.push(SubagentToolCallRecord {
+                                    tool_call_id: tool_call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    arguments: arguments.clone(),
+                                    status: "running".to_string(),
+                                    result_preview: None,
+                                    error: None,
+                                    started_at: Utc::now(),
+                                    finished_at: None,
+                                });
+                            }
+                            rec.total_tool_calls = rec.total_tool_calls.max(rec.tool_calls.len());
+                            let _ = consumer_db.upsert_subagent_run(rec);
+                            let _ = consumer_bus.publish(BusEvent::new(
+                                "subagent.updated",
+                                EventKind::SubagentEvent,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({
+                                    "event_type": "subagent.updated",
+                                    "subagent_id": sid,
+                                    "subagent_name": rec.display_name,
+                                    "summary": format!("Running `{tool_name}`"),
+                                    "subagent": rec,
+                                }),
+                            ));
+                        }
+
+                        let _ = consumer_bus.publish(BusEvent::new(
+                            format!("tool.{tool_name}.started"),
+                            EventKind::ToolCallStarted,
+                            Some(c_agent_id.clone()),
+                            Some(c_thread_id.clone()),
+                            Some(c_run_id.clone()),
+                            c_corr.clone(),
+                            json!({
+                                "tool_call_id": tool_call_id,
+                                "tool": tool_name,
+                                "tool_name": tool_name,
+                                "args": arguments,
+                                "subagent_id": subagent_id,
+                                "parent_tool_call_id": parent_tool_call_id,
+                            }),
+                        ));
+                    }
+                    HarnessEvent::ToolComplete {
+                        tool_call_id,
+                        tool_name,
+                        success,
+                        result_preview,
+                        error,
+                        subagent_id,
+                        parent_tool_call_id,
+                        spawned_subagent_id,
+                    } => {
+                        let summary_text = if success {
+                            let trimmed = result_preview.trim();
+                            if trimmed.is_empty() {
+                                format!("Tool `{tool_name}` completed.")
+                            } else {
+                                truncate_preview(trimmed, 2000)
+                            }
+                        } else {
+                            let err_msg = error.as_deref().unwrap_or("Tool execution failed");
+                            format!("Tool `{tool_name}` failed: {err_msg}")
+                        };
+
+                        if let Some(sid) = subagent_id.clone() {
+                            if let Some(rec) = subagent_states.get_mut(&sid) {
+                                let now = Utc::now();
+                                if let Some(tc) = rec
+                                    .tool_calls
+                                    .iter_mut()
+                                    .find(|tc| tc.tool_call_id == tool_call_id)
+                                {
+                                    tc.status = if success {
+                                        "completed".to_string()
+                                    } else {
+                                        "failed".to_string()
+                                    };
+                                    tc.result_preview = if result_preview.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(truncate_preview(&result_preview, 1200))
+                                    };
+                                    tc.error = error.clone();
+                                    tc.finished_at = Some(now);
+                                } else {
+                                    rec.tool_calls.push(SubagentToolCallRecord {
+                                        tool_call_id: tool_call_id.clone(),
+                                        tool_name: tool_name.clone(),
+                                        arguments: Value::Null,
+                                        status: if success {
+                                            "completed".to_string()
+                                        } else {
+                                            "failed".to_string()
+                                        },
+                                        result_preview: if result_preview.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(truncate_preview(&result_preview, 1200))
+                                        },
+                                        error: error.clone(),
+                                        started_at: now,
+                                        finished_at: Some(now),
+                                    });
+                                }
+                                rec.total_tool_calls = rec.total_tool_calls.max(rec.tool_calls.len());
+                                let _ = consumer_db.upsert_subagent_run(rec);
+                                let _ = consumer_bus.publish(BusEvent::new(
+                                    "subagent.updated",
+                                    EventKind::SubagentEvent,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({
+                                        "event_type": "subagent.updated",
+                                        "subagent_id": sid,
+                                        "subagent_name": rec.display_name,
+                                        "summary": format!("Finished `{tool_name}`"),
+                                        "subagent": rec,
+                                    }),
+                                ));
+                            }
+                        } else {
+                            // If this was the parent's `task` tool completing, attach its final output to the spawned subagent record
+                            if let Some(spawned_sid) = spawned_subagent_id.as_deref() {
+                                if let Some(rec) = subagent_states.get_mut(spawned_sid) {
+                                    let trimmed = result_preview.trim();
+                                    let should_fill = rec
+                                        .output_text
+                                        .as_deref()
+                                        .map(|s| s.trim().is_empty())
+                                        .unwrap_or(true);
+                                    if should_fill && !trimmed.is_empty() {
+                                        rec.output_text = Some(trimmed.to_string());
+                                        let _ = consumer_db.upsert_subagent_run(rec);
+                                        let _ = consumer_bus.publish(BusEvent::new(
+                                            "subagent.updated",
+                                            EventKind::SubagentEvent,
+                                            Some(c_agent_id.clone()),
+                                            Some(c_thread_id.clone()),
+                                            Some(c_run_id.clone()),
+                                            c_corr.clone(),
+                                            json!({
+                                                "event_type": "subagent.updated",
+                                                "subagent_id": spawned_sid,
+                                                "subagent_name": rec.display_name,
+                                                "summary": rec.description,
+                                                "subagent": rec,
+                                            }),
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if let Ok(tool_msg) = consumer_db.append_message(
+                                &c_thread_id,
+                                "tool",
+                                &summary_text,
+                                Some(tool_name.clone()),
+                                Some(json!({
+                                    "tool_call_id": tool_call_id,
+                                    "success": success,
+                                })),
+                            ) {
+                                let _ = consumer_bus.publish(BusEvent::new(
+                                    format!("thread.{c_thread_id}.message"),
+                                    EventKind::MessagePosted,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({ "message": tool_msg }),
+                                ));
+                            }
+                        }
+
+                        let _ = consumer_bus.publish(BusEvent::new(
+                            format!("tool.{tool_name}.completed"),
+                            EventKind::ToolCallCompleted,
+                            Some(c_agent_id.clone()),
+                            Some(c_thread_id.clone()),
+                            Some(c_run_id.clone()),
+                            c_corr.clone(),
+                            json!({
+                                "tool_call_id": tool_call_id,
+                                "tool": tool_name,
+                                "tool_name": tool_name,
+                                "success": success,
+                                "result_preview": truncate_preview(&result_preview, 500),
+                                "error": error,
+                                "subagent_id": subagent_id,
+                                "parent_tool_call_id": parent_tool_call_id,
+                            }),
+                        ));
+                    }
+                    HarnessEvent::Subagent {
+                        event_type,
+                        agent_id: sub_id,
+                        agent_name: sub_name,
+                        summary,
+                        raw,
+                    } => {
+                        let raw_str = |k: &str| -> Option<String> {
+                            raw.get(k)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                        };
+                        let raw_u64 = |k: &str| -> Option<u64> { raw.get(k).and_then(|v| v.as_u64()) };
+
+                        let canonical_sid = sub_id
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| raw_str("tool_call_id"));
+
+                        let persisted_record: Option<SubagentRunRecord> = if let Some(sid) =
+                            canonical_sid.as_deref()
+                        {
+                            let now = Utc::now();
+                            let rec = subagent_states.entry(sid.to_string()).or_insert_with(|| {
+                                let name = raw_str("agent_name")
+                                    .or_else(|| sub_name.clone())
+                                    .unwrap_or_else(|| "subagent".to_string());
+                                let display = raw_str("agent_display_name")
+                                    .or_else(|| sub_name.clone())
+                                    .unwrap_or_else(|| name.clone());
+                                SubagentRunRecord {
+                                    id: make_subagent_record_id(sid),
+                                    subagent_id: sid.to_string(),
+                                    run_id: c_run_id.clone(),
+                                    thread_id: c_thread_id.clone(),
+                                    parent_subagent_id: raw_str("parent_subagent_id"),
+                                    tool_call_id: raw_str("tool_call_id"),
+                                    name,
+                                    display_name: display,
+                                    agent_type: raw_str("agent_type"),
+                                    execution_mode: raw_str("execution_mode"),
+                                    model: raw_str("model"),
+                                    description: raw_str("description").or_else(|| summary.clone()),
+                                    prompt: raw_str("prompt"),
+                                    status: "running".to_string(),
+                                    tool_calls: Vec::new(),
+                                    output_text: None,
+                                    reasoning_text: None,
+                                    error: None,
+                                    total_tool_calls: 0,
+                                    total_tokens: None,
+                                    duration_ms: None,
+                                    started_at: now,
+                                    finished_at: None,
+                                }
+                            });
+
+                            if let Some(v) = raw_str("agent_name") {
+                                rec.name = v;
+                            }
+                            if let Some(v) = raw_str("agent_display_name") {
+                                rec.display_name = v;
+                            }
+                            if let Some(v) = raw_str("parent_subagent_id") {
+                                rec.parent_subagent_id = Some(v);
+                            }
+                            if let Some(v) = raw_str("tool_call_id") {
+                                rec.tool_call_id = Some(v);
+                            }
+                            if let Some(v) = raw_str("agent_type") {
+                                rec.agent_type = Some(v);
+                            }
+                            if let Some(v) = raw_str("execution_mode") {
+                                rec.execution_mode = Some(v);
+                            }
+                            if let Some(v) = raw_str("model") {
+                                rec.model = Some(v);
+                            }
+                            if let Some(v) = raw_str("description") {
+                                rec.description = Some(v);
+                            }
+                            if let Some(v) = raw_str("prompt") {
+                                rec.prompt = Some(v);
+                            }
+
+                            match event_type.as_str() {
+                                "subagent.started" => {
+                                    rec.status = "running".to_string();
+                                }
+                                "subagent.configured" => {}
+                                "subagent.message" => {
+                                    if let Some(txt) = raw_str("output_text") {
+                                        rec.output_text = Some(txt);
+                                    }
+                                }
+                                "subagent.completed" => {
+                                    let cancelled = raw
+                                        .get("cancelled")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    rec.status = if cancelled {
+                                        "canceled".to_string()
+                                    } else {
+                                        "completed".to_string()
+                                    };
+                                    rec.finished_at = Some(now);
+                                    if let Some(ms) = raw_u64("duration_ms") {
+                                        rec.duration_ms = Some(ms);
+                                    } else if rec.duration_ms.is_none() {
+                                        rec.duration_ms =
+                                            Some((now - rec.started_at).num_milliseconds().max(0) as u64);
+                                    }
+                                    if let Some(tok) = raw_u64("total_tokens") {
+                                        rec.total_tokens = Some(tok);
+                                    }
+                                    if let Some(calls) = raw_u64("total_tool_calls") {
+                                        rec.total_tool_calls =
+                                            rec.total_tool_calls.max(calls as usize);
+                                    }
+                                }
+                                "subagent.failed" => {
+                                    rec.status = "failed".to_string();
+                                    rec.finished_at = Some(now);
+                                    rec.error = raw_str("error").or_else(|| summary.clone());
+                                    if let Some(ms) = raw_u64("duration_ms") {
+                                        rec.duration_ms = Some(ms);
+                                    } else if rec.duration_ms.is_none() {
+                                        rec.duration_ms =
+                                            Some((now - rec.started_at).num_milliseconds().max(0) as u64);
+                                    }
+                                    if let Some(tok) = raw_u64("total_tokens") {
+                                        rec.total_tokens = Some(tok);
+                                    }
+                                    if let Some(calls) = raw_u64("total_tool_calls") {
+                                        rec.total_tool_calls =
+                                            rec.total_tool_calls.max(calls as usize);
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            if event_type != "subagent.selected" {
+                                let _ = consumer_db.upsert_subagent_run(rec);
+                                Some(rec.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let _ = consumer_bus.publish(BusEvent::new(
+                            format!("subagent.{event_type}"),
+                            EventKind::SubagentEvent,
+                            Some(c_agent_id.clone()),
+                            Some(c_thread_id.clone()),
+                            Some(c_run_id.clone()),
+                            c_corr.clone(),
+                            json!({
+                                "event_type": event_type,
+                                "subagent_id": canonical_sid.or(sub_id),
+                                "subagent_name": sub_name,
+                                "summary": summary,
+                                "subagent": persisted_record,
+                                "raw": raw,
+                            }),
+                        ));
+                    }
+                    HarnessEvent::PermissionRequest {
+                        approval_id,
+                        kind,
+                        tool_name,
+                        tool_args,
+                        reason,
+                    } => {
+                        match consumer_db.create_approval_with_id(
+                            &approval_id,
+                            &c_run_id,
+                            &c_thread_id,
+                            &c_agent_id,
+                            &tool_name,
+                            tool_args,
+                            &reason,
+                        ) {
+                            Ok(approval) => {
+                                let step_num = consumer_steps.load(Ordering::Acquire);
+                                let _ = consumer_db.update_run(
+                                    &c_run_id,
+                                    RunStatus::WaitingApproval,
+                                    step_num,
+                                    None,
+                                );
+                                if let Ok(mut g) = consumer_approvals.write() {
+                                    g.insert(
+                                        approval_id.clone(),
+                                        PendingHarnessApproval {
+                                            run_id: c_run_id.clone(),
+                                            thread_id: c_thread_id.clone(),
+                                            agent_id: c_agent_id.clone(),
+                                        },
+                                    );
+                                }
+                                let _ = consumer_bus.publish(BusEvent::new(
+                                    format!("approval.requested.{c_agent_id}"),
+                                    EventKind::ApprovalRequested,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({ "approval": approval, "kind": kind }),
+                                ));
+                            }
+                            Err(err) => {
+                                error!(approval_id = %approval_id, %err, "Failed to persist harness approval request");
+                            }
+                        }
+                    }
+                    HarnessEvent::UserInputRequest {
+                        clarification_id,
+                        question,
+                        choices,
+                        allow_freeform,
+                    } => {
+                        let record = ClarificationRecord {
+                            id: clarification_id.clone(),
+                            run_id: c_run_id.clone(),
+                            thread_id: c_thread_id.clone(),
+                            parent_thread_id: None,
+                            parent_run_id: None,
+                            correlation_id: c_corr.correlation_id.clone(),
+                            agent_id: c_agent_id.clone(),
+                            agent_name: c_agent_name.clone(),
+                            question,
+                            context: if allow_freeform {
+                                None
+                            } else {
+                                Some("Select one of the options below.".to_string())
+                            },
+                            options: choices,
+                            remember_key: None,
+                            status: "pending".to_string(),
+                            answer: None,
+                            remembered: false,
+                            created_at: Utc::now(),
+                            answered_at: None,
+                        };
+                        match consumer_db.create_clarification(record) {
+                            Ok(clarification) => {
+                                let step_num = consumer_steps.load(Ordering::Acquire);
+                                let _ = consumer_db.update_run(
+                                    &c_run_id,
+                                    RunStatus::WaitingInput,
+                                    step_num,
+                                    None,
+                                );
+                                if let Ok(mut g) = consumer_clarifications.write() {
+                                    g.insert(
+                                        clarification_id.clone(),
+                                        PendingHarnessClarification {
+                                            run_id: c_run_id.clone(),
+                                            thread_id: c_thread_id.clone(),
+                                            agent_id: c_agent_id.clone(),
+                                        },
+                                    );
+                                }
+                                let _ = consumer_bus.publish(BusEvent::new(
+                                    format!("clarification.requested.{c_agent_id}"),
+                                    EventKind::ClarificationRequested,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({
+                                        "clarification": clarification,
+                                        "allow_freeform": allow_freeform,
+                                    }),
+                                ));
+                            }
+                            Err(err) => {
+                                error!(clarification_id = %clarification_id, %err, "Failed to persist harness clarification request");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_canceled(&mut cancel_rx) => {
+                let _ = self.harness.cancel_session(&session_id, None).await;
+                None
+            }
+            res = self.harness.send_turn(req, event_tx) => Some(res),
+        };
+
+        // Ensure all streamed events are flushed before posting final assistant message
+        let _ = tokio::time::timeout(Duration::from_secs(2), consumer_handle).await;
+        self.clear_pending_for_run(&run.id);
+
+        let finalize_status = match &outcome {
+            None => ("canceled", Some("Stopped by user.")),
+            Some(Ok(_)) => ("completed", None),
+            Some(Err(_)) if *cancel_rx.borrow() => ("canceled", Some("Stopped by user.")),
+            Some(Err(_)) => ("failed", Some("Parent run failed")),
+        };
+        if let Ok(finalized) = self.db.finalize_running_subagents_for_run(
+            &run.id,
+            finalize_status.0,
+            finalize_status.1,
+        ) {
+            for rec in finalized {
+                let _ = self.bus.publish(BusEvent::new(
+                    format!("subagent.{}", rec.status),
+                    EventKind::SubagentEvent,
+                    Some(agent.meta.id.clone()),
+                    Some(thread.id.clone()),
+                    Some(run.id.clone()),
+                    correlation.clone(),
+                    json!({
+                        "event_type": if rec.status == "failed" { "subagent.failed" } else { "subagent.completed" },
+                        "subagent_id": rec.subagent_id,
+                        "subagent_name": rec.display_name,
+                        "summary": rec.description,
+                        "subagent": rec,
+                    }),
+                ));
+            }
+        }
+
+        let steps_taken = steps_counter.load(Ordering::Acquire);
+
+        match outcome {
+            None => {
+                let note = "Stopped by user.".to_string();
+                let msg = self
+                    .db
+                    .append_message(&thread.id, "assistant", &note, None, None)
+                    .ok();
+                let _ = self.db.update_run(
+                    &run.id,
+                    RunStatus::Canceled,
+                    steps_taken,
+                    Some(note.clone()),
+                );
+                if let Some(m) = msg {
+                    let _ = self.bus.publish(BusEvent::new(
+                        format!("thread.{}.message", thread.id),
+                        EventKind::MessagePosted,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation.clone(),
+                        json!({ "message": m }),
+                    ));
+                }
+                let _ = self.bus.publish(BusEvent::new(
+                    format!("agent.{}.canceled", agent.meta.id),
+                    EventKind::AgentRunCanceled,
+                    Some(agent.meta.id.clone()),
+                    Some(thread.id.clone()),
+                    Some(run.id.clone()),
+                    correlation,
+                    json!({ "steps": steps_taken, "reason": note }),
+                ));
+                run.status = RunStatus::Canceled;
+                run.error = Some(note);
+            }
+            Some(Ok(result)) => {
+                if !result.session_id.is_empty() && result.session_id != session_id {
+                    let _ = self
+                        .db
+                        .set_thread_harness_session_id(&thread.id, Some(&result.session_id));
+                }
+                let total_steps = steps_taken.max(result.tool_executions.len()).max(1);
+                let final_text = if result.content.trim().is_empty() {
+                    "(completed)".to_string()
+                } else {
+                    result.content
+                };
+                if let Ok(msg) =
+                    self.db
+                        .append_message(&thread.id, "assistant", &final_text, None, None)
+                {
+                    let _ = self.bus.publish(BusEvent::new(
+                        format!("thread.{}.message", thread.id),
+                        EventKind::MessagePosted,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation.clone(),
+                        json!({ "message": msg }),
+                    ));
+                }
+                let _ = self
+                    .db
+                    .update_run(&run.id, RunStatus::Completed, total_steps, None);
+                let _ = self.bus.publish(BusEvent::new(
+                    format!("agent.{}.completed", agent.meta.id),
+                    EventKind::AgentRunCompleted,
+                    Some(agent.meta.id.clone()),
+                    Some(thread.id.clone()),
+                    Some(run.id.clone()),
+                    correlation,
+                    json!({
+                        "steps": total_steps,
+                        "session_id": result.session_id,
+                    }),
+                ));
+                run.status = RunStatus::Completed;
+                run.steps_taken = total_steps;
+            }
+            Some(Err(err)) => {
+                if *cancel_rx.borrow() {
+                    let note = "Stopped by user.".to_string();
+                    let _ = self.db.update_run(
+                        &run.id,
+                        RunStatus::Canceled,
+                        steps_taken,
+                        Some(note.clone()),
+                    );
+                    let _ = self.bus.publish(BusEvent::new(
+                        format!("agent.{}.canceled", agent.meta.id),
+                        EventKind::AgentRunCanceled,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation,
+                        json!({ "steps": steps_taken, "reason": note }),
+                    ));
+                    return;
+                }
+
+                error!(agent_id = %agent.meta.id, run_id = %run.id, %err, "Harness session turn failed");
+                let err_str = err.to_string();
+                if let Ok(msg) = self.db.append_message(
+                    &thread.id,
+                    "assistant",
+                    &format!("Harness `{}` turn failed: {err_str}", self.harness.name()),
+                    None,
+                    None,
+                ) {
+                    let _ = self.bus.publish(BusEvent::new(
+                        format!("thread.{}.message", thread.id),
+                        EventKind::MessagePosted,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation.clone(),
+                        json!({ "message": msg }),
+                    ));
+                }
+                let _ = self.db.update_run(
+                    &run.id,
+                    RunStatus::Failed,
+                    steps_taken,
+                    Some(err_str.clone()),
+                );
+                let _ = self.bus.publish(BusEvent::new(
+                    format!("agent.{}.failed", agent.meta.id),
+                    EventKind::AgentRunFailed,
+                    Some(agent.meta.id.clone()),
+                    Some(thread.id.clone()),
+                    Some(run.id.clone()),
+                    correlation,
+                    json!({ "error": err_str }),
+                ));
+                run.status = RunStatus::Failed;
+                run.error = Some(err_str);
+            }
+        }
+    }
+
+    fn build_harness_system_instruction(&self, agent: &AgentDefinition, dry_run: bool) -> String {
+        let memories = self.db.list_memories(&agent.meta.id).unwrap_or_default();
+        let memory_block = if memories.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = memories
+                .into_iter()
+                .map(|(k, v)| format!("- {k}: {v}"))
+                .collect();
+            format!("\n\n## Persistent Memory\n{}", lines.join("\n"))
+        };
+
+        let dry_run_note = if dry_run {
+            "\n\n## Dry-Run Mode\nDry-run mode is enabled: analyze and propose a step-by-step plan without executing destructive writes, external mutations, or form submissions."
+        } else {
+            ""
+        };
+
+        format!(
+            "You are `{}` ({}), running inside the Jarvis personal AI control plane.\nFollow your AGENT.md runbook carefully. When uncertain about user intent or missing required values, ask a concise clarifying question.\n\n## Runbook\n{}{}{}",
+            agent.meta.name, agent.meta.id, agent.instructions, memory_block, dry_run_note
+        )
+    }
+
+    fn build_thread_mcp_servers(&self, thread: &ThreadRecord) -> HashMap<String, HarnessMcpServer> {
+        let configured = self.mcp_servers_snapshot();
+        let mut out = HashMap::new();
+        for srv in configured {
+            if !srv.enabled {
+                continue;
+            }
+            if !thread.enabled_mcp_servers.iter().any(|name| name == &srv.name) {
+                continue;
+            }
+            out.insert(
+                srv.name.clone(),
+                HarnessMcpServer {
+                    transport_type: "local".to_string(),
+                    command: Some(srv.command),
+                    args: srv.args,
+                    url: None,
+                    headers: None,
+                    env: None,
+                    cwd: None,
+                    tools: vec!["*".to_string()],
+                },
+            );
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_legacy_provider_run(
+        &self,
+        agent: &AgentDefinition,
+        thread_id: &str,
+        run: &mut RunRecord,
+        provider: Arc<dyn ModelProvider>,
+        effective_model: Option<&str>,
+        correlation: CorrelationContext,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let finalize_canceled = |run: &mut RunRecord, step: usize| {
+            let note = "Stopped by user.".to_string();
+            let msg = self
+                .db
+                .append_message(thread_id, "assistant", &note, None, None)
+                .ok();
+            let _ = self
+                .db
+                .update_run(&run.id, RunStatus::Canceled, step, Some(note.clone()));
+            if let Some(m) = msg {
+                let _ = self.bus.publish(BusEvent::new(
+                    format!("thread.{thread_id}.message"),
+                    EventKind::MessagePosted,
+                    Some(agent.meta.id.clone()),
+                    Some(thread_id.to_string()),
+                    Some(run.id.clone()),
+                    correlation.clone(),
+                    json!({ "message": m }),
+                ));
+            }
+            let _ = self.bus.publish(BusEvent::new(
+                format!("agent.{}.canceled", agent.meta.id),
+                EventKind::AgentRunCanceled,
+                Some(agent.meta.id.clone()),
+                Some(thread_id.to_string()),
+                Some(run.id.clone()),
+                correlation.clone(),
+                json!({ "steps": step, "reason": note }),
+            ));
+            run.status = RunStatus::Canceled;
+            run.error = Some(note);
         };
 
         let tool_specs = self.tools.specs_for_agent(agent);
@@ -297,23 +1952,51 @@ impl AgentRuntime {
             .max(1);
 
         for step in 1..=max_steps {
+            if *cancel_rx.borrow() {
+                finalize_canceled(run, step.saturating_sub(1));
+                return;
+            }
             run.steps_taken = step;
-            let history = self.build_chat_messages(agent, thread_id)?;
-            let response = match provider
-                .complete(agent.meta.model.as_deref(), &history, &tool_specs)
-                .await
-            {
+            let history = match self.build_chat_messages(agent, thread_id) {
+                Ok(h) => h,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = self
+                        .db
+                        .update_run(&run.id, RunStatus::Failed, step, Some(msg));
+                    return;
+                }
+            };
+            let completion = tokio::select! {
+                biased;
+                _ = wait_canceled(&mut cancel_rx) => {
+                    finalize_canceled(run, step);
+                    return;
+                }
+                res = provider.complete(effective_model, &history, &tool_specs) => res,
+            };
+            let response = match completion {
                 Ok(r) => r,
                 Err(err) => {
                     error!(agent_id = %agent.meta.id, run_id = %run.id, %err, "Provider completion failed");
                     let err_str = err.to_string();
-                    let _ = self.db.append_message(
+                    if let Ok(msg) = self.db.append_message(
                         thread_id,
                         "assistant",
                         &format!("Run failed calling provider `{}`: {err_str}", provider.name()),
                         None,
                         None,
-                    );
+                    ) {
+                        let _ = self.bus.publish(BusEvent::new(
+                            format!("thread.{thread_id}.message"),
+                            EventKind::MessagePosted,
+                            Some(agent.meta.id.clone()),
+                            Some(thread_id.to_string()),
+                            Some(run.id.clone()),
+                            correlation.clone(),
+                            json!({ "message": msg }),
+                        ));
+                    }
                     let _ = self.db.update_run(
                         &run.id,
                         RunStatus::Failed,
@@ -331,7 +2014,7 @@ impl AgentRuntime {
                     ));
                     run.status = RunStatus::Failed;
                     run.error = Some(err_str);
-                    return Ok(run);
+                    return;
                 }
             };
 
@@ -339,19 +2022,21 @@ impl AgentRuntime {
                 let final_text = response
                     .content
                     .unwrap_or_else(|| "(no response text)".to_string());
-                let msg = self
-                    .db
-                    .append_message(thread_id, "assistant", &final_text, None, None)?;
+                if let Ok(msg) =
+                    self.db
+                        .append_message(thread_id, "assistant", &final_text, None, None)
+                {
+                    let _ = self.bus.publish(BusEvent::new(
+                        format!("thread.{thread_id}.message"),
+                        EventKind::MessagePosted,
+                        Some(agent.meta.id.clone()),
+                        Some(thread_id.to_string()),
+                        Some(run.id.clone()),
+                        correlation.clone(),
+                        json!({ "message": msg }),
+                    ));
+                }
                 let _ = self.db.update_run(&run.id, RunStatus::Completed, step, None);
-                let _ = self.bus.publish(BusEvent::new(
-                    format!("thread.{thread_id}.message"),
-                    EventKind::MessagePosted,
-                    Some(agent.meta.id.clone()),
-                    Some(thread_id.to_string()),
-                    Some(run.id.clone()),
-                    correlation.clone(),
-                    json!({ "message": msg }),
-                ));
                 let _ = self.bus.publish(BusEvent::new(
                     format!("agent.{}.completed", agent.meta.id),
                     EventKind::AgentRunCompleted,
@@ -362,46 +2047,57 @@ impl AgentRuntime {
                     json!({ "steps": step }),
                 ));
                 run.status = RunStatus::Completed;
-                return Ok(run);
+                return;
             }
 
             // Evaluate and execute requested tool calls under tiered trust policy
             for call in response.tool_calls {
+                if *cancel_rx.borrow() {
+                    finalize_canceled(run, step);
+                    return;
+                }
                 let declared_risk = self.tools.declared_risk(&call.name);
                 match PolicyEvaluator::evaluate(agent, &call.name, declared_risk) {
                     PolicyDecision::RequireApproval { reason } => {
-                        let approval = self.db.create_approval(
+                        if let Ok(approval) = self.db.create_approval(
                             &run.id,
                             thread_id,
                             &agent.meta.id,
                             &call.name,
                             call.arguments.clone(),
                             &reason,
-                        )?;
-                        let pause_msg = self.db.append_message(
-                            thread_id,
-                            "assistant",
-                            &format!(
-                                "Approval required before running `{}`.\nReason: {reason}\nUse the Approval Queue to approve or reject.",
-                                call.name
-                            ),
-                            Some(call.name.clone()),
-                            Some(call.arguments.clone()),
-                        )?;
-                        let _ = self
-                            .db
-                            .update_run(&run.id, RunStatus::WaitingApproval, step, None);
-                        let _ = self.bus.publish(BusEvent::new(
-                            format!("approval.requested.{}", agent.meta.id),
-                            EventKind::ApprovalRequested,
-                            Some(agent.meta.id.clone()),
-                            Some(thread_id.to_string()),
-                            Some(run.id.clone()),
-                            correlation.clone(),
-                            json!({ "approval": approval, "message": pause_msg }),
-                        ));
+                        ) {
+                            let pause_msg = self
+                                .db
+                                .append_message(
+                                    thread_id,
+                                    "assistant",
+                                    &format!(
+                                        "Approval required before running `{}`.\nReason: {reason}\nUse the Approval Queue to approve or reject.",
+                                        call.name
+                                    ),
+                                    Some(call.name.clone()),
+                                    Some(call.arguments.clone()),
+                                )
+                                .ok();
+                            let _ = self.db.update_run(
+                                &run.id,
+                                RunStatus::WaitingApproval,
+                                step,
+                                None,
+                            );
+                            let _ = self.bus.publish(BusEvent::new(
+                                format!("approval.requested.{}", agent.meta.id),
+                                EventKind::ApprovalRequested,
+                                Some(agent.meta.id.clone()),
+                                Some(thread_id.to_string()),
+                                Some(run.id.clone()),
+                                correlation.clone(),
+                                json!({ "approval": approval, "message": pause_msg }),
+                            ));
+                        }
                         run.status = RunStatus::WaitingApproval;
-                        return Ok(run);
+                        return;
                     }
                     PolicyDecision::Deny { reason } => {
                         let _ = self.db.append_message(
@@ -410,7 +2106,7 @@ impl AgentRuntime {
                             &format!("Tool `{}` denied by policy: {reason}", call.name),
                             Some(call.name.clone()),
                             Some(call.arguments.clone()),
-                        )?;
+                        );
                     }
                     PolicyDecision::Allow | PolicyDecision::AllowWithNotification => {
                         let _ = self.bus.publish(BusEvent::new(
@@ -420,20 +2116,24 @@ impl AgentRuntime {
                             Some(thread_id.to_string()),
                             Some(run.id.clone()),
                             correlation.clone(),
-                            json!({ "tool": call.name, "args": call.arguments }),
+                            json!({ "tool": call.name, "tool_name": call.name, "args": call.arguments }),
                         ));
 
-                        let outcome = self
-                            .tools
-                            .execute(
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = wait_canceled(&mut cancel_rx) => {
+                                finalize_canceled(run, step);
+                                return;
+                            }
+                            res = self.tools.execute(
                                 agent,
                                 thread_id,
                                 &run.id,
                                 &correlation,
                                 &call.name,
                                 &call.arguments,
-                            )
-                            .await;
+                            ) => res,
+                        };
 
                         match outcome {
                             Ok(val) => {
@@ -450,7 +2150,7 @@ impl AgentRuntime {
                                     &content,
                                     Some(call.name.clone()),
                                     Some(call.arguments.clone()),
-                                )?;
+                                );
 
                                 let _ = self.bus.publish(BusEvent::new(
                                     format!("tool.{}.completed", call.name),
@@ -459,7 +2159,7 @@ impl AgentRuntime {
                                     Some(thread_id.to_string()),
                                     Some(run.id.clone()),
                                     correlation.clone(),
-                                    json!({ "tool": call.name, "waiting_for_auth": waiting_auth }),
+                                    json!({ "tool": call.name, "tool_name": call.name, "waiting_for_auth": waiting_auth }),
                                 ));
 
                                 if waiting_auth {
@@ -469,10 +2169,13 @@ impl AgentRuntime {
                                         "Your browser session needs SSO/MFA sign-in. Please authenticate in the Playwright Chromium profile and reply `done` here so I can resume.",
                                         None,
                                         None,
-                                    )?;
-                                    let _ = self
-                                        .db
-                                        .update_run(&run.id, RunStatus::WaitingAuth, step, None);
+                                    );
+                                    let _ = self.db.update_run(
+                                        &run.id,
+                                        RunStatus::WaitingAuth,
+                                        step,
+                                        None,
+                                    );
                                     let _ = self.bus.publish(BusEvent::new(
                                         format!("agent.{}.waiting_auth", agent.meta.id),
                                         EventKind::AgentWaitingForAuth,
@@ -483,7 +2186,7 @@ impl AgentRuntime {
                                         json!({ "tool": call.name }),
                                     ));
                                     run.status = RunStatus::WaitingAuth;
-                                    return Ok(run);
+                                    return;
                                 }
                             }
                             Err(err) => {
@@ -494,7 +2197,7 @@ impl AgentRuntime {
                                     &format!("Tool `{}` error: {err}", call.name),
                                     Some(call.name.clone()),
                                     Some(call.arguments.clone()),
-                                )?;
+                                );
                             }
                         }
                     }
@@ -502,7 +2205,6 @@ impl AgentRuntime {
             }
         }
 
-        // Hit max_steps guardrail
         let err_msg = format!(
             "Run stopped after reaching max_steps guardrail ({max_steps})."
         );
@@ -515,7 +2217,6 @@ impl AgentRuntime {
             .update_run(&run.id, RunStatus::Failed, max_steps, Some(err_msg.clone()));
         run.status = RunStatus::Failed;
         run.error = Some(err_msg);
-        Ok(run)
     }
 
     fn build_chat_messages(
@@ -550,7 +2251,6 @@ impl AgentRuntime {
         for record in self.db.list_messages(thread_id, 40)? {
             let role = match record.role.as_str() {
                 "user" | "assistant" | "system" => record.role,
-                // Present persisted tool outputs cleanly as user/context records for cross-provider compatibility
                 _ => "user".to_string(),
             };
             let (cleaned_content, images) = extract_embedded_images(&record.content);
@@ -569,6 +2269,55 @@ impl AgentRuntime {
         }
 
         Ok(msgs)
+    }
+}
+
+fn extract_attachment_data_urls(attachments: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in attachments {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if trimmed.starts_with("data:") {
+                out.push(trimmed.to_string());
+            }
+        } else if let Some(url) = item.get("data_url").and_then(|v| v.as_str()) {
+            let trimmed = url.trim();
+            if trimmed.starts_with("data:") {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn truncate_preview(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let truncated: String = raw.chars().take(max_chars).collect();
+    format!("{truncated}…")
+}
+
+fn derive_memory_slug(question: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in question.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "answer".to_string()
+    } else {
+        trimmed
     }
 }
 

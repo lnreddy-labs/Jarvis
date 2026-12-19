@@ -1,34 +1,186 @@
 use crate::providers::{
-    ChatMessage, ModelProvider, ProviderResponse, ToolCallRequest, ToolSpec,
+    ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolCallRequest, ToolSpec,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jarvis_core::config::OpenAiCompatConfig;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// Direct OpenAI-compatible HTTP provider.
 /// Works with OpenAI, Azure OpenAI, Gemini OpenAI-compat endpoints, and local Ollama.
 pub struct OpenAiCompatProvider {
+    id: String,
     cfg: OpenAiCompatConfig,
     client: Client,
 }
 
 impl OpenAiCompatProvider {
-    pub fn new(cfg: OpenAiCompatConfig) -> Self {
+    pub fn new(id: String, cfg: OpenAiCompatConfig) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(90))
             .build()
             .expect("failed to build reqwest client");
-        Self { cfg, client }
+        Self { id, cfg, client }
     }
+
+    fn is_local_endpoint(&self) -> bool {
+        self.cfg.base_url.contains("localhost") || self.cfg.base_url.contains("127.0.0.1")
+    }
+}
+
+const OPENAI_EXCLUDED_SUBSTRINGS: &[&str] = &[
+    "embedding",
+    "whisper",
+    "tts",
+    "dall-e",
+    "moderation",
+    "davinci",
+    "babbage",
+];
+
+fn is_excluded_openai_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    OPENAI_EXCLUDED_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn openai_model_sort_key(id: &str) -> (u8, String) {
+    let lower = id.to_ascii_lowercase();
+    let rank: u8 = if lower.starts_with("gpt-5") {
+        0
+    } else if lower.starts_with("gpt-4.1") {
+        1
+    } else if lower.starts_with("gpt-4o") {
+        2
+    } else if lower.starts_with("o4") || lower.starts_with("o3") || lower.starts_with("o1") {
+        3
+    } else if lower.starts_with("gpt-4") {
+        4
+    } else if lower.contains("claude") {
+        5
+    } else if lower.contains("gemini") {
+        6
+    } else {
+        7
+    };
+    (rank, lower)
 }
 
 #[async_trait]
 impl ModelProvider for OpenAiCompatProvider {
     fn name(&self) -> &str {
-        "openai_compat"
+        &self.id
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        let api_key = std::env::var(&self.cfg.api_key_env).unwrap_or_default();
+        let is_local = self.is_local_endpoint();
+        let configured = is_local || !api_key.trim().is_empty();
+        let mut models = self.cfg.available_models.clone();
+        if !models.contains(&self.cfg.model) {
+            models.insert(0, self.cfg.model.clone());
+        }
+        let label = self
+            .cfg
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if self.id == "openai_compat" {
+                    "OpenAI-Compatible".to_string()
+                } else {
+                    self.id.clone()
+                }
+            });
+        let status_note = if configured {
+            if is_local {
+                Some(format!("Local endpoint ({})", self.cfg.base_url))
+            } else {
+                None
+            }
+        } else {
+            Some(format!("Set {} in .env", self.cfg.api_key_env))
+        };
+
+        ProviderMetadata {
+            id: self.id.clone(),
+            label,
+            kind: "openai_compat".to_string(),
+            default_model: self.cfg.model.clone(),
+            available_models: models,
+            configured,
+            status_note,
+        }
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<String>> {
+        let api_key = std::env::var(&self.cfg.api_key_env).unwrap_or_default();
+        if api_key.trim().is_empty() && !self.is_local_endpoint() {
+            return Err(anyhow!(
+                "missing API key in env var `{}` for `{}` provider",
+                self.cfg.api_key_env,
+                self.id
+            ));
+        }
+
+        let endpoint = format!("{}/models", self.cfg.base_url.trim_end_matches('/'));
+        let mut req = self.client.get(&endpoint).timeout(Duration::from_secs(5));
+        if !api_key.trim().is_empty() {
+            req = req.bearer_auth(api_key.trim());
+        }
+
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("failed to fetch {} models from {endpoint}", self.id))?;
+
+        let status = resp.status();
+        let raw_text = resp.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "{} models API error ({status}): {raw_text}",
+                self.id
+            ));
+        }
+
+        let parsed: Value = serde_json::from_str(&raw_text)
+            .with_context(|| format!("failed to parse {} models JSON response", self.id))?;
+
+        let items = parsed
+            .get("data")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("missing `data` array in {} models response", self.id))?;
+
+        let mut seen = HashSet::new();
+        let mut models = Vec::new();
+
+        for item in items {
+            let Some(raw_id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let id = raw_id.trim();
+            if id.is_empty() || is_excluded_openai_model(id) {
+                continue;
+            }
+            if seen.insert(id.to_ascii_lowercase()) {
+                models.push(id.to_string());
+            }
+        }
+
+        if models.is_empty() {
+            return Err(anyhow!(
+                "no usable chat models returned from {} ({endpoint})",
+                self.id
+            ));
+        }
+
+        models.sort_by_key(|id| openai_model_sort_key(id));
+        models.truncate(40);
+        Ok(models)
     }
 
     async fn complete(
@@ -38,14 +190,16 @@ impl ModelProvider for OpenAiCompatProvider {
         tools: &[ToolSpec],
     ) -> Result<ProviderResponse> {
         let api_key = std::env::var(&self.cfg.api_key_env).unwrap_or_default();
-        if api_key.trim().is_empty() && !self.cfg.base_url.contains("localhost") && !self.cfg.base_url.contains("127.0.0.1") {
+        if api_key.trim().is_empty() && !self.is_local_endpoint() {
             return Err(anyhow!(
-                "missing API key in env var `{}` for openai_compat provider",
-                self.cfg.api_key_env
+                "missing API key in env var `{}` for `{}` provider",
+                self.cfg.api_key_env,
+                self.id
             ));
         }
 
         let model = model_override
+            .filter(|m| !m.trim().is_empty())
             .unwrap_or(&self.cfg.model)
             .to_string();
         let endpoint = format!(
@@ -116,18 +270,16 @@ impl ModelProvider for OpenAiCompatProvider {
         let resp = req
             .send()
             .await
-            .with_context(|| format!("failed to call openai_compat endpoint {endpoint}"))?;
+            .with_context(|| format!("failed to call {} endpoint {endpoint}", self.id))?;
 
         let status = resp.status();
         let raw_text = resp.text().await?;
         if !status.is_success() {
-            return Err(anyhow!(
-                "openai_compat API error ({status}): {raw_text}"
-            ));
+            return Err(anyhow!("{} API error ({status}): {raw_text}", self.id));
         }
 
         let parsed: Value = serde_json::from_str(&raw_text)
-            .context("failed to parse openai_compat JSON response")?;
+            .with_context(|| format!("failed to parse {} JSON response", self.id))?;
 
         let msg = parsed
             .pointer("/choices/0/message")

@@ -3,6 +3,43 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as readline from "node:readline";
+import type {
+  AssistantMessageDeltaEvent,
+  AssistantMessageEvent,
+  AssistantReasoningDeltaEvent,
+  CopilotClient,
+  CopilotClientOptions,
+  CopilotSession,
+  MCPHTTPServerConfig,
+  MCPServerConfig,
+  MCPStdioServerConfig,
+  MessageOptions,
+  PermissionHandler,
+  PermissionRequest,
+  PermissionRequestResult,
+  ProviderConfig,
+  ResumeSessionConfig,
+  SessionConfig,
+  SessionConfigBase,
+  SubagentCompletedEvent,
+  SubagentConfiguredEvent,
+  SubagentFailedEvent,
+  SubagentSelectedEvent,
+  SubagentStartedEvent,
+  ToolExecutionCompleteEvent,
+  ToolExecutionStartEvent,
+} from "@github/copilot-sdk";
+
+type UserInputHandler = NonNullable<SessionConfigBase["onUserInputRequest"]>;
+type UserInputRequest = Parameters<UserInputHandler>[0];
+type UserInputResponse = Awaited<ReturnType<UserInputHandler>>;
+type PermissionHandlerInvocation = Parameters<PermissionHandler>[1];
+type NativePermissionMode = NonNullable<SessionConfigBase["permissionMode"]>; // "manual" | "assisted" | "allow-all"
+type NativeAgentMode = "interactive" | "plan" | "autopilot";
+
+// ---------------------------------------------------------------------------
+// JSON-RPC Wire Types
+// ---------------------------------------------------------------------------
 
 interface IncomingMessage {
   role: string;
@@ -18,16 +55,102 @@ interface IncomingToolSpec {
   parameters: Record<string, unknown>;
 }
 
+interface IncomingByokProvider {
+  type?: "openai" | "azure" | "anthropic" | string;
+  wire_api?: "completions" | "responses" | string;
+  wireApi?: "completions" | "responses" | string;
+  base_url?: string;
+  baseUrl?: string;
+  api_key?: string;
+  apiKey?: string;
+  bearer_token?: string;
+  bearerToken?: string;
+  azure?: {
+    api_version?: string;
+    apiVersion?: string;
+  };
+}
+
+interface IncomingMcpServerConfig {
+  type?: "local" | "stdio" | "http" | "sse" | string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  cwd?: string;
+  workingDirectory?: string;
+  tools?: string[];
+  timeout?: number;
+}
+
+type SessionPermissionMode = NativePermissionMode;
+type SessionAgentMode = NativeAgentMode;
+type ApprovalScope = "once" | "session";
+
 interface CompleteParams {
   model?: string;
   system_instruction?: string;
   messages?: IncomingMessage[];
   tools?: IncomingToolSpec[];
   stream?: boolean;
+  timeout_ms?: number;
+  provider?: IncomingByokProvider;
 }
 
 interface CancelParams {
   request_id?: string;
+}
+
+interface HarnessToolsParams {
+  model?: string;
+  provider?: IncomingByokProvider;
+}
+
+interface SessionSendParams {
+  session_id?: string;
+  thread_id?: string;
+  run_id?: string;
+  model?: string;
+  prompt?: string;
+  attachments?: unknown[];
+  system_instruction?: string;
+  working_directory?: string;
+  additional_directories?: string[];
+  permission_mode?: string;
+  agent_mode?: string;
+  mcp_servers?: Record<string, IncomingMcpServerConfig>;
+  provider?: IncomingByokProvider;
+  timeout_ms?: number;
+}
+
+interface SessionConfigureParams {
+  session_id?: string;
+  permission_mode?: string;
+  agent_mode?: string;
+}
+
+interface SessionCancelParams {
+  request_id?: string;
+  session_id?: string;
+}
+
+interface SessionDeleteParams {
+  session_id?: string;
+}
+
+interface PermissionRespondParams {
+  approval_id?: string;
+  approved?: boolean;
+  scope?: ApprovalScope | string;
+  note?: string;
+}
+
+interface UserInputRespondParams {
+  clarification_id?: string;
+  answer?: string;
+  was_freeform?: boolean;
+  dismissed?: boolean;
 }
 
 interface RpcRequest {
@@ -43,12 +166,95 @@ interface ToolCallOut {
   arguments: Record<string, unknown>;
 }
 
+interface ToolExecutionRecord {
+  tool_call_id: string;
+  tool_name: string;
+  arguments: unknown;
+  success: boolean | null;
+  result_preview: string | null;
+  error: string | null;
+}
+
+interface SessionSendResult {
+  session_id: string;
+  content: string;
+  tool_executions: ToolExecutionRecord[];
+}
+
 interface ActiveRequestHandle {
+  sessionId?: string;
   aborted: boolean;
   abort: () => Promise<void> | void;
 }
 
+interface TurnContext {
+  requestId: string;
+  sessionId: string;
+  threadId?: string;
+  runId?: string;
+}
+
+interface ManagedSessionState {
+  sessionId: string;
+  permissionMode: SessionPermissionMode;
+  agentMode: SessionAgentMode;
+  currentTurn: TurnContext | null;
+  approvedPathToolCalls: Map<string, ApprovalScope>;
+}
+
+interface ManagedSession {
+  session: CopilotSession;
+  sessionId: string;
+  model: string;
+  workingDirectory: string | undefined;
+  additionalDirectoriesHash: string;
+  mcpHash: string;
+  providerHash: string;
+  isByok: boolean;
+  state: ManagedSessionState;
+}
+
+interface PendingPermissionEntry {
+  approvalId: string;
+  sessionId: string;
+  requestId: string;
+  request: PermissionRequest;
+  promptRequest?: PermissionHandlerInvocation["promptRequest"];
+  resolve: (result: PermissionRequestResult) => void;
+}
+
+interface PendingUserInputEntry {
+  clarificationId: string;
+  sessionId: string;
+  requestId: string;
+  resolve: (response: UserInputResponse) => void;
+}
+
+// ---------------------------------------------------------------------------
+// Process-Wide State Maps
+// ---------------------------------------------------------------------------
+
 const activeRequests = new Map<string, ActiveRequestHandle>();
+const activeSessions = new Map<string, ManagedSession>();
+const pendingPermissions = new Map<string, PendingPermissionEntry>();
+const pendingUserInputs = new Map<string, PendingUserInputEntry>();
+
+const MOCK_BUILTIN_TOOLS: Array<{ name: string; description: string }> = [
+  { name: "powershell", description: "Execute PowerShell commands in the workspace" },
+  { name: "view", description: "Read files and directory listings" },
+  { name: "create", description: "Create new files in the workspace" },
+  { name: "edit", description: "Apply targeted edits to existing files" },
+  { name: "glob", description: "Find files matching glob patterns" },
+  { name: "grep", description: "Search file contents with regex" },
+  { name: "web_fetch", description: "Fetch content from web URLs" },
+  { name: "task", description: "Delegate parallel subtasks to subagents" },
+  { name: "skill", description: "Load and run workspace skills" },
+  { name: "ask_user", description: "Request interactive clarification from the user" },
+];
+
+// ---------------------------------------------------------------------------
+// JSON-RPC Stdout Helpers
+// ---------------------------------------------------------------------------
 
 function writeJsonLine(payload: unknown): void {
   process.stdout.write(JSON.stringify(payload) + "\n");
@@ -73,15 +279,341 @@ function sendError(
 }
 
 // ---------------------------------------------------------------------------
-// Persistent Shared CopilotClient (supports parallel A2A fan-out)
+// General Helpers (Hashing, Truncation, Pending Cleanup)
 // ---------------------------------------------------------------------------
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(record[k])}`)
+    .join(",")}}`;
+}
+
+function sha256(input: string): string {
+  return crypto.createHash("sha256").update(input).digest("hex");
+}
+
+function truncatePreview(text: string | undefined | null, maxLen = 1200): string | null {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= maxLen) return trimmed;
+  return `${trimmed.slice(0, maxLen)}…`;
+}
+
+function normalizePermissionMode(mode?: string): SessionPermissionMode {
+  switch (mode?.trim().toLowerCase()) {
+    case "allow-all":
+    case "allow_all":
+    case "autopilot":
+    case "auto":
+      return "allow-all";
+    case "assisted":
+      return "assisted";
+    case "manual":
+    case "ask":
+    default:
+      return "manual";
+  }
+}
+
+function normalizeAgentMode(mode?: string): SessionAgentMode {
+  switch (mode?.trim().toLowerCase()) {
+    case "plan":
+      return "plan";
+    case "autopilot":
+      return "autopilot";
+    case "interactive":
+    default:
+      return "interactive";
+  }
+}
+
+function normalizeApprovalScope(scope?: string): ApprovalScope {
+  const s = scope?.trim().toLowerCase();
+  if (s === "session" || s === "agent_tool" || s === "approve-for-session") {
+    return "session";
+  }
+  return "once";
+}
+
+function buildSessionApprovalDecision(
+  request: PermissionRequest,
+  promptRequest?: PermissionHandlerInvocation["promptRequest"]
+): PermissionRequestResult {
+  // For path prompts (outside-workspace directory access), SDK spec omits `approval`
+  if (promptRequest && (promptRequest as { kind?: string }).kind === "path") {
+    return { kind: "approve-for-session" };
+  }
+
+  switch (request.kind) {
+    case "write":
+      return { kind: "approve-for-session", approval: { kind: "write" } };
+    case "read":
+      return { kind: "approve-for-session", approval: { kind: "read" } };
+    case "url": {
+      const rawUrl = (request as { url?: string }).url;
+      if (rawUrl) {
+        try {
+          const domain = new URL(rawUrl).hostname;
+          if (domain) {
+            return { kind: "approve-for-session", domain };
+          }
+        } catch {
+          // fall through to approve-once
+        }
+      }
+      return { kind: "approve-once", approvedInteractively: true };
+    }
+    case "mcp": {
+      const serverName = (request as { serverName?: string }).serverName;
+      const toolName = (request as { toolName?: string }).toolName ?? null;
+      if (serverName) {
+        return {
+          kind: "approve-for-session",
+          approval: { kind: "mcp", serverName, toolName },
+        };
+      }
+      return { kind: "approve-once", approvedInteractively: true };
+    }
+    case "custom-tool": {
+      const toolName = (request as { toolName?: string }).toolName;
+      if (toolName) {
+        return {
+          kind: "approve-for-session",
+          approval: { kind: "custom-tool", toolName },
+        };
+      }
+      return { kind: "approve-once", approvedInteractively: true };
+    }
+    case "shell": {
+      const cmds = (request as { commands?: Array<{ identifier?: string }> }).commands;
+      const identifiers = Array.isArray(cmds)
+        ? cmds
+            .map((c) => c?.identifier?.trim())
+            .filter((v): v is string => Boolean(v))
+        : [];
+      if (identifiers.length > 0) {
+        return {
+          kind: "approve-for-session",
+          approval: {
+            kind: "commands",
+            commandIdentifiers: Array.from(new Set(identifiers)),
+          },
+        };
+      }
+      return { kind: "approve-once", approvedInteractively: true };
+    }
+    default:
+      return { kind: "approve-once", approvedInteractively: true };
+  }
+}
+
+function cancelPendingForTarget(filter: {
+  sessionId?: string;
+  requestId?: string;
+  all?: boolean;
+}): void {
+  for (const [approvalId, entry] of pendingPermissions.entries()) {
+    const matches =
+      filter.all ||
+      (filter.requestId && entry.requestId === filter.requestId) ||
+      (filter.sessionId && entry.sessionId === filter.sessionId);
+    if (matches) {
+      pendingPermissions.delete(approvalId);
+      entry.resolve({
+        kind: "reject",
+        feedback: "Session canceled",
+      });
+    }
+  }
+
+  for (const [clarificationId, entry] of pendingUserInputs.entries()) {
+    const matches =
+      filter.all ||
+      (filter.requestId && entry.requestId === filter.requestId) ||
+      (filter.sessionId && entry.sessionId === filter.sessionId);
+    if (matches) {
+      pendingUserInputs.delete(clarificationId);
+      entry.resolve({
+        answer: "Session canceled by user.",
+        wasFreeform: true,
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// BYOK Provider Resolution (e.g., Gemini OpenAI-Compatible Endpoint)
+// ---------------------------------------------------------------------------
+
+function resolveByokProvider(param?: IncomingByokProvider): ProviderConfig | undefined {
+  const baseUrl = (
+    param?.baseUrl ??
+    param?.base_url ??
+    process.env.JARVIS_COPILOT_BYOK_BASE_URL ??
+    ""
+  ).trim();
+
+  if (!baseUrl) {
+    return undefined;
+  }
+
+  const rawType = (
+    param?.type ??
+    process.env.JARVIS_COPILOT_BYOK_TYPE ??
+    "openai"
+  )
+    .trim()
+    .toLowerCase();
+  const type: "openai" | "azure" | "anthropic" =
+    rawType === "azure" || rawType === "anthropic" ? rawType : "openai";
+
+  const rawWireApi = (
+    param?.wireApi ??
+    param?.wire_api ??
+    process.env.JARVIS_COPILOT_BYOK_WIRE_API ??
+    "completions"
+  )
+    .trim()
+    .toLowerCase();
+  const wireApi: "completions" | "responses" =
+    rawWireApi === "responses" ? "responses" : "completions";
+
+  const envKeyName = process.env.JARVIS_COPILOT_BYOK_API_KEY_ENV?.trim();
+  const apiKey = (
+    param?.apiKey ??
+    param?.api_key ??
+    process.env.JARVIS_COPILOT_BYOK_API_KEY ??
+    (envKeyName ? process.env[envKeyName] : undefined) ??
+    ""
+  ).trim();
+
+  const bearerToken = (
+    param?.bearerToken ??
+    param?.bearer_token ??
+    process.env.JARVIS_COPILOT_BYOK_BEARER_TOKEN ??
+    ""
+  ).trim();
+
+  const config: ProviderConfig = {
+    type,
+    baseUrl,
+  };
+
+  if (type === "openai" || type === "azure") {
+    config.wireApi = wireApi;
+  }
+
+  if (bearerToken) {
+    config.bearerToken = bearerToken;
+  } else if (apiKey) {
+    config.apiKey = apiKey;
+  }
+
+  if (type === "azure") {
+    const apiVersion = (
+      param?.azure?.apiVersion ??
+      param?.azure?.api_version ??
+      process.env.JARVIS_COPILOT_BYOK_AZURE_API_VERSION ??
+      ""
+    ).trim();
+    if (apiVersion) {
+      config.azure = { apiVersion };
+    }
+  }
+
+  return config;
+}
+
+// ---------------------------------------------------------------------------
+// MCP Server Normalization
+// ---------------------------------------------------------------------------
+
+function normalizeMcpServers(
+  incoming?: Record<string, IncomingMcpServerConfig>
+): Record<string, MCPServerConfig> | undefined {
+  if (!incoming || typeof incoming !== "object") {
+    return undefined;
+  }
+
+  const out: Record<string, MCPServerConfig> = {};
+
+  for (const [rawName, cfg] of Object.entries(incoming)) {
+    const name = rawName.trim();
+    if (!name || !cfg || typeof cfg !== "object") continue;
+
+    const rawType = (cfg.type ?? "").trim().toLowerCase();
+    const tools = Array.isArray(cfg.tools) ? cfg.tools.map(String) : ["*"];
+    const timeout =
+      typeof cfg.timeout === "number" && cfg.timeout > 0 ? cfg.timeout : undefined;
+
+    const isHttpLike =
+      rawType === "http" ||
+      rawType === "sse" ||
+      (!cfg.command?.trim() && Boolean(cfg.url?.trim()));
+
+    if (isHttpLike) {
+      const url = cfg.url?.trim();
+      if (!url) continue;
+      const httpCfg: MCPHTTPServerConfig = {
+        type: rawType === "sse" ? "sse" : "http",
+        url,
+        tools,
+      };
+      if (cfg.headers && typeof cfg.headers === "object") {
+        httpCfg.headers = cfg.headers;
+      }
+      if (timeout !== undefined) {
+        httpCfg.timeout = timeout;
+      }
+      out[name] = httpCfg;
+    } else {
+      const command = cfg.command?.trim();
+      if (!command) continue;
+      const stdioCfg: MCPStdioServerConfig = {
+        type: rawType === "local" ? "local" : "stdio",
+        command,
+        tools,
+      };
+      if (Array.isArray(cfg.args)) {
+        stdioCfg.args = cfg.args.map(String);
+      }
+      if (cfg.env && typeof cfg.env === "object") {
+        stdioCfg.env = cfg.env;
+      }
+      const cwd = (cfg.cwd ?? cfg.workingDirectory)?.trim();
+      if (cwd) {
+        stdioCfg.workingDirectory = cwd;
+      }
+      if (timeout !== undefined) {
+        stdioCfg.timeout = timeout;
+      }
+      out[name] = stdioCfg;
+    }
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Shared CopilotClient (supports parallel sessions & A2A fan-out)
+// ---------------------------------------------------------------------------
+
+type ClientAuthMode = "byok" | "github";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let sharedSdkModule: any | null = null;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let sharedClient: any | null = null;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let clientStartPromise: Promise<any> | null = null;
+let sharedClient: CopilotClient | null = null;
+let sharedClientMode: ClientAuthMode | null = null;
+let clientStartPromise: Promise<CopilotClient> | null = null;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function getCopilotSdk(): Promise<any> {
@@ -92,30 +624,88 @@ async function getCopilotSdk(): Promise<any> {
   return sdk;
 }
 
+function buildClientLogLevel(): NonNullable<CopilotClientOptions["logLevel"]> {
+  const raw = (process.env.JARVIS_COPILOT_LOG_LEVEL ?? "error").trim().toLowerCase();
+  if (
+    raw === "none" ||
+    raw === "error" ||
+    raw === "warning" ||
+    raw === "info" ||
+    raw === "debug" ||
+    raw === "all"
+  ) {
+    return raw;
+  }
+  return "error";
+}
+
+async function disconnectAllManagedSessions(): Promise<void> {
+  cancelPendingForTarget({ all: true });
+  const sessions = Array.from(activeSessions.values());
+  activeSessions.clear();
+  for (const managed of sessions) {
+    try {
+      await managed.session.disconnect();
+    } catch {
+      // ignore disconnect race
+    }
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function getSharedClient(): Promise<{ sdk: any; client: any }> {
+async function getSharedClient(isByok: boolean): Promise<{ sdk: any; client: CopilotClient }> {
   const sdk = await getCopilotSdk();
-  if (sharedClient) return { sdk, client: sharedClient };
+  const desiredMode: ClientAuthMode = isByok ? "byok" : "github";
+
+  if (sharedClient && sharedClientMode === desiredMode) {
+    return { sdk, client: sharedClient };
+  }
+
+  // If switching between BYOK and GitHub Copilot modes, close active sessions and stop old client cleanly
+  if (sharedClient && sharedClientMode !== desiredMode) {
+    await disconnectAllManagedSessions();
+    const oldClient = sharedClient;
+    sharedClient = null;
+    sharedClientMode = null;
+    clientStartPromise = null;
+    try {
+      await oldClient.stop();
+    } catch {
+      // ignore stop race when switching auth mode
+    }
+  }
 
   if (!clientStartPromise) {
+    sharedClientMode = desiredMode;
     clientStartPromise = (async () => {
-      const CopilotClient = sdk.CopilotClient ?? sdk.default?.CopilotClient;
-      if (!CopilotClient) {
+      const CopilotClientCtor = sdk.CopilotClient ?? sdk.default?.CopilotClient;
+      if (!CopilotClientCtor) {
         throw new Error(
           "Could not find CopilotClient export in @github/copilot-sdk. Verify package version or set JARVIS_COPILOT_MOCK=1."
         );
       }
-      const clientOpts: Record<string, unknown> = {};
-      if (process.env.GITHUB_TOKEN?.trim()) {
-        clientOpts.githubToken = process.env.GITHUB_TOKEN.trim();
+      const clientOpts: CopilotClientOptions = {
+        logLevel: buildClientLogLevel(),
+      };
+      const cliOverride = process.env.JARVIS_COPILOT_CLI_PATH?.trim();
+      if (cliOverride && fs.existsSync(cliOverride)) {
+        clientOpts.connection = { kind: "stdio", path: cliOverride };
       }
-      const client = new CopilotClient(clientOpts);
+      if (isByok) {
+        // In BYOK mode, Copilot runtime does not need GitHub authentication;
+        // disabling logged-in user auth ignores ambient GITHUB_TOKEN/GH_TOKEN env vars.
+        clientOpts.useLoggedInUser = false;
+      } else if (process.env.GITHUB_TOKEN?.trim()) {
+        clientOpts.gitHubToken = process.env.GITHUB_TOKEN.trim();
+      }
+      const client: CopilotClient = new CopilotClientCtor(clientOpts);
       await client.start();
       sharedClient = client;
       return client;
     })().catch((err) => {
       clientStartPromise = null;
       sharedClient = null;
+      sharedClientMode = null;
       throw err;
     });
   }
@@ -134,14 +724,16 @@ interface MaterializedAttachments {
   cleanup: () => void;
 }
 
-function materializeImages(messages: IncomingMessage[]): MaterializedAttachments {
+function materializeDataUrls(rawInputs: unknown[]): MaterializedAttachments {
   const rawImages: string[] = [];
-  for (const m of messages) {
-    if (Array.isArray(m.images)) {
-      for (const img of m.images) {
-        if (typeof img === "string" && img.startsWith("data:image/")) {
-          rawImages.push(img);
-        }
+  for (const item of rawInputs) {
+    if (typeof item === "string" && item.startsWith("data:image/")) {
+      rawImages.push(item);
+    } else if (item && typeof item === "object") {
+      const dataUrl = (item as { data_url?: unknown; dataUrl?: unknown }).data_url ??
+        (item as { dataUrl?: unknown }).dataUrl;
+      if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+        rawImages.push(dataUrl);
       }
     }
   }
@@ -190,361 +782,1069 @@ function materializeImages(messages: IncomingMessage[]): MaterializedAttachments
   };
 }
 
-// ---------------------------------------------------------------------------
-// Structured Tool-Call Fallback Parser (if SDK version emits inline JSON block)
-// ---------------------------------------------------------------------------
-
-function extractFallbackToolCalls(
-  text: string,
-  allowedNames: Set<string>
-): { cleanedText: string; toolCalls: ToolCallOut[] } {
-  const blockRe = /<jarvis_tool_calls>\s*([\s\S]*?)\s*<\/jarvis_tool_calls>/i;
-  const match = blockRe.exec(text);
-  if (!match) {
-    return { cleanedText: text, toolCalls: [] };
-  }
-  try {
-    const parsed = JSON.parse(match[1]) as unknown;
-    const arr = Array.isArray(parsed) ? parsed : [parsed];
-    const toolCalls: ToolCallOut[] = [];
-    for (const item of arr) {
-      if (!item || typeof item !== "object") continue;
-      const obj = item as { name?: unknown; arguments?: unknown; args?: unknown };
-      const name = typeof obj.name === "string" ? obj.name.trim() : "";
-      if (!name || (allowedNames.size > 0 && !allowedNames.has(name))) continue;
-      const argsVal = obj.arguments ?? obj.args ?? {};
-      toolCalls.push({
-        id: crypto.randomUUID(),
-        name,
-        arguments:
-          argsVal && typeof argsVal === "object" && !Array.isArray(argsVal)
-            ? (argsVal as Record<string, unknown>)
-            : {},
-      });
+function materializeImages(messages: IncomingMessage[]): MaterializedAttachments {
+  const rawImages: string[] = [];
+  for (const m of messages) {
+    if (Array.isArray(m.images)) {
+      for (const img of m.images) {
+        if (typeof img === "string" && img.startsWith("data:image/")) {
+          rawImages.push(img);
+        }
+      }
     }
-    const cleanedText = text.replace(blockRe, "").trim();
-    return { cleanedText, toolCalls };
-  } catch {
-    return { cleanedText: text, toolCalls: [] };
   }
+  return materializeDataUrls(rawImages);
 }
 
 // ---------------------------------------------------------------------------
-// Offline Mock Mode (supports streaming, tools, vision, & cancel verification)
+// Permission Metadata Derivation Helpers
 // ---------------------------------------------------------------------------
 
-async function handleMockComplete(
+function deriveToolName(request: PermissionRequest): string {
+  switch (request.kind) {
+    case "shell":
+      return process.platform === "win32" ? "powershell" : "bash";
+    case "write":
+      return "edit";
+    case "read":
+      return "view";
+    case "url":
+      return "web_fetch";
+    case "mcp":
+      return request.serverName
+        ? `${request.serverName}/${request.toolName}`
+        : request.toolName || "mcp";
+    case "custom-tool":
+      return request.toolName || "custom_tool";
+    case "hook":
+      return request.toolName || "hook";
+    case "memory":
+      return request.action === "vote" ? "vote_memory" : "store_memory";
+    case "workflow":
+      return "workflow";
+    case "extension-management":
+      return `extension:${request.operation}`;
+    default:
+      return String((request as { kind?: unknown }).kind ?? "tool");
+  }
+}
+
+function derivePermissionReason(
+  request: PermissionRequest,
+  invocation?: PermissionHandlerInvocation
+): string {
+  let base: string;
+  switch (request.kind) {
+    case "shell":
+      base =
+        request.intention?.trim() ||
+        (request.fullCommandText
+          ? `Run shell command: ${request.fullCommandText}`
+          : "Execute shell command");
+      break;
+    case "write":
+      base =
+        request.intention?.trim() ||
+        (request.fileName ? `Modify file: ${request.fileName}` : "Write to file");
+      break;
+    case "read":
+      base =
+        request.intention?.trim() ||
+        (request.path ? `Read path: ${request.path}` : "Read file or directory");
+      break;
+    case "url":
+      base =
+        request.intention?.trim() ||
+        (request.url ? `Fetch URL: ${request.url}` : "Access external URL");
+      break;
+    case "mcp":
+      base =
+        request.toolTitle?.trim() ||
+        `Invoke MCP tool ${request.serverName}/${request.toolName}`;
+      break;
+    case "custom-tool":
+      base =
+        request.toolDescription?.trim() || `Invoke custom tool ${request.toolName}`;
+      break;
+    case "hook":
+      base =
+        request.hookMessage?.trim() || `Confirm hook execution for ${request.toolName}`;
+      break;
+    case "memory":
+      base = request.subject
+        ? `Memory (${request.subject}): ${request.fact}`
+        : request.fact;
+      break;
+    case "workflow":
+      base = `Workflow permission required (${request.approvalKey})`;
+      break;
+    case "extension-management":
+      base = `Extension ${request.operation}${request.extensionName ? ` (${request.extensionName})` : ""}`;
+      break;
+    default:
+      base = `Permission requested (${deriveToolName(request)})`;
+      break;
+  }
+
+  const promptReq = invocation?.promptRequest as
+    | { kind?: string; paths?: string[] }
+    | undefined;
+  if (promptReq?.kind === "path") {
+    const pathPreview =
+      Array.isArray(promptReq.paths) && promptReq.paths.length > 0
+        ? `: ${promptReq.paths.join(", ")}`
+        : "";
+    base = `${base}${pathPreview} (outside working folder)`;
+  }
+
+  const assessment = invocation?.assistedApprovalAssessment;
+  if (assessment?.status === "completed" && assessment.rationale?.trim()) {
+    base = `${base} — Safety check: ${assessment.rationale.trim()}`;
+  }
+
+  return base;
+}
+
+// ---------------------------------------------------------------------------
+// Native Copilot SDK Session Harness (session.send / configure / cancel / delete)
+// ---------------------------------------------------------------------------
+
+function createSessionPermissionHandler(state: ManagedSessionState): PermissionHandler {
+  return async (
+    request: PermissionRequest,
+    invocation: PermissionHandlerInvocation
+  ): Promise<PermissionRequestResult> => {
+    // Native `permissionMode: "allow-all"` already auto-approves inside the runtime;
+    // keep this fallback for any edge case where the runtime still invokes the handler.
+    if (state.permissionMode === "allow-all") {
+      return { kind: "approve-once" };
+    }
+
+    // Native `permissionMode: "assisted"`: honor the runtime LLM safety judge verdict.
+    if (
+      state.permissionMode === "assisted" &&
+      invocation?.assistedApprovalAssessment?.status === "completed" &&
+      invocation.assistedApprovalAssessment.recommendation === "approve"
+    ) {
+      return { kind: "approve-once" };
+    }
+
+    // Auto-approve read-only inspections so exploring files/directories doesn't spam approvals.
+    if (request.kind === "read") {
+      return { kind: "approve-once" };
+    }
+
+    // Deduplicate back-to-back outside-workspace `path` + `write`/`shell` checks for the exact same toolCallId.
+    const toolCallId =
+      typeof request.toolCallId === "string" ? request.toolCallId : "";
+    const promptKind = (invocation?.promptRequest as { kind?: string } | undefined)
+      ?.kind;
+    if (
+      toolCallId &&
+      promptKind !== "path" &&
+      state.approvedPathToolCalls.has(toolCallId)
+    ) {
+      const priorScope = state.approvedPathToolCalls.get(toolCallId) ?? "once";
+      state.approvedPathToolCalls.delete(toolCallId);
+      return priorScope === "session"
+        ? buildSessionApprovalDecision(request, invocation?.promptRequest)
+        : { kind: "approve-once", approvedInteractively: true };
+    }
+
+    const turn = state.currentTurn;
+    const approvalId = crypto.randomUUID();
+    const requestId = turn?.requestId ?? "";
+
+    return await new Promise<PermissionRequestResult>((resolve) => {
+      pendingPermissions.set(approvalId, {
+        approvalId,
+        sessionId: state.sessionId,
+        requestId,
+        request,
+        promptRequest: invocation?.promptRequest,
+        resolve: (result) => {
+          if (
+            toolCallId &&
+            promptKind === "path" &&
+            (result.kind === "approve-once" ||
+              result.kind === "approve-for-session")
+          ) {
+            state.approvedPathToolCalls.set(
+              toolCallId,
+              result.kind === "approve-for-session" ? "session" : "once"
+            );
+          }
+          resolve(result);
+        },
+      });
+
+      sendNotification("session.permission_request", {
+        request_id: requestId,
+        session_id: state.sessionId,
+        thread_id: turn?.threadId ?? null,
+        run_id: turn?.runId ?? null,
+        approval_id: approvalId,
+        kind: request.kind,
+        tool_name: deriveToolName(request),
+        tool_args: request,
+        reason: derivePermissionReason(request, invocation),
+      });
+    });
+  };
+}
+
+function createSessionUserInputHandler(state: ManagedSessionState): UserInputHandler {
+  return async (req: UserInputRequest): Promise<UserInputResponse> => {
+    const turn = state.currentTurn;
+    const clarificationId = crypto.randomUUID();
+    const requestId = turn?.requestId ?? "";
+
+    return await new Promise<UserInputResponse>((resolve) => {
+      pendingUserInputs.set(clarificationId, {
+        clarificationId,
+        sessionId: state.sessionId,
+        requestId,
+        resolve,
+      });
+
+      sendNotification("session.user_input_request", {
+        request_id: requestId,
+        session_id: state.sessionId,
+        thread_id: turn?.threadId ?? null,
+        run_id: turn?.runId ?? null,
+        clarification_id: clarificationId,
+        question: req.question,
+        choices: Array.isArray(req.choices) ? req.choices : [],
+        allow_freeform: req.allowFreeform !== false,
+      });
+    });
+  };
+}
+
+async function applyLiveSessionModes(
+  session: CopilotSession,
+  state: ManagedSessionState,
+  permissionMode: SessionPermissionMode,
+  agentMode: SessionAgentMode
+): Promise<void> {
+  if (state.permissionMode !== permissionMode) {
+    state.permissionMode = permissionMode;
+    try {
+      await session.rpc.permissions.setMode({ mode: permissionMode });
+    } catch {
+      // Fallback: permissionMode is still enforced inside onPermissionRequest
+    }
+  }
+  if (state.agentMode !== agentMode) {
+    state.agentMode = agentMode;
+    try {
+      await session.rpc.mode.set({ mode: agentMode });
+    } catch {
+      // ignore if runtime rejects mode switch
+    }
+  }
+}
+
+async function getOrCreateManagedSession(opts: {
+  client: CopilotClient;
+  sessionId: string;
+  model: string;
+  workingDirectory: string | undefined;
+  additionalDirectories: string[] | undefined;
+  mcpServers: Record<string, MCPServerConfig> | undefined;
+  systemInstruction: string | undefined;
+  permissionMode: SessionPermissionMode;
+  agentMode: SessionAgentMode;
+  byokProvider: ProviderConfig | undefined;
+}): Promise<ManagedSession> {
+  const {
+    client,
+    sessionId,
+    model,
+    workingDirectory,
+    additionalDirectories,
+    mcpServers,
+    systemInstruction,
+    permissionMode,
+    agentMode,
+    byokProvider,
+  } = opts;
+
+  const isByok = Boolean(byokProvider);
+  const mcpHash = sha256(stableStringify(mcpServers ?? {}));
+  const providerHash = sha256(stableStringify(byokProvider ?? null));
+  const additionalDirectoriesHash = sha256(
+    stableStringify(additionalDirectories ?? [])
+  );
+
+  const existing = activeSessions.get(sessionId);
+  if (existing) {
+    const configMatches =
+      existing.workingDirectory === workingDirectory &&
+      existing.mcpHash === mcpHash &&
+      existing.isByok === isByok &&
+      existing.providerHash === providerHash &&
+      existing.additionalDirectoriesHash === additionalDirectoriesHash;
+
+    if (configMatches) {
+      await applyLiveSessionModes(
+        existing.session,
+        existing.state,
+        permissionMode,
+        agentMode
+      );
+      if (existing.model === model) {
+        return existing;
+      }
+      // Attempt live model switch on the resident session first
+      try {
+        await existing.session.setModel(model);
+        existing.model = model;
+        return existing;
+      } catch {
+        // Fall through to disconnect and resume/recreate with the new model
+      }
+    }
+
+    activeSessions.delete(sessionId);
+    try {
+      await existing.session.disconnect();
+    } catch {
+      // ignore disconnect errors during reconfiguration
+    }
+  }
+
+  const state: ManagedSessionState = {
+    sessionId,
+    permissionMode,
+    agentMode,
+    currentTurn: null,
+    approvedPathToolCalls: new Map(),
+  };
+
+  // Leave `availableTools` and `includedBuiltinAgents` UNSET so all 15 built-in tools,
+  // subagents, skills, and configured MCP server tools remain natively enabled.
+  const baseConfig: SessionConfigBase = {
+    model,
+    streaming: true,
+    permissionMode,
+    autopilot: {
+      continuationEnabled: agentMode === "autopilot",
+      maxContinues: 5,
+    },
+    infiniteSessions: { enabled: true },
+    enableFileChangeTracking: true,
+    interactiveUser: true,
+    onPermissionRequest: createSessionPermissionHandler(state),
+    onUserInputRequest: createSessionUserInputHandler(state),
+  };
+
+  if (byokProvider) {
+    baseConfig.provider = byokProvider;
+  }
+  if (systemInstruction) {
+    baseConfig.systemMessage = {
+      mode: "append",
+      content: systemInstruction,
+    };
+  }
+  if (workingDirectory) {
+    baseConfig.workingDirectory = workingDirectory;
+  }
+  if (additionalDirectories && additionalDirectories.length > 0) {
+    baseConfig.additionalDirectories = additionalDirectories;
+  }
+  if (mcpServers) {
+    baseConfig.mcpServers = mcpServers;
+  }
+
+  let session: CopilotSession;
+  try {
+    const resumeConfig: ResumeSessionConfig = { ...baseConfig };
+    session = await client.resumeSession(sessionId, resumeConfig);
+  } catch {
+    const createConfig: SessionConfig = {
+      ...baseConfig,
+      sessionId,
+      ...(workingDirectory ? { trustWorkingDirectory: "session" } : {}),
+    };
+    session = await client.createSession(createConfig);
+  }
+
+  // Apply native agent interaction mode ("interactive" | "plan" | "autopilot")
+  if (agentMode !== "interactive") {
+    try {
+      await session.rpc.mode.set({ mode: agentMode });
+    } catch {
+      // ignore if runtime declines mode switch on fresh session
+    }
+  }
+
+  const managed: ManagedSession = {
+    session,
+    sessionId: session.sessionId,
+    model,
+    workingDirectory,
+    additionalDirectoriesHash,
+    mcpHash,
+    providerHash,
+    isByok,
+    state,
+  };
+  activeSessions.set(sessionId, managed);
+  return managed;
+}
+
+async function handleMockSessionSend(
   requestId: string,
-  params: CompleteParams,
+  params: SessionSendParams,
   handle: ActiveRequestHandle
-): Promise<{ content: string | null; tool_calls: ToolCallOut[] }> {
-  const model = params.model ?? process.env.JARVIS_COPILOT_MODEL ?? "gpt-4.1";
-  const messages = params.messages ?? [];
-  const tools = params.tools ?? [];
-  const shouldStream = params.stream !== false;
-  const imageCount = messages.reduce((sum, m) => sum + (m.images?.length ?? 0), 0);
-  const lastMsg = messages[messages.length - 1];
-  const lastUser = [...messages].reverse().find((m) => m.role === "user");
-  const lastUserText = (lastUser?.content ?? "").toLowerCase();
+): Promise<SessionSendResult> {
+  const sessionId = params.session_id?.trim() || crypto.randomUUID();
+  const threadId = params.thread_id;
+  const runId = params.run_id;
+  const prompt = params.prompt ?? "";
+  const lowerPrompt = prompt.toLowerCase();
+  const permissionMode = normalizePermissionMode(params.permission_mode);
+  const model = params.model?.trim() || process.env.JARVIS_COPILOT_MODEL || "gpt-4.1";
+  const toolExecutions: ToolExecutionRecord[] = [];
 
-  // If the last message is already a tool result, synthesize a streamed final summary
-  const hasToolResult = lastMsg?.role === "tool" || lastUserText.includes("[tool result");
+  const waitWithAbort = async (ms: number): Promise<void> => {
+    await new Promise((r) => setTimeout(r, ms));
+    if (handle.aborted) {
+      throw new Error("Session turn canceled by Jarvis host.");
+    }
+  };
 
-  if (!hasToolResult && tools.some((t) => t.name === "ask_user_question") && lastUserText.includes("ask_user_question")) {
-    return {
-      content: null,
-      tool_calls: [
-        {
-          id: crypto.randomUUID(),
-          name: "ask_user_question",
-          arguments: {
-            question: "Which project code should I use for this task?",
-            context: "Mock Copilot SDK clarifying question verification.",
-            options: ["PROJ-101", "PROJ-202"],
-            remember_key: "default_project_code",
-          },
-        },
-      ],
-    };
+  sendNotification("session.reasoning_delta", {
+    request_id: requestId,
+    session_id: sessionId,
+    thread_id: threadId ?? null,
+    run_id: runId ?? null,
+    delta: `Planning response for session ${sessionId} (${permissionMode})...`,
+  });
+
+  if (lowerPrompt.includes("mock_permission") || lowerPrompt.includes("approve_test")) {
+    if (permissionMode === "manual") {
+      const approvalId = crypto.randomUUID();
+      const mockReq = {
+        kind: "shell" as const,
+        fullCommandText: "Get-ChildItem",
+        intention: "List workspace files",
+      } as unknown as PermissionRequest;
+      const decision = await new Promise<PermissionRequestResult>((resolve) => {
+        pendingPermissions.set(approvalId, {
+          approvalId,
+          sessionId,
+          requestId,
+          request: mockReq,
+          resolve,
+        });
+        sendNotification("session.permission_request", {
+          request_id: requestId,
+          session_id: sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          approval_id: approvalId,
+          kind: "shell",
+          tool_name: "powershell",
+          tool_args: mockReq,
+          reason: "List workspace files",
+        });
+      });
+
+      if (handle.aborted) {
+        throw new Error("Session turn canceled by Jarvis host.");
+      }
+
+      if (
+        decision.kind !== "approve-once" &&
+        decision.kind !== "approve-for-session" &&
+        decision.kind !== "approved"
+      ) {
+        const deniedText = `[Copilot Harness Mock · ${model}] Permission denied (${decision.kind}).`;
+        sendNotification("session.delta", {
+          request_id: requestId,
+          session_id: sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          delta: deniedText,
+        });
+        return {
+          session_id: sessionId,
+          content: deniedText,
+          tool_executions: toolExecutions,
+        };
+      }
+    }
   }
 
-  if (
-    !hasToolResult &&
-    tools.some((t) => t.name === "github_list_recent_prs") &&
-    (lastUserText.includes("pr") || lastUserText.includes("github"))
-  ) {
-    return {
-      content: null,
-      tool_calls: [
-        {
-          id: crypto.randomUUID(),
-          name: "github_list_recent_prs",
-          arguments: { repo: "vercel/next.js", limit: 3 },
-        },
-      ],
-    };
+  let userAnswerNote = "";
+  if (lowerPrompt.includes("mock_user_input") || lowerPrompt.includes("ask_user_test")) {
+    const clarificationId = crypto.randomUUID();
+    const response = await new Promise<UserInputResponse>((resolve) => {
+      pendingUserInputs.set(clarificationId, {
+        clarificationId,
+        sessionId,
+        requestId,
+        resolve,
+      });
+      sendNotification("session.user_input_request", {
+        request_id: requestId,
+        session_id: sessionId,
+        thread_id: threadId ?? null,
+        run_id: runId ?? null,
+        clarification_id: clarificationId,
+        question: "Which target environment should I use?",
+        choices: ["staging", "production"],
+        allow_freeform: true,
+      });
+    });
+
+    if (handle.aborted) {
+      throw new Error("Session turn canceled by Jarvis host.");
+    }
+    userAnswerNote = ` User answered: "${response.answer}".`;
   }
 
-  const sleepMs = lastUserText.includes("slow_cancel_test") ? 180 : 18;
+  if (lowerPrompt.includes("mock_tool") || lowerPrompt.includes("powershell")) {
+    const toolCallId = crypto.randomUUID();
+    const args = { command: "Get-Location" };
+    sendNotification("session.tool_start", {
+      request_id: requestId,
+      session_id: sessionId,
+      thread_id: threadId ?? null,
+      run_id: runId ?? null,
+      tool_call_id: toolCallId,
+      tool_name: "powershell",
+      arguments: args,
+    });
+    await waitWithAbort(20);
+    const preview = params.working_directory || process.cwd();
+    const record: ToolExecutionRecord = {
+      tool_call_id: toolCallId,
+      tool_name: "powershell",
+      arguments: args,
+      success: true,
+      result_preview: preview,
+      error: null,
+    };
+    toolExecutions.push(record);
+    sendNotification("session.tool_complete", {
+      request_id: requestId,
+      session_id: sessionId,
+      thread_id: threadId ?? null,
+      run_id: runId ?? null,
+      tool_call_id: toolCallId,
+      tool_name: "powershell",
+      success: true,
+      result_preview: preview,
+      error: null,
+    });
+  }
+
+  const sleepMs = lowerPrompt.includes("slow_cancel_test") ? 180 : 16;
+  const mcpCount = params.mcp_servers ? Object.keys(params.mcp_servers).length : 0;
   const chunks = [
-    `[Copilot SDK Mock · ${model}] `,
-    `Processed ${messages.length} messages `,
-    `(${tools.length} tools`,
-    imageCount > 0 ? `, ${imageCount} vision attachment${imageCount > 1 ? "s" : ""}` : "",
-    `). `,
-    hasToolResult
-      ? "Synthesized real tool results cleanly."
-      : `Reply to: "${(lastUser?.content ?? "").slice(0, 100)}"`,
+    `[Copilot Harness Mock · ${model}] `,
+    `Session ${sessionId} (${permissionMode}, ${mcpCount} MCP server${mcpCount === 1 ? "" : "s"}). `,
+    `Reply to: "${prompt.slice(0, 120)}"`,
+    userAnswerNote,
   ];
 
   let full = "";
   for (const part of chunks) {
-    if (handle.aborted) {
-      throw new Error("Request canceled by Jarvis host.");
-    }
     if (!part) continue;
-    await new Promise((r) => setTimeout(r, sleepMs));
-    if (handle.aborted) {
-      throw new Error("Request canceled by Jarvis host.");
-    }
+    await waitWithAbort(sleepMs);
     full += part;
-    if (shouldStream) {
-      sendNotification("copilot.delta", { request_id: requestId, delta: part });
-    }
+    sendNotification("session.delta", {
+      request_id: requestId,
+      session_id: sessionId,
+      thread_id: threadId ?? null,
+      run_id: runId ?? null,
+      delta: part,
+    });
   }
 
-  return { content: full, tool_calls: [] };
+  return {
+    session_id: sessionId,
+    content: full,
+    tool_executions: toolExecutions,
+  };
 }
 
-// ---------------------------------------------------------------------------
-// Live GitHub Copilot SDK Completion Handler
-// ---------------------------------------------------------------------------
-
-async function handleComplete(
+async function handleSessionSend(
   requestId: string,
-  params: CompleteParams
-): Promise<{ content: string | null; tool_calls: ToolCallOut[] }> {
+  params: SessionSendParams
+): Promise<SessionSendResult> {
+  const sessionId = params.session_id?.trim() || crypto.randomUUID();
+  const threadId = params.thread_id;
+  const runId = params.run_id;
+  const prompt = params.prompt?.trim() ?? "";
+
+  if (!prompt) {
+    throw new Error("session.send requires a non-empty prompt.");
+  }
+
   const handle: ActiveRequestHandle = {
+    sessionId,
     aborted: false,
     abort: () => {
       handle.aborted = true;
+      cancelPendingForTarget({ requestId, sessionId });
     },
   };
   activeRequests.set(requestId, handle);
 
-  const model = params.model ?? process.env.JARVIS_COPILOT_MODEL ?? "gpt-4.1";
-  const messages = params.messages ?? [];
-  const tools = params.tools ?? [];
-  const shouldStream = params.stream !== false;
+  const byokProvider = resolveByokProvider(params.provider);
+  const model =
+    params.model?.trim() ||
+    process.env.JARVIS_COPILOT_MODEL?.trim() ||
+    (byokProvider ? "gemini-4-hydrogen" : "gpt-4.1");
+  const workingDirectory = params.working_directory?.trim() || undefined;
+  const additionalDirectories = Array.isArray(params.additional_directories)
+    ? params.additional_directories
+        .map((d) => String(d).trim())
+        .filter((d) => d.length > 0)
+    : undefined;
+  const permissionMode = normalizePermissionMode(params.permission_mode);
+  const agentMode = normalizeAgentMode(params.agent_mode);
+  const mcpServers = normalizeMcpServers(params.mcp_servers);
+  const systemInstruction = params.system_instruction?.trim() || undefined;
+  const timeoutMs =
+    typeof params.timeout_ms === "number" && params.timeout_ms > 0
+      ? params.timeout_ms
+      : 300_000;
 
-  const materialized = materializeImages(messages);
+  const materialized = materializeDataUrls(
+    Array.isArray(params.attachments) ? params.attachments : []
+  );
 
   try {
     if (process.env.JARVIS_COPILOT_MOCK === "1") {
-      return await handleMockComplete(requestId, params, handle);
+      return await handleMockSessionSend(
+        requestId,
+        {
+          ...params,
+          session_id: sessionId,
+          model,
+          permission_mode: permissionMode,
+          agent_mode: agentMode,
+        },
+        handle
+      );
     }
 
-    const { sdk, client } = await getSharedClient();
+    const { client } = await getSharedClient(Boolean(byokProvider));
     if (handle.aborted) {
-      throw new Error("Request canceled before Copilot session started.");
+      throw new Error("Session turn canceled before Copilot session started.");
     }
 
-    // Separate system prompt (either explicit param or role==="system" messages)
-    const systemChunks: string[] = [];
-    if (params.system_instruction?.trim()) {
-      systemChunks.push(params.system_instruction.trim());
-    }
-    const conversationMessages: IncomingMessage[] = [];
-    for (const m of messages) {
-      if (m.role === "system") {
-        systemChunks.push(m.content);
-      } else {
-        conversationMessages.push(m);
-      }
-    }
-
-    // Capture tool calls via Copilot SDK custom tools so Jarvis Control Plane owns
-    // policy gating, approval cards, A2A parallel delegation, and ask_user_question.
-    const capturedToolCalls: ToolCallOut[] = [];
-    const allowedToolNames = new Set(tools.map((t) => t.name));
-
-    const defineTool = sdk.defineTool ?? sdk.default?.defineTool;
-    const sdkTools = tools.map((t) => {
-      const handler = async (args: unknown) => {
-        const recordArgs =
-          args && typeof args === "object" && !Array.isArray(args)
-            ? (args as Record<string, unknown>)
-            : {};
-        capturedToolCalls.push({
-          id: crypto.randomUUID(),
-          name: t.name,
-          arguments: recordArgs,
-        });
-        return {
-          deferred_to_jarvis_control_plane: true,
-          tool: t.name,
-          instruction:
-            "Tool call captured by Jarvis host for policy evaluation / execution. Do NOT invent results; finish your turn briefly so Jarvis can supply the real tool result.",
-        };
-      };
-
-      if (typeof defineTool === "function") {
-        return defineTool(t.name, {
-          description: t.description,
-          parameters: t.parameters ?? { type: "object", properties: {} },
-          handler,
-        });
-      }
-      return {
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters ?? { type: "object", properties: {} },
-        handler,
-      };
+    const managed = await getOrCreateManagedSession({
+      client,
+      sessionId,
+      model,
+      workingDirectory,
+      additionalDirectories,
+      mcpServers,
+      systemInstruction,
+      permissionMode,
+      agentMode,
+      byokProvider,
     });
 
-    const systemMessageContent = [
-      ...systemChunks,
-      tools.length > 0
-        ? [
-            "",
-            "## Jarvis Control Plane Tool Protocol",
-            "- Only use the Jarvis tools registered in this session. Never attempt local shell/file edits outside these tools.",
-            "- When you invoke one or more Jarvis tools, the Jarvis host captures your tool calls, runs policy/approval checks, executes them (in parallel when multiple are called), and calls you back with the real tool outputs.",
-            "- If a tool returns `deferred_to_jarvis_control_plane: true`, stop immediately and wait for Jarvis to provide the actual tool output in the next turn.",
-          ].join("\n")
-        : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    const sessionConfig: Record<string, unknown> = {
-      model,
-      streaming: shouldStream,
+    const session = managed.session;
+    managed.state.currentTurn = {
+      requestId,
+      sessionId: session.sessionId,
+      threadId,
+      runId,
     };
-    if (systemMessageContent) {
-      sessionConfig.systemMessage = {
-        mode: "replace",
-        content: systemMessageContent,
-      };
-    }
-    if (sdkTools.length > 0) {
-      sessionConfig.tools = sdkTools;
-      sessionConfig.availableTools = tools.map((t) => t.name);
-    } else {
-      sessionConfig.availableTools = [];
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const session: any = await client.createSession(sessionConfig);
 
     handle.abort = async () => {
       handle.aborted = true;
+      cancelPendingForTarget({ requestId, sessionId: session.sessionId });
       try {
-        await session.abort?.();
+        await session.abort();
       } catch {
         // ignore abort race
-      }
-      try {
-        await session.destroy?.();
-      } catch {
-        // ignore destroy race
       }
     };
 
     if (handle.aborted) {
       await handle.abort();
-      throw new Error("Request canceled by Jarvis host.");
+      throw new Error("Session turn canceled by Jarvis host.");
     }
 
     let streamedText = "";
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const unsubscribeDelta = session.on?.("assistant.message_delta", (evt: any) => {
-      if (handle.aborted || capturedToolCalls.length > 0) return;
-      const delta =
-        evt?.data?.deltaContent ??
-        evt?.deltaContent ??
-        evt?.data?.delta ??
-        evt?.delta ??
-        "";
-      if (typeof delta === "string" && delta.length > 0) {
-        streamedText += delta;
-        if (shouldStream) {
-          sendNotification("copilot.delta", { request_id: requestId, delta });
-        }
+    const toolExecutions = new Map<string, ToolExecutionRecord>();
+    const toolSubagentMap = new Map<string, string | null>();
+    const subagentByTaskToolCallId = new Map<string, string>();
+    const taskArgsByToolCallId = new Map<
+      string,
+      { prompt?: string; description?: string; agentType?: string; mode?: string }
+    >();
+    const unsubscribers: Array<() => void> = [];
+
+    const resolveSubagentId = (
+      agentId?: string | null,
+      parentToolCallId?: string | null
+    ): string | null => {
+      const cleanAgent = agentId?.trim();
+      if (cleanAgent) return cleanAgent;
+      const cleanParent = parentToolCallId?.trim();
+      if (cleanParent) {
+        return subagentByTaskToolCallId.get(cleanParent) ?? cleanParent;
       }
-    });
+      return null;
+    };
+
+    unsubscribers.push(
+      session.on("assistant.message_delta", (evt: AssistantMessageDeltaEvent) => {
+        if (handle.aborted) return;
+        const delta = evt.data?.deltaContent ?? "";
+        if (typeof delta === "string" && delta.length > 0) {
+          const subagentId = evt.agentId?.trim() || null;
+          if (!subagentId) {
+            streamedText += delta;
+          }
+          sendNotification("session.delta", {
+            request_id: requestId,
+            session_id: session.sessionId,
+            thread_id: threadId ?? null,
+            run_id: runId ?? null,
+            subagent_id: subagentId,
+            delta,
+          });
+        }
+      })
+    );
+
+    unsubscribers.push(
+      session.on("assistant.reasoning_delta", (evt: AssistantReasoningDeltaEvent) => {
+        if (handle.aborted) return;
+        const delta = evt.data?.deltaContent ?? "";
+        if (typeof delta === "string" && delta.length > 0) {
+          sendNotification("session.reasoning_delta", {
+            request_id: requestId,
+            session_id: session.sessionId,
+            thread_id: threadId ?? null,
+            run_id: runId ?? null,
+            subagent_id: evt.agentId?.trim() || null,
+            delta,
+          });
+        }
+      })
+    );
+
+    unsubscribers.push(
+      session.on("assistant.message", (evt: AssistantMessageEvent) => {
+        if (handle.aborted) return;
+        const subagentId = evt.agentId?.trim();
+        const content = evt.data?.content;
+        if (subagentId && typeof content === "string" && content.trim().length > 0) {
+          sendNotification("session.subagent", {
+            request_id: requestId,
+            session_id: session.sessionId,
+            thread_id: threadId ?? null,
+            run_id: runId ?? null,
+            event_type: "subagent.message",
+            agent_id: subagentId,
+            output_text: content,
+          });
+        }
+      })
+    );
+
+    unsubscribers.push(
+      session.on("tool.execution_start", (evt: ToolExecutionStartEvent) => {
+        if (handle.aborted) return;
+        const toolCallId = evt.data.toolCallId;
+        const toolName = evt.data.mcpServerName && evt.data.mcpToolName
+          ? `${evt.data.mcpServerName}/${evt.data.mcpToolName}`
+          : evt.data.toolName;
+        const args = evt.data.arguments ?? {};
+        const subagentId = resolveSubagentId(evt.agentId, evt.data.parentToolCallId);
+        toolSubagentMap.set(toolCallId, subagentId);
+
+        if (toolName === "task" && args && typeof args === "object" && !Array.isArray(args)) {
+          const obj = args as Record<string, unknown>;
+          taskArgsByToolCallId.set(toolCallId, {
+            prompt: typeof obj.prompt === "string" ? obj.prompt : undefined,
+            description: typeof obj.description === "string" ? obj.description : undefined,
+            agentType:
+              typeof obj.agent_type === "string"
+                ? obj.agent_type
+                : typeof obj.agentType === "string"
+                  ? obj.agentType
+                  : undefined,
+            mode: typeof obj.mode === "string" ? obj.mode : undefined,
+          });
+        }
+
+        toolExecutions.set(toolCallId, {
+          tool_call_id: toolCallId,
+          tool_name: toolName,
+          arguments: args,
+          success: null,
+          result_preview: null,
+          error: null,
+        });
+
+        sendNotification("session.tool_start", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          tool_call_id: toolCallId,
+          tool_name: toolName,
+          arguments: args,
+          subagent_id: subagentId,
+          parent_tool_call_id: evt.data.parentToolCallId ?? null,
+        });
+      })
+    );
+
+    unsubscribers.push(
+      session.on("tool.execution_complete", (evt: ToolExecutionCompleteEvent) => {
+        if (handle.aborted) return;
+        const toolCallId = evt.data.toolCallId;
+        const existing = toolExecutions.get(toolCallId);
+        const toolName =
+          existing?.tool_name ?? evt.data.toolDescription?.name ?? "tool";
+        const success = Boolean(evt.data.success);
+        const rawContent =
+          evt.data.result?.content ?? evt.data.result?.detailedContent ?? "";
+        const resultPreview = truncatePreview(rawContent, 1600);
+        const errorMsg = evt.data.error?.message ?? null;
+        const subagentId =
+          resolveSubagentId(evt.agentId, evt.data.parentToolCallId) ??
+          toolSubagentMap.get(toolCallId) ??
+          null;
+        const spawnedSubagentId = subagentByTaskToolCallId.get(toolCallId) ?? null;
+
+        const record: ToolExecutionRecord = {
+          tool_call_id: toolCallId,
+          tool_name: toolName,
+          arguments: existing?.arguments ?? {},
+          success,
+          result_preview: resultPreview,
+          error: errorMsg,
+        };
+        toolExecutions.set(toolCallId, record);
+
+        sendNotification("session.tool_complete", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          tool_call_id: toolCallId,
+          tool_name: toolName,
+          success,
+          result_preview: resultPreview,
+          error: errorMsg,
+          subagent_id: subagentId,
+          parent_tool_call_id: evt.data.parentToolCallId ?? null,
+          spawned_subagent_id: spawnedSubagentId,
+        });
+      })
+    );
+
+    unsubscribers.push(
+      session.on("subagent.started", (evt: SubagentStartedEvent) => {
+        if (handle.aborted) return;
+        const displayName = evt.data.agentDisplayName || evt.data.agentName || "subagent";
+        const internalName = evt.data.agentName || displayName;
+        const toolCallId = evt.data.toolCallId || null;
+        const subId = evt.agentId?.trim() || toolCallId || crypto.randomUUID();
+        if (toolCallId) {
+          subagentByTaskToolCallId.set(toolCallId, subId);
+        }
+        const taskMeta = toolCallId ? taskArgsByToolCallId.get(toolCallId) : undefined;
+        const description =
+          taskMeta?.description?.trim() ||
+          evt.data.agentDescription?.trim() ||
+          `Started ${displayName}`;
+        sendNotification("session.subagent", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          event_type: evt.type,
+          agent_id: subId,
+          tool_call_id: toolCallId,
+          parent_subagent_id: evt.data.parentId ?? null,
+          agent_name: internalName,
+          agent_display_name: displayName,
+          agent_type: evt.data.agentType ?? taskMeta?.agentType ?? null,
+          execution_mode: evt.data.executionMode ?? taskMeta?.mode ?? "sync",
+          model: evt.data.model ?? null,
+          description,
+          prompt: taskMeta?.prompt ?? null,
+          summary: description,
+        });
+      })
+    );
+
+    unsubscribers.push(
+      session.on("subagent.configured", (evt: SubagentConfiguredEvent) => {
+        if (handle.aborted) return;
+        const subId = evt.agentId?.trim();
+        if (!subId) return;
+        sendNotification("session.subagent", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          event_type: evt.type,
+          agent_id: subId,
+          model: evt.data.model ?? null,
+          multi_turn: Boolean(evt.data.multiTurn),
+          reasoning_effort: evt.data.reasoningEffort ?? null,
+        });
+      })
+    );
+
+    unsubscribers.push(
+      session.on("subagent.completed", (evt: SubagentCompletedEvent) => {
+        if (handle.aborted) return;
+        const displayName = evt.data.agentDisplayName || evt.data.agentName || "subagent";
+        const internalName = evt.data.agentName || displayName;
+        const toolCallId = evt.data.toolCallId || null;
+        const subId =
+          evt.agentId?.trim() ||
+          (toolCallId ? subagentByTaskToolCallId.get(toolCallId) : undefined) ||
+          toolCallId ||
+          "";
+        const callsNote =
+          typeof evt.data.totalToolCalls === "number" && evt.data.totalToolCalls > 0
+            ? ` (${evt.data.totalToolCalls} tool calls)`
+            : "";
+        sendNotification("session.subagent", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          event_type: evt.type,
+          agent_id: subId,
+          tool_call_id: toolCallId,
+          agent_name: internalName,
+          agent_display_name: displayName,
+          model: evt.data.model ?? null,
+          duration_ms: typeof evt.data.durationMs === "number" ? evt.data.durationMs : null,
+          total_tokens: typeof evt.data.totalTokens === "number" ? evt.data.totalTokens : null,
+          total_tool_calls:
+            typeof evt.data.totalToolCalls === "number" ? evt.data.totalToolCalls : null,
+          cancelled: Boolean(evt.data.cancelled),
+          summary: evt.data.cancelled
+            ? `Canceled ${displayName}`
+            : `Completed ${displayName}${callsNote}`,
+        });
+      })
+    );
+
+    unsubscribers.push(
+      session.on("subagent.failed", (evt: SubagentFailedEvent) => {
+        if (handle.aborted) return;
+        const displayName = evt.data.agentDisplayName || evt.data.agentName || "subagent";
+        const internalName = evt.data.agentName || displayName;
+        const toolCallId = evt.data.toolCallId || null;
+        const subId =
+          evt.agentId?.trim() ||
+          (toolCallId ? subagentByTaskToolCallId.get(toolCallId) : undefined) ||
+          toolCallId ||
+          "";
+        sendNotification("session.subagent", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          event_type: evt.type,
+          agent_id: subId,
+          tool_call_id: toolCallId,
+          agent_name: internalName,
+          agent_display_name: displayName,
+          model: evt.data.model ?? null,
+          duration_ms: typeof evt.data.durationMs === "number" ? evt.data.durationMs : null,
+          total_tokens: typeof evt.data.totalTokens === "number" ? evt.data.totalTokens : null,
+          total_tool_calls:
+            typeof evt.data.totalToolCalls === "number" ? evt.data.totalToolCalls : null,
+          error: evt.data.error || `Subagent ${displayName} failed`,
+          summary: evt.data.error || `Subagent ${displayName} failed`,
+        });
+      })
+    );
+
+    unsubscribers.push(
+      session.on("subagent.selected", (evt: SubagentSelectedEvent) => {
+        if (handle.aborted) return;
+        const displayName = evt.data.agentDisplayName || evt.data.agentName || "agent";
+        sendNotification("session.subagent", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          event_type: evt.type,
+          agent_id: evt.agentId ?? "",
+          agent_name: evt.data.agentName || displayName,
+          agent_display_name: displayName,
+          summary: `Selected ${displayName}`,
+        });
+      })
+    );
 
     try {
-      const transcript = conversationMessages
-        .map((m) => {
-          const roleLabel =
-            m.role === "tool"
-              ? `TOOL RESULT (${m.name || "tool"})`
-              : m.role.toUpperCase();
-          const imgNote =
-            m.images && m.images.length > 0
-              ? `\n[${m.images.length} screenshot image(s) attached to this turn]`
-              : "";
-          return `[${roleLabel}]\n${m.content}${imgNote}`;
-        })
-        .join("\n\n");
-
-      const sendPayload: Record<string, unknown> = {
-        prompt:
-          transcript ||
-          "Follow your system instructions and assist the user.",
-      };
+      const sendPayload: MessageOptions = { prompt };
       if (materialized.files.length > 0) {
         sendPayload.attachments = materialized.files;
       }
 
-      const reply = await session.sendAndWait(sendPayload);
+      const reply = await session.sendAndWait(sendPayload, timeoutMs);
 
       if (handle.aborted) {
-        throw new Error("Request canceled by Jarvis host.");
+        throw new Error("Session turn canceled by Jarvis host.");
       }
 
-      if (capturedToolCalls.length > 0) {
-        return {
-          content: null,
-          tool_calls: capturedToolCalls,
-        };
-      }
+      const replyContent =
+        typeof reply?.data?.content === "string" ? reply.data.content : "";
+      const finalText = replyContent || streamedText || "";
 
-      const rawText =
-        typeof reply === "string"
-          ? reply
-          : reply?.data?.content ?? reply?.content ?? streamedText ?? "";
-
-      const finalText = typeof rawText === "string" ? rawText : JSON.stringify(rawText);
-
-      // If streaming didn't fire deltas (e.g. non-streaming SDK build), emit once if requested
-      if (shouldStream && !streamedText && finalText) {
-        sendNotification("copilot.delta", { request_id: requestId, delta: finalText });
-      }
-
-      const fallback = extractFallbackToolCalls(finalText, allowedToolNames);
-      if (fallback.toolCalls.length > 0) {
-        return {
-          content: fallback.cleanedText || null,
-          tool_calls: fallback.toolCalls,
-        };
+      if (!streamedText && finalText) {
+        sendNotification("session.delta", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          delta: finalText,
+        });
       }
 
       return {
+        session_id: session.sessionId,
         content: finalText,
-        tool_calls: [],
+        tool_executions: Array.from(toolExecutions.values()),
       };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        msg.toLowerCase().includes("disconnect") ||
+        msg.toLowerCase().includes("connection")
+      ) {
+        activeSessions.delete(sessionId);
+      }
+      throw err;
     } finally {
-      if (typeof unsubscribeDelta === "function") {
-        unsubscribeDelta();
+      for (const unsub of unsubscribers) {
+        try {
+          unsub();
+        } catch {
+          // ignore unsubscribe errors
+        }
       }
-      try {
-        await session.destroy?.();
-      } catch {
-        // ignore session cleanup error
+      if (managed.state.currentTurn?.requestId === requestId) {
+        managed.state.currentTurn = null;
       }
+      cancelPendingForTarget({ requestId });
     }
   } finally {
     activeRequests.delete(requestId);
@@ -552,23 +1852,335 @@ async function handleComplete(
   }
 }
 
+async function handleSessionCancel(params: SessionCancelParams): Promise<{
+  canceled: boolean;
+  request_id: string | null;
+  session_id: string | null;
+}> {
+  const requestId = params.request_id ? String(params.request_id) : "";
+  const sessionId = params.session_id ? String(params.session_id) : "";
+  let canceled = false;
+
+  cancelPendingForTarget({
+    requestId: requestId || undefined,
+    sessionId: sessionId || undefined,
+  });
+
+  if (requestId) {
+    const target = activeRequests.get(requestId);
+    if (target) {
+      await target.abort();
+      canceled = true;
+    }
+  }
+
+  if (sessionId) {
+    for (const handle of activeRequests.values()) {
+      if (handle.sessionId === sessionId) {
+        await handle.abort();
+        canceled = true;
+      }
+    }
+    const managed = activeSessions.get(sessionId);
+    if (managed) {
+      try {
+        await managed.session.abort();
+        canceled = true;
+      } catch {
+        // ignore abort error if session is idle
+      }
+    }
+  }
+
+  return {
+    canceled,
+    request_id: requestId || null,
+    session_id: sessionId || null,
+  };
+}
+
+async function handleSessionDelete(params: SessionDeleteParams): Promise<{
+  deleted: boolean;
+  session_id: string;
+}> {
+  const sessionId = params.session_id?.trim() ?? "";
+  if (!sessionId) {
+    throw new Error("session.delete requires session_id.");
+  }
+
+  await handleSessionCancel({ session_id: sessionId });
+
+  const managed = activeSessions.get(sessionId);
+  if (managed) {
+    activeSessions.delete(sessionId);
+    try {
+      await managed.session.disconnect();
+    } catch {
+      // ignore disconnect errors
+    }
+  }
+
+  if (process.env.JARVIS_COPILOT_MOCK !== "1") {
+    try {
+      const client =
+        sharedClient ??
+        (await getSharedClient(Boolean(resolveByokProvider()))).client;
+      await client.deleteSession(sessionId);
+    } catch {
+      // ignore not-found or already-deleted errors
+    }
+  }
+
+  return { deleted: true, session_id: sessionId };
+}
+
+async function handleHarnessTools(params: HarnessToolsParams): Promise<{
+  tools: Array<{ name: string; description: string }>;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return { tools: MOCK_BUILTIN_TOOLS };
+  }
+
+  const byokProvider = resolveByokProvider(params.provider);
+  const { client } = await getSharedClient(Boolean(byokProvider));
+  const listParams = params.model?.trim() ? { model: params.model.trim() } : {};
+  const result = await client.rpc.tools.list(listParams);
+  const tools = Array.isArray(result?.tools) ? result.tools : [];
+  return {
+    tools: tools.map((t) => ({
+      name: t.name,
+      description: t.description ?? "",
+    })),
+  };
+}
+
+async function handleSessionConfigure(params: SessionConfigureParams): Promise<{
+  configured: boolean;
+  session_id: string;
+  permission_mode?: SessionPermissionMode;
+  agent_mode?: SessionAgentMode;
+}> {
+  const sessionId = params.session_id?.trim() ?? "";
+  if (!sessionId) {
+    throw new Error("session.configure requires session_id.");
+  }
+  const managed = activeSessions.get(sessionId);
+  if (!managed) {
+    return { configured: false, session_id: sessionId };
+  }
+  const nextPerm = params.permission_mode
+    ? normalizePermissionMode(params.permission_mode)
+    : managed.state.permissionMode;
+  const nextAgent = params.agent_mode
+    ? normalizeAgentMode(params.agent_mode)
+    : managed.state.agentMode;
+  await applyLiveSessionModes(managed.session, managed.state, nextPerm, nextAgent);
+  return {
+    configured: true,
+    session_id: sessionId,
+    permission_mode: managed.state.permissionMode,
+    agent_mode: managed.state.agentMode,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Stateless Completion Shim (for one-off callers like generate_agent)
+// ---------------------------------------------------------------------------
+
+async function handleComplete(
+  requestId: string,
+  params: CompleteParams
+): Promise<{ content: string | null; tool_calls: ToolCallOut[] }> {
+  const messages = params.messages ?? [];
+  const systemChunks: string[] = [];
+  if (params.system_instruction?.trim()) {
+    systemChunks.push(params.system_instruction.trim());
+  }
+  const promptParts: string[] = [];
+  const attachments: string[] = [];
+  for (const m of messages) {
+    if (m.role === "system") {
+      if (m.content.trim()) systemChunks.push(m.content.trim());
+    } else {
+      promptParts.push(`[${m.role.toUpperCase()}]\n${m.content}`);
+    }
+    if (Array.isArray(m.images)) {
+      attachments.push(...m.images);
+    }
+  }
+
+  const ephemeralId = `jarvis-oneshot-${crypto.randomUUID()}`;
+  try {
+    const res = await handleSessionSend(requestId, {
+      session_id: ephemeralId,
+      model: params.model,
+      prompt: promptParts.join("\n\n") || "Follow your system instructions.",
+      attachments,
+      system_instruction: systemChunks.join("\n\n") || undefined,
+      permission_mode: "allow-all",
+      agent_mode: "interactive",
+      provider: params.provider,
+      timeout_ms: params.timeout_ms ?? 120_000,
+    });
+    return { content: res.content, tool_calls: [] };
+  } finally {
+    await handleSessionDelete({ session_id: ephemeralId }).catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC Dispatcher
+// ---------------------------------------------------------------------------
+
 async function dispatchRpc(req: RpcRequest): Promise<void> {
   const id = req.id;
 
   if (req.method === "copilot.health") {
+    const envByok = resolveByokProvider();
     sendResult(id, {
       ok: true,
       mock_mode: process.env.JARVIS_COPILOT_MOCK === "1",
-      model: process.env.JARVIS_COPILOT_MODEL || "gpt-4.1",
+      model:
+        process.env.JARVIS_COPILOT_MODEL ||
+        (envByok ? "gemini-4-hydrogen" : "gpt-4.1"),
+      byok: envByok
+        ? {
+            enabled: true,
+            type: envByok.type ?? "openai",
+            wire_api: envByok.wireApi ?? "completions",
+            base_url: envByok.baseUrl,
+            has_key: Boolean(envByok.apiKey || envByok.bearerToken),
+          }
+        : { enabled: false },
       capabilities: {
         streaming: true,
         tools: true,
         vision_attachments: true,
         cancellation: true,
         concurrent_requests: true,
+        byok: true,
+        session_harness: true,
+        mcp: true,
+        permissions: true,
+        user_input: true,
       },
       active_requests: activeRequests.size,
+      active_sessions: activeSessions.size,
     });
+    return;
+  }
+
+  if (req.method === "harness.tools") {
+    try {
+      const result = await handleHarnessTools(
+        (req.params ?? {}) as HarnessToolsParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "session.send") {
+    const reqIdStr = String(id ?? crypto.randomUUID());
+    try {
+      const result = await handleSessionSend(
+        reqIdStr,
+        (req.params ?? {}) as SessionSendParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isCancel = msg.toLowerCase().includes("cancel");
+      sendError(id, isCancel ? -32800 : -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "session.configure") {
+    try {
+      const result = await handleSessionConfigure(
+        (req.params ?? {}) as SessionConfigureParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "session.cancel") {
+    try {
+      const result = await handleSessionCancel(
+        (req.params ?? {}) as SessionCancelParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "session.delete") {
+    try {
+      const result = await handleSessionDelete(
+        (req.params ?? {}) as SessionDeleteParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "permission.respond") {
+    const params = (req.params ?? {}) as PermissionRespondParams;
+    const approvalId = params.approval_id ? String(params.approval_id) : "";
+    const pending = approvalId ? pendingPermissions.get(approvalId) : undefined;
+    if (pending) {
+      pendingPermissions.delete(approvalId);
+      const scope = normalizeApprovalScope(params.scope);
+      const result: PermissionRequestResult = params.approved
+        ? scope === "session"
+          ? buildSessionApprovalDecision(pending.request, pending.promptRequest)
+          : { kind: "approve-once", approvedInteractively: true }
+        : {
+            kind: "reject",
+            feedback: params.note?.trim() || "Rejected by user",
+          };
+      pending.resolve(result);
+      sendResult(id, { resolved: true, approval_id: approvalId, scope });
+    } else {
+      sendResult(id, { resolved: false, approval_id: approvalId });
+    }
+    return;
+  }
+
+  if (req.method === "user_input.respond") {
+    const params = (req.params ?? {}) as UserInputRespondParams;
+    const clarificationId = params.clarification_id
+      ? String(params.clarification_id)
+      : "";
+    const pending = clarificationId
+      ? pendingUserInputs.get(clarificationId)
+      : undefined;
+    if (pending) {
+      pendingUserInputs.delete(clarificationId);
+      pending.resolve({
+        answer: params.dismissed
+          ? "User dismissed the question."
+          : (params.answer ?? ""),
+        wasFreeform: Boolean(params.was_freeform ?? true),
+      });
+      sendResult(id, { resolved: true, clarification_id: clarificationId });
+    } else {
+      sendResult(id, { resolved: false, clarification_id: clarificationId });
+    }
     return;
   }
 
@@ -588,7 +2200,10 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
   if (req.method === "copilot.complete") {
     const reqIdStr = String(id ?? crypto.randomUUID());
     try {
-      const result = await handleComplete(reqIdStr, (req.params ?? {}) as CompleteParams);
+      const result = await handleComplete(
+        reqIdStr,
+        (req.params ?? {}) as CompleteParams
+      );
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -602,6 +2217,7 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
 }
 
 async function shutdown(): Promise<void> {
+  cancelPendingForTarget({ all: true });
   for (const handle of activeRequests.values()) {
     try {
       await handle.abort();
@@ -610,8 +2226,9 @@ async function shutdown(): Promise<void> {
     }
   }
   activeRequests.clear();
+  await disconnectAllManagedSessions();
   try {
-    await sharedClient?.stop?.();
+    await sharedClient?.stop();
   } catch {
     // ignore
   }
@@ -635,7 +2252,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    // Dispatch concurrently so parallel A2A sub-agents and copilot.cancel never block each other
+    // Dispatch concurrently so parallel sessions, permissions, user input, and cancels never block each other
     void dispatchRpc(req);
   });
 

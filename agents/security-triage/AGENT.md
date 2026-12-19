@@ -3,26 +3,26 @@ id: security-triage
 name: Security & Policy Triage
 version: 1.0.0
 description: Reactive specialist agent triggered automatically on github.pr.flagged bus events to assess risk, check semantic memory, and recommend remediations.
-enabled: true
+enabled: false
 max_steps: 6
 triggers:
-  - type: event
-    topic: github.pr.flagged
-  - type: manual
+- type: event
+  topic: github.pr.flagged
+- type: manual
 mcp_servers: []
 tools:
-  - memory_search
-  - memory_write
-  - teams_post_message
+- memory_search
+- memory_write
+- teams_post_message
 permissions:
   network: restricted
   filesystem: read-only
   execution: sandbox-only
   auto_approve_tools:
-    - memory_search
-    - memory_write
+  - memory_search
+  - memory_write
   require_approval_tools:
-    - teams_post_message
+  - teams_post_message
 ---
 
 # Security & Policy Triage Runbook

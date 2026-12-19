@@ -4,19 +4,25 @@ import type {
   AgentRawResponse,
   AgentSummary,
   ApprovalRecord,
+  AutomationRecord,
   BusEvent,
   ClarificationRecord,
   CorrelationTrace,
   EvaluatorMetrics,
+  HarnessStatusResponse,
   HealthResponse,
   ImageAttachment,
   McpIntegration,
   MemoryRecord,
   MemorySearchMatch,
   MessageRecord,
+  ProvidersStatusResponse,
   RunRecord,
   StandingRule,
+  SubagentRunRecord,
   ThreadRecord,
+  ThreadWorkspacePatch,
+  UpsertAutomationRequest,
 } from "../types/jarvis";
 
 function resolveDefaultBase(): string {
@@ -34,8 +40,9 @@ const DEFAULT_BASE = resolveDefaultBase();
 export interface ApprovalDecisionPayload {
   approved: boolean;
   note?: string;
+  scope?: "once" | "session";
   edited_args?: Record<string, unknown>;
-  grant_rule?: { scope: "once" | "agent_tool"; ttl_hours?: number };
+  grant_rule?: { scope: "once" | "session" | "agent_tool"; ttl_hours?: number };
 }
 
 export class JarvisClient {
@@ -55,6 +62,21 @@ export class JarvisClient {
 
   health(): Promise<HealthResponse> {
     return this.request("/api/health");
+  }
+
+  getHarnessStatus(): Promise<HarnessStatusResponse> {
+    return this.request("/api/harness/status");
+  }
+
+  listProviders(refresh = false): Promise<ProvidersStatusResponse> {
+    return this.request(`/api/providers${refresh ? "?refresh=true" : ""}`);
+  }
+
+  selectProvider(provider: string, model?: string): Promise<ProvidersStatusResponse> {
+    return this.request("/api/providers/select", {
+      method: "POST",
+      body: JSON.stringify({ provider, model }),
+    });
   }
 
   listAgents(): Promise<AgentSummary[]> {
@@ -85,16 +107,61 @@ export class JarvisClient {
     });
   }
 
+  listAutomations(): Promise<AutomationRecord[]> {
+    return this.request("/api/automations");
+  }
+
+  getAutomation(automationId: string): Promise<AutomationRecord> {
+    return this.request(`/api/automations/${encodeURIComponent(automationId)}`);
+  }
+
+  createAutomation(payload: UpsertAutomationRequest): Promise<AutomationRecord> {
+    return this.request("/api/automations", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateAutomation(
+    automationId: string,
+    payload: UpsertAutomationRequest
+  ): Promise<AutomationRecord> {
+    return this.request(`/api/automations/${encodeURIComponent(automationId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  toggleAutomation(automationId: string, enabled: boolean): Promise<AutomationRecord> {
+    return this.request(`/api/automations/${encodeURIComponent(automationId)}/toggle`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  deleteAutomation(automationId: string): Promise<{ deleted: boolean; id: string }> {
+    return this.request(`/api/automations/${encodeURIComponent(automationId)}`, {
+      method: "DELETE",
+    });
+  }
+
   triggerAgent(
     agentId: string,
     prompt?: string,
     threadId?: string,
     dryRun = false,
-    attachments?: ImageAttachment[]
+    attachments?: ImageAttachment[],
+    freshThread?: boolean
   ): Promise<RunRecord> {
     return this.request(`/api/agents/${encodeURIComponent(agentId)}/trigger`, {
       method: "POST",
-      body: JSON.stringify({ prompt, thread_id: threadId, dry_run: dryRun, attachments }),
+      body: JSON.stringify({
+        prompt,
+        thread_id: threadId,
+        dry_run: dryRun,
+        fresh_thread: freshThread,
+        attachments,
+      }),
     });
   }
 
@@ -120,6 +187,21 @@ export class JarvisClient {
     });
   }
 
+  cancelThreadRuns(
+    threadId: string,
+    reason?: string
+  ): Promise<{
+    thread_id: string;
+    status: string;
+    canceled_run_ids: string[];
+    canceled_task_ids: string[];
+  }> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  }
+
   listA2ATasks(correlationId?: string): Promise<A2ATaskRecord[]> {
     const qs = correlationId ? `?correlation_id=${encodeURIComponent(correlationId)}` : "";
     return this.request(`/api/a2a/tasks${qs}`);
@@ -133,10 +215,30 @@ export class JarvisClient {
     return this.request("/api/threads");
   }
 
-  createThread(agentId: string, title?: string): Promise<ThreadRecord> {
+  createThread(
+    agentId: string,
+    options?: string | ThreadWorkspacePatch
+  ): Promise<ThreadRecord> {
+    const payload =
+      typeof options === "string"
+        ? { agent_id: agentId, title: options }
+        : { agent_id: agentId, ...(options ?? {}) };
     return this.request("/api/threads", {
       method: "POST",
-      body: JSON.stringify({ agent_id: agentId, title }),
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateThread(threadId: string, patch: ThreadWorkspacePatch): Promise<ThreadRecord> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  deleteThread(threadId: string): Promise<{ deleted: boolean; id: string }> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}`, {
+      method: "DELETE",
     });
   }
 
@@ -257,6 +359,17 @@ export class JarvisClient {
 
   listRuns(): Promise<RunRecord[]> {
     return this.request("/api/runs");
+  }
+
+  listSubagents(threadId?: string, limit = 120): Promise<SubagentRunRecord[]> {
+    const params = new URLSearchParams();
+    if (threadId) params.set("thread_id", threadId);
+    params.set("limit", String(limit));
+    return this.request(`/api/subagents?${params.toString()}`);
+  }
+
+  getSubagent(id: string): Promise<SubagentRunRecord> {
+    return this.request(`/api/subagents/${encodeURIComponent(id)}`);
   }
 
   connectEventStream(

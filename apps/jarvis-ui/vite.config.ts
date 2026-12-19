@@ -10,5 +10,18 @@ export default defineConfig({
     host: isTauri ? "127.0.0.1" : "0.0.0.0",
     port: isTauri ? 1420 : 3000,
     strictPort: true,
+    watch: {
+      ignored: ["**/src-tauri/**"],
+    },
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:4789",
+        changeOrigin: true,
+      },
+      "/ws": {
+        target: "ws://127.0.0.1:4789",
+        ws: true,
+      },
+    },
   },
 });
