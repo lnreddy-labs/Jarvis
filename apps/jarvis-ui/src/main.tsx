@@ -23,20 +23,20 @@ class AppErrorBoundary extends React.Component<
         <div
           style={{
             padding: 28,
-            color: "#f4f4f5",
-            background: "#09090b",
+            color: "var(--text-0, #f4f4f5)",
+            background: "var(--bg-canvas, #09090b)",
             minHeight: "100vh",
             fontFamily: "ui-monospace, monospace",
           }}
         >
-          <h2 style={{ marginTop: 0, color: "#f87171" }}>Jarvis UI crashed</h2>
+          <h2 style={{ marginTop: 0, color: "var(--err, #f87171)" }}>Jarvis UI crashed</h2>
           <pre
             style={{
               whiteSpace: "pre-wrap",
-              background: "#141418",
+              background: "var(--bg-surface, #141418)",
               padding: 16,
               borderRadius: 10,
-              border: "1px solid rgba(255,255,255,0.1)",
+              border: "1px solid var(--border-strong, rgba(255,255,255,0.14))",
             }}
           >
             {this.state.error.message}
@@ -50,8 +50,8 @@ class AppErrorBoundary extends React.Component<
               marginTop: 12,
               padding: "8px 14px",
               borderRadius: 8,
-              border: "1px solid rgba(255,255,255,0.2)",
-              background: "#6366f1",
+              border: "1px solid var(--border-strong, rgba(255,255,255,0.2))",
+              background: "var(--accent-strong, #6366f1)",
               color: "#fff",
               cursor: "pointer",
             }}

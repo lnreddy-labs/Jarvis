@@ -214,7 +214,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               background: "var(--warn-soft)",
               padding: "1px 6px",
               borderRadius: "4px",
-              border: "1px solid rgba(245, 158, 11, 0.28)",
+              border: "1px solid var(--warn-border)",
               fontWeight: 600,
             }}
           >

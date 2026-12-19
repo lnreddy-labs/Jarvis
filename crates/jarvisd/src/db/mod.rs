@@ -325,8 +325,37 @@ impl Database {
             return Ok(None);
         }
         let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute("DELETE FROM events WHERE thread_id = ?1", params![thread_id])?;
         conn.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
         Ok(existing)
+    }
+
+    pub fn list_thread_titles_map(&self) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT id, title FROM threads")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            let (id, title) = r?;
+            map.insert(id, title);
+        }
+        Ok(map)
+    }
+
+    pub fn get_latest_user_prompt_for_thread(&self, thread_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT content FROM messages
+             WHERE thread_id = ?1 AND role = 'user'
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn update_thread_title_preserve_time(
@@ -485,12 +514,25 @@ impl Database {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub fn create_run(
         &self,
         agent_id: &str,
         thread_id: &str,
         correlation_id: &str,
         trigger_source: &str,
+    ) -> Result<RunRecord> {
+        self.create_run_with_meta(agent_id, thread_id, correlation_id, trigger_source, false, 0)
+    }
+
+    pub fn create_run_with_meta(
+        &self,
+        agent_id: &str,
+        thread_id: &str,
+        correlation_id: &str,
+        trigger_source: &str,
+        dry_run: bool,
+        hop_count: u8,
     ) -> Result<RunRecord> {
         let now = Utc::now();
         let record = RunRecord {
@@ -499,22 +541,27 @@ impl Database {
             thread_id: thread_id.to_string(),
             correlation_id: correlation_id.to_string(),
             trigger_source: trigger_source.to_string(),
+            dry_run,
+            hop_count,
             status: RunStatus::Running,
             steps_taken: 0,
+            duration_ms: None,
             error: None,
             started_at: now,
             finished_at: None,
         };
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO runs (id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+            "INSERT INTO runs (id, agent_id, thread_id, correlation_id, trigger_source, dry_run, hop_count, status, steps_taken, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
             params![
                 record.id,
                 record.agent_id,
                 record.thread_id,
                 record.correlation_id,
                 record.trigger_source,
+                if record.dry_run { 1i64 } else { 0i64 },
+                record.hop_count as i64,
                 record.status.as_str(),
                 record.started_at.to_rfc3339(),
             ],
@@ -554,26 +601,12 @@ impl Database {
     pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at
+            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count
              FROM runs
              ORDER BY started_at DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let finished_str: Option<String> = row.get(9)?;
-            Ok(RunRecord {
-                id: row.get(0)?,
-                agent_id: row.get(1)?,
-                thread_id: row.get(2)?,
-                correlation_id: row.get(3)?,
-                trigger_source: row.get(4)?,
-                status: RunStatus::from_db(&row.get::<_, String>(5)?),
-                steps_taken: row.get::<_, i64>(6)?.max(0) as usize,
-                error: row.get(7)?,
-                started_at: parse_dt(&row.get::<_, String>(8)?),
-                finished_at: finished_str.map(|s| parse_dt(&s)),
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], row_to_run)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -809,7 +842,7 @@ impl Database {
     pub fn list_memories(&self, scope: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT key, value FROM memories WHERE scope = ?1 OR scope = 'global' ORDER BY updated_at DESC LIMIT 30",
+            "SELECT key, value FROM memories WHERE scope = ?1 OR scope IN ('global', 'workspace') ORDER BY updated_at DESC LIMIT 30",
         )?;
         let rows = stmt.query_map(params![scope], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut out = Vec::new();
@@ -1241,56 +1274,24 @@ impl Database {
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at
+            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count
              FROM runs
              WHERE id = ?1",
         )?;
-        let res = stmt
-            .query_row(params![run_id], |row| {
-                let finished_str: Option<String> = row.get(9)?;
-                Ok(RunRecord {
-                    id: row.get(0)?,
-                    agent_id: row.get(1)?,
-                    thread_id: row.get(2)?,
-                    correlation_id: row.get(3)?,
-                    trigger_source: row.get(4)?,
-                    status: RunStatus::from_db(&row.get::<_, String>(5)?),
-                    steps_taken: row.get::<_, i64>(6)?.max(0) as usize,
-                    error: row.get(7)?,
-                    started_at: parse_dt(&row.get::<_, String>(8)?),
-                    finished_at: finished_str.map(|s| parse_dt(&s)),
-                })
-            })
-            .optional()?;
+        let res = stmt.query_row(params![run_id], row_to_run).optional()?;
         Ok(res)
     }
 
     pub fn has_active_or_blocked_run_for_agent(&self, agent_id: &str) -> Result<Option<RunRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at
+            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count
              FROM runs
              WHERE agent_id = ?1 AND status IN ('running', 'waiting_approval', 'waiting_input', 'waiting_auth')
              ORDER BY started_at DESC
              LIMIT 1",
         )?;
-        let res = stmt
-            .query_row(params![agent_id], |row| {
-                let finished_str: Option<String> = row.get(9)?;
-                Ok(RunRecord {
-                    id: row.get(0)?,
-                    agent_id: row.get(1)?,
-                    thread_id: row.get(2)?,
-                    correlation_id: row.get(3)?,
-                    trigger_source: row.get(4)?,
-                    status: RunStatus::from_db(&row.get::<_, String>(5)?),
-                    steps_taken: row.get::<_, i64>(6)?.max(0) as usize,
-                    error: row.get(7)?,
-                    started_at: parse_dt(&row.get::<_, String>(8)?),
-                    finished_at: finished_str.map(|s| parse_dt(&s)),
-                })
-            })
-            .optional()?;
+        let res = stmt.query_row(params![agent_id], row_to_run).optional()?;
         Ok(res)
     }
 
@@ -1476,6 +1477,18 @@ impl Database {
         Ok(out)
     }
 
+    pub fn cleanup_orphaned_events(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let deleted = conn.execute(
+            "DELETE FROM events
+             WHERE thread_id IS NOT NULL
+               AND thread_id != ''
+               AND thread_id NOT IN (SELECT id FROM threads)",
+            [],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn list_subagent_runs_for_run(&self, run_id: &str) -> Result<Vec<SubagentRunRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -1518,6 +1531,24 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
 
     for (col_name, ddl) in thread_columns {
         if !cols.contains(*col_name) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+
+    let mut run_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(runs)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for r in rows {
+            run_cols.insert(r?);
+        }
+    }
+    let run_columns: &[(&str, &str)] = &[
+        ("dry_run", "ALTER TABLE runs ADD COLUMN dry_run INTEGER NOT NULL DEFAULT 0"),
+        ("hop_count", "ALTER TABLE runs ADD COLUMN hop_count INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (col_name, ddl) in run_columns {
+        if !run_cols.contains(*col_name) {
             conn.execute_batch(ddl)?;
         }
     }
@@ -1596,6 +1627,30 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
     )?;
 
     Ok(())
+}
+
+fn row_to_run(row: &Row<'_>) -> rusqlite::Result<RunRecord> {
+    let started_at = parse_dt(&row.get::<_, String>(8)?);
+    let finished_str: Option<String> = row.get(9)?;
+    let finished_at = finished_str.map(|s| parse_dt(&s));
+    let duration_ms = finished_at.map(|fin| (fin - started_at).num_milliseconds().max(0) as u64);
+    let dry_run_int: i64 = row.get(10).unwrap_or(0);
+    let hop_count_int: i64 = row.get(11).unwrap_or(0);
+    Ok(RunRecord {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        thread_id: row.get(2)?,
+        correlation_id: row.get(3)?,
+        trigger_source: row.get(4)?,
+        dry_run: dry_run_int != 0,
+        hop_count: hop_count_int.clamp(0, 255) as u8,
+        status: RunStatus::from_db(&row.get::<_, String>(5)?),
+        steps_taken: row.get::<_, i64>(6)?.max(0) as usize,
+        duration_ms,
+        error: row.get(7)?,
+        started_at,
+        finished_at,
+    })
 }
 
 fn row_to_external_thread(row: &Row<'_>) -> rusqlite::Result<ExternalThreadRecord> {

@@ -301,6 +301,14 @@ export interface A2AAgentCard {
 
 export interface CorrelationTrace {
   correlation_id: string;
+  title?: string;
+  agent_id?: string;
+  agent_name?: string;
+  status?: string;
+  has_runs?: boolean;
+  dry_run?: boolean;
+  thread_id?: string | null;
+  duration_ms?: number | null;
   started_at: string;
   max_hop: number;
   run_count: number;
@@ -325,18 +333,146 @@ export interface MemorySearchMatch {
   mode: "vector" | "lexical";
 }
 
+export interface McpToolInfo {
+  name: string;
+  description: string;
+}
+
 export interface McpIntegration {
   id: string;
   name: string;
+  transport_type?: "stdio" | "http" | "sse" | string;
   category: string;
   description: string;
   command: string;
   args: string[];
+  url?: string | null;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  cwd?: string | null;
+  allowed_tools?: string[];
+  timeout_ms?: number | null;
   enabled: boolean;
-  status: "connected" | "ready" | "needs_config" | "disabled";
+  status: "connected" | "ready" | "needs_config" | "disabled" | "error";
   last_checked_at: string | null;
+  latency_ms?: number | null;
   health_detail: string;
+  server_info?: string | null;
+  tools?: McpToolInfo[];
   env_vars: string[];
+  header_keys?: string[];
+}
+
+export interface UpsertMcpServerRequest {
+  name: string;
+  type?: "stdio" | "http" | "sse";
+  command?: string;
+  args?: string[];
+  url?: string | null;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  cwd?: string | null;
+  tools?: string[];
+  timeout_ms?: number | null;
+  description?: string | null;
+  category?: string | null;
+  enabled?: boolean;
+}
+
+export interface McpConfigResponse {
+  path: string;
+  raw: string;
+}
+
+export interface WikiLinkRef {
+  raw_target: string;
+  display: string;
+  resolved_path: string | null;
+  exists: boolean;
+}
+
+export interface WikiBacklink {
+  path: string;
+  title: string;
+}
+
+export interface WikiPageSummary {
+  path: string;
+  layer: "wiki" | "raw" | "meta" | string;
+  slug: string;
+  title: string;
+  category: string;
+  summary: string;
+  tags: string[];
+  source: string | null;
+  outbound_links: WikiLinkRef[];
+  backlink_count: number;
+  word_count: number;
+  updated_at: string;
+}
+
+export interface WikiPageDetail {
+  path: string;
+  layer: "wiki" | "raw" | "meta" | string;
+  slug: string;
+  title: string;
+  category: string;
+  summary: string;
+  tags: string[];
+  source: string | null;
+  content: string;
+  readonly: boolean;
+  outbound_links: WikiLinkRef[];
+  backlinks: WikiBacklink[];
+  word_count: number;
+  updated_at: string;
+}
+
+export interface WikiStats {
+  wiki_count: number;
+  raw_count: number;
+  total_words: number;
+  link_count: number;
+  orphan_count: number;
+  broken_link_count: number;
+}
+
+export interface WikiOverview {
+  root_dir: string;
+  stats: WikiStats;
+  wiki_pages: WikiPageSummary[];
+  raw_sources: WikiPageSummary[];
+  index_md: string;
+  log_md: string;
+  schema_md: string;
+}
+
+export interface WikiSearchHit {
+  path: string;
+  layer: string;
+  title: string;
+  category: string;
+  summary: string;
+  score: number;
+  excerpt: string;
+  matched_terms: string[];
+}
+
+export interface WikiBrokenLink {
+  source_path: string;
+  source_title: string;
+  target: string;
+}
+
+export interface WikiLintReport {
+  checked_at: string;
+  total_wiki_pages: number;
+  total_raw_sources: number;
+  broken_links: WikiBrokenLink[];
+  orphan_pages: WikiBacklink[];
+  stub_pages: WikiBacklink[];
+  uncompiled_raw_sources: WikiBacklink[];
+  healthy: boolean;
 }
 
 export interface EvaluatorMetrics {

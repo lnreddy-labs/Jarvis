@@ -549,16 +549,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Top Brand & Utility Bar */}
       <div className="sidebar-header">
         <div className="sidebar-brand">
-          <span className="jarvis-mark" aria-hidden="true">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinejoin="round"
-              />
-              <circle cx="12" cy="12" r="2.8" fill="currentColor" />
-            </svg>
+          <span className="jarvis-mark" aria-hidden="true" style={{ background: "transparent", padding: 0, border: "none", overflow: "hidden" }}>
+            <img
+              src="/jarvis-icon.png"
+              alt="Jarvis"
+              width={22}
+              height={22}
+              style={{ width: 22, height: 22, display: "block", borderRadius: 5, objectFit: "cover" }}
+            />
           </span>
           <span className="sidebar-wordmark">Jarvis</span>
         </div>
@@ -906,7 +904,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className={`sb-dock-btn ${activeTab === "memory" ? "active" : ""}`}
-          title="Semantic Memory"
+          title="Personal Knowledge Base (LLM Wiki)"
           onClick={() => onSelectTab("memory")}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

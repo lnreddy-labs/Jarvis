@@ -1,0 +1,1232 @@
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+const DEFAULT_SCHEMA_MD: &str = r#"# Jarvis Personal Knowledge Base Schema (LLM Wiki)
+
+This folder is the user's persistent, interlinked Markdown **Personal Knowledge Base** inspired by the LLM Wiki pattern. Unlike ephemeral chat history or chunked RAG, knowledge here is **compiled and compounded** into clean, cross-linked Markdown pages.
+
+## Three-Layer Layout
+
+1. **`raw/` (Immutable Raw Sources)**
+   - Clipped articles, notes, meeting transcripts, specs, and logs dropped in by the user.
+   - **Strictly read-only for agents**: never edit or delete files in `raw/`. Treat them as ground truth.
+2. **`wiki/` (Living LLM-Maintained Wiki)**
+   - Structured, interlinked Markdown pages organized by category folders:
+     - `wiki/concepts/` — mental models, architectures, reusable knowledge
+     - `wiki/entities/` — people, teams, tools, repos, services
+     - `wiki/projects/` — active projects, goals, decisions, architecture notes
+     - `wiki/preferences/` — user preferences, workflows, standing conventions
+     - `wiki/syntheses/` — deep answers and cross-source analyses worth keeping
+   - Cross-link related pages using Obsidian-style `[[wikilinks]]` (e.g., `[[projects/jarvis]]` or `[[jarvis]]`).
+   - Keep frontmatter concise:
+     ```yaml
+     ---
+     title: Page Title
+     summary: One-line summary for index.md
+     tags: [tag1, tag2]
+     updated: 2026-01-01
+     ---
+     ```
+3. **`index.md` & `log.md`**
+   - **`index.md`**: Master catalog listing every wiki page with a link and one-line summary. Read this first when answering questions.
+   - **`log.md`**: Append-only chronological ledger of ingests, updates, queries filed back, and lints (`## [YYYY-MM-DD HH:MM UTC] <op> | <title>`).
+
+## Core Operations
+
+- **Ingest**: Read a new source in `raw/`, create or update relevant `wiki/` pages, add `[[wikilinks]]`, note any contradictions against existing pages, refresh `index.md`, and append an entry to `log.md`.
+- **Query**: Read `index.md` first, inspect relevant `wiki/` pages, synthesize a cited answer, and offer to file valuable syntheses into `wiki/syntheses/`.
+- **Lint**: Check for broken `[[wikilinks]]`, orphan pages, stale or contradictory claims, and uncompiled `raw/` sources; fix issues and log the lint pass in `log.md`.
+"#;
+
+const DEFAULT_OVERVIEW_MD: &str = r#"---
+title: Personal Knowledge Base Overview
+summary: Entry point to your Jarvis LLM Wiki — explains how raw sources compile into interlinked wiki pages.
+tags: [meta, overview]
+---
+
+# Personal Knowledge Base Overview
+
+Welcome to your **Jarvis Personal Knowledge Base**. Instead of embedding text chunks into a black-box vector store, Jarvis compiles your notes, preferences, projects, and raw sources into a living, human-readable Markdown wiki.
+
+## How It Works
+
+1. **Drop raw sources into `raw/`**: Use **+ Ingest Source** for articles, meeting notes, specs, or links. Raw sources stay immutable.
+2. **Compile with Jarvis**: Jarvis reads the raw source, creates or updates concept/project/entity pages in `wiki/`, links them with `[[wikilinks]]`, updates `index.md`, and logs the change in `log.md`.
+3. **Compound over time**: Every conversation with Jarvis can read `index.md` and `wiki/` pages directly—and you can browse, edit, search, or **Lint** the wiki right here (or open `./data/knowledge` in Obsidian).
+
+## Suggested Starting Pages
+
+- `[[preferences/work-style]]` — Your communication style, tech stack, and recurring preferences
+- `[[projects/active-projects]]` — Current repos, milestones, and key decisions
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiLinkRef {
+    pub raw_target: String,
+    pub display: String,
+    pub resolved_path: Option<String>,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiBacklink {
+    pub path: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiPageSummary {
+    pub path: String,       // e.g. "wiki/concepts/mcp.md" or "raw/2026-12-19-notes.md"
+    pub layer: String,      // "wiki" | "raw" | "meta"
+    pub slug: String,       // e.g. "concepts/mcp"
+    pub title: String,
+    pub category: String,   // e.g. "concepts", "entities", "projects", "preferences", "raw", "meta"
+    pub summary: String,
+    pub tags: Vec<String>,
+    pub source: Option<String>,
+    pub outbound_links: Vec<WikiLinkRef>,
+    pub backlink_count: usize,
+    pub word_count: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiPageDetail {
+    pub path: String,
+    pub layer: String,
+    pub slug: String,
+    pub title: String,
+    pub category: String,
+    pub summary: String,
+    pub tags: Vec<String>,
+    pub source: Option<String>,
+    pub content: String,
+    pub readonly: bool,
+    pub outbound_links: Vec<WikiLinkRef>,
+    pub backlinks: Vec<WikiBacklink>,
+    pub word_count: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiStats {
+    pub wiki_count: usize,
+    pub raw_count: usize,
+    pub total_words: usize,
+    pub link_count: usize,
+    pub orphan_count: usize,
+    pub broken_link_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiOverview {
+    pub root_dir: String,
+    pub stats: WikiStats,
+    pub wiki_pages: Vec<WikiPageSummary>,
+    pub raw_sources: Vec<WikiPageSummary>,
+    pub index_md: String,
+    pub log_md: String,
+    pub schema_md: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiSearchHit {
+    pub path: String,
+    pub layer: String,
+    pub title: String,
+    pub category: String,
+    pub summary: String,
+    pub score: f32,
+    pub excerpt: String,
+    pub matched_terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiBrokenLink {
+    pub source_path: String,
+    pub source_title: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiLintReport {
+    pub checked_at: String,
+    pub total_wiki_pages: usize,
+    pub total_raw_sources: usize,
+    pub broken_links: Vec<WikiBrokenLink>,
+    pub orphan_pages: Vec<WikiBacklink>,
+    pub stub_pages: Vec<WikiBacklink>,
+    pub uncompiled_raw_sources: Vec<WikiBacklink>,
+    pub healthy: bool,
+}
+
+pub struct KnowledgeBase {
+    root_dir: PathBuf,
+}
+
+impl KnowledgeBase {
+    pub fn open(root_dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(root_dir.join("raw")).with_context(|| {
+            format!("failed to create knowledge raw dir at {}", root_dir.display())
+        })?;
+        fs::create_dir_all(root_dir.join("wiki")).with_context(|| {
+            format!("failed to create knowledge wiki dir at {}", root_dir.display())
+        })?;
+
+        let kb = Self { root_dir };
+
+        let schema_path = kb.root_dir.join("SCHEMA.md");
+        if !schema_path.exists() {
+            fs::write(&schema_path, DEFAULT_SCHEMA_MD)?;
+        }
+
+        let log_path = kb.root_dir.join("log.md");
+        if !log_path.exists() {
+            let now = Utc::now().format("%Y-%m-%d %H:%M UTC");
+            let initial_log = format!(
+                "# Knowledge Base Activity Log\n\nChronological append-only record of ingests, wiki edits, queries, and lint checks.\n\n## [{now}] init | Knowledge base initialized\n- Created `SCHEMA.md`, `index.md`, `log.md`, `raw/`, and `wiki/`.\n"
+            );
+            fs::write(&log_path, initial_log)?;
+        }
+
+        // Seed starter overview page only if wiki/ has no markdown files yet
+        let existing_wiki = collect_md_files(&kb.root_dir.join("wiki"));
+        if existing_wiki.is_empty() {
+            fs::write(kb.root_dir.join("wiki").join("overview.md"), DEFAULT_OVERVIEW_MD)?;
+        }
+
+        let index_path = kb.root_dir.join("index.md");
+        if !index_path.exists() {
+            let _ = kb.rebuild_index();
+        }
+
+        Ok(kb)
+    }
+
+    #[allow(dead_code)]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn root_dir_display(&self) -> String {
+        let canon = fs::canonicalize(&self.root_dir).unwrap_or_else(|_| self.root_dir.clone());
+        let s = canon.to_string_lossy().to_string();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    }
+
+    pub fn overview(&self) -> Result<WikiOverview> {
+        let (wiki_pages, raw_sources, broken_links, orphans) = self.scan_all()?;
+        let total_words: usize = wiki_pages
+            .iter()
+            .chain(raw_sources.iter())
+            .map(|p| p.word_count)
+            .sum();
+        let link_count: usize = wiki_pages.iter().map(|p| p.outbound_links.len()).sum();
+
+        let index_md = fs::read_to_string(self.root_dir.join("index.md")).unwrap_or_default();
+        let log_md = fs::read_to_string(self.root_dir.join("log.md")).unwrap_or_default();
+        let schema_md = fs::read_to_string(self.root_dir.join("SCHEMA.md")).unwrap_or_default();
+
+        Ok(WikiOverview {
+            root_dir: self.root_dir_display(),
+            stats: WikiStats {
+                wiki_count: wiki_pages.len(),
+                raw_count: raw_sources.len(),
+                total_words,
+                link_count,
+                orphan_count: orphans.len(),
+                broken_link_count: broken_links.len(),
+            },
+            wiki_pages,
+            raw_sources,
+            index_md,
+            log_md,
+            schema_md,
+        })
+    }
+
+    pub fn read_page(&self, rel_path: &str) -> Result<WikiPageDetail> {
+        let clean = normalize_rel_path(rel_path)?;
+        let abs = self.resolve_safe(&clean)?;
+        if !abs.is_file() {
+            return Err(anyhow!("knowledge page `{clean}` not found"));
+        }
+
+        let content = fs::read_to_string(&abs)
+            .with_context(|| format!("failed to read knowledge page `{clean}`"))?;
+        let updated_at = file_updated_iso(&abs);
+        let parsed = parse_markdown_meta(&clean, &content);
+        let layer = layer_for_path(&clean);
+        let readonly = layer == "raw" || clean == "log.md";
+
+        let (wiki_pages, _, _, _) = self.scan_all()?;
+        let lookup = build_slug_lookup(&wiki_pages);
+        let raw_links = extract_wikilinks(&content);
+        let outbound_links: Vec<WikiLinkRef> = raw_links
+            .into_iter()
+            .map(|(target, display)| {
+                let resolved = resolve_wikilink(&target, &lookup);
+                WikiLinkRef {
+                    raw_target: target,
+                    display,
+                    exists: resolved.is_some(),
+                    resolved_path: resolved,
+                }
+            })
+            .collect();
+
+        let mut backlinks = Vec::new();
+        for page in &wiki_pages {
+            if page.path == clean {
+                continue;
+            }
+            if page
+                .outbound_links
+                .iter()
+                .any(|l| l.resolved_path.as_deref() == Some(clean.as_str()))
+            {
+                backlinks.push(WikiBacklink {
+                    path: page.path.clone(),
+                    title: page.title.clone(),
+                });
+            }
+        }
+
+        Ok(WikiPageDetail {
+            path: clean.clone(),
+            layer: layer.to_string(),
+            slug: slug_for_path(&clean),
+            title: parsed.title,
+            category: category_for_path(&clean, parsed.category.as_deref()),
+            summary: parsed.summary,
+            tags: parsed.tags,
+            source: parsed.source,
+            word_count: count_words(&content),
+            content,
+            readonly,
+            outbound_links,
+            backlinks,
+            updated_at,
+        })
+    }
+
+    pub fn write_wiki_page(
+        &self,
+        rel_path: &str,
+        content: &str,
+        log_note: Option<&str>,
+    ) -> Result<WikiPageDetail> {
+        let mut clean = normalize_rel_path(rel_path)?;
+        if clean.starts_with("raw/") {
+            return Err(anyhow!(
+                "files in `raw/` are immutable ground-truth sources; use Ingest Source to add new raw files"
+            ));
+        }
+        if clean == "log.md" || clean == "index.md" {
+            return Err(anyhow!(
+                "`{clean}` is maintained automatically; edit pages under `wiki/` or `SCHEMA.md`"
+            ));
+        }
+        if clean != "SCHEMA.md" {
+            if !clean.starts_with("wiki/") {
+                clean = format!("wiki/{clean}");
+            }
+            if !clean.ends_with(".md") {
+                clean.push_str(".md");
+            }
+        }
+
+        let abs = self.resolve_safe(&clean)?;
+        let existed = abs.exists();
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&abs, content)?;
+
+        if clean.starts_with("wiki/") {
+            let _ = self.rebuild_index();
+            let parsed = parse_markdown_meta(&clean, content);
+            let op = if existed { "update" } else { "create" };
+            let note = log_note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            let _ = self.append_log(
+                op,
+                &parsed.title,
+                &format!("Saved `{clean}`{note}."),
+            );
+        } else {
+            let _ = self.append_log("schema", "SCHEMA.md", "Updated wiki schema conventions.");
+        }
+
+        self.read_page(&clean)
+    }
+
+    pub fn ingest_raw_source(
+        &self,
+        title: &str,
+        source: Option<&str>,
+        content: &str,
+    ) -> Result<WikiPageDetail> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(anyhow!("raw source title is required"));
+        }
+        if content.trim().is_empty() {
+            return Err(anyhow!("raw source content is required"));
+        }
+
+        let date_prefix = Utc::now().format("%Y-%m-%d").to_string();
+        let base_slug = slugify(clean_title);
+        let mut candidate = format!("raw/{date_prefix}-{base_slug}.md");
+        let mut counter = 2usize;
+        while self.root_dir.join(&candidate).exists() {
+            candidate = format!("raw/{date_prefix}-{base_slug}-{counter}.md");
+            counter += 1;
+        }
+
+        let now_iso = Utc::now().to_rfc3339();
+        let src_line = source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("source: \"{}\"\n", s.replace('"', "'")))
+            .unwrap_or_default();
+
+        let full_md = format!(
+            "---\ntitle: \"{}\"\n{}ingested_at: \"{}\"\n---\n\n# {}\n\n{}\n",
+            clean_title.replace('"', "'"),
+            src_line,
+            now_iso,
+            clean_title,
+            content.trim()
+        );
+
+        let abs = self.resolve_safe(&candidate)?;
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&abs, &full_md)?;
+
+        let _ = self.rebuild_index();
+        let src_detail = source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" (source: {s})"))
+            .unwrap_or_default();
+        let _ = self.append_log(
+            "ingest",
+            clean_title,
+            &format!("Added immutable raw source `{candidate}`{src_detail}."),
+        );
+
+        self.read_page(&candidate)
+    }
+
+    pub fn delete_page(&self, rel_path: &str) -> Result<bool> {
+        let clean = normalize_rel_path(rel_path)?;
+        if matches!(clean.as_str(), "SCHEMA.md" | "index.md" | "log.md") {
+            return Err(anyhow!("cannot delete core knowledge base file `{clean}`"));
+        }
+        let abs = self.resolve_safe(&clean)?;
+        if !abs.is_file() {
+            return Ok(false);
+        }
+        fs::remove_file(&abs)?;
+        let _ = self.rebuild_index();
+        let _ = self.append_log("delete", &clean, &format!("Removed `{clean}`."));
+        Ok(true)
+    }
+
+    pub fn rebuild_index(&self) -> Result<String> {
+        let (wiki_pages, raw_sources, _, _) = self.scan_all()?;
+        let mut by_cat: BTreeMap<String, Vec<&WikiPageSummary>> = BTreeMap::new();
+        for p in &wiki_pages {
+            by_cat.entry(p.category.clone()).or_default().push(p);
+        }
+
+        let now = Utc::now().format("%Y-%m-%d %H:%M UTC");
+        let mut out = String::new();
+        out.push_str("# Knowledge Base Index\n\n");
+        out.push_str(&format!(
+            "_Updated {now} · {} wiki pages · {} raw sources_\n\n",
+            wiki_pages.len(),
+            raw_sources.len()
+        ));
+
+        for (cat, mut pages) in by_cat {
+            pages.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            let heading = capitalize(&cat);
+            out.push_str(&format!("## {heading}\n\n"));
+            for p in pages {
+                let summary_part = if p.summary.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", p.summary.trim())
+                };
+                out.push_str(&format!("- [[{}|{}]]{}\n", p.slug, p.title, summary_part));
+            }
+            out.push('\n');
+        }
+
+        if !raw_sources.is_empty() {
+            out.push_str("## Raw Sources (`raw/`)\n\n");
+            for r in &raw_sources {
+                let src = r
+                    .source
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- `{}` — {}{}\n", r.path, r.title, src));
+            }
+            out.push('\n');
+        }
+
+        fs::write(self.root_dir.join("index.md"), &out)?;
+        Ok(out)
+    }
+
+    pub fn append_log(&self, op: &str, title: &str, detail: &str) -> Result<()> {
+        let log_path = self.root_dir.join("log.md");
+        let mut existing = fs::read_to_string(&log_path).unwrap_or_else(|_| {
+            "# Knowledge Base Activity Log\n".to_string()
+        });
+        let now = Utc::now().format("%Y-%m-%d %H:%M UTC");
+        if !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push_str(&format!("\n## [{now}] {op} | {title}\n- {detail}\n"));
+        fs::write(&log_path, existing)?;
+        Ok(())
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<WikiSearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q_lower = q.to_ascii_lowercase();
+        let terms: Vec<String> = q_lower
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+            .filter(|t| t.len() >= 2)
+            .map(|t| t.to_string())
+            .collect();
+        let effective_terms = if terms.is_empty() {
+            vec![q_lower.clone()]
+        } else {
+            terms
+        };
+
+        let (wiki_pages, raw_sources, _, _) = self.scan_all()?;
+        let mut hits = Vec::new();
+
+        for page in wiki_pages.into_iter().chain(raw_sources.into_iter()) {
+            let abs = self.root_dir.join(&page.path);
+            let content = fs::read_to_string(&abs).unwrap_or_default();
+            let title_lower = page.title.to_ascii_lowercase();
+            let summary_lower = page.summary.to_ascii_lowercase();
+            let body_lower = content.to_ascii_lowercase();
+            let tags_lower: Vec<String> = page
+                .tags
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+
+            let mut score = 0.0f32;
+            let mut matched = Vec::new();
+
+            if title_lower.contains(&q_lower) {
+                score += 6.0;
+            }
+            if body_lower.contains(&q_lower) {
+                score += 3.0;
+            }
+
+            for term in &effective_terms {
+                let mut hit_term = false;
+                if title_lower.contains(term) {
+                    score += 3.0;
+                    hit_term = true;
+                }
+                if tags_lower.iter().any(|t| t.contains(term)) {
+                    score += 2.5;
+                    hit_term = true;
+                }
+                if summary_lower.contains(term) {
+                    score += 1.5;
+                    hit_term = true;
+                }
+                let occurrences = body_lower.matches(term).count();
+                if occurrences > 0 {
+                    score += (occurrences.min(8) as f32) * 0.5;
+                    hit_term = true;
+                }
+                if hit_term {
+                    matched.push(term.clone());
+                }
+            }
+
+            if score <= 0.0 {
+                continue;
+            }
+            // Prefer curated wiki pages slightly over raw dumps
+            if page.layer == "wiki" {
+                score *= 1.15;
+            }
+
+            let excerpt = extract_best_excerpt(&content, &effective_terms);
+            hits.push(WikiSearchHit {
+                path: page.path,
+                layer: page.layer,
+                title: page.title,
+                category: page.category,
+                summary: page.summary,
+                score,
+                excerpt,
+                matched_terms: matched,
+            });
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(limit.clamp(1, 50));
+        Ok(hits)
+    }
+
+    pub fn lint(&self) -> Result<WikiLintReport> {
+        let (wiki_pages, raw_sources, broken_links, orphan_pages) = self.scan_all()?;
+
+        let stub_pages: Vec<WikiBacklink> = wiki_pages
+            .iter()
+            .filter(|p| p.word_count < 25)
+            .map(|p| WikiBacklink {
+                path: p.path.clone(),
+                title: p.title.clone(),
+            })
+            .collect();
+
+        // Check which raw sources aren't referenced by filename/slug in any wiki page
+        let mut all_wiki_text = String::new();
+        for p in &wiki_pages {
+            if let Ok(txt) = fs::read_to_string(self.root_dir.join(&p.path)) {
+                all_wiki_text.push_str(&txt.to_ascii_lowercase());
+                all_wiki_text.push('\n');
+            }
+        }
+        let uncompiled_raw_sources: Vec<WikiBacklink> = raw_sources
+            .iter()
+            .filter(|r| {
+                let fname = Path::new(&r.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let slug = r.slug.to_ascii_lowercase();
+                let title = r.title.to_ascii_lowercase();
+                !(all_wiki_text.contains(&fname)
+                    || all_wiki_text.contains(&slug)
+                    || (!title.is_empty() && all_wiki_text.contains(&title)))
+            })
+            .map(|r| WikiBacklink {
+                path: r.path.clone(),
+                title: r.title.clone(),
+            })
+            .collect();
+
+        let healthy = broken_links.is_empty()
+            && orphan_pages.is_empty()
+            && uncompiled_raw_sources.is_empty();
+
+        Ok(WikiLintReport {
+            checked_at: Utc::now().to_rfc3339(),
+            total_wiki_pages: wiki_pages.len(),
+            total_raw_sources: raw_sources.len(),
+            broken_links,
+            orphan_pages,
+            stub_pages,
+            uncompiled_raw_sources,
+            healthy,
+        })
+    }
+
+    /// Mirror a key/value preference or remembered answer into `wiki/preferences/remembered-facts.md`
+    /// so clarification answers and legacy memory writes show up cleanly in the Personal Knowledge Base.
+    pub fn upsert_remembered_fact(&self, scope: &str, key: &str, value: &str) -> Result<()> {
+        let rel = "wiki/preferences/remembered-facts.md";
+        let abs = self.root_dir.join(rel);
+        let existing = fs::read_to_string(&abs).unwrap_or_else(|_| {
+            "---\ntitle: Remembered Facts & Preferences\nsummary: Saved user preferences, clarification answers, and persistent facts.\ntags: [preferences, remembered]\n---\n\n# Remembered Facts & Preferences\n\n".to_string()
+        });
+
+        let marker = format!("- **{key}** (`{scope}`):");
+        let replacement = format!("{marker} {value}");
+        let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+        let mut replaced = false;
+        for line in &mut lines {
+            if line.trim_start().starts_with(&marker) {
+                *line = replacement.clone();
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            lines.push(replacement);
+        }
+        let updated = format!("{}\n", lines.join("\n").trim_end());
+        let _ = self.write_wiki_page(rel, &updated, Some(&format!("remembered `{key}`")));
+        Ok(())
+    }
+
+    /// Concise system-prompt block giving Jarvis & specialist agents awareness of the Personal Knowledge Base.
+    pub fn prompt_context(&self) -> String {
+        let root_str = self.root_dir_display();
+        let index_md = fs::read_to_string(self.root_dir.join("index.md")).unwrap_or_default();
+        let index_excerpt: String = index_md.trim().chars().take(3000).collect();
+
+        format!(
+            "\n\n## Personal Knowledge Base (LLM Wiki)\n\
+             The user's persistent Markdown Knowledge Base lives at `{root_str}`.\n\
+             - Read `{root_str}/SCHEMA.md` for full conventions, `{root_str}/index.md` for the page catalog, and `{root_str}/wiki/` for compiled concept/project/entity/preference pages.\n\
+             - Never modify files under `{root_str}/raw/` (immutable ground-truth sources).\n\
+             - When you learn durable user preferences, architecture decisions, or synthesize new sources, update or create Markdown pages under `{root_str}/wiki/` using `[[wikilinks]]`, keep `index.md` accurate, and append a dated entry to `log.md`.\n\n\
+             ### Current Knowledge Index\n\
+             {index_excerpt}"
+        )
+    }
+
+    fn scan_all(
+        &self,
+    ) -> Result<(
+        Vec<WikiPageSummary>,
+        Vec<WikiPageSummary>,
+        Vec<WikiBrokenLink>,
+        Vec<WikiBacklink>,
+    )> {
+        let wiki_files = collect_md_files(&self.root_dir.join("wiki"));
+        let raw_files = collect_md_files(&self.root_dir.join("raw"));
+
+        let mut raw_wiki_entries: Vec<(WikiPageSummary, Vec<(String, String)>)> = Vec::new();
+        for abs in wiki_files {
+            let rel = normalize_slash(abs.strip_prefix(&self.root_dir).unwrap_or(&abs));
+            let content = fs::read_to_string(&abs).unwrap_or_default();
+            let parsed = parse_markdown_meta(&rel, &content);
+            let links = extract_wikilinks(&content);
+            let summary = WikiPageSummary {
+                path: rel.clone(),
+                layer: "wiki".to_string(),
+                slug: slug_for_path(&rel),
+                title: parsed.title,
+                category: category_for_path(&rel, parsed.category.as_deref()),
+                summary: parsed.summary,
+                tags: parsed.tags,
+                source: parsed.source,
+                outbound_links: Vec::new(),
+                backlink_count: 0,
+                word_count: count_words(&content),
+                updated_at: file_updated_iso(&abs),
+            };
+            raw_wiki_entries.push((summary, links));
+        }
+
+        let preliminary: Vec<WikiPageSummary> =
+            raw_wiki_entries.iter().map(|(s, _)| s.clone()).collect();
+        let lookup = build_slug_lookup(&preliminary);
+
+        let mut backlink_counts: HashMap<String, usize> = HashMap::new();
+        let mut broken_links: Vec<WikiBrokenLink> = Vec::new();
+        let mut wiki_pages: Vec<WikiPageSummary> = Vec::with_capacity(raw_wiki_entries.len());
+
+        for (mut summary, raw_links) in raw_wiki_entries {
+            let mut seen_targets = HashSet::new();
+            for (target, display) in raw_links {
+                let resolved = resolve_wikilink(&target, &lookup);
+                let exists = resolved.is_some();
+                if let Some(ref dest) = resolved {
+                    if dest != &summary.path && seen_targets.insert(dest.clone()) {
+                        *backlink_counts.entry(dest.clone()).or_insert(0) += 1;
+                    }
+                } else {
+                    broken_links.push(WikiBrokenLink {
+                        source_path: summary.path.clone(),
+                        source_title: summary.title.clone(),
+                        target: target.clone(),
+                    });
+                }
+                summary.outbound_links.push(WikiLinkRef {
+                    raw_target: target,
+                    display,
+                    resolved_path: resolved,
+                    exists,
+                });
+            }
+            wiki_pages.push(summary);
+        }
+
+        let mut orphans = Vec::new();
+        for p in &mut wiki_pages {
+            p.backlink_count = backlink_counts.get(&p.path).copied().unwrap_or(0);
+            if p.backlink_count == 0 && p.path != "wiki/overview.md" {
+                orphans.push(WikiBacklink {
+                    path: p.path.clone(),
+                    title: p.title.clone(),
+                });
+            }
+        }
+        wiki_pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        let mut raw_sources = Vec::new();
+        for abs in raw_files {
+            let rel = normalize_slash(abs.strip_prefix(&self.root_dir).unwrap_or(&abs));
+            let content = fs::read_to_string(&abs).unwrap_or_default();
+            let parsed = parse_markdown_meta(&rel, &content);
+            raw_sources.push(WikiPageSummary {
+                path: rel.clone(),
+                layer: "raw".to_string(),
+                slug: slug_for_path(&rel),
+                title: parsed.title,
+                category: "raw".to_string(),
+                summary: parsed.summary,
+                tags: parsed.tags,
+                source: parsed.source,
+                outbound_links: Vec::new(),
+                backlink_count: 0,
+                word_count: count_words(&content),
+                updated_at: file_updated_iso(&abs),
+            });
+        }
+        raw_sources.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        Ok((wiki_pages, raw_sources, broken_links, orphans))
+    }
+
+    fn resolve_safe(&self, clean_rel: &str) -> Result<PathBuf> {
+        let joined = self.root_dir.join(clean_rel);
+        let rel = Path::new(clean_rel);
+        for comp in rel.components() {
+            match comp {
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(anyhow!("invalid knowledge path `{clean_rel}`"));
+                }
+                _ => {}
+            }
+        }
+        Ok(joined)
+    }
+}
+
+struct ParsedMeta {
+    title: String,
+    summary: String,
+    tags: Vec<String>,
+    category: Option<String>,
+    source: Option<String>,
+}
+
+fn parse_markdown_meta(rel_path: &str, content: &str) -> ParsedMeta {
+    let normalized = content.replace("\r\n", "\n");
+    let mut title: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut category: Option<String> = None;
+    let mut source: Option<String> = None;
+
+    let body = if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---\n") {
+            let yaml_block = &rest[..end];
+            let mut in_tags_list = false;
+            for line in yaml_block.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if in_tags_list {
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        let tag = item.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !tag.is_empty() {
+                            tags.push(tag.to_string());
+                        }
+                        continue;
+                    } else if !line.starts_with(' ') && !line.starts_with('\t') {
+                        in_tags_list = false;
+                    }
+                }
+                if let Some((k, raw_v)) = trimmed.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = raw_v.trim().trim_matches('"').trim_matches('\'').trim();
+                    match key.as_str() {
+                        "title" if !val.is_empty() => title = Some(val.to_string()),
+                        "summary" if !val.is_empty() => summary = Some(val.to_string()),
+                        "category" if !val.is_empty() => category = Some(val.to_string()),
+                        "source" if !val.is_empty() => source = Some(val.to_string()),
+                        "tags" => {
+                            let inner = raw_v.trim();
+                            if inner.starts_with('[') && inner.ends_with(']') {
+                                for part in inner[1..inner.len() - 1].split(',') {
+                                    let t = part.trim().trim_matches('"').trim_matches('\'').trim();
+                                    if !t.is_empty() {
+                                        tags.push(t.to_string());
+                                    }
+                                }
+                            } else if inner.is_empty() {
+                                in_tags_list = true;
+                            } else if !val.is_empty() {
+                                for part in val.split(',') {
+                                    let t = part.trim();
+                                    if !t.is_empty() {
+                                        tags.push(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            &rest[end + 5..]
+        } else {
+            normalized.as_str()
+        }
+    } else {
+        normalized.as_str()
+    };
+
+    if title.is_none() {
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if let Some(h) = trimmed.strip_prefix("# ") {
+                let h = h.trim();
+                if !h.is_empty() {
+                    title = Some(h.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let final_title = title.unwrap_or_else(|| {
+        Path::new(rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel_path)
+            .replace(['-', '_'], " ")
+    });
+
+    if summary.is_none() {
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("```")
+                || trimmed.starts_with("---")
+            {
+                continue;
+            }
+            let clean = trimmed.trim_start_matches(['-', '*', '>', ' ']).trim();
+            if !clean.is_empty() {
+                let excerpt: String = clean.chars().take(160).collect();
+                summary = Some(excerpt);
+                break;
+            }
+        }
+    }
+
+    ParsedMeta {
+        title: final_title,
+        summary: summary.unwrap_or_default(),
+        tags,
+        category,
+        source,
+    }
+}
+
+fn extract_wikilinks(content: &str) -> Vec<(String, String)> {
+    // Strip fenced code blocks and inline code spans so documentation examples like `[[wikilinks]]`
+    // are not treated as real links or false-positive broken links.
+    let mut cleaned = String::with_capacity(content.len());
+    let mut in_fence = false;
+    for line in content.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            cleaned.push('\n');
+            continue;
+        }
+        if in_fence {
+            cleaned.push('\n');
+            continue;
+        }
+        let mut in_inline_code = false;
+        for ch in line.chars() {
+            if ch == '`' {
+                in_inline_code = !in_inline_code;
+                continue;
+            }
+            if !in_inline_code {
+                cleaned.push(ch);
+            }
+        }
+        cleaned.push('\n');
+    }
+
+    let mut out = Vec::new();
+    let mut rest = cleaned.as_str();
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            break;
+        };
+        let inside = after[..end].trim();
+        if !inside.is_empty() && !inside.contains('\n') {
+            let (target, display) = match inside.split_once('|') {
+                Some((t, d)) => (t.trim(), d.trim()),
+                None => (inside, inside),
+            };
+            let target_no_anchor = target.split('#').next().unwrap_or(target).trim();
+            if !target_no_anchor.is_empty() {
+                out.push((target_no_anchor.to_string(), display.to_string()));
+            }
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
+fn build_slug_lookup(pages: &[WikiPageSummary]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for p in pages {
+        // Exact slug (e.g. "concepts/mcp")
+        map.insert(p.slug.to_ascii_lowercase(), p.path.clone());
+        // Full path without .md (e.g. "wiki/concepts/mcp")
+        let no_ext = p.path.trim_end_matches(".md").to_ascii_lowercase();
+        map.insert(no_ext, p.path.clone());
+        map.insert(p.path.to_ascii_lowercase(), p.path.clone());
+        // Basename stem (e.g. "mcp")
+        if let Some(stem) = Path::new(&p.path).file_stem().and_then(|s| s.to_str()) {
+            map.entry(stem.to_ascii_lowercase())
+                .or_insert_with(|| p.path.clone());
+        }
+        // Title match
+        map.entry(p.title.to_ascii_lowercase())
+            .or_insert_with(|| p.path.clone());
+    }
+    map
+}
+
+fn resolve_wikilink(target: &str, lookup: &HashMap<String, String>) -> Option<String> {
+    let norm = target
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches(".md")
+        .to_ascii_lowercase();
+    lookup
+        .get(&norm)
+        .or_else(|| lookup.get(&format!("wiki/{norm}")))
+        .cloned()
+}
+
+fn normalize_rel_path(raw: &str) -> Result<String> {
+    let cleaned = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string();
+    if cleaned.is_empty() || cleaned.contains("..") {
+        return Err(anyhow!("invalid knowledge page path `{raw}`"));
+    }
+    Ok(cleaned)
+}
+
+fn layer_for_path(rel: &str) -> &'static str {
+    if rel.starts_with("wiki/") {
+        "wiki"
+    } else if rel.starts_with("raw/") {
+        "raw"
+    } else {
+        "meta"
+    }
+}
+
+fn slug_for_path(rel: &str) -> String {
+    rel.strip_prefix("wiki/")
+        .or_else(|| rel.strip_prefix("raw/"))
+        .unwrap_or(rel)
+        .trim_end_matches(".md")
+        .to_string()
+}
+
+fn category_for_path(rel: &str, frontmatter_cat: Option<&str>) -> String {
+    if let Some(c) = frontmatter_cat {
+        return c.to_ascii_lowercase();
+    }
+    if let Some(rest) = rel.strip_prefix("wiki/") {
+        if let Some((folder, _)) = rest.split_once('/') {
+            return folder.to_ascii_lowercase();
+        }
+        return "general".to_string();
+    }
+    if rel.starts_with("raw/") {
+        return "raw".to_string();
+    }
+    "meta".to_string()
+}
+
+fn collect_md_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_md_files_rec(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_md_files_rec(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_md_files_rec(&p, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md"))
+            .unwrap_or(false)
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn normalize_slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+fn file_updated_iso(p: &Path) -> String {
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .map(|st| DateTime::<Utc>::from(st).to_rfc3339())
+        .unwrap_or_else(|_| Utc::now().to_rfc3339())
+}
+
+fn count_words(s: &str) -> usize {
+    s.split_whitespace().count()
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "note".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        None => String::new(),
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+    }
+}
+
+fn extract_best_excerpt(content: &str, terms: &[String]) -> String {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if terms.iter().any(|t| lower.contains(t)) {
+            let excerpt: String = trimmed.chars().take(200).collect();
+            return excerpt;
+        }
+    }
+    content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("---"))
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_wiki_lifecycle_links_immutability_and_lint() {
+        let dir = std::env::temp_dir().join(format!("jarvis-kb-test-{}", uuid::Uuid::new_v4()));
+        let kb = KnowledgeBase::open(dir.clone()).unwrap();
+
+        assert!(dir.join("SCHEMA.md").exists());
+        assert!(dir.join("index.md").exists());
+        assert!(dir.join("log.md").exists());
+
+        // Ingest immutable raw source
+        let raw = kb
+            .ingest_raw_source(
+                "MCP Design Notes",
+                Some("https://example.com/mcp"),
+                "Standard mcp.json uses mcpServers.",
+            )
+            .unwrap();
+        assert!(raw.readonly);
+        assert!(raw.path.starts_with("raw/"));
+
+        // Editing raw/ via write_wiki_page must fail
+        assert!(kb.write_wiki_page(&raw.path, "tampered", None).is_err());
+
+        // Create two interlinked wiki pages + one broken link
+        kb.write_wiki_page(
+            "wiki/concepts/mcp-config.md",
+            "---\ntitle: MCP Configuration\nsummary: Standard mcp.json format.\ntags: [mcp, json]\n---\n\n# MCP Configuration\n\nSee [[projects/jarvis]] and [[missing-page]]. Based on MCP Design Notes.\n",
+            None,
+        )
+        .unwrap();
+
+        kb.write_wiki_page(
+            "wiki/projects/jarvis.md",
+            "---\ntitle: Jarvis Control Plane\nsummary: Personal AI workbench.\ntags: [jarvis]\n---\n\n# Jarvis\n\nUses [[concepts/mcp-config]].\n",
+            None,
+        )
+        .unwrap();
+
+        let jarvis_page = kb.read_page("wiki/projects/jarvis.md").unwrap();
+        assert_eq!(jarvis_page.backlinks.len(), 1);
+        assert_eq!(jarvis_page.backlinks[0].path, "wiki/concepts/mcp-config.md");
+
+        let lint = kb.lint().unwrap();
+        assert_eq!(lint.broken_links.len(), 1);
+        assert_eq!(lint.broken_links[0].target, "missing-page");
+        assert_eq!(lint.uncompiled_raw_sources.len(), 0);
+
+        let hits = kb.search("mcp json", 10).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].path, "wiki/concepts/mcp-config.md");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

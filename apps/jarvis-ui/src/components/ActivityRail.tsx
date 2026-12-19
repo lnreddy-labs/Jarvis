@@ -122,8 +122,8 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
         <button
           type="button"
           className={`rail-btn ${activeTab === "memory" ? "active" : ""}`}
-          title="Semantic Cross-Agent Memory"
-          aria-label="Semantic Memory"
+          title="Personal Knowledge Base (LLM Wiki)"
+          aria-label="Personal Knowledge Base"
           onClick={() => onSelectTab("memory")}
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

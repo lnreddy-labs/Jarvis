@@ -23,7 +23,9 @@ import { LiveActivityCard } from "./LiveActivityCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { ProviderSwitcher } from "./ProviderSwitcher";
 import { InlineSubagentStrip } from "./SubagentMonitor";
+import { ThemeToggleButton } from "./ThemeToggleButton";
 import { ToolStepCard } from "./ToolStepCard";
+import type { ResolvedTheme, ThemePreference } from "../lib/theme";
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -108,6 +110,9 @@ interface ThreadChatProps {
   onToggleSidebar?: () => void;
   inspectorOpen?: boolean;
   onToggleInspector?: () => void;
+  resolvedTheme?: ResolvedTheme;
+  themePreference?: ThemePreference;
+  onToggleTheme?: () => void;
   connected?: boolean;
   providerName?: string;
   providersStatus?: ProvidersStatusResponse | null;
@@ -408,6 +413,9 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   onToggleSidebar,
   inspectorOpen = false,
   onToggleInspector,
+  resolvedTheme = "dark",
+  themePreference = "dark",
+  onToggleTheme,
   connected = true,
   providerName = "...",
   providersStatus = null,
@@ -878,6 +886,13 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             <span className="mc-title">New thread</span>
           </div>
           <div className="mc-header-right">
+            {!isSecondaryPane && onToggleTheme && (
+              <ThemeToggleButton
+                resolvedTheme={resolvedTheme}
+                themePreference={themePreference}
+                onToggle={onToggleTheme}
+              />
+            )}
             {!isSecondaryPane && onToggleInspector && (
               <button
                 type="button"
@@ -1108,6 +1123,14 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 <line x1="6" y1="6" x2="18" y2="18" />
               </svg>
             </button>
+          )}
+
+          {!isSecondaryPane && onToggleTheme && (
+            <ThemeToggleButton
+              resolvedTheme={resolvedTheme}
+              themePreference={themePreference}
+              onToggle={onToggleTheme}
+            />
           )}
 
           {!isSecondaryPane && onToggleInspector && (

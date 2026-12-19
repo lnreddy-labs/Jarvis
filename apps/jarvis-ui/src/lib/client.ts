@@ -15,6 +15,7 @@ import type {
   HarnessStatusResponse,
   HealthResponse,
   ImageAttachment,
+  McpConfigResponse,
   McpIntegration,
   MemoryRecord,
   MemorySearchMatch,
@@ -27,6 +28,11 @@ import type {
   ThreadRecord,
   ThreadWorkspacePatch,
   UpsertAutomationRequest,
+  UpsertMcpServerRequest,
+  WikiLintReport,
+  WikiOverview,
+  WikiPageDetail,
+  WikiSearchHit,
   WorkspaceDiffResponse,
   WorkspaceFileResponse,
   WorkspaceTreeResponse,
@@ -337,6 +343,72 @@ export class JarvisClient {
     return this.request("/api/traces");
   }
 
+  cleanupOrphanedTraces(): Promise<{ deleted_events: number }> {
+    return this.request("/api/traces/cleanup", {
+      method: "POST",
+    });
+  }
+
+  getKbOverview(): Promise<WikiOverview> {
+    return this.request("/api/kb/overview");
+  }
+
+  getKbPage(path: string): Promise<WikiPageDetail> {
+    return this.request(`/api/kb/page?path=${encodeURIComponent(path)}`);
+  }
+
+  saveKbPage(path: string, content: string, logNote?: string): Promise<WikiPageDetail> {
+    return this.request("/api/kb/page", {
+      method: "PUT",
+      body: JSON.stringify({ path, content, log_note: logNote }),
+    });
+  }
+
+  deleteKbPage(path: string): Promise<{ deleted: boolean; path: string }> {
+    return this.request(`/api/kb/page?path=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    });
+  }
+
+  ingestKbRaw(payload: {
+    title: string;
+    source?: string;
+    content: string;
+    compile_with_jarvis?: boolean;
+  }): Promise<{ page: WikiPageDetail; run: RunRecord | null }> {
+    return this.request("/api/kb/raw", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  searchKb(query: string, limit = 20): Promise<{ query: string; results: WikiSearchHit[] }> {
+    return this.request("/api/kb/search", {
+      method: "POST",
+      body: JSON.stringify({ query, limit }),
+    });
+  }
+
+  lintKb(fixWithJarvis = false): Promise<{ report: WikiLintReport; run: RunRecord | null }> {
+    return this.request("/api/kb/lint", {
+      method: "POST",
+      body: JSON.stringify({ fix_with_jarvis: fixWithJarvis }),
+    });
+  }
+
+  queryKb(question: string, fileBack = false): Promise<{ run: RunRecord }> {
+    return this.request("/api/kb/query", {
+      method: "POST",
+      body: JSON.stringify({ question, file_back: fileBack }),
+    });
+  }
+
+  rebuildKbIndex(): Promise<{ index_md: string }> {
+    return this.request("/api/kb/rebuild-index", {
+      method: "POST",
+    });
+  }
+
   listMemory(): Promise<MemoryRecord[]> {
     return this.request("/api/memory");
   }
@@ -369,10 +441,41 @@ export class JarvisClient {
     return this.request("/api/mcp");
   }
 
+  getMcpConfig(): Promise<McpConfigResponse> {
+    return this.request("/api/mcp/config");
+  }
+
+  saveMcpConfig(raw: string): Promise<{ path: string; servers: McpIntegration[] }> {
+    return this.request("/api/mcp/config", {
+      method: "PUT",
+      body: JSON.stringify({ raw }),
+    });
+  }
+
+  createMcpIntegration(payload: UpsertMcpServerRequest): Promise<McpIntegration> {
+    return this.request("/api/mcp", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateMcpIntegration(id: string, payload: UpsertMcpServerRequest): Promise<McpIntegration> {
+    return this.request(`/api/mcp/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
   toggleMcpIntegration(id: string, enabled: boolean): Promise<McpIntegration> {
     return this.request(`/api/mcp/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify({ enabled }),
+    });
+  }
+
+  deleteMcpIntegration(id: string): Promise<{ deleted: boolean; id: string }> {
+    return this.request(`/api/mcp/${encodeURIComponent(id)}`, {
+      method: "DELETE",
     });
   }
 

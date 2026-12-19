@@ -162,8 +162,14 @@ pub struct RunRecord {
     pub thread_id: String,
     pub correlation_id: String,
     pub trigger_source: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub hop_count: u8,
     pub status: RunStatus,
     pub steps_taken: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,

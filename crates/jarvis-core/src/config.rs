@@ -155,6 +155,10 @@ pub struct DaemonConfig {
     pub db_path: String,
     #[serde(default = "default_agents_dir")]
     pub agents_dir: String,
+    #[serde(default = "default_mcp_config_path")]
+    pub mcp_config_path: String,
+    #[serde(default = "default_knowledge_dir")]
+    pub knowledge_dir: String,
     #[serde(default = "default_log_level")]
     pub log_level: String,
 }
@@ -165,6 +169,8 @@ impl Default for DaemonConfig {
             bind_addr: default_bind_addr(),
             db_path: default_db_path(),
             agents_dir: default_agents_dir(),
+            mcp_config_path: default_mcp_config_path(),
+            knowledge_dir: default_knowledge_dir(),
             log_level: default_log_level(),
         }
     }
@@ -180,6 +186,14 @@ fn default_db_path() -> String {
 
 fn default_agents_dir() -> String {
     "./agents".to_string()
+}
+
+fn default_mcp_config_path() -> String {
+    "./data/mcp.json".to_string()
+}
+
+fn default_knowledge_dir() -> String {
+    "./data/knowledge".to_string()
 }
 
 fn default_log_level() -> String {
@@ -463,11 +477,51 @@ fn default_docker_timeout() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
+    /// Transport type: "stdio" (default when command set), "local", "http", or "sse"
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub transport_type: Option<String>,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl McpServerConfig {
+    pub fn effective_transport(&self) -> &'static str {
+        if let Some(t) = self.transport_type.as_deref().map(str::trim) {
+            match t.to_ascii_lowercase().as_str() {
+                "http" => return "http",
+                "sse" => return "sse",
+                "stdio" | "local" => return "stdio",
+                _ => {}
+            }
+        }
+        if self.command.trim().is_empty()
+            && self.url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty())
+        {
+            "http"
+        } else {
+            "stdio"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

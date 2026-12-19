@@ -5,9 +5,11 @@ use crate::db::{
     CreateThreadOptions, Database,
 };
 use crate::harness::{AgentHarness, HarnessEvent, HarnessMcpServer, HarnessTurnRequest};
+use crate::mcp_store::{resolve_env_map, resolve_env_template, McpStore};
 use crate::providers::{ChatMessage, ModelProvider, ProviderRegistry};
 use crate::scheduler::SchedulerManager;
 use crate::tools::ToolRegistry;
+use crate::wiki::KnowledgeBase;
 use anyhow::{anyhow, Result};
 use chrono::{Local, Utc};
 use jarvis_core::agent::load_agents_from_dir;
@@ -78,7 +80,8 @@ async fn wait_canceled(rx: &mut watch::Receiver<bool>) {
 
 pub struct AgentRuntime {
     pub cfg: JarvisConfig,
-    pub mcp_servers: RwLock<Vec<McpServerConfig>>,
+    pub mcp_store: Arc<McpStore>,
+    pub kb: Arc<KnowledgeBase>,
     pub db: Arc<Database>,
     pub bus: Arc<EventBus>,
     pub providers: Arc<ProviderRegistry>,
@@ -100,6 +103,8 @@ impl AgentRuntime {
         db: Arc<Database>,
         bus: Arc<EventBus>,
         harness: Arc<dyn AgentHarness>,
+        mcp_store: Arc<McpStore>,
+        kb: Arc<KnowledgeBase>,
         agents_list: Vec<AgentDefinition>,
     ) -> Self {
         let providers = Arc::new(ProviderRegistry::from_config(
@@ -107,7 +112,6 @@ impl AgentRuntime {
             Arc::clone(&harness),
         ));
         let tools = Arc::new(ToolRegistry::new(cfg.clone(), db.clone(), bus.clone()));
-        let mcp_servers = RwLock::new(cfg.mcp_servers.clone());
         let mut map = HashMap::new();
         for a in agents_list {
             map.insert(a.meta.id.clone(), a);
@@ -123,7 +127,8 @@ impl AgentRuntime {
 
         Self {
             cfg,
-            mcp_servers,
+            mcp_store,
+            kb,
             db,
             bus,
             providers,
@@ -141,30 +146,15 @@ impl AgentRuntime {
     }
 
     pub fn default_enabled_mcp_names(&self) -> Vec<String> {
-        self.mcp_servers
-            .read()
-            .expect("mcp_servers rwlock poisoned")
-            .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.name.clone())
-            .collect()
+        self.mcp_store.default_enabled_names()
     }
 
     pub fn mcp_servers_snapshot(&self) -> Vec<McpServerConfig> {
-        self.mcp_servers
-            .read()
-            .expect("mcp_servers rwlock poisoned")
-            .clone()
+        self.mcp_store.list()
     }
 
-    pub fn toggle_mcp_server(&self, id: &str, enabled: bool) -> Option<McpServerConfig> {
-        let mut guard = self
-            .mcp_servers
-            .write()
-            .expect("mcp_servers rwlock poisoned");
-        let srv = guard.iter_mut().find(|s| s.name == id)?;
-        srv.enabled = enabled;
-        Some(srv.clone())
+    pub fn toggle_mcp_server(&self, id: &str, enabled: bool) -> Result<Option<McpServerConfig>> {
+        self.mcp_store.toggle_server(id, enabled)
     }
 
     pub async fn harness_status(&self) -> HarnessStatusResponse {
@@ -614,12 +604,29 @@ impl AgentRuntime {
         dry_run: bool,
         attachments: Vec<Value>,
     ) -> Result<RunRecord> {
+        self.handle_user_reply_with_correlation(
+            thread_id,
+            content,
+            dry_run,
+            attachments,
+            CorrelationContext::root(),
+        )
+        .await
+    }
+
+    pub async fn handle_user_reply_with_correlation(
+        self: &Arc<Self>,
+        thread_id: &str,
+        content: &str,
+        dry_run: bool,
+        attachments: Vec<Value>,
+        correlation: CorrelationContext,
+    ) -> Result<RunRecord> {
         let mut thread = self
             .db
             .get_thread(thread_id)?
             .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
         let agent = self.get_agent(&thread.agent_id)?;
-        let correlation = CorrelationContext::root();
 
         // Auto-title new/generic threads from the user's first message (instant + async LLM polish)
         if is_generic_thread_title(&thread.title)
@@ -727,6 +734,33 @@ impl AgentRuntime {
         )
     }
 
+    pub async fn replay_run(
+        self: &Arc<Self>,
+        run_id: &str,
+        dry_run: bool,
+    ) -> Result<RunRecord> {
+        let orig = self
+            .db
+            .get_run(run_id)?
+            .ok_or_else(|| anyhow!("run `{run_id}` not found"))?;
+        let prompt = self
+            .db
+            .get_latest_user_prompt_for_thread(&orig.thread_id)
+            .ok()
+            .flatten();
+        self.trigger_agent_with_fresh_thread(
+            &orig.agent_id,
+            prompt,
+            None,
+            Some(true),
+            "replay",
+            CorrelationContext::root(),
+            dry_run,
+            Vec::new(),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_run(
         self: &Arc<Self>,
@@ -738,11 +772,13 @@ impl AgentRuntime {
         trigger_source: String,
         correlation: CorrelationContext,
     ) -> Result<RunRecord> {
-        let run = self.db.create_run(
+        let run = self.db.create_run_with_meta(
             &agent.meta.id,
             &thread.id,
             &correlation.correlation_id,
             &trigger_source,
+            dry_run,
+            correlation.hop_count,
         )?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -789,7 +825,17 @@ impl AgentRuntime {
             .decide_approval(approval_id, approved, note.clone())?
             .ok_or_else(|| anyhow!("approval `{approval_id}` not found or already decided"))?;
 
-        let correlation = CorrelationContext::root();
+        let correlation = self
+            .db
+            .get_run(&decided.run_id)
+            .ok()
+            .flatten()
+            .map(|r| CorrelationContext {
+                correlation_id: r.correlation_id,
+                hop_count: r.hop_count,
+                causation_event_id: None,
+            })
+            .unwrap_or_else(CorrelationContext::root);
         let _ = self.bus.publish(BusEvent::new(
             format!("approval.{}", decided.id),
             EventKind::ApprovalDecided,
@@ -984,6 +1030,9 @@ impl AgentRuntime {
                 let _ = self
                     .db
                     .upsert_memory_record(&updated.agent_id, &key, ans);
+                let _ = self
+                    .kb
+                    .upsert_remembered_fact(&updated.agent_id, &key, ans);
                 memory_key = Some(key);
             }
         }
@@ -1222,11 +1271,12 @@ impl AgentRuntime {
             if let Ok(Some(existing)) = self.db.get_external_thread(&source_key, ext_id) {
                 if self.db.get_thread(&existing.thread_id)?.is_some() {
                     let run = self
-                        .handle_user_reply(
+                        .handle_user_reply_with_correlation(
                             &existing.thread_id,
                             &formatted_message,
                             req.dry_run,
                             Vec::new(),
+                            correlation.clone(),
                         )
                         .await?;
                     let updated_ext = self.db.upsert_external_thread(
@@ -1596,7 +1646,7 @@ impl AgentRuntime {
             attachments,
             system_instruction: Some(system_instruction),
             working_directory: Some(working_directory),
-            additional_directories: Vec::new(),
+            additional_directories: vec![self.kb.root_dir_display()],
             permission_mode: thread.permission_mode.clone(),
             agent_mode: thread.agent_mode.clone(),
             mcp_servers,
@@ -2466,6 +2516,8 @@ impl AgentRuntime {
             format!("\n\n## Persistent Memory\n{}", lines.join("\n"))
         };
 
+        let kb_block = self.kb.prompt_context();
+
         let dry_run_note = if dry_run {
             "\n\n## Dry-Run Mode\nDry-run mode is enabled: analyze and propose a step-by-step plan without executing destructive writes, external mutations, or form submissions."
         } else {
@@ -2473,8 +2525,8 @@ impl AgentRuntime {
         };
 
         format!(
-            "You are `{}` ({}), running inside the Jarvis personal AI control plane.\nFollow your AGENT.md runbook carefully. When uncertain about user intent or missing required values, ask a concise clarifying question.\n\n## Runbook\n{}{}{}",
-            agent.meta.name, agent.meta.id, agent.instructions, memory_block, dry_run_note
+            "You are `{}` ({}), running inside the Jarvis personal AI control plane.\nFollow your AGENT.md runbook carefully. When uncertain about user intent or missing required values, ask a concise clarifying question.\n\n## Runbook\n{}{}{}{}",
+            agent.meta.name, agent.meta.id, agent.instructions, kb_block, memory_block, dry_run_note
         )
     }
 
@@ -2491,6 +2543,38 @@ impl AgentRuntime {
             if !thread.enabled_mcp_servers.iter().any(|name| name == &srv.name) {
                 continue;
             }
+            let transport = srv.effective_transport();
+            let tools = if srv.tools.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                srv.tools.clone()
+            };
+
+            if transport == "http" || transport == "sse" {
+                let Some(raw_url) = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+                    continue;
+                };
+                let resolved_headers = resolve_env_map(&srv.headers);
+                out.insert(
+                    srv.name.clone(),
+                    HarnessMcpServer {
+                        transport_type: transport.to_string(),
+                        command: None,
+                        args: Vec::new(),
+                        url: Some(resolve_env_template(raw_url)),
+                        headers: if resolved_headers.is_empty() {
+                            None
+                        } else {
+                            Some(resolved_headers)
+                        },
+                        env: None,
+                        cwd: None,
+                        tools,
+                    },
+                );
+                continue;
+            }
+
             let is_playwright = srv.name.eq_ignore_ascii_case("playwright")
                 || srv.args.iter().any(|a| a.contains("@playwright/mcp"));
             let mut args = srv.args;
@@ -2528,6 +2612,7 @@ impl AgentRuntime {
                 }
             }
 
+            let resolved_env = resolve_env_map(&srv.env);
             out.insert(
                 srv.name.clone(),
                 HarnessMcpServer {
@@ -2536,9 +2621,13 @@ impl AgentRuntime {
                     args,
                     url: None,
                     headers: None,
-                    env: None,
-                    cwd: None,
-                    tools: vec!["*".to_string()],
+                    env: if resolved_env.is_empty() {
+                        None
+                    } else {
+                        Some(resolved_env)
+                    },
+                    cwd: srv.cwd,
+                    tools,
                 },
             );
         }
@@ -2880,9 +2969,10 @@ impl AgentRuntime {
             format!("\n\n## Persistent Memory\n{}", lines.join("\n"))
         };
 
+        let kb_block = self.kb.prompt_context();
         let system_prompt = format!(
-            "You are `{}` ({}), an autonomous agent running inside the Jarvis personal harness.\nYou support multimodal Vision: whenever a screenshot is attached or captured via `playwright_screenshot`, inspect all visible fields, warnings, and blank inputs, ask targeted clarifying questions before acting, and never claim a form was submitted unless the tool explicitly reports success.\n\n## Runbook\n{}{}",
-            agent.meta.name, agent.meta.id, agent.instructions, memory_block
+            "You are `{}` ({}), an autonomous agent running inside the Jarvis personal harness.\nYou support multimodal Vision: whenever a screenshot is attached or captured via `playwright_screenshot`, inspect all visible fields, warnings, and blank inputs, ask targeted clarifying questions before acting, and never claim a form was submitted unless the tool explicitly reports success.\n\n## Runbook\n{}{}{}",
+            agent.meta.name, agent.meta.id, agent.instructions, kb_block, memory_block
         );
 
         let mut msgs = vec![ChatMessage {

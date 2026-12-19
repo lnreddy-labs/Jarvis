@@ -3,12 +3,14 @@ mod browser;
 mod bus;
 mod db;
 mod harness;
+mod mcp_store;
 mod notifications;
 mod providers;
 mod redact;
 mod runtime;
 mod scheduler;
 mod tools;
+mod wiki;
 mod windows_service;
 
 use anyhow::{Context, Result};
@@ -109,12 +111,21 @@ pub async fn run_daemon(
     let default_workdir = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
-    let default_mcp_servers: Vec<String> = cfg
-        .mcp_servers
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.name.clone())
-        .collect();
+
+    let mcp_store = Arc::new(mcp_store::McpStore::load_or_migrate(
+        PathBuf::from(&cfg.daemon.mcp_config_path),
+        &cfg.mcp_servers,
+    )?);
+    let kb = Arc::new(wiki::KnowledgeBase::open(PathBuf::from(
+        &cfg.daemon.knowledge_dir,
+    ))?);
+    info!(
+        mcp_config = %mcp_store.config_path_display(),
+        knowledge_dir = %kb.root_dir_display(),
+        "Initialized MCP JSON store and Personal Knowledge Base (LLM Wiki)"
+    );
+
+    let default_mcp_servers = mcp_store.default_enabled_names();
 
     // Ensure the primary interactive Jarvis session has a default workspace thread ready
     if let Some(primary) = agents.iter().find(|a| a.meta.id == "jarvis") {
@@ -135,6 +146,8 @@ pub async fn run_daemon(
         db,
         bus,
         copilot_harness,
+        mcp_store,
+        kb,
         agents,
     ));
 

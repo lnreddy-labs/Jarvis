@@ -9,8 +9,18 @@ import { RightPanel } from "./components/RightPanel";
 import { Sidebar } from "./components/Sidebar";
 import { SubagentMonitor } from "./components/SubagentMonitor";
 import { ThreadChat } from "./components/ThreadChat";
+import { ThemeToggleButton } from "./components/ThemeToggleButton";
 import { TraceGraph } from "./components/TraceGraph";
 import { jarvisClient, type ApprovalDecisionPayload } from "./lib/client";
+import {
+  applyDomTheme,
+  persistThemePreference,
+  readStoredThemePreference,
+  resolveTheme,
+  syncNativeWindowTheme,
+  type ResolvedTheme,
+  type ThemePreference,
+} from "./lib/theme";
 import {
   notifyJarvisEvent,
   requestNotificationPermissionIfNeeded,
@@ -66,7 +76,7 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   subagents: "Subagent Monitor",
   approvals: "Approvals",
   studio: "Agent Studio",
-  memory: "Semantic Memory",
+  memory: "Knowledge Base",
   integrations: "MCP & Evaluators",
   traces: "Workflow Traces",
 };
@@ -194,6 +204,12 @@ export const App: React.FC = () => {
   const [rightPanelMaximized, setRightPanelMaximized] = useState(false);
   const [splitMode, setSplitMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    readStoredThemePreference()
+  );
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+    resolveTheme(readStoredThemePreference())
+  );
 
   const [connected, setConnected] = useState(false);
   const [providerName, setProviderName] = useState("...");
@@ -247,6 +263,33 @@ export const App: React.FC = () => {
   useEffect(() => {
     splitModeRef.current = splitMode;
   }, [splitMode]);
+
+  useEffect(() => {
+    const syncTheme = () => {
+      const nextResolved = resolveTheme(themePreference);
+      setResolvedTheme(nextResolved);
+      applyDomTheme(nextResolved);
+    };
+    syncTheme();
+    void syncNativeWindowTheme(themePreference);
+
+    if (themePreference !== "system" || typeof window === "undefined" || !window.matchMedia) {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    mq.addEventListener("change", syncTheme);
+    return () => mq.removeEventListener("change", syncTheme);
+  }, [themePreference]);
+
+  const handleSetTheme = useCallback((next: ThemePreference) => {
+    setThemePreference(next);
+    persistThemePreference(next);
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    const next: ThemePreference = resolvedTheme === "dark" ? "light" : "dark";
+    handleSetTheme(next);
+  }, [resolvedTheme, handleSetTheme]);
 
   // Sync responsive breakpoints on resize
   useEffect(() => {
@@ -1353,6 +1396,13 @@ export const App: React.FC = () => {
           </div>
 
           <div className="inline-actions">
+            <ThemeToggleButton
+              resolvedTheme={resolvedTheme}
+              themePreference={themePreference}
+              onToggle={handleToggleTheme}
+              className="mobile-icon-btn"
+              size={17}
+            />
             <button
               type="button"
               className="mobile-icon-btn"
@@ -1453,6 +1503,13 @@ export const App: React.FC = () => {
               >
                 Back to Canvas
               </button>
+              <ThemeToggleButton
+                resolvedTheme={resolvedTheme}
+                themePreference={themePreference}
+                onToggle={handleToggleTheme}
+                className="header-icon-btn"
+                size={15}
+              />
               <button
                 type="button"
                 className={`header-ghost-btn ${inspectorOpen ? "active" : ""}`}
@@ -1530,6 +1587,9 @@ export const App: React.FC = () => {
                 onToggleSidebar={isMobile ? undefined : handleToggleSidebar}
                 inspectorOpen={inspectorOpen}
                 onToggleInspector={isMobile ? undefined : handleToggleInspector}
+                resolvedTheme={resolvedTheme}
+                themePreference={themePreference}
+                onToggleTheme={isMobile ? undefined : handleToggleTheme}
                 connected={connected}
                 providerName={providerName}
                 providersStatus={providersStatus}
@@ -1633,6 +1693,7 @@ export const App: React.FC = () => {
               replayingRunId={replayingRunId}
               onReplayRun={handleReplayRun}
               onOpenThread={handleSelectThread}
+              onRefresh={refreshAll}
             />
           )}
 
@@ -1640,6 +1701,7 @@ export const App: React.FC = () => {
             <AgentStudio
               agents={agents}
               initialAgentId={studioSelectedAgentId}
+              providersStatus={providersStatus}
               onSaved={handleStudioSaved}
               onOpenThread={handleSelectThread}
             />
@@ -1650,6 +1712,7 @@ export const App: React.FC = () => {
               agents={agents}
               memories={memories}
               onRefresh={refreshAll}
+              onOpenThread={handleSelectThread}
             />
           )}
 
@@ -1721,6 +1784,10 @@ export const App: React.FC = () => {
         onApproveNext={(id) => void handleDecideApproval(id, { approved: true })}
         onToggleInspector={handleToggleInspector}
         onToggleSplitView={handleToggleSplit}
+        themePreference={themePreference}
+        resolvedTheme={resolvedTheme}
+        onSetTheme={handleSetTheme}
+        onToggleTheme={handleToggleTheme}
       />
     </div>
   );

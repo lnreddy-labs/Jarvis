@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import type { ResolvedTheme, ThemePreference } from "../lib/theme";
 import type { AgentSummary, ApprovalRecord, ThreadRecord, WorkspaceTab } from "../types/jarvis";
 
 export interface CommandItem {
@@ -21,6 +22,10 @@ interface CommandPaletteProps {
   onApproveNext: (approvalId: string) => void;
   onToggleInspector: () => void;
   onToggleSplitView: () => void;
+  themePreference: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  onSetTheme: (theme: ThemePreference) => void;
+  onToggleTheme: () => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -35,6 +40,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onApproveNext,
   onToggleInspector,
   onToggleSplitView,
+  themePreference,
+  resolvedTheme,
+  onSetTheme,
+  onToggleTheme,
 }) => {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -100,15 +109,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: "nav-memory",
         group: "Navigation",
-        label: "Search Semantic Cross-Agent Memory",
-        hint: "gemini-embedding-2",
+        label: "Open Personal Knowledge Base (LLM Wiki)",
+        hint: "raw / wiki / index",
         run: () => onNavigate("memory"),
       },
       {
         id: "nav-integrations",
         group: "Navigation",
-        label: "Open MCP Integrations & Run Evaluators",
-        hint: "Health & Replay",
+        label: "Open MCP Servers (mcp.json) & Evaluators",
+        hint: "Add / Test / Replay",
         run: () => onNavigate("integrations"),
       },
       {
@@ -124,6 +133,37 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         label: "Toggle Side-by-Side Split Thread View",
         hint: "Multi-session",
         run: onToggleSplitView,
+      },
+      {
+        id: "theme-toggle",
+        group: "Appearance",
+        label:
+          resolvedTheme === "dark"
+            ? "Switch to Light Theme"
+            : "Switch to Dark Theme",
+        hint: `Current: ${resolvedTheme}`,
+        run: onToggleTheme,
+      },
+      {
+        id: "theme-light",
+        group: "Appearance",
+        label: "Use Light Theme",
+        hint: themePreference === "light" ? "Active" : "Daylight",
+        run: () => onSetTheme("light"),
+      },
+      {
+        id: "theme-dark",
+        group: "Appearance",
+        label: "Use Dark Theme",
+        hint: themePreference === "dark" ? "Active" : "Obsidian",
+        run: () => onSetTheme("dark"),
+      },
+      {
+        id: "theme-system",
+        group: "Appearance",
+        label: "Use System Theme (Auto)",
+        hint: themePreference === "system" ? `Active (${resolvedTheme})` : "Match OS",
+        run: () => onSetTheme("system"),
       }
     );
 
@@ -165,6 +205,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onTriggerAgent,
     onToggleInspector,
     onToggleSplitView,
+    themePreference,
+    resolvedTheme,
+    onSetTheme,
+    onToggleTheme,
   ]);
 
   const filtered = useMemo(() => {

@@ -1,4 +1,5 @@
 use crate::db::CreateThreadOptions;
+use crate::mcp_store::probe_mcp_server;
 use crate::providers::ChatMessage;
 use crate::runtime::AgentRuntime;
 use crate::scheduler::validate_triggers;
@@ -9,7 +10,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
-use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
@@ -102,6 +102,97 @@ struct ToggleMcpRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct UpsertMcpServerRequest {
+    name: String,
+    #[serde(rename = "type", default)]
+    transport_type: Option<String>,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default = "default_true_bool")]
+    enabled: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveMcpConfigRequest {
+    raw: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct KbPageQuery {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveKbPageRequest {
+    path: String,
+    content: String,
+    #[serde(default)]
+    log_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IngestKbRawRequest {
+    title: String,
+    #[serde(default)]
+    source: Option<String>,
+    content: String,
+    #[serde(default)]
+    compile_with_jarvis: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchKbRequest {
+    query: String,
+    #[serde(default = "default_kb_search_limit")]
+    limit: usize,
+}
+
+fn default_kb_search_limit() -> usize {
+    20
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LintKbRequest {
+    #[serde(default)]
+    fix_with_jarvis: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueryKbRequest {
+    question: String,
+    #[serde(default)]
+    file_back: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReplayRunRequest {
+    #[serde(default = "default_true_bool")]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct SaveMemoryRequest {
     #[serde(default = "default_memory_scope")]
     scope: String,
@@ -135,6 +226,16 @@ struct CancelRunRequest {
 #[derive(Debug, Serialize)]
 struct CorrelationTrace {
     correlation_id: String,
+    title: String,
+    agent_id: String,
+    agent_name: String,
+    status: String,
+    has_runs: bool,
+    dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
     started_at: String,
     max_hop: u8,
     run_count: usize,
@@ -192,11 +293,31 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/memory", get(list_memory).post(save_memory))
         .route("/api/memory/search", post(search_memory))
         .route("/api/memory/:id", delete(delete_memory))
+        .route("/api/kb/overview", get(kb_overview))
+        .route(
+            "/api/kb/page",
+            get(kb_read_page).put(kb_write_page).delete(kb_delete_page),
+        )
+        .route("/api/kb/raw", post(kb_ingest_raw))
+        .route("/api/kb/search", post(kb_search))
+        .route("/api/kb/lint", post(kb_lint))
+        .route("/api/kb/query", post(kb_query))
+        .route("/api/kb/rebuild-index", post(kb_rebuild_index))
         .route("/api/integrations", get(list_integrations))
-        .route("/api/mcp", get(list_integrations))
-        .route("/api/mcp/:id", patch(toggle_mcp_integration))
+        .route("/api/mcp", get(list_integrations).post(create_mcp_integration))
+        .route(
+            "/api/mcp/config",
+            get(get_mcp_config).put(save_mcp_config),
+        )
+        .route(
+            "/api/mcp/:id",
+            patch(toggle_mcp_integration)
+                .put(update_mcp_integration)
+                .delete(delete_mcp_integration),
+        )
         .route("/api/mcp/:id/check", post(check_mcp_integration))
         .route("/api/traces", get(list_traces))
+        .route("/api/traces/cleanup", post(cleanup_orphaned_traces))
         .route("/api/clarifications", get(list_clarifications))
         .route("/api/clarifications/:id/answer", post(answer_clarification))
         .route("/api/rules", get(list_rules))
@@ -205,6 +326,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/metrics", get(get_metrics))
         .route("/api/events", get(list_events))
         .route("/api/runs", get(list_runs))
+        .route("/api/runs/:id/replay", post(replay_run))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/audit-bundle", get(get_run_audit_bundle))
         .route("/api/inbox/:source", post(ingest_inbox_event))
@@ -282,6 +404,13 @@ async fn get_agent_raw(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid agent id" })),
+        )
+            .into_response();
+    }
+    if sanitized == "jarvis" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "`jarvis` is the primary assistant and cannot be deleted" })),
         )
             .into_response();
     }
@@ -391,6 +520,13 @@ async fn delete_agent(
         )
             .into_response();
     }
+    if sanitized == "jarvis" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "`jarvis` is the primary assistant and cannot be deleted" })),
+        )
+            .into_response();
+    }
 
     let dir = PathBuf::from(&rt.cfg.daemon.agents_dir).join(&sanitized);
     if dir.exists() {
@@ -435,9 +571,25 @@ async fn generate_agent(
         }
     };
 
-    let system_prompt = r#"You are the Jarvis Agent Studio generator.
-Given a user's plain-English description, output ONLY a valid Jarvis AGENT.md file starting with YAML frontmatter delimited by `---` and followed by a concise Markdown runbook.
+    let configured_mcps: Vec<String> = rt
+        .mcp_servers_snapshot()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.name)
+        .collect();
+    let mcp_hint = if configured_mcps.is_empty() {
+        "none currently configured (use `[]`)".to_string()
+    } else {
+        format!("[{}]", configured_mcps.join(", "))
+    };
+    let kb_dir = rt.kb.root_dir_display();
+
+    let system_prompt = format!(
+        r#"You are the Jarvis Agent Studio generator.
+Given a user's plain-English description, output ONLY a valid Jarvis AGENT.md file starting with YAML frontmatter delimited by `---` and followed by a concise, actionable Markdown runbook.
 Do NOT wrap the response in markdown code fences.
+
+Jarvis executes agents through its full agent harness with native workspace tools (`view`, `create`, `edit`, `glob`, `grep`, `powershell`, `web_fetch`, `task`, `ask_user`), connected MCP servers ({mcp_hint}), and the user's Personal Knowledge Base (LLM Wiki at `{kb_dir}` with `index.md`, `wiki/`, `raw/`, `log.md`).
 
 Required YAML frontmatter fields:
 - id: lowercase kebab-case identifier (letters, digits, hyphens only)
@@ -445,17 +597,21 @@ Required YAML frontmatter fields:
 - version: "1.0.0"
 - description: one-sentence summary
 - enabled: true
+- permission_mode: manual | assisted | allow-all
+- agent_mode: interactive | plan | autopilot
+- fresh_thread_per_run: true
 - max_steps: 10
-- triggers: list of trigger objects, e.g. `[{ type: manual }]`
-- tools: list of Jarvis tool names from [memory_save, emit_event, http_request, run_python_sandbox, playwright_screenshot, github_list_prs, post_teams_webhook]
-- mcp_servers: list of MCP servers (e.g. `[playwright]` or `[]`)
+- triggers: list of trigger objects, e.g. `[{{ type: manual }}]`, `[{{ type: cron, expression: "0 0 9 * * *" }}]`, or `[{{ type: interval, every_secs: 3600 }}]`
+- mcp_servers: subset of configured MCP servers ({mcp_hint}) or `[]`
+- tools: optional list of legacy tool names if needed, otherwise `[]` (harness tools are automatically available)
 - permissions:
     network: none | restricted | open
     filesystem: read-only | isolated-write | full-access
     execution: sandbox-only | host-allowed
-    auto_approve_tools: [...]
-    require_approval_tools: [...]
-"#;
+    auto_approve_tools: []
+    require_approval_tools: []
+"#
+    );
 
     let messages = vec![
         ChatMessage {
@@ -499,7 +655,7 @@ Required YAML frontmatter fields:
             let fallback_id = derive_agent_id(desc);
             let escaped_desc = desc.replace('"', "'");
             let fallback_raw = format!(
-                "---\nid: {fallback_id}\nname: \"Generated Agent\"\nversion: \"1.0.0\"\ndescription: \"{escaped_desc}\"\nenabled: true\nmax_steps: 10\ntriggers:\n  - type: manual\ntools:\n  - memory_save\nmcp_servers: []\npermissions:\n  network: restricted\n  filesystem: read-only\n  execution: sandbox-only\n  auto_approve_tools:\n    - memory_save\n  require_approval_tools: []\n---\n\n# Runbook\n\n{raw_candidate}\n"
+                "---\nid: {fallback_id}\nname: \"Generated Agent\"\nversion: \"1.0.0\"\ndescription: \"{escaped_desc}\"\nenabled: true\npermission_mode: assisted\nagent_mode: autopilot\nfresh_thread_per_run: true\nmax_steps: 10\ntriggers:\n  - type: manual\nmcp_servers: []\ntools: []\npermissions:\n  network: restricted\n  filesystem: read-only\n  execution: sandbox-only\n  auto_approve_tools: []\n  require_approval_tools: []\n---\n\n# Runbook\n\n{raw_candidate}\n"
             );
             match AgentDefinition::from_markdown_str(&fallback_raw, virtual_path) {
                 Ok(def) => (
@@ -1186,7 +1342,10 @@ async fn save_memory(
         req.scope.trim()
     };
     match rt.db.upsert_memory_record(scope, key, &req.value) {
-        Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
+        Ok(record) => {
+            let _ = rt.kb.upsert_remembered_fact(scope, key, &req.value);
+            (StatusCode::OK, Json(json!(record))).into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -1251,40 +1410,393 @@ async fn delete_memory(
     }
 }
 
-fn mcp_server_to_json(srv: &McpServerConfig, last_checked_at: Option<String>) -> serde_json::Value {
-    let category = if srv.name.to_ascii_lowercase().contains("playwright") {
-        "browser"
-    } else {
-        "mcp"
+// ---------------------------------------------------------------------------
+// Personal Knowledge Base (LLM Wiki) API
+// ---------------------------------------------------------------------------
+
+async fn kb_overview(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.kb.overview() {
+        Ok(ov) => (StatusCode::OK, Json(json!(ov))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn kb_read_page(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<KbPageQuery>,
+) -> impl IntoResponse {
+    match rt.kb.read_page(&q.path) {
+        Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn kb_write_page(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<SaveKbPageRequest>,
+) -> impl IntoResponse {
+    match rt
+        .kb
+        .write_wiki_page(&req.path, &req.content, req.log_note.as_deref())
+    {
+        Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn kb_delete_page(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<KbPageQuery>,
+) -> impl IntoResponse {
+    match rt.kb.delete_page(&q.path) {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": deleted, "path": q.path })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn kb_ingest_raw(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<IngestKbRawRequest>,
+) -> impl IntoResponse {
+    let page = match rt
+        .kb
+        .ingest_raw_source(&req.title, req.source.as_deref(), &req.content)
+    {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
     };
-    let status = if srv.enabled { "ready" } else { "disabled" };
-    let health_detail = if srv.enabled {
-        "Configured in jarvis.toml (passed natively to harness sessions)"
-    } else {
-        "Disabled"
+
+    let mut run_info: Option<RunRecord> = None;
+    if req.compile_with_jarvis {
+        let root_dir = rt.kb.root_dir_display();
+        let prompt = format!(
+            "Ingest and compile the newly added raw source `{}` into my Personal Knowledge Base at `{}`.\n\
+             Follow `{}/SCHEMA.md`:\n\
+             1. Read `{}/{}` (do NOT modify files in `raw/`).\n\
+             2. Read `{}/index.md` to see existing wiki pages.\n\
+             3. Create or update relevant concept/entity/project/preference Markdown pages under `{}/wiki/` with concise frontmatter (`title`, `summary`, `tags`) and Obsidian-style `[[wikilinks]]`.\n\
+             4. Note any contradictions with existing knowledge.\n\
+             5. Update `{}/index.md` and append a dated ingest summary entry to `{}/log.md`.\n\
+             6. Reply with a concise summary of the pages created or updated.",
+            page.path, root_dir, root_dir, root_dir, page.path, root_dir, root_dir, root_dir, root_dir
+        );
+        if let Ok(run) = rt
+            .trigger_agent_with_fresh_thread(
+                "jarvis",
+                Some(prompt),
+                None,
+                Some(true),
+                "kb_ingest",
+                CorrelationContext::root(),
+                false,
+                Vec::new(),
+            )
+            .await
+        {
+            let _ = rt.db.update_thread_title_preserve_time(
+                &run.thread_id,
+                &format!("KB Ingest: {}", page.title),
+            );
+            run_info = Some(run);
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "page": page,
+            "run": run_info,
+        })),
+    )
+        .into_response()
+}
+
+async fn kb_search(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<SearchKbRequest>,
+) -> impl IntoResponse {
+    match rt.kb.search(&req.query, req.limit) {
+        Ok(results) => (
+            StatusCode::OK,
+            Json(json!({
+                "query": req.query,
+                "results": results,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn kb_lint(
+    State(rt): State<Arc<AgentRuntime>>,
+    body: Option<Json<LintKbRequest>>,
+) -> impl IntoResponse {
+    let report = match rt.kb.lint() {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
     };
-    json!({
-        "id": srv.name,
-        "name": srv.name,
-        "category": category,
-        "description": format!("MCP stdio server ({} {})", srv.command, srv.args.join(" ")),
-        "command": srv.command,
-        "args": srv.args,
-        "enabled": srv.enabled,
-        "status": status,
-        "last_checked_at": last_checked_at,
-        "health_detail": health_detail,
-        "env_vars": Vec::<String>::new(),
-    })
+
+    let fix_with_jarvis = body.map(|Json(b)| b.fix_with_jarvis).unwrap_or(false);
+    let mut run_info: Option<RunRecord> = None;
+    if fix_with_jarvis {
+        let root_dir = rt.kb.root_dir_display();
+        let report_json = serde_json::to_string_pretty(&report).unwrap_or_default();
+        let prompt = format!(
+            "Run a Knowledge Base health lint & repair pass on `{root_dir}` following `{root_dir}/SCHEMA.md`.\n\
+             Here is the automated structural lint report:\n```json\n{report_json}\n```\n\
+             1. Fix broken `[[wikilinks]]` (either fix typos or create useful missing concept pages).\n\
+             2. Compile any `uncompiled_raw_sources` into `wiki/` pages without modifying `raw/`.\n\
+             3. Cross-link orphan pages where relevant and flag any contradictions across pages.\n\
+             4. Refresh `{root_dir}/index.md` and append a `lint` entry to `{root_dir}/log.md`.\n\
+             5. Summarize what you fixed."
+        );
+        if let Ok(run) = rt
+            .trigger_agent_with_fresh_thread(
+                "jarvis",
+                Some(prompt),
+                None,
+                Some(true),
+                "kb_lint",
+                CorrelationContext::root(),
+                false,
+                Vec::new(),
+            )
+            .await
+        {
+            let _ = rt
+                .db
+                .update_thread_title_preserve_time(&run.thread_id, "KB Lint & Repair");
+            run_info = Some(run);
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "report": report,
+            "run": run_info,
+        })),
+    )
+        .into_response()
+}
+
+async fn kb_query(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<QueryKbRequest>,
+) -> impl IntoResponse {
+    let q = req.question.trim();
+    if q.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "question is required" })),
+        )
+            .into_response();
+    }
+    let root_dir = rt.kb.root_dir_display();
+    let file_back_instruction = if req.file_back {
+        format!(
+            "\n4. File the synthesized answer back into `{root_dir}/wiki/syntheses/` as a new linked Markdown page, update `{root_dir}/index.md`, and log it in `{root_dir}/log.md`."
+        )
+    } else {
+        String::new()
+    };
+    let prompt = format!(
+        "Answer this question using my Personal Knowledge Base at `{root_dir}`:\n\n> {q}\n\n\
+         Instructions:\n\
+         1. Read `{root_dir}/index.md` first to locate relevant pages.\n\
+         2. Inspect the relevant `wiki/` (and `raw/` if needed) pages.\n\
+         3. Provide a clear, cited synthesis referencing the exact `[[wikilinks]]` you consulted.{file_back_instruction}"
+    );
+    match rt
+        .trigger_agent_with_fresh_thread(
+            "jarvis",
+            Some(prompt),
+            None,
+            Some(true),
+            "kb_query",
+            CorrelationContext::root(),
+            false,
+            Vec::new(),
+        )
+        .await
+    {
+        Ok(run) => {
+            let short_q: String = q.chars().take(42).collect();
+            let _ = rt
+                .db
+                .update_thread_title_preserve_time(&run.thread_id, &format!("KB Query: {short_q}"));
+            (StatusCode::OK, Json(json!({ "run": run }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn kb_rebuild_index(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.kb.rebuild_index() {
+        Ok(index_md) => (StatusCode::OK, Json(json!({ "index_md": index_md }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard mcp.json MCP Server Management & Live Connection Probing
+// ---------------------------------------------------------------------------
+
+fn request_to_mcp_config(req: UpsertMcpServerRequest) -> McpServerConfig {
+    McpServerConfig {
+        name: req.name,
+        transport_type: req.transport_type,
+        command: req.command,
+        args: req.args,
+        url: req.url,
+        headers: req.headers,
+        env: req.env,
+        cwd: req.cwd,
+        tools: req.tools,
+        timeout_ms: req.timeout_ms,
+        description: req.description,
+        category: req.category,
+        enabled: req.enabled,
+    }
 }
 
 async fn list_integrations(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     let items: Vec<_> = rt
-        .mcp_servers_snapshot()
+        .mcp_store
+        .list()
         .iter()
-        .map(|srv| mcp_server_to_json(srv, None))
+        .map(|srv| rt.mcp_store.server_to_api_json(srv))
         .collect();
     Json(items)
+}
+
+async fn get_mcp_config(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.mcp_store.raw_json() {
+        Ok(raw) => (
+            StatusCode::OK,
+            Json(json!({
+                "path": rt.mcp_store.config_path_display(),
+                "raw": raw,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_mcp_config(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<SaveMcpConfigRequest>,
+) -> impl IntoResponse {
+    match rt.mcp_store.replace_from_raw_json(&req.raw) {
+        Ok(list) => {
+            let items: Vec<_> = list
+                .iter()
+                .map(|srv| rt.mcp_store.server_to_api_json(srv))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "path": rt.mcp_store.config_path_display(),
+                    "servers": items,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_mcp_integration(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<UpsertMcpServerRequest>,
+) -> impl IntoResponse {
+    let cfg = request_to_mcp_config(req);
+    match rt.mcp_store.add_server(cfg) {
+        Ok(added) => (
+            StatusCode::CREATED,
+            Json(rt.mcp_store.server_to_api_json(&added)),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_mcp_integration(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertMcpServerRequest>,
+) -> impl IntoResponse {
+    let cfg = request_to_mcp_config(req);
+    match rt.mcp_store.update_server(&id, cfg) {
+        Ok(updated) => (
+            StatusCode::OK,
+            Json(rt.mcp_store.server_to_api_json(&updated)),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn toggle_mcp_integration(
@@ -1293,10 +1805,42 @@ async fn toggle_mcp_integration(
     Json(req): Json<ToggleMcpRequest>,
 ) -> impl IntoResponse {
     match rt.toggle_mcp_server(&id, req.enabled) {
-        Some(updated) => (StatusCode::OK, Json(mcp_server_to_json(&updated, None))).into_response(),
-        None => (
+        Ok(Some(updated)) => (
+            StatusCode::OK,
+            Json(rt.mcp_store.server_to_api_json(&updated)),
+        )
+            .into_response(),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("MCP server `{id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_mcp_integration(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match rt.mcp_store.delete_server(&id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "id": id })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("MCP server `{id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
     }
@@ -1306,30 +1850,146 @@ async fn check_mcp_integration(
     State(rt): State<Arc<AgentRuntime>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let found = rt
-        .mcp_servers_snapshot()
-        .into_iter()
-        .find(|s| s.name == id);
-    match found {
-        Some(srv) => (
-            StatusCode::OK,
-            Json(mcp_server_to_json(&srv, Some(Utc::now().to_rfc3339()))),
-        )
-            .into_response(),
-        None => (
+    let Some(srv) = rt.mcp_store.get(&id) else {
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("MCP server `{id}` not found") })),
         )
-            .into_response(),
+            .into_response();
+    };
+
+    let is_playwright = srv.name.eq_ignore_ascii_case("playwright")
+        || srv.args.iter().any(|a| a.contains("@playwright/mcp"));
+    let cdp = if is_playwright {
+        let status = rt.browser.status().await;
+        if status.running {
+            Some(status.cdp_endpoint)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let probe = probe_mcp_server(&srv, cdp).await;
+    rt.mcp_store.record_probe(&id, probe);
+
+    (StatusCode::OK, Json(rt.mcp_store.server_to_api_json(&srv))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Workflow Traces & Orphan Cleanup
+// ---------------------------------------------------------------------------
+
+fn derive_event_trace_title(events: &[BusEvent], agent_name: &str) -> String {
+    let Some(first) = events.first() else {
+        return format!("{agent_name} · Event");
+    };
+    let has_run_events = events.iter().any(|e| {
+        matches!(
+            e.kind,
+            jarvis_core::EventKind::AgentRunStarted
+                | jarvis_core::EventKind::AgentRunCompleted
+                | jarvis_core::EventKind::AgentRunFailed
+                | jarvis_core::EventKind::AgentRunCanceled
+        )
+    });
+    if has_run_events {
+        return format!("{agent_name} · Archived thread run");
+    }
+    match first.kind {
+        jarvis_core::EventKind::ApprovalDecided => {
+            let tool = first
+                .payload
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            let approved = first
+                .payload
+                .get("approved")
+                .and_then(|v| v.as_bool());
+            let verdict = match approved {
+                Some(true) => "Approved",
+                Some(false) => "Rejected",
+                None => "Approval decided",
+            };
+            format!("{agent_name} · {verdict} `{tool}`")
+        }
+        jarvis_core::EventKind::ApprovalRequested => {
+            format!("{agent_name} · Approval requested")
+        }
+        jarvis_core::EventKind::ClarificationRequested => {
+            format!("{agent_name} · Clarification requested")
+        }
+        jarvis_core::EventKind::ClarificationAnswered => {
+            format!("{agent_name} · Clarification answered")
+        }
+        jarvis_core::EventKind::InboxEventReceived => {
+            format!("{agent_name} · Inbox ({})", first.topic)
+        }
+        _ => format!("{agent_name} · {}", first.topic),
     }
 }
 
-async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
-    let runs = rt.db.list_runs(100).unwrap_or_default();
-    let events = rt.db.list_events(250).unwrap_or_default();
+fn derive_trace_status(runs: &[RunRecord], events: &[BusEvent]) -> String {
+    if !runs.is_empty() {
+        if runs.iter().any(|r| r.status == RunStatus::Failed) {
+            return "failed".to_string();
+        }
+        if runs.iter().any(|r| r.status == RunStatus::Running) {
+            return "running".to_string();
+        }
+        if runs.iter().any(|r| r.status == RunStatus::WaitingApproval) {
+            return "waiting_approval".to_string();
+        }
+        if runs.iter().any(|r| r.status == RunStatus::WaitingInput) {
+            return "waiting_input".to_string();
+        }
+        if runs.iter().any(|r| r.status == RunStatus::WaitingAuth) {
+            return "waiting_auth".to_string();
+        }
+        if runs.iter().any(|r| r.status == RunStatus::Canceled) {
+            return "canceled".to_string();
+        }
+        return "completed".to_string();
+    }
+    if events
+        .iter()
+        .any(|e| matches!(e.kind, jarvis_core::EventKind::AgentRunFailed))
+    {
+        return "failed".to_string();
+    }
+    if events
+        .iter()
+        .any(|e| matches!(e.kind, jarvis_core::EventKind::AgentRunCanceled))
+    {
+        return "canceled".to_string();
+    }
+    if events.iter().any(|e| {
+        matches!(e.kind, jarvis_core::EventKind::ApprovalDecided)
+            && e.payload.get("approved").and_then(|v| v.as_bool()) == Some(false)
+    }) {
+        return "canceled".to_string();
+    }
+    "completed".to_string()
+}
 
+async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let runs = rt.db.list_runs(150).unwrap_or_default();
+    let events = rt.db.list_events(300).unwrap_or_default();
+    let thread_titles = rt.db.list_thread_titles_map().unwrap_or_default();
+    let agent_names: HashMap<String, String> = rt
+        .list_agent_summaries()
+        .into_iter()
+        .map(|a| (a.id, a.name))
+        .collect();
+
+    // Map run_id -> correlation_id so historical detached events (e.g. approval_decided)
+    // stitch cleanly onto their real run's trace instead of appearing as orphan traces.
+    let mut run_to_corr: HashMap<String, String> = HashMap::new();
     let mut grouped: HashMap<String, (Vec<RunRecord>, Vec<BusEvent>)> = HashMap::new();
     for run in runs {
+        run_to_corr.insert(run.id.clone(), run.correlation_id.clone());
         grouped
             .entry(run.correlation_id.clone())
             .or_insert_with(|| (Vec::new(), Vec::new()))
@@ -1337,8 +1997,14 @@ async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
             .push(run);
     }
     for ev in events {
+        let target_corr = ev
+            .run_id
+            .as_deref()
+            .and_then(|rid| run_to_corr.get(rid))
+            .cloned()
+            .unwrap_or_else(|| ev.correlation.correlation_id.clone());
         grouped
-            .entry(ev.correlation.correlation_id.clone())
+            .entry(target_corr)
             .or_insert_with(|| (Vec::new(), Vec::new()))
             .1
             .push(ev);
@@ -1350,24 +2016,83 @@ async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
             c_runs.sort_by_key(|r| r.started_at);
             c_events.sort_by_key(|e| e.created_at);
 
-            let max_hop = c_events
+            let max_hop = c_runs
                 .iter()
-                .map(|e| e.correlation.hop_count)
+                .map(|r| r.hop_count)
+                .chain(c_events.iter().map(|e| e.correlation.hop_count))
                 .max()
                 .unwrap_or(0);
 
-            let started_at = c_runs
+            let started_dt = c_runs
                 .first()
                 .map(|r| r.started_at)
                 .into_iter()
                 .chain(c_events.first().map(|e| e.created_at))
-                .min()
-                .map(|dt| dt.to_rfc3339())
-                .unwrap_or_default();
+                .min();
+            let started_at = started_dt.map(|dt| dt.to_rfc3339()).unwrap_or_default();
 
+            let duration_ms = if !c_runs.is_empty() {
+                let start = c_runs.iter().map(|r| r.started_at).min();
+                let end = c_runs.iter().filter_map(|r| r.finished_at).max();
+                match (start, end) {
+                    (Some(s), Some(e)) => Some((e - s).num_milliseconds().max(0) as u64),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let agent_id = c_runs
+                .first()
+                .map(|r| r.agent_id.clone())
+                .or_else(|| c_events.iter().find_map(|e| e.agent_id.clone()))
+                .unwrap_or_else(|| "system".to_string());
+            let agent_name = agent_names
+                .get(&agent_id)
+                .cloned()
+                .unwrap_or_else(|| agent_id.clone());
+
+            let thread_id = c_runs
+                .first()
+                .map(|r| r.thread_id.clone())
+                .or_else(|| {
+                    c_events
+                        .iter()
+                        .find_map(|e| e.thread_id.clone())
+                        .filter(|tid| thread_titles.contains_key(tid))
+                });
+
+            let title = if let Some(ref tid) = thread_id {
+                if let Some(t_title) = thread_titles.get(tid) {
+                    if t_title.eq_ignore_ascii_case(&agent_name) {
+                        format!("{agent_name} · {}", c_runs.first().map(|r| r.trigger_source.as_str()).unwrap_or("run"))
+                    } else {
+                        t_title.clone()
+                    }
+                } else {
+                    derive_event_trace_title(&c_events, &agent_name)
+                }
+            } else if let Some(first_run) = c_runs.first() {
+                format!("{agent_name} · {}", first_run.trigger_source)
+            } else {
+                derive_event_trace_title(&c_events, &agent_name)
+            };
+
+            let status = derive_trace_status(&c_runs, &c_events);
             let run_count = c_runs.len();
+            let has_runs = run_count > 0;
+            let dry_run = c_runs.iter().any(|r| r.dry_run);
+
             CorrelationTrace {
                 correlation_id,
+                title,
+                agent_id,
+                agent_name,
+                status,
+                has_runs,
+                dry_run,
+                thread_id,
+                duration_ms,
                 started_at,
                 max_hop,
                 run_count,
@@ -1378,9 +2103,40 @@ async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
         .collect();
 
     traces.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    traces.truncate(50);
+    traces.truncate(60);
 
     Json(traces)
+}
+
+async fn cleanup_orphaned_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.db.cleanup_orphaned_events() {
+        Ok(deleted_events) => (
+            StatusCode::OK,
+            Json(json!({ "deleted_events": deleted_events })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn replay_run(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(run_id): Path<String>,
+    body: Option<Json<ReplayRunRequest>>,
+) -> impl IntoResponse {
+    let dry_run = body.map(|Json(r)| r.dry_run).unwrap_or(true);
+    match rt.replay_run(&run_id, dry_run).await {
+        Ok(run) => (StatusCode::OK, Json(json!(run))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_clarifications(
@@ -1463,7 +2219,13 @@ async fn list_a2a_agents(State(rt): State<Arc<AgentRuntime>>) -> impl IntoRespon
 async fn get_metrics(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     let runs = rt.db.list_runs(500).unwrap_or_default();
     let approvals = rt.db.list_approvals(false).unwrap_or_default();
-    let semantic_memories = rt.db.count_memories().unwrap_or(0);
+    let wiki_pages = rt
+        .kb
+        .overview()
+        .map(|o| o.stats.wiki_count)
+        .unwrap_or(0);
+    let semantic_memories = wiki_pages + rt.db.count_memories().unwrap_or(0);
+    let dry_runs = runs.iter().filter(|r| r.dry_run).count();
     let agent_names: HashMap<String, String> = rt
         .list_agent_summaries()
         .into_iter()
@@ -1569,7 +2331,7 @@ async fn get_metrics(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
         "completed": completed,
         "failed": failed,
         "waiting_approval": waiting_approval,
-        "dry_runs": 0,
+        "dry_runs": dry_runs,
         "avg_duration_ms": avg_duration_ms,
         "approval_rate_pct": approval_rate_pct,
         "decided_approvals": decided_approvals,
