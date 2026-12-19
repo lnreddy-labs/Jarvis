@@ -5,6 +5,8 @@ import type {
   AgentSummary,
   ApprovalRecord,
   AutomationRecord,
+  BrowserStatus,
+  BrowserTabInfo,
   BusEvent,
   ClarificationRecord,
   CorrelationTrace,
@@ -399,6 +401,41 @@ export class JarvisClient {
     if (root) params.set("root", root);
     params.set("path", path);
     return this.request(`/api/workspace/diff?${params.toString()}`);
+  }
+
+  getBrowserStatus(): Promise<BrowserStatus> {
+    return this.request("/api/browser/status");
+  }
+
+  startSharedBrowser(): Promise<BrowserStatus> {
+    return this.request("/api/browser/start", { method: "POST" });
+  }
+
+  stopSharedBrowser(): Promise<BrowserStatus> {
+    return this.request("/api/browser/stop", { method: "POST" });
+  }
+
+  newBrowserTab(url?: string): Promise<BrowserTabInfo> {
+    return this.request("/api/browser/tabs", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+  }
+
+  activateBrowserTab(id: string): Promise<BrowserStatus> {
+    return this.request(`/api/browser/tabs/${encodeURIComponent(id)}/activate`, {
+      method: "POST",
+    });
+  }
+
+  closeBrowserTab(id: string): Promise<BrowserStatus> {
+    return this.request(`/api/browser/tabs/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  getBrowserWebSocketUrl(targetId: string): string {
+    return this.baseUrl.replace(/^http/, "ws") + `/ws/browser/${encodeURIComponent(targetId)}`;
   }
 
   connectEventStream(

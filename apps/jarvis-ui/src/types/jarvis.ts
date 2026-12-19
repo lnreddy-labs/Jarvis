@@ -466,3 +466,22 @@ export interface WorkspaceDiffResponse {
   path: string;
   diff: string;
 }
+
+export interface BrowserTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  ws_debugger_url?: string | null;
+}
+
+export interface BrowserStatus {
+  running: boolean;
+  managed: boolean;
+  cdp_endpoint: string;
+  browser_binary: string | null;
+  profile_dir: string;
+  viewport_width: number;
+  viewport_height: number;
+  tabs: BrowserTabInfo[];
+  active_target_id: string | null;
+}

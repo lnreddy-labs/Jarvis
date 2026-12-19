@@ -16,6 +16,7 @@ import type {
 } from "../types/jarvis";
 import { ApprovalQueue } from "./ApprovalQueue";
 import { EventStream } from "./EventStream";
+import { LiveBrowserPanel } from "./LiveBrowserPanel";
 import { SubagentMonitor } from "./SubagentMonitor";
 
 interface RightPanelProps {
@@ -57,16 +58,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function normalizeBrowserUrl(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) return "";
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(trimmed)) {
-    return `http://${trimmed}`;
-  }
-  return `https://${trimmed}`;
 }
 
 function gitStatusTone(status?: string | null): string {
@@ -132,10 +123,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [copiedPath, setCopiedPath] = useState(false);
 
   // ---------------- BROWSER STATE ----------------
-  const [browserSubMode, setBrowserSubMode] = useState<"live" | "captures">("live");
-  const [urlInput, setUrlInput] = useState("");
-  const [activeUrl, setActiveUrl] = useState("");
-  const [iframeKey, setIframeKey] = useState(0);
   const [previewLightbox, setPreviewLightbox] = useState<ImageAttachment | null>(null);
 
   // ---------------- TASKS STATE ----------------
@@ -236,15 +223,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     }
     return out.reverse();
   }, [messages]);
-
-  const navigateBrowser = (rawUrl: string) => {
-    const normalized = normalizeBrowserUrl(rawUrl);
-    if (!normalized) return;
-    setUrlInput(normalized);
-    setActiveUrl(normalized);
-    setBrowserSubMode("live");
-    setIframeKey((k) => k + 1);
-  };
 
   // Session-scoped tasks data
   const threadSubagents = useMemo(
@@ -676,151 +654,13 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         </div>
       )}
 
-      {/* ==================== TAB 2: BROWSER & PLAYWRIGHT ==================== */}
+      {/* ==================== TAB 2: SHARED LIVE CDP BROWSER ==================== */}
       {activeTab === "browser" && (
-        <div className="rp-body rp-browser-wrap">
-          <form
-            className="rp-browser-bar"
-            onSubmit={(e) => {
-              e.preventDefault();
-              navigateBrowser(urlInput);
-            }}
-          >
-            <button
-              type="button"
-              className="rp-mini-icon-btn"
-              title="Reload frame"
-              disabled={!activeUrl}
-              onClick={() => setIframeKey((k) => k + 1)}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="23 4 23 10 17 10" />
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-              </svg>
-            </button>
-            <input
-              type="text"
-              className="rp-url-input"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="localhost:3000 or https://..."
-              aria-label="Browser URL"
-            />
-            <button type="submit" className="rp-mini-btn">
-              Go
-            </button>
-            {activeUrl && (
-              <button
-                type="button"
-                className="rp-mini-btn rp-mini-btn-accent"
-                title="Ask Jarvis to inspect this URL via Playwright"
-                onClick={() =>
-                  onSendToChat(
-                    `Use Playwright to open ${activeUrl}, capture a screenshot, and summarize what you see.`
-                  )
-                }
-              >
-                Inspect
-              </button>
-            )}
-          </form>
-
-          {capturedScreenshots.length > 0 && (
-            <div className="rp-subbar">
-              <div className="rp-seg">
-                <button
-                  type="button"
-                  className={`rp-seg-btn ${browserSubMode === "live" ? "active" : ""}`}
-                  onClick={() => setBrowserSubMode("live")}
-                >
-                  Live Frame
-                </button>
-                <button
-                  type="button"
-                  className={`rp-seg-btn ${browserSubMode === "captures" ? "active" : ""}`}
-                  onClick={() => setBrowserSubMode("captures")}
-                >
-                  Captures ({capturedScreenshots.length})
-                </button>
-              </div>
-              {activeUrl && (
-                <a
-                  href={activeUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="rp-mini-btn"
-                  style={{ textDecoration: "none" }}
-                >
-                  External ↗
-                </a>
-              )}
-            </div>
-          )}
-
-          {browserSubMode === "captures" && capturedScreenshots.length > 0 ? (
-            <div className="rp-scroll-list rp-captures-grid">
-              {capturedScreenshots.map((shot) => (
-                <button
-                  key={shot.id}
-                  type="button"
-                  className="rp-capture-card"
-                  onClick={() => setPreviewLightbox(shot)}
-                >
-                  <img src={shot.data_url} alt={shot.label || "Captured screenshot"} />
-                  <span className="truncate">{shot.label || "Playwright capture"}</span>
-                </button>
-              ))}
-            </div>
-          ) : activeUrl ? (
-            <div className="rp-iframe-stage">
-              <iframe
-                key={`${activeUrl}-${iframeKey}`}
-                src={activeUrl}
-                title="Jarvis Browser Preview"
-                className="rp-iframe"
-                sandbox="allow-same-origin allow-scripts allow-forms allow-popups"
-              />
-              <div className="rp-iframe-hint">
-                <span>Site blocked framing?</span>
-                <button
-                  type="button"
-                  className="rp-link-btn"
-                  onClick={() =>
-                    onSendToChat(
-                      `Open ${activeUrl} with Playwright, take a screenshot, and inspect the page.`
-                    )
-                  }
-                >
-                  Capture with Playwright
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="rp-browser-empty">
-              <div className="rp-browser-empty-title">Preview local apps & web portals</div>
-              <p className="muted" style={{ margin: 0, textAlign: "center" }}>
-                Enter any localhost dev server or URL above, or ask Jarvis to browse via Playwright.
-              </p>
-              <div className="rp-preset-urls">
-                {[
-                  "http://localhost:3000",
-                  "http://localhost:5173",
-                  "http://localhost:8080",
-                  "http://localhost:1420",
-                ].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    className="rp-mini-btn"
-                    onClick={() => navigateBrowser(preset)}
-                  >
-                    {preset.replace("http://", "")}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
+        <LiveBrowserPanel
+          capturedScreenshots={capturedScreenshots}
+          onSendToChat={onSendToChat}
+          onOpenLightbox={setPreviewLightbox}
+        />
       )}
 
       {/* ==================== TAB 4: SESSION BACKGROUND TASKS ==================== */}

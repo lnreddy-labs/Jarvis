@@ -1,4 +1,5 @@
 mod api;
+mod browser;
 mod bus;
 mod db;
 mod harness;

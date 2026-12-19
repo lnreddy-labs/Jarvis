@@ -1,3 +1,4 @@
+use crate::browser::BrowserManager;
 use crate::bus::EventBus;
 use crate::db::{
     derive_thread_title_from_prompt, is_generic_thread_title, sanitize_llm_thread_title,
@@ -84,6 +85,7 @@ pub struct AgentRuntime {
     pub harness: Arc<dyn AgentHarness>,
     pub tools: Arc<ToolRegistry>,
     pub scheduler: Arc<SchedulerManager>,
+    pub browser: Arc<BrowserManager>,
     pub agents: RwLock<HashMap<String, AgentDefinition>>,
     pub active_cancels: Arc<RwLock<HashMap<String, ActiveRunCancel>>>,
     pub pending_harness_approvals: Arc<RwLock<HashMap<String, PendingHarnessApproval>>>,
@@ -114,6 +116,10 @@ impl AgentRuntime {
             .ok()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
+        let browser_profile_dir = Path::new(&cfg.daemon.db_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("./data"))
+            .join("chromium-profile");
 
         Self {
             cfg,
@@ -124,6 +130,7 @@ impl AgentRuntime {
             harness,
             tools,
             scheduler: Arc::new(SchedulerManager::new()),
+            browser: Arc::new(BrowserManager::new(browser_profile_dir)),
             agents: RwLock::new(map),
             active_cancels: Arc::new(RwLock::new(HashMap::new())),
             pending_harness_approvals: Arc::new(RwLock::new(HashMap::new())),
@@ -1105,7 +1112,7 @@ impl AgentRuntime {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.default_working_directory.clone());
 
-        let mcp_servers = self.build_thread_mcp_servers(thread);
+        let mcp_servers = self.build_thread_mcp_servers(thread).await;
 
         let req = HarnessTurnRequest {
             session_id: session_id.clone(),
@@ -1958,7 +1965,10 @@ impl AgentRuntime {
         )
     }
 
-    fn build_thread_mcp_servers(&self, thread: &ThreadRecord) -> HashMap<String, HarnessMcpServer> {
+    async fn build_thread_mcp_servers(
+        &self,
+        thread: &ThreadRecord,
+    ) -> HashMap<String, HarnessMcpServer> {
         let configured = self.mcp_servers_snapshot();
         let mut out = HashMap::new();
         for srv in configured {
@@ -1968,12 +1978,49 @@ impl AgentRuntime {
             if !thread.enabled_mcp_servers.iter().any(|name| name == &srv.name) {
                 continue;
             }
+            let is_playwright = srv.name.eq_ignore_ascii_case("playwright")
+                || srv.args.iter().any(|a| a.contains("@playwright/mcp"));
+            let mut args = srv.args;
+
+            if is_playwright && !args.iter().any(|a| a == "--cdp-endpoint") {
+                match self.browser.ensure_running().await {
+                    Ok(_) => {
+                        // Strip --user-data-dir <path> because @playwright/mcp cannot combine
+                        // --user-data-dir with --cdp-endpoint; the managed Chromium owns the profile.
+                        let mut cleaned = Vec::with_capacity(args.len() + 2);
+                        let mut i = 0;
+                        while i < args.len() {
+                            if args[i] == "--user-data-dir" {
+                                i += 2;
+                                continue;
+                            }
+                            if args[i].starts_with("--user-data-dir=") {
+                                i += 1;
+                                continue;
+                            }
+                            cleaned.push(args[i].clone());
+                            i += 1;
+                        }
+                        cleaned.push("--cdp-endpoint".to_string());
+                        cleaned.push(self.browser.cdp_endpoint());
+                        args = cleaned;
+                        info!(
+                            cdp = %self.browser.cdp_endpoint(),
+                            "Attached Playwright MCP to shared Jarvis CDP browser"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(%err, "Could not start shared CDP browser; falling back to standalone Playwright MCP");
+                    }
+                }
+            }
+
             out.insert(
                 srv.name.clone(),
                 HarnessMcpServer {
                     transport_type: "local".to_string(),
                     command: Some(srv.command),
-                    args: srv.args,
+                    args,
                     url: None,
                     headers: None,
                     env: None,
