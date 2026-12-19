@@ -417,6 +417,17 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (evt.kind === "custom_topic") {
+          const payload = evt.payload as { thread_title?: string } | null;
+          if (tid && typeof payload?.thread_title === "string" && payload.thread_title.trim()) {
+            const nextTitle = payload.thread_title.trim();
+            setThreads((prev) =>
+              prev.map((t) => (t.id === tid ? { ...t, title: nextTitle } : t))
+            );
+            return;
+          }
+        }
+
         setEvents((prev) => [evt, ...prev].slice(0, 120));
 
         if (evt.kind === "message_posted") {
@@ -666,6 +677,7 @@ export const App: React.FC = () => {
           ? "assisted"
           : "manual";
     const created = await jarvisClient.createThread(agentId, {
+      title: agentId === "jarvis" ? "New thread" : undefined,
       working_directory:
         workingDirectory ??
         currentThread?.working_directory ??

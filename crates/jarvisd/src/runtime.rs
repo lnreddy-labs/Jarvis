@@ -1,5 +1,8 @@
 use crate::bus::EventBus;
-use crate::db::{CreateThreadOptions, Database};
+use crate::db::{
+    derive_thread_title_from_prompt, is_generic_thread_title, sanitize_llm_thread_title,
+    CreateThreadOptions, Database,
+};
 use crate::harness::{AgentHarness, HarnessEvent, HarnessMcpServer, HarnessTurnRequest};
 use crate::providers::{ChatMessage, ModelProvider, ProviderRegistry};
 use crate::scheduler::SchedulerManager;
@@ -342,7 +345,7 @@ impl AgentRuntime {
         if let Some(primary) = loaded.iter().find(|a| a.meta.id == "jarvis") {
             let _ = self.db.get_or_create_default_thread_with_defaults(
                 &primary.meta.id,
-                &primary.meta.name,
+                "New thread",
                 Some(&self.default_working_directory),
                 &default_mcp,
             );
@@ -604,12 +607,94 @@ impl AgentRuntime {
         dry_run: bool,
         attachments: Vec<Value>,
     ) -> Result<RunRecord> {
-        let thread = self
+        let mut thread = self
             .db
             .get_thread(thread_id)?
             .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
         let agent = self.get_agent(&thread.agent_id)?;
         let correlation = CorrelationContext::root();
+
+        // Auto-title new/generic threads from the user's first message (instant + async LLM polish)
+        if is_generic_thread_title(&thread.title)
+            || (thread.agent_id == "jarvis" && thread.title.eq_ignore_ascii_case(&agent.meta.name))
+        {
+            let instant_title = derive_thread_title_from_prompt(content);
+            if !is_generic_thread_title(&instant_title) {
+                let _ = self
+                    .db
+                    .update_thread_title_preserve_time(thread_id, &instant_title);
+                thread.title = instant_title.clone();
+                let _ = self.bus.publish_ephemeral(BusEvent::new(
+                    format!("thread.{thread_id}.updated"),
+                    EventKind::CustomTopic,
+                    Some(agent.meta.id.clone()),
+                    Some(thread_id.to_string()),
+                    None,
+                    correlation.clone(),
+                    json!({ "thread_title": instant_title }),
+                ));
+
+                // Background LLM smart title polish (uses fast direct HTTP provider if available)
+                if content.trim().chars().count() >= 18 {
+                    if let Some((provider, model_override)) = self.providers.resolve_fast_utility() {
+                        let rt = Arc::clone(self);
+                        let tid = thread_id.to_string();
+                        let aid = agent.meta.id.clone();
+                        let expected_title = instant_title;
+                        let snippet: String = content.trim().chars().take(600).collect();
+                        let corr = correlation.clone();
+                        tokio::spawn(async move {
+                            let messages = vec![
+                                ChatMessage {
+                                    role: "system".to_string(),
+                                    content: "Generate a concise 3 to 6 word title for this chat thread based on the user's message. Output ONLY the plain title text with no quotes, markdown, or trailing punctuation.".to_string(),
+                                    images: Vec::new(),
+                                    tool_call_id: None,
+                                    name: None,
+                                },
+                                ChatMessage {
+                                    role: "user".to_string(),
+                                    content: snippet,
+                                    images: Vec::new(),
+                                    tool_call_id: None,
+                                    name: None,
+                                },
+                            ];
+                            if let Ok(resp) =
+                                provider.complete(model_override.as_deref(), &messages, &[]).await
+                            {
+                                if let Some(refined) = resp
+                                    .content
+                                    .as_deref()
+                                    .and_then(sanitize_llm_thread_title)
+                                {
+                                    // Respect manual user renames that happened in the meantime
+                                    let unchanged = rt
+                                        .db
+                                        .get_thread(&tid)
+                                        .ok()
+                                        .flatten()
+                                        .map(|t| t.title == expected_title)
+                                        .unwrap_or(false);
+                                    if unchanged && refined != expected_title {
+                                        let _ = rt.db.update_thread_title_preserve_time(&tid, &refined);
+                                        let _ = rt.bus.publish_ephemeral(BusEvent::new(
+                                            format!("thread.{tid}.updated"),
+                                            EventKind::CustomTopic,
+                                            Some(aid),
+                                            Some(tid),
+                                            None,
+                                            corr,
+                                            json!({ "thread_title": refined }),
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
 
         let msg = self
             .db

@@ -75,6 +75,11 @@ pub async fn run_daemon(
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let db = Arc::new(db::Database::open(Path::new(&cfg.daemon.db_path))?);
+    if let Ok(backfilled) = db.backfill_generic_thread_titles() {
+        if backfilled > 0 {
+            info!(backfilled, "Backfilled descriptive titles for existing generic threads");
+        }
+    }
     let bus = Arc::new(bus::EventBus::new(
         db.clone(),
         cfg.guardrails.max_event_hops,
@@ -97,7 +102,7 @@ pub async fn run_daemon(
     if let Some(primary) = agents.iter().find(|a| a.meta.id == "jarvis") {
         let _ = db.get_or_create_default_thread_with_defaults(
             &primary.meta.id,
-            &primary.meta.name,
+            "New thread",
             default_workdir.as_deref(),
             &default_mcp_servers,
         );

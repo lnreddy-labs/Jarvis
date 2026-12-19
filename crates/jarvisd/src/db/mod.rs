@@ -329,6 +329,75 @@ impl Database {
         Ok(existing)
     }
 
+    pub fn update_thread_title_preserve_time(
+        &self,
+        thread_id: &str,
+        title: &str,
+    ) -> Result<bool> {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE threads SET title = ?1 WHERE id = ?2",
+            params![clean, thread_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Backfill existing threads that still have generic placeholder titles ("Jarvis", "New thread")
+    /// using a clean derived title from their first user message, without altering timestamps.
+    pub fn backfill_generic_thread_titles(&self) -> Result<usize> {
+        let candidates: Vec<(String, String)> = {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT id, title FROM threads
+                 WHERE LOWER(TRIM(title)) IN ('jarvis', 'jarvis session', 'new thread', 'new chat', 'new session')",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut updated = 0usize;
+        for (thread_id, _) in candidates {
+            let first_user_msg: Option<String> = {
+                let conn = self.conn.lock().expect("db mutex poisoned");
+                conn.query_row(
+                    "SELECT content FROM messages
+                     WHERE thread_id = ?1 AND role = 'user'
+                     ORDER BY created_at ASC
+                     LIMIT 1",
+                    params![&thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            };
+
+            let Some(prompt) = first_user_msg else {
+                // Empty generic thread: normalize "Jarvis" -> "New thread"
+                let _ = self.update_thread_title_preserve_time(&thread_id, "New thread");
+                continue;
+            };
+
+            if prompt.trim_start().starts_with("Proactive `") {
+                continue;
+            }
+
+            let derived = derive_thread_title_from_prompt(&prompt);
+            if !derived.is_empty() && !is_generic_thread_title(&derived) {
+                if self.update_thread_title_preserve_time(&thread_id, &derived)? {
+                    updated += 1;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn set_thread_harness_session_id(
         &self,
         thread_id: &str,
@@ -1367,4 +1436,147 @@ fn parse_dt(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+
+pub fn is_generic_thread_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "jarvis" | "jarvis session" | "new thread" | "new chat" | "new session"
+        )
+}
+
+pub fn derive_thread_title_from_prompt(prompt: &str) -> String {
+    // Take first non-empty line outside fenced code blocks
+    let mut first_line = String::new();
+    let mut in_fence = false;
+    for raw_line in prompt.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        first_line = trimmed.to_string();
+        break;
+    }
+
+    if first_line.is_empty() {
+        return "New thread".to_string();
+    }
+
+    // Strip leading markdown heading / bullet / quote markers
+    let mut s = first_line
+        .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*' | '"' | '\'' | '`'))
+        .trim()
+        .to_string();
+
+    // Collapse internal whitespace
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // Strip common conversational filler prefixes (iteratively up to 2 passes)
+    let prefixes = [
+        "hey jarvis,",
+        "hey jarvis ",
+        "hi jarvis,",
+        "hi jarvis ",
+        "hello jarvis,",
+        "hello jarvis ",
+        "jarvis,",
+        "jarvis ",
+        "please ",
+        "pls ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "help me ",
+        "i want you to ",
+        "i need you to ",
+        "i want to ",
+        "i need to ",
+    ];
+    for _ in 0..2 {
+        let lower = s.to_lowercase();
+        let mut stripped = false;
+        for prefix in prefixes {
+            if lower.starts_with(prefix) && s.len() > prefix.len() + 3 {
+                s = s[prefix.len()..].trim_start().to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    // Cut cleanly at sentence boundary if there's a long multi-sentence prompt
+    if let Some(pos) = s.find(". ").filter(|&p| p >= 12 && p <= 56) {
+        s.truncate(pos);
+    }
+
+    // Trim trailing punctuation
+    s = s
+        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ':' | ';' | ','))
+        .trim()
+        .to_string();
+
+    if s.is_empty() {
+        return "New thread".to_string();
+    }
+
+    // Capitalize first letter cleanly
+    let mut chars = s.chars();
+    let capitalized = match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    };
+
+    // Cap to ~52 chars on a word boundary
+    const MAX_LEN: usize = 52;
+    if capitalized.chars().count() <= MAX_LEN {
+        return capitalized;
+    }
+
+    let mut cut = String::new();
+    for word in capitalized.split_whitespace() {
+        let next_len = if cut.is_empty() {
+            word.chars().count()
+        } else {
+            cut.chars().count() + 1 + word.chars().count()
+        };
+        if next_len > MAX_LEN - 1 {
+            break;
+        }
+        if !cut.is_empty() {
+            cut.push(' ');
+        }
+        cut.push_str(word);
+    }
+    if cut.is_empty() {
+        cut = capitalized.chars().take(MAX_LEN - 1).collect();
+    }
+    format!("{cut}…")
+}
+
+pub fn sanitize_llm_thread_title(raw: &str) -> Option<String> {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let cleaned = line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | '-' | ' '))
+        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ':'))
+        .trim();
+    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = normalized.chars().count();
+    if count < 3 || count > 64 || is_generic_thread_title(&normalized) {
+        return None;
+    }
+    Some(normalized)
 }

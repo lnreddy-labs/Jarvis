@@ -966,9 +966,13 @@ async fn create_thread(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| {
-            rt.get_agent(agent_id)
-                .map(|a| a.meta.name)
-                .unwrap_or_else(|_| format!("{agent_id} session"))
+            if agent_id == "jarvis" {
+                "New thread".to_string()
+            } else {
+                rt.get_agent(agent_id)
+                    .map(|a| a.meta.name)
+                    .unwrap_or_else(|_| "New thread".to_string())
+            }
         });
 
     let opts = CreateThreadOptions {

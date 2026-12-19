@@ -350,4 +350,22 @@ impl ProviderRegistry {
 
         Ok((provider, model_override))
     }
+
+    /// Resolve a lightweight direct HTTP provider (non-sidecar) for fast background utility
+    /// tasks like auto-titling threads without spinning up a full Copilot SDK session.
+    pub fn resolve_fast_utility(&self) -> Option<(Arc<dyn ModelProvider>, Option<String>)> {
+        for preferred in ["gemini", "openai_compat"] {
+            if let Some(p) = self.providers.get(preferred) {
+                if p.metadata().configured {
+                    return Some((Arc::clone(p), None));
+                }
+            }
+        }
+        for (id, p) in &self.providers {
+            if id != "copilot" && p.metadata().configured {
+                return Some((Arc::clone(p), None));
+            }
+        }
+        None
+    }
 }
