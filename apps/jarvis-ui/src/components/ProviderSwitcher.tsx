@@ -125,11 +125,7 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({
   const triggerText = !connected
     ? "Daemon offline"
     : providersStatus
-      ? activeModel
-        ? displayProviderName.includes(activeModel)
-          ? displayProviderName
-          : `${displayProviderName} · ${activeModel}`
-        : displayProviderName
+      ? activeModel || displayProviderName
       : fallbackProviderName;
 
   const triggerTitle = !connected

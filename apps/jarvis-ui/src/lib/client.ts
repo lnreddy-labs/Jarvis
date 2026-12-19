@@ -23,6 +23,10 @@ import type {
   ThreadRecord,
   ThreadWorkspacePatch,
   UpsertAutomationRequest,
+  WorkspaceDiffResponse,
+  WorkspaceExecResponse,
+  WorkspaceFileResponse,
+  WorkspaceTreeResponse,
 } from "../types/jarvis";
 
 function resolveDefaultBase(): string {
@@ -370,6 +374,47 @@ export class JarvisClient {
 
   getSubagent(id: string): Promise<SubagentRunRecord> {
     return this.request(`/api/subagents/${encodeURIComponent(id)}`);
+  }
+
+  getWorkspaceTree(
+    root?: string | null,
+    path?: string,
+    showHidden = false
+  ): Promise<WorkspaceTreeResponse> {
+    const params = new URLSearchParams();
+    if (root) params.set("root", root);
+    if (path) params.set("path", path);
+    if (showHidden) params.set("show_hidden", "true");
+    return this.request(`/api/workspace/tree?${params.toString()}`);
+  }
+
+  getWorkspaceFile(root: string | null | undefined, path: string): Promise<WorkspaceFileResponse> {
+    const params = new URLSearchParams();
+    if (root) params.set("root", root);
+    params.set("path", path);
+    return this.request(`/api/workspace/file?${params.toString()}`);
+  }
+
+  getWorkspaceDiff(root: string | null | undefined, path: string): Promise<WorkspaceDiffResponse> {
+    const params = new URLSearchParams();
+    if (root) params.set("root", root);
+    params.set("path", path);
+    return this.request(`/api/workspace/diff?${params.toString()}`);
+  }
+
+  execWorkspaceCommand(
+    workingDirectory: string | null | undefined,
+    command: string,
+    timeoutSecs = 30
+  ): Promise<WorkspaceExecResponse> {
+    return this.request("/api/workspace/exec", {
+      method: "POST",
+      body: JSON.stringify({
+        working_directory: workingDirectory || undefined,
+        command,
+        timeout_secs: timeoutSecs,
+      }),
+    });
   }
 
   connectEventStream(

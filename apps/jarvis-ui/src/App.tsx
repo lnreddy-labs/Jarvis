@@ -3,9 +3,9 @@ import { AgentStudio } from "./components/AgentStudio";
 import { ApprovalQueue } from "./components/ApprovalQueue";
 import { AutomationsView } from "./components/AutomationsView";
 import { CommandPalette } from "./components/CommandPalette";
-import { EventStream } from "./components/EventStream";
 import { IntegrationsPanel } from "./components/IntegrationsPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
+import { RightPanel } from "./components/RightPanel";
 import { Sidebar } from "./components/Sidebar";
 import { SubagentMonitor } from "./components/SubagentMonitor";
 import { ThreadChat } from "./components/ThreadChat";
@@ -26,6 +26,7 @@ import type {
   MemoryRecord,
   MessageRecord,
   ProvidersStatusResponse,
+  RightPanelTab,
   RunRecord,
   StandingRule,
   SubagentRunRecord,
@@ -74,6 +75,26 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
   const [sidebarOpen, setSidebarOpen] = useState(!initialVp.isMobile);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>(() => {
+    try {
+      const saved = window.localStorage.getItem("jarvis.rightPanel.tab");
+      if (saved === "files" || saved === "terminal" || saved === "browser" || saved === "tasks") {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return "files";
+  });
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("jarvis.rightPanel.width"));
+      if (saved >= 320 && saved <= 720) return saved;
+    } catch {
+      // ignore
+    }
+    return 410;
+  });
   const [splitMode, setSplitMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -910,6 +931,49 @@ export const App: React.FC = () => {
     setInspectorOpen((prev) => !prev);
   };
 
+  const handleSelectRightPanelTab = (tab: RightPanelTab) => {
+    setRightPanelTab(tab);
+    try {
+      window.localStorage.setItem("jarvis.rightPanel.tab", tab);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleStartRightResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = rightPanelWidth;
+    const onMove = (ev: MouseEvent) => {
+      const delta = startX - ev.clientX;
+      const clamped = Math.max(320, Math.min(720, startWidth + delta));
+      setRightPanelWidth(clamped);
+    };
+    const onUp = (ev: MouseEvent) => {
+      const delta = startX - ev.clientX;
+      const clamped = Math.max(320, Math.min(720, startWidth + delta));
+      try {
+        window.localStorage.setItem("jarvis.rightPanel.width", String(clamped));
+      } catch {
+        // ignore
+      }
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  };
+
+  const handleSendFromRightPanel = (promptText: string) => {
+    if (!selectedThreadId) return;
+    setActiveTab("chat");
+    void handleSendMessage(selectedThreadId, promptText, false);
+  };
+
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
   const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
@@ -947,6 +1011,7 @@ export const App: React.FC = () => {
       className={`shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${
         inspectorOpen ? "" : "inspector-collapsed"
       } ${isCompact ? "is-compact" : ""} ${isMobile ? "is-mobile" : ""}`}
+      style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
     >
       {isMobile && (
         <header className="mobile-topbar">
@@ -1119,6 +1184,7 @@ export const App: React.FC = () => {
                   if (isMobile) {
                     setActiveTab("subagents");
                   } else {
+                    handleSelectRightPanelTab("tasks");
                     setInspectorOpen(true);
                   }
                 }}
@@ -1173,6 +1239,7 @@ export const App: React.FC = () => {
                   }
                   onInspectSubagent={(subId) => {
                     setSelectedSubagentId(subId);
+                    handleSelectRightPanelTab("tasks");
                     setInspectorOpen(true);
                   }}
                   onOpenSubagentMonitor={() => setActiveTab("subagents")}
@@ -1282,58 +1349,37 @@ export const App: React.FC = () => {
       </main>
 
       {inspectorOpen && (
-        <aside className="right-panel" aria-label="Telemetry Inspector">
-          <div className="inspector-header">
-            <span className="section-label" style={{ marginBottom: 0 }}>
-              {selectedSubagentId && subagents.some((s) => s.id === selectedSubagentId)
-                ? "SUBAGENT INSPECTOR"
-                : "TRIAGE & TELEMETRY"}
-            </span>
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              title="Collapse Inspector (Cmd/Ctrl + \)"
-              onClick={() => setInspectorOpen(false)}
-            >
-              Hide
-            </button>
-          </div>
-          {selectedSubagentId && subagents.some((s) => s.id === selectedSubagentId) ? (
-            <SubagentMonitor
-              mode="drawer"
-              subagents={subagents}
-              threads={threads}
-              activeThreadId={selectedThreadId}
-              selectedSubagentId={selectedSubagentId}
-              streamingById={subagentStreamingById}
-              reasoningById={subagentReasoningById}
-              onSelectSubagent={setSelectedSubagentId}
-              onOpenThread={handleSelectThread}
-              onExpandFullMonitor={(id) => {
-                setSelectedSubagentId(id);
-                setActiveTab("subagents");
-                setInspectorOpen(false);
-              }}
-            />
-          ) : (
-            <>
-              <ApprovalQueue
-                approvals={approvals}
-                rules={rules}
-                onDecide={handleDecideApproval}
-                onRevokeRule={handleRevokeRule}
-                onOpenThread={handleSelectThread}
-              />
-              <EventStream
-                events={events}
-                runs={runs}
-                activeThreadId={selectedThreadId}
-                activeAgentId={selectedThread?.agent_id ?? null}
-                onReplayRun={handleReplayRun}
-              />
-            </>
-          )}
-        </aside>
+        <RightPanel
+          activeTab={rightPanelTab}
+          onSelectTab={handleSelectRightPanelTab}
+          onClose={() => setInspectorOpen(false)}
+          width={rightPanelWidth}
+          onStartResize={handleStartRightResize}
+          thread={selectedThread}
+          threads={threads}
+          messages={messages}
+          defaultWorkingDirectory={harnessStatus?.default_working_directory ?? ""}
+          approvals={approvals}
+          rules={rules}
+          runs={runs}
+          events={events}
+          subagents={subagents}
+          selectedSubagentId={selectedSubagentId}
+          subagentStreamingById={subagentStreamingById}
+          subagentReasoningById={subagentReasoningById}
+          onSelectSubagent={setSelectedSubagentId}
+          onExpandSubagentMonitor={(id) => {
+            setSelectedSubagentId(id);
+            setActiveTab("subagents");
+            setInspectorOpen(false);
+          }}
+          onDecideApproval={handleDecideApproval}
+          onRevokeRule={handleRevokeRule}
+          onOpenThread={handleSelectThread}
+          onCancelRun={handleCancelRun}
+          onReplayRun={handleReplayRun}
+          onSendToChat={handleSendFromRightPanel}
+        />
       )}
 
       <CommandPalette

@@ -193,6 +193,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/subagents", get(list_subagents))
         .route("/api/subagents/:id", get(get_subagent))
+        .route("/api/workspace/tree", get(workspace_tree))
+        .route("/api/workspace/file", get(workspace_file))
+        .route("/api/workspace/diff", get(workspace_diff))
+        .route("/api/workspace/exec", post(workspace_exec))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(runtime)
@@ -1734,4 +1738,520 @@ fn agent_raw_payload(rt: &AgentRuntime, def: &AgentDefinition, raw: String) -> s
         },
         "runbook": def.instructions,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Context APIs (Files Explorer, Git Changes/Diff, Session Terminal)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceTreeQuery {
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    show_hidden: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceFileQuery {
+    #[serde(default)]
+    root: Option<String>,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceExecRequest {
+    #[serde(default)]
+    working_directory: Option<String>,
+    command: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceChangedFile {
+    path: String,
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceEntry {
+    name: String,
+    rel_path: String,
+    is_dir: bool,
+    size: u64,
+    git_status: Option<String>,
+}
+
+fn resolve_workspace_root(rt: &AgentRuntime, requested: Option<&str>) -> Result<PathBuf, String> {
+    let raw = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rt.default_working_directory);
+    let path = PathBuf::from(raw);
+    let canon = fs::canonicalize(&path)
+        .map_err(|err| format!("workspace directory `{raw}` is not accessible: {err}"))?;
+    if !canon.is_dir() {
+        return Err(format!("workspace path `{raw}` is not a directory"));
+    }
+    Ok(canon)
+}
+
+fn resolve_contained_path(root: &PathBuf, rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim().trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Ok(root.clone());
+    }
+    let joined = root.join(trimmed);
+    let canon = fs::canonicalize(&joined)
+        .map_err(|err| format!("path `{trimmed}` not found: {err}"))?;
+    if !canon.starts_with(root) {
+        return Err("path escapes workspace root".to_string());
+    }
+    Ok(canon)
+}
+
+fn strip_windows_verbatim(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn normalize_rel_slashes(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+async fn read_git_info(root: &PathBuf) -> (bool, Option<String>, Vec<WorkspaceChangedFile>) {
+    let branch_out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(root)
+            .output(),
+    )
+    .await;
+
+    let (is_git_repo, branch) = match branch_out {
+        Ok(Ok(out)) if out.status.success() => {
+            let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (true, if b.is_empty() { None } else { Some(b) })
+        }
+        _ => return (false, None, Vec::new()),
+    };
+
+    let status_out = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::process::Command::new("git")
+            .args(["status", "--porcelain", "-uall"])
+            .current_dir(root)
+            .output(),
+    )
+    .await;
+
+    let mut changed = Vec::new();
+    if let Ok(Ok(out)) = status_out {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let code = line[..2].trim();
+                let mut file_part = line[3..].trim();
+                if let Some((_, rhs)) = file_part.split_once(" -> ") {
+                    file_part = rhs.trim();
+                }
+                let clean_path = file_part.trim_matches('"').replace('\\', "/");
+                if clean_path.is_empty() {
+                    continue;
+                }
+                let status = if code == "??" {
+                    "U".to_string()
+                } else if code.contains('D') {
+                    "D".to_string()
+                } else if code.contains('A') {
+                    "A".to_string()
+                } else if code.contains('R') {
+                    "R".to_string()
+                } else {
+                    "M".to_string()
+                };
+                changed.push(WorkspaceChangedFile {
+                    path: clean_path,
+                    status,
+                });
+                if changed.len() >= 300 {
+                    break;
+                }
+            }
+        }
+    }
+
+    (is_git_repo, branch, changed)
+}
+
+const SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".next",
+    "__pycache__",
+    ".vite",
+];
+
+async fn workspace_tree(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<WorkspaceTreeQuery>,
+) -> impl IntoResponse {
+    let root = match resolve_workspace_root(&rt, q.root.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+
+    let rel = q.path.as_deref().unwrap_or("").trim();
+    let target_dir = match resolve_contained_path(&root, rel) {
+        Ok(d) if d.is_dir() => d,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "target path is not a directory" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+
+    let (is_git_repo, git_branch, changed_files) = read_git_info(&root).await;
+    let mut status_by_path: HashMap<String, String> = HashMap::new();
+    for cf in &changed_files {
+        status_by_path.insert(cf.path.clone(), cf.status.clone());
+    }
+
+    let read_dir = match fs::read_dir(&target_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to read directory: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut entries = Vec::new();
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        let meta = match item.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let is_dir = meta.is_dir();
+        if !q.show_hidden && is_dir && SKIPPED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let full = item.path();
+        let rel_path = full
+            .strip_prefix(&root)
+            .map(normalize_rel_slashes)
+            .unwrap_or_else(|_| name.clone());
+
+        let git_status = if is_dir {
+            let prefix = format!("{rel_path}/");
+            changed_files
+                .iter()
+                .find(|c| c.path.starts_with(&prefix))
+                .map(|_| "M".to_string())
+        } else {
+            status_by_path.get(&rel_path).cloned()
+        };
+
+        entries.push(WorkspaceEntry {
+            name,
+            rel_path,
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            git_status,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    let current_rel = target_dir
+        .strip_prefix(&root)
+        .map(normalize_rel_slashes)
+        .unwrap_or_default();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "root": strip_windows_verbatim(&root),
+            "path": current_rel,
+            "is_git_repo": is_git_repo,
+            "git_branch": git_branch,
+            "changed_files": changed_files,
+            "entries": entries,
+        })),
+    )
+        .into_response()
+}
+
+async fn workspace_file(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> impl IntoResponse {
+    let root = match resolve_workspace_root(&rt, q.root.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+    let target = match resolve_contained_path(&root, &q.path) {
+        Ok(p) if p.is_file() => p,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "target path is not a file" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": err }))).into_response();
+        }
+    };
+
+    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    let bytes = match fs::read(&target) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to read file: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let size = bytes.len();
+    let truncated = size > MAX_PREVIEW_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_PREVIEW_BYTES]
+    } else {
+        &bytes[..]
+    };
+    let is_binary = slice.iter().take(4096).any(|&b| b == 0);
+    let content = if is_binary {
+        String::new()
+    } else {
+        String::from_utf8_lossy(slice).to_string()
+    };
+    let line_count = if is_binary {
+        0
+    } else {
+        content.lines().count()
+    };
+    let rel_path = target
+        .strip_prefix(&root)
+        .map(normalize_rel_slashes)
+        .unwrap_or_else(|_| q.path.clone());
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| rel_path.clone());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "path": rel_path,
+            "name": name,
+            "size": size,
+            "truncated": truncated,
+            "is_binary": is_binary,
+            "line_count": line_count,
+            "content": content,
+        })),
+    )
+        .into_response()
+}
+
+async fn workspace_diff(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> impl IntoResponse {
+    let root = match resolve_workspace_root(&rt, q.root.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+    let rel = q.path.trim().trim_start_matches(['/', '\\']).replace('\\', "/");
+    if rel.is_empty() || rel.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid relative file path" })),
+        )
+            .into_response();
+    }
+
+    // Try unstaged diff first, then staged diff, then synthesize added diff for untracked files
+    let unstaged = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .args(["diff", "--no-color", "--", &rel])
+            .current_dir(&root)
+            .output(),
+    )
+    .await;
+
+    let mut diff_text = match unstaged {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
+        _ => String::new(),
+    };
+
+    if diff_text.trim().is_empty() {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::process::Command::new("git")
+                .args(["diff", "--cached", "--no-color", "--", &rel])
+                .current_dir(&root)
+                .output(),
+        )
+        .await
+        {
+            if out.status.success() {
+                diff_text = String::from_utf8_lossy(&out.stdout).to_string();
+            }
+        }
+    }
+
+    if diff_text.trim().is_empty() {
+        if let Ok(target) = resolve_contained_path(&root, &rel) {
+            if target.is_file() {
+                if let Ok(bytes) = fs::read(&target) {
+                    let slice = &bytes[..bytes.len().min(128 * 1024)];
+                    if !slice.iter().take(4096).any(|&b| b == 0) {
+                        let text = String::from_utf8_lossy(slice);
+                        let lines: Vec<String> = text.lines().map(|l| format!("+{l}")).collect();
+                        diff_text = format!(
+                            "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n{}",
+                            lines.len(),
+                            lines.join("\n")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "path": rel,
+            "diff": diff_text,
+        })),
+    )
+        .into_response()
+}
+
+async fn workspace_exec(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<WorkspaceExecRequest>,
+) -> impl IntoResponse {
+    let command = req.command.trim();
+    if command.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "command cannot be empty" })),
+        )
+            .into_response();
+    }
+
+    let root = match resolve_workspace_root(&rt, req.working_directory.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+
+    let timeout_secs = req.timeout_secs.unwrap_or(30).clamp(1, 120);
+    let started = std::time::Instant::now();
+    const CWD_MARKER: &str = "__JARVIS_CWD__=";
+
+    let mut cmd = if cfg!(windows) {
+        let wrapped = format!(
+            "$__jarvis_ec = 0; try {{ {command}; if ($null -ne $LASTEXITCODE) {{ $__jarvis_ec = $LASTEXITCODE }} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $__jarvis_ec = 1 }}; Write-Output ('{CWD_MARKER}' + (Get-Location).Path); exit $__jarvis_ec"
+        );
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
+        c
+    } else {
+        let wrapped = format!(
+            "{command}\n__ec=$?\nprintf '\\n{CWD_MARKER}%s\\n' \"$PWD\"\nexit $__ec"
+        );
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-lc", &wrapped]);
+        c
+    };
+    cmd.current_dir(&root);
+
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(output)) => {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let mut next_cwd = strip_windows_verbatim(&root);
+            let mut clean_lines: Vec<&str> = Vec::new();
+            for line in raw_stdout.lines() {
+                if let Some(rest) = line.trim().strip_prefix(CWD_MARKER) {
+                    let trimmed = rest.trim();
+                    if !trimmed.is_empty() {
+                        next_cwd = trimmed.to_string();
+                    }
+                } else {
+                    clean_lines.push(line);
+                }
+            }
+            let stdout = clean_lines.join("\n");
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let exit_code = output.status.code().unwrap_or(-1);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "cwd": next_cwd,
+                    "command": command,
+                    "exit_code": exit_code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "duration_ms": duration_ms,
+                    "timed_out": false,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to execute command: {err}") })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::OK,
+            Json(json!({
+                "cwd": strip_windows_verbatim(&root),
+                "command": command,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": format!("Command timed out after {timeout_secs}s"),
+                "duration_ms": started.elapsed().as_millis() as u64,
+                "timed_out": true,
+            })),
+        )
+            .into_response(),
+    }
 }

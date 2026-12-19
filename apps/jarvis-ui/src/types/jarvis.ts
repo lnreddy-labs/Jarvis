@@ -427,3 +427,52 @@ export interface UpsertAutomationRequest {
   mcp_servers: string[];
   max_steps?: number;
 }
+
+export type RightPanelTab = "files" | "terminal" | "browser" | "tasks";
+
+export interface WorkspaceChangedFile {
+  path: string;
+  status: "M" | "A" | "D" | "U" | "R" | string;
+}
+
+export interface WorkspaceEntry {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+  git_status: string | null;
+}
+
+export interface WorkspaceTreeResponse {
+  root: string;
+  path: string;
+  is_git_repo: boolean;
+  git_branch: string | null;
+  changed_files: WorkspaceChangedFile[];
+  entries: WorkspaceEntry[];
+}
+
+export interface WorkspaceFileResponse {
+  path: string;
+  name: string;
+  size: number;
+  truncated: boolean;
+  is_binary: boolean;
+  line_count: number;
+  content: string;
+}
+
+export interface WorkspaceDiffResponse {
+  path: string;
+  diff: string;
+}
+
+export interface WorkspaceExecResponse {
+  cwd: string;
+  command: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  timed_out: boolean;
+}
