@@ -2537,10 +2537,16 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
           : ok
             ? "ok"
             : params.error ?? "Tool execution failed";
+      const errStr = params.error ? String(params.error) : "";
+      const resultType = ok
+        ? "success"
+        : errStr.toLowerCase().startsWith("rejected")
+          ? "rejected"
+          : "failure";
       pending.resolve({
         textResultForLlm: resultText,
-        resultType: ok ? "success" : "failure",
-        ...(params.error ? { error: String(params.error) } : {}),
+        resultType,
+        ...(errStr ? { error: errStr } : {}),
       });
       sendResult(id, { resolved: true, invocation_id: invocationId });
     } else {

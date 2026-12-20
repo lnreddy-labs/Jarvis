@@ -11,7 +11,7 @@ use jarvis_core::{
     CorrelationContext, EventKind, RunRecord, RunStatus, TriggerSpec, UpdateThreadRequest,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,6 +90,176 @@ pub fn is_destructive_app_tool(tool_name: &str) -> bool {
             | "jarvis_delete_thread"
             | "jarvis_kb_delete"
     )
+}
+
+/// Evaluates whether a Jarvis control-plane app tool call requires explicit human approval
+/// before execution. Enforced directly inside `jarvisd` across all thread permission modes
+/// (`manual`, `assisted`, and `allow-all`) so agents cannot silently override user-disabled
+/// MCP servers, escalate thread permissions, or execute destructive deletions.
+pub fn app_tool_approval_reason(
+    rt: &AgentRuntime,
+    ctx: &AppToolContext,
+    tool_name: &str,
+    args: &Value,
+) -> Option<String> {
+    match tool_name {
+        "jarvis_delete_mcp" => {
+            let name = opt_str(args, "name").unwrap_or("<unknown>");
+            Some(format!(
+                "Permanently delete MCP server `{name}` from mcp.json"
+            ))
+        }
+        "jarvis_delete_thread" => {
+            let tid = opt_str(args, "thread_id").unwrap_or("<unknown>");
+            Some(format!("Permanently delete thread `{tid}`"))
+        }
+        "jarvis_delete_automation" => {
+            let id = opt_str(args, "id").unwrap_or("<unknown>");
+            Some(format!("Permanently delete automation `{id}`"))
+        }
+        "jarvis_kb_delete" => {
+            let path = opt_str(args, "path").unwrap_or("<unknown>");
+            Some(format!("Delete Knowledge Base page `{path}`"))
+        }
+        "jarvis_manage_mcp" => {
+            let action = opt_str(args, "action").unwrap_or("");
+            let name = opt_str(args, "name").unwrap_or("<unknown>");
+            let apply_thread = opt_bool(args, "apply_to_current_thread").unwrap_or(false);
+            let thread_suffix = if apply_thread {
+                " and update current thread"
+            } else {
+                ""
+            };
+            match action {
+                "toggle" => {
+                    let verb = match opt_bool(args, "enabled") {
+                        Some(true) => "Enable",
+                        Some(false) => "Disable",
+                        None => "Toggle",
+                    };
+                    Some(format!("{verb} MCP server `{name}`{thread_suffix}"))
+                }
+                "add" => Some(format!(
+                    "Add MCP server `{name}` to mcp.json{thread_suffix}"
+                )),
+                "update" => Some(format!(
+                    "Update MCP server `{name}` configuration{thread_suffix}"
+                )),
+                "check" => {
+                    let srv = rt.mcp_store.get(name)?;
+                    let attached_to_thread = rt
+                        .db
+                        .get_thread(&ctx.thread_id)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.enabled_mcp_servers.iter().any(|m| m == name))
+                        .unwrap_or(false);
+                    if !srv.enabled || !attached_to_thread {
+                        Some(format!(
+                            "Live-probe disabled or unattached MCP server `{name}`"
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        "jarvis_manage_thread" => {
+            let action = opt_str(args, "action").unwrap_or("");
+            let mut reasons: Vec<String> = Vec::new();
+            match action {
+                "update" => {
+                    let thread_id = opt_str(args, "thread_id").unwrap_or(&ctx.thread_id);
+                    let existing = rt.db.get_thread(thread_id).ok().flatten();
+                    if let Some(requested_mcps) = opt_string_vec(args, "enabled_mcp_servers") {
+                        let requested_set: BTreeSet<String> =
+                            requested_mcps.into_iter().collect();
+                        let current_set: BTreeSet<String> = existing
+                            .as_ref()
+                            .map(|t| t.enabled_mcp_servers.iter().cloned().collect())
+                            .unwrap_or_default();
+                        if requested_set != current_set {
+                            let added: Vec<String> =
+                                requested_set.difference(&current_set).cloned().collect();
+                            let removed: Vec<String> =
+                                current_set.difference(&requested_set).cloned().collect();
+                            if !added.is_empty() && !removed.is_empty() {
+                                reasons.push(format!(
+                                    "change MCP servers on thread `{thread_id}` (+[{}], -[{}])",
+                                    added.join(", "),
+                                    removed.join(", ")
+                                ));
+                            } else if !added.is_empty() {
+                                reasons.push(format!(
+                                    "attach MCP server(s) [{}] to thread `{thread_id}`",
+                                    added.join(", ")
+                                ));
+                            } else if !removed.is_empty() {
+                                reasons.push(format!(
+                                    "detach MCP server(s) [{}] from thread `{thread_id}`",
+                                    removed.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(raw_pm) = opt_str(args, "permission_mode") {
+                        let new_pm = normalize_permission_mode(raw_pm);
+                        let old_pm = existing
+                            .as_ref()
+                            .map(|t| t.permission_mode.as_str())
+                            .unwrap_or("unknown");
+                        if new_pm != old_pm {
+                            reasons.push(format!(
+                                "change thread `{thread_id}` permission mode from `{old_pm}` to `{new_pm}`"
+                            ));
+                        }
+                    }
+                    if !reasons.is_empty() {
+                        Some(format!("Modify thread settings: {}", reasons.join("; ")))
+                    } else {
+                        None
+                    }
+                }
+                "create" => {
+                    if opt_str(args, "permission_mode")
+                        .map(normalize_permission_mode)
+                        .as_deref()
+                        == Some("allow-all")
+                    {
+                        reasons.push("permission mode `allow-all`".to_string());
+                    }
+                    if let Some(requested_mcps) = opt_string_vec(args, "enabled_mcp_servers") {
+                        let disabled_req: Vec<String> = requested_mcps
+                            .into_iter()
+                            .filter(|name| {
+                                rt.mcp_store
+                                    .get(name)
+                                    .map(|s| !s.enabled)
+                                    .unwrap_or(false)
+                            })
+                            .collect();
+                        if !disabled_req.is_empty() {
+                            reasons.push(format!(
+                                "disabled MCP server(s) [{}]",
+                                disabled_req.join(", ")
+                            ));
+                        }
+                    }
+                    if !reasons.is_empty() {
+                        Some(format!(
+                            "Create thread with elevated settings: {}",
+                            reasons.join("; ")
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn spec(
@@ -199,7 +369,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_manage_thread",
             "Manage Jarvis Thread",
-            "Create a new thread, update thread settings (title, working_directory, permission_mode, agent_mode, enabled_mcp_servers, model), send a message to wake/instruct another thread, or cancel active runs on a thread.",
+            "Create a new thread, update thread settings (title, working_directory, permission_mode, agent_mode, enabled_mcp_servers, model), send a message to wake/instruct another thread, or cancel active runs on a thread. Changing `enabled_mcp_servers` or `permission_mode` requires explicit user approval — never attach disabled/unattached MCP servers or escalate permission modes proactively without the user asking.",
             json!({
                 "type": "object",
                 "required": ["action"],
@@ -253,7 +423,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_delete_thread",
             "Delete Jarvis Thread",
-            "Permanently delete a Jarvis thread (canceling any active runs and deleting its harness session). Cannot delete the currently executing thread.",
+            "Permanently delete a Jarvis thread (canceling any active runs and deleting its harness session). Cannot delete the currently executing thread. Always requires explicit user approval.",
             json!({
                 "type": "object",
                 "required": ["thread_id"],
@@ -261,7 +431,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                     "thread_id": { "type": "string", "description": "Thread ID to delete." }
                 }
             }),
-            false,
+            true,
             false,
         ),
         // ---- Agents & Automations ----
@@ -389,7 +559,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_delete_automation",
             "Delete Automation",
-            "Permanently delete an automation/agent directory and reconcile the live scheduler. Cannot delete the primary `jarvis` agent.",
+            "Permanently delete an automation/agent directory and reconcile the live scheduler. Cannot delete the primary `jarvis` agent. Always requires explicit user approval.",
             json!({
                 "type": "object",
                 "required": ["id"],
@@ -397,7 +567,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                     "id": { "type": "string", "description": "Automation/agent ID to delete." }
                 }
             }),
-            false,
+            true,
             false,
         ),
         // ---- Subagents, Traces, Runs & Approvals ----
@@ -506,7 +676,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_manage_mcp",
             "Configure or Probe MCP Server",
-            "Add, update, toggle, or live-probe an MCP server in Jarvis mcp.json. Use `${env:VAR_NAME}` placeholders for API keys/tokens rather than hardcoding secrets. Set `apply_to_current_thread: true` to also enable/disable it in the current thread.",
+            "Add, update, toggle, or live-probe an MCP server in Jarvis mcp.json. Use `${env:VAR_NAME}` placeholders for API keys/tokens rather than hardcoding secrets. Set `apply_to_current_thread: true` to also enable/disable it in the current thread. IMPORTANT: Adding, updating, toggling, or probing a disabled/unattached MCP server requires explicit user approval. NEVER call this proactively to re-enable a disabled MCP server just because a user's task would use it — tell the user the MCP server is disabled and ask for their permission first.",
             json!({
                 "type": "object",
                 "required": ["action", "name"],
@@ -541,7 +711,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_delete_mcp",
             "Delete MCP Server",
-            "Permanently remove an MCP server entry from Jarvis mcp.json.",
+            "Permanently remove an MCP server entry from Jarvis mcp.json. Always requires explicit user approval.",
             json!({
                 "type": "object",
                 "required": ["name"],
@@ -549,7 +719,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                     "name": { "type": "string", "description": "MCP server name to delete." }
                 }
             }),
-            false,
+            true,
             false,
         ),
         // ---- Memory & Personal Knowledge Base (LLM Wiki) ----
@@ -696,7 +866,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_kb_delete",
             "Delete Knowledge Base Page",
-            "Delete an obsolete page from the Personal Knowledge Base (protects `SCHEMA.md`, `index.md`, and `log.md`), rebuilds `index.md`, and logs the removal.",
+            "Delete an obsolete page from the Personal Knowledge Base (protects `SCHEMA.md`, `index.md`, and `log.md`), rebuilds `index.md`, and logs the removal. Always requires explicit user approval.",
             json!({
                 "type": "object",
                 "required": ["path"],
@@ -704,7 +874,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                     "path": { "type": "string", "description": "Relative path of the page to delete." }
                 }
             }),
-            false,
+            true,
             false,
         ),
     ]
@@ -3032,5 +3202,246 @@ mod tests {
         .await
         .expect("delete memory");
         assert_eq!(del_mem["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn control_plane_approval_policy_gates_mcp_and_permission_changes() {
+        let (_dir, rt, ctx) = make_test_runtime();
+
+        // Seed two MCP servers: `time` (disabled) and `fetch` (enabled + attached to thread)
+        rt.mcp_store
+            .add_server(McpServerConfig {
+                name: "time".to_string(),
+                transport_type: Some("stdio".to_string()),
+                command: "uvx".to_string(),
+                args: vec!["mcp-server-time".to_string()],
+                url: None,
+                headers: HashMap::new(),
+                env: HashMap::new(),
+                cwd: None,
+                tools: Vec::new(),
+                timeout_ms: None,
+                description: None,
+                category: None,
+                enabled: false,
+            })
+            .expect("seed disabled time mcp");
+        rt.mcp_store
+            .add_server(McpServerConfig {
+                name: "fetch".to_string(),
+                transport_type: Some("stdio".to_string()),
+                command: "uvx".to_string(),
+                args: vec!["mcp-server-fetch".to_string()],
+                url: None,
+                headers: HashMap::new(),
+                env: HashMap::new(),
+                cwd: None,
+                tools: Vec::new(),
+                timeout_ms: None,
+                description: None,
+                category: None,
+                enabled: true,
+            })
+            .expect("seed enabled fetch mcp");
+        sync_mcp_on_thread(&rt, &ctx.thread_id, "fetch", true).expect("attach fetch to thread");
+
+        // Read-only listing is never gated
+        assert!(app_tool_approval_reason(&rt, &ctx, "jarvis_list_mcps", &json!({})).is_none());
+
+        // Probing an already-enabled & thread-attached MCP is frictionless
+        assert!(app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_mcp",
+            &json!({ "action": "check", "name": "fetch" })
+        )
+        .is_none());
+
+        // Probing a disabled MCP IS gated
+        let check_disabled = app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_mcp",
+            &json!({ "action": "check", "name": "time" }),
+        );
+        assert!(check_disabled.is_some());
+
+        // Toggling, adding, or updating an MCP is ALWAYS gated
+        let toggle_reason = app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_mcp",
+            &json!({
+                "action": "toggle",
+                "name": "time",
+                "enabled": true,
+                "apply_to_current_thread": true
+            }),
+        )
+        .expect("toggle must require approval");
+        assert!(toggle_reason.contains("Enable MCP server `time`"));
+        assert!(app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_mcp",
+            &json!({ "action": "add", "name": "new-srv", "command": "npx" })
+        )
+        .is_some());
+        assert!(app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_mcp",
+            &json!({ "action": "update", "name": "fetch", "description": "updated" })
+        )
+        .is_some());
+
+        // Thread rename is frictionless, but attaching MCPs or changing permission_mode is gated
+        assert!(app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_thread",
+            &json!({ "action": "update", "title": "Renamed Thread" })
+        )
+        .is_none());
+        let attach_reason = app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_thread",
+            &json!({ "action": "update", "enabled_mcp_servers": ["fetch", "time"] }),
+        )
+        .expect("attaching mcp via manage_thread must require approval");
+        assert!(attach_reason.contains("time"));
+
+        let perm_reason = app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_manage_thread",
+            &json!({ "action": "update", "permission_mode": "allow-all" }),
+        )
+        .expect("changing permission_mode must require approval");
+        assert!(perm_reason.contains("allow-all"));
+
+        // Destructive deletes remain gated
+        for (tool, args) in [
+            ("jarvis_delete_mcp", json!({ "name": "time" })),
+            ("jarvis_delete_thread", json!({ "thread_id": "t-1" })),
+            ("jarvis_delete_automation", json!({ "id": "a-1" })),
+            ("jarvis_kb_delete", json!({ "path": "wiki/x.md" })),
+        ] {
+            assert!(
+                app_tool_approval_reason(&rt, &ctx, tool, &args).is_some(),
+                "{tool} must require approval"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn harness_app_tool_approval_gate_blocks_reject_and_runs_approve() {
+        let (_dir, rt, ctx) = make_test_runtime();
+
+        rt.mcp_store
+            .add_server(McpServerConfig {
+                name: "time".to_string(),
+                transport_type: Some("stdio".to_string()),
+                command: "uvx".to_string(),
+                args: vec!["mcp-server-time".to_string()],
+                url: None,
+                headers: HashMap::new(),
+                env: HashMap::new(),
+                cwd: None,
+                tools: Vec::new(),
+                timeout_ms: None,
+                description: None,
+                category: None,
+                enabled: false,
+            })
+            .expect("seed disabled time mcp");
+
+        // 1. Rejection leaves `time` disabled and returns explicit rejection error to LLM
+        let rt_call = Arc::clone(&rt);
+        let ctx_call = ctx.clone();
+        let reject_task = tokio::spawn(async move {
+            rt_call
+                .execute_harness_app_tool(
+                    &ctx_call,
+                    "jarvis_manage_mcp",
+                    &json!({
+                        "action": "toggle",
+                        "name": "time",
+                        "enabled": true,
+                        "apply_to_current_thread": true
+                    }),
+                    1,
+                )
+                .await
+        });
+
+        // Wait until the pending approval is persisted
+        let mut approval_id = None;
+        for _ in 0..40 {
+            let pending = rt.db.list_approvals(true).unwrap();
+            if let Some(a) = pending.first() {
+                approval_id = Some(a.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let aid = approval_id.expect("approval should be created for toggle");
+        rt.resolve_approval(&aid, false, "once", Some("Keep time off".to_string()))
+            .await
+            .expect("reject approval");
+
+        let (ok, text, err) = reject_task.await.expect("join reject task");
+        assert!(!ok);
+        assert!(text.contains("Rejected by user"));
+        assert!(text.contains("Keep time off"));
+        assert_eq!(err.as_deref(), Some("Rejected by user"));
+        assert!(
+            !rt.mcp_store.get("time").unwrap().enabled,
+            "time MCP must remain disabled after rejection"
+        );
+
+        // 2. Approval enables `time` and attaches it to the thread
+        let rt_call2 = Arc::clone(&rt);
+        let ctx_call2 = ctx.clone();
+        let approve_task = tokio::spawn(async move {
+            rt_call2
+                .execute_harness_app_tool(
+                    &ctx_call2,
+                    "jarvis_manage_mcp",
+                    &json!({
+                        "action": "toggle",
+                        "name": "time",
+                        "enabled": true,
+                        "apply_to_current_thread": true
+                    }),
+                    2,
+                )
+                .await
+        });
+
+        let mut approval_id2 = None;
+        for _ in 0..40 {
+            let pending = rt.db.list_approvals(true).unwrap();
+            if let Some(a) = pending.first() {
+                approval_id2 = Some(a.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let aid2 = approval_id2.expect("second approval should be created");
+        rt.resolve_approval(&aid2, true, "once", None)
+            .await
+            .expect("approve approval");
+
+        let (ok2, text2, err2) = approve_task.await.expect("join approve task");
+        assert!(ok2, "expected approval execution to succeed, got: {text2}");
+        assert!(err2.is_none());
+        assert!(
+            rt.mcp_store.get("time").unwrap().enabled,
+            "time MCP should be enabled after approval"
+        );
+        let thread = rt.db.get_thread(&ctx.thread_id).unwrap().unwrap();
+        assert!(thread.enabled_mcp_servers.iter().any(|m| m == "time"));
     }
 }

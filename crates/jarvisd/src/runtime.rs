@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
 pub struct ActiveRunCancel {
@@ -40,12 +40,25 @@ pub struct ActiveRunCancel {
 }
 
 #[derive(Debug, Clone)]
+pub struct AppToolApprovalDecision {
+    pub approved: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ApprovalWakeup {
+    HarnessRpc,
+    InProcessTool(oneshot::Sender<AppToolApprovalDecision>),
+}
+
+#[derive(Debug)]
 pub struct PendingHarnessApproval {
     pub run_id: String,
     #[allow(dead_code)]
     pub thread_id: String,
     #[allow(dead_code)]
     pub agent_id: String,
+    pub wakeup: ApprovalWakeup,
 }
 
 #[derive(Debug, Clone)]
@@ -1021,9 +1034,16 @@ impl AgentRuntime {
             let _ = self
                 .db
                 .update_run(&pending.run_id, RunStatus::Running, 0, None);
-            self.harness
-                .respond_permission(approval_id, approved, scope, note)
-                .await?;
+            match pending.wakeup {
+                ApprovalWakeup::HarnessRpc => {
+                    self.harness
+                        .respond_permission(approval_id, approved, scope, note)
+                        .await?;
+                }
+                ApprovalWakeup::InProcessTool(tx) => {
+                    let _ = tx.send(AppToolApprovalDecision { approved, note });
+                }
+            }
             return Ok(decided);
         }
 
@@ -1163,6 +1183,108 @@ impl AgentRuntime {
         }
 
         Ok(decided)
+    }
+
+    /// Executes a Jarvis control-plane app tool during a live harness turn, enforcing
+    /// explicit human approval whenever `app_tool_approval_reason` flags the call
+    /// (across all thread permission modes: `manual`, `assisted`, and `allow-all`).
+    pub async fn execute_harness_app_tool(
+        self: &Arc<Self>,
+        ctx: &crate::app_tools::AppToolContext,
+        tool_name: &str,
+        arguments: &Value,
+        step_num: usize,
+    ) -> (bool, String, Option<String>) {
+        if let Some(reason) =
+            crate::app_tools::app_tool_approval_reason(self, ctx, tool_name, arguments)
+        {
+            let approval_id = uuid::Uuid::new_v4().to_string();
+            let (tx, rx) = oneshot::channel::<AppToolApprovalDecision>();
+
+            let approval = match self.db.create_approval_with_id(
+                &approval_id,
+                &ctx.run_id,
+                &ctx.thread_id,
+                &ctx.agent_id,
+                tool_name,
+                arguments.clone(),
+                &reason,
+            ) {
+                Ok(rec) => rec,
+                Err(err) => {
+                    error!(
+                        approval_id = %approval_id,
+                        tool = %tool_name,
+                        %err,
+                        "Failed to persist control-plane approval request; blocking tool execution"
+                    );
+                    let msg = format!("Failed to create approval gate for `{tool_name}`: {err}");
+                    return (false, format!("Error: {msg}"), Some(msg));
+                }
+            };
+
+            let _ = self.db.update_run(
+                &ctx.run_id,
+                RunStatus::WaitingApproval,
+                step_num,
+                None,
+            );
+            if let Ok(mut g) = self.pending_harness_approvals.write() {
+                g.insert(
+                    approval_id.clone(),
+                    PendingHarnessApproval {
+                        run_id: ctx.run_id.clone(),
+                        thread_id: ctx.thread_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        wakeup: ApprovalWakeup::InProcessTool(tx),
+                    },
+                );
+            }
+            let _ = self.bus.publish(BusEvent::new(
+                format!("approval.requested.{}", ctx.agent_id),
+                EventKind::ApprovalRequested,
+                Some(ctx.agent_id.clone()),
+                Some(ctx.thread_id.clone()),
+                Some(ctx.run_id.clone()),
+                ctx.correlation.clone(),
+                json!({ "approval": approval, "kind": "control_plane" }),
+            ));
+
+            match rx.await {
+                Ok(decision) if decision.approved => {}
+                Ok(decision) => {
+                    let note_suffix = decision
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!(" User note: {n}"))
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "Rejected by user: `{tool_name}` ({reason}) was not approved.{note_suffix} Do NOT retry or bypass this action via shell, PowerShell, or another tool; acknowledge the rejection clearly to the user."
+                    );
+                    return (false, msg, Some("Rejected by user".to_string()));
+                }
+                Err(_) => {
+                    let msg = format!(
+                        "Action `{tool_name}` was canceled before approval was granted."
+                    );
+                    return (false, msg, Some("Canceled".to_string()));
+                }
+            }
+        }
+
+        match crate::app_tools::execute_app_tool(self, ctx, tool_name, arguments).await {
+            Ok(val) => {
+                let text =
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                (true, text, None)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                (false, format!("Error: {msg}"), Some(msg))
+            }
+        }
     }
 
     pub async fn resolve_clarification(
@@ -2388,6 +2510,7 @@ impl AgentRuntime {
                                             run_id: c_run_id.clone(),
                                             thread_id: c_thread_id.clone(),
                                             agent_id: c_agent_id.clone(),
+                                            wakeup: ApprovalWakeup::HarnessRpc,
                                         },
                                     );
                                 }
@@ -2479,6 +2602,7 @@ impl AgentRuntime {
                         arguments,
                     } => {
                         let rt = Arc::clone(&consumer_runtime);
+                        let step_num = consumer_steps.load(Ordering::Acquire);
                         let ctx = crate::app_tools::AppToolContext {
                             agent_id: c_agent_id.clone(),
                             thread_id: c_thread_id.clone(),
@@ -2486,20 +2610,9 @@ impl AgentRuntime {
                             correlation: c_corr.clone(),
                         };
                         tokio::spawn(async move {
-                            let outcome =
-                                crate::app_tools::execute_app_tool(&rt, &ctx, &tool_name, &arguments)
-                                    .await;
-                            let (ok, result_text, err_msg) = match outcome {
-                                Ok(val) => {
-                                    let text = serde_json::to_string_pretty(&val)
-                                        .unwrap_or_else(|_| val.to_string());
-                                    (true, text, None)
-                                }
-                                Err(err) => {
-                                    let msg = err.to_string();
-                                    (false, format!("Error: {msg}"), Some(msg))
-                                }
-                            };
+                            let (ok, result_text, err_msg) = rt
+                                .execute_harness_app_tool(&ctx, &tool_name, &arguments, step_num)
+                                .await;
                             if let Err(send_err) = rt
                                 .harness
                                 .respond_tool_invocation(&invocation_id, ok, result_text, err_msg)
@@ -3036,8 +3149,29 @@ impl AgentRuntime {
                     finalize_canceled(run, step);
                     return;
                 }
-                let declared_risk = self.tools.declared_risk(&call.name);
-                match PolicyEvaluator::evaluate(agent, &call.name, declared_risk) {
+                let decision = if crate::app_tools::is_app_tool(&call.name) {
+                    let ctx = crate::app_tools::AppToolContext {
+                        agent_id: agent.meta.id.clone(),
+                        thread_id: thread_id.to_string(),
+                        run_id: run.id.clone(),
+                        correlation: correlation.clone(),
+                    };
+                    if let Some(reason) = crate::app_tools::app_tool_approval_reason(
+                        self,
+                        &ctx,
+                        &call.name,
+                        &call.arguments,
+                    ) {
+                        PolicyDecision::RequireApproval { reason }
+                    } else {
+                        let declared_risk = self.tools.declared_risk(&call.name);
+                        PolicyEvaluator::evaluate(agent, &call.name, declared_risk)
+                    }
+                } else {
+                    let declared_risk = self.tools.declared_risk(&call.name);
+                    PolicyEvaluator::evaluate(agent, &call.name, declared_risk)
+                };
+                match decision {
                     PolicyDecision::RequireApproval { reason } => {
                         if let Ok(approval) = self.db.create_approval(
                             &run.id,
