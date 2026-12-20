@@ -213,7 +213,9 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({
         >
           <div className="provider-popover-header">
             <div className="provider-popover-title-group">
-              <span className="provider-popover-kicker">MODEL &amp; PROVIDER</span>
+              <span className="provider-popover-kicker">
+                {providers.length <= 1 ? "COPILOT SDK MODELS" : "MODEL & PROVIDER"}
+              </span>
               {viewedProvider?.models_live && (
                 <span className="provider-live-badge" title="Live model catalog fetched from provider API">
                   Live
@@ -270,33 +272,35 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({
             <div className="provider-empty-note">No providers reported by daemon.</div>
           ) : (
             <>
-              <div className="provider-tabs" role="tablist" aria-label="Providers">
-                {providers.map((provider) => {
-                  const isActive = provider.active || provider.id === activeProviderId;
-                  const isViewed = viewedProvider?.id === provider.id;
-                  return (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={isViewed}
-                      className={`provider-tab ${isViewed ? "viewed" : ""} ${isActive ? "is-active-provider" : ""}`}
-                      onClick={() => {
-                        setViewedProviderId(provider.id);
-                        setModelFilter("");
-                        setError(null);
-                      }}
-                    >
-                      <span
-                        className={`provider-tab-dot ${provider.configured ? "ready" : "needs-key"}`}
-                        title={provider.configured ? "Ready" : "Needs key"}
-                      />
-                      <span className="provider-tab-name truncate">{provider.label}</span>
-                      {isActive && <span className="provider-tab-active-mark" aria-label="Active">●</span>}
-                    </button>
-                  );
-                })}
-              </div>
+              {providers.length > 1 && (
+                <div className="provider-tabs" role="tablist" aria-label="Providers">
+                  {providers.map((provider) => {
+                    const isActive = provider.active || provider.id === activeProviderId;
+                    const isViewed = viewedProvider?.id === provider.id;
+                    return (
+                      <button
+                        key={provider.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isViewed}
+                        className={`provider-tab ${isViewed ? "viewed" : ""} ${isActive ? "is-active-provider" : ""}`}
+                        onClick={() => {
+                          setViewedProviderId(provider.id);
+                          setModelFilter("");
+                          setError(null);
+                        }}
+                      >
+                        <span
+                          className={`provider-tab-dot ${provider.configured ? "ready" : "needs-key"}`}
+                          title={provider.configured ? "Ready" : "Needs key"}
+                        />
+                        <span className="provider-tab-name truncate">{provider.label}</span>
+                        {isActive && <span className="provider-tab-active-mark" aria-label="Active">●</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {viewedProvider && (
                 <div className="provider-detail-panel">
@@ -307,9 +311,15 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({
                       }`}
                     >
                       <span className={`dot ${viewedProvider.configured ? "online" : "warn"}`} />
-                      {viewedProvider.configured ? "Ready" : "Needs key"}
+                      {viewedProvider.configured ? "Ready" : "Needs auth"}
                     </span>
-                    <span className="provider-kind-tag">{viewedProvider.kind}</span>
+                    <span className="provider-kind-tag">
+                      {viewedProvider.kind === "copilot_byok"
+                        ? "BYOK"
+                        : viewedProvider.kind === "copilot"
+                          ? "GitHub Copilot"
+                          : viewedProvider.kind}
+                    </span>
                     {viewedProvider.status_note && (
                       <span className="provider-status-note truncate" title={viewedProvider.status_note}>
                         {viewedProvider.status_note}

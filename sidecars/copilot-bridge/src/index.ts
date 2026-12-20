@@ -107,7 +107,7 @@ interface CompleteParams {
   tools?: IncomingToolSpec[];
   stream?: boolean;
   timeout_ms?: number;
-  provider?: IncomingByokProvider;
+  provider?: IncomingByokProvider | null;
 }
 
 interface CancelParams {
@@ -116,7 +116,7 @@ interface CancelParams {
 
 interface HarnessToolsParams {
   model?: string;
-  provider?: IncomingByokProvider;
+  provider?: IncomingByokProvider | null;
 }
 
 interface SessionSendParams {
@@ -133,7 +133,7 @@ interface SessionSendParams {
   agent_mode?: string;
   mcp_servers?: Record<string, IncomingMcpServerConfig>;
   custom_tools?: IncomingCustomToolSpec[];
-  provider?: IncomingByokProvider;
+  provider?: IncomingByokProvider | null;
   timeout_ms?: number;
 }
 
@@ -498,7 +498,14 @@ function cancelPendingForTarget(filter: {
 // BYOK Provider Resolution (e.g., Gemini OpenAI-Compatible Endpoint)
 // ---------------------------------------------------------------------------
 
-function resolveByokProvider(param?: IncomingByokProvider): ProviderConfig | undefined {
+function resolveByokProvider(
+  param?: IncomingByokProvider | null
+): ProviderConfig | undefined {
+  // Explicit `null` means the caller selected native GitHub Copilot mode — do not fall back to env vars.
+  if (param === null) {
+    return undefined;
+  }
+
   const baseUrl = (
     param?.baseUrl ??
     param?.base_url ??
@@ -696,6 +703,20 @@ async function disconnectAllManagedSessions(): Promise<void> {
   }
 }
 
+function resolveGithubToken(): string | undefined {
+  const raw = process.env.GITHUB_TOKEN?.trim();
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase();
+  if (
+    lower === "ghp_your_token_here" ||
+    lower.includes("your_token_here") ||
+    lower.includes("replace_me")
+  ) {
+    return undefined;
+  }
+  return raw;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function getSharedClient(isByok: boolean): Promise<{ sdk: any; client: CopilotClient }> {
   const sdk = await getCopilotSdk();
@@ -739,8 +760,11 @@ async function getSharedClient(isByok: boolean): Promise<{ sdk: any; client: Cop
         // In BYOK mode, Copilot runtime does not need GitHub authentication;
         // disabling logged-in user auth ignores ambient GITHUB_TOKEN/GH_TOKEN env vars.
         clientOpts.useLoggedInUser = false;
-      } else if (process.env.GITHUB_TOKEN?.trim()) {
-        clientOpts.gitHubToken = process.env.GITHUB_TOKEN.trim();
+      } else {
+        const ghToken = resolveGithubToken();
+        if (ghToken) {
+          clientOpts.gitHubToken = ghToken;
+        }
       }
       const client: CopilotClient = new CopilotClientCtor(clientOpts);
       await client.start();
@@ -2134,6 +2158,98 @@ async function handleSessionDelete(params: SessionDeleteParams): Promise<{
   return { deleted: true, session_id: sessionId };
 }
 
+async function handleCopilotAuthStatus(): Promise<{
+  is_authenticated: boolean;
+  auth_type: string | null;
+  host: string | null;
+  login: string | null;
+  status_message: string | null;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return {
+      is_authenticated: true,
+      auth_type: "mock",
+      host: null,
+      login: "mock-user",
+      status_message: "Mock mode enabled",
+    };
+  }
+
+  const { client } = await getSharedClient(false);
+  const auth = await client.getAuthStatus();
+  return {
+    is_authenticated: Boolean(auth?.isAuthenticated),
+    auth_type: auth?.authType ?? null,
+    host: auth?.host ?? null,
+    login: auth?.login ?? null,
+    status_message: auth?.statusMessage ?? null,
+  };
+}
+
+async function handleCopilotModels(): Promise<{
+  models: Array<{
+    id: string;
+    name: string;
+    policy_state: string | null;
+    billing_multiplier: number | null;
+    supports_vision: boolean;
+    supports_reasoning_effort: boolean;
+  }>;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return {
+      models: [
+        {
+          id: "gpt-4.1",
+          name: "GPT-4.1 (Mock)",
+          policy_state: "enabled",
+          billing_multiplier: 0,
+          supports_vision: true,
+          supports_reasoning_effort: false,
+        },
+        {
+          id: "claude-sonnet-4.5",
+          name: "Claude Sonnet 4.5 (Mock)",
+          policy_state: "enabled",
+          billing_multiplier: 1,
+          supports_vision: true,
+          supports_reasoning_effort: true,
+        },
+        {
+          id: "gpt-5",
+          name: "GPT-5 (Mock)",
+          policy_state: "enabled",
+          billing_multiplier: 1,
+          supports_vision: true,
+          supports_reasoning_effort: true,
+        },
+      ],
+    };
+  }
+
+  const { client } = await getSharedClient(false);
+  const rawModels = await client.listModels();
+  const list = Array.isArray(rawModels) ? rawModels : [];
+  const filtered = list.filter((m) => {
+    const id = typeof m?.id === "string" ? m.id.trim() : "";
+    if (!id) return false;
+    const state = m?.policy?.state;
+    return state !== "disabled";
+  });
+
+  return {
+    models: filtered.map((m) => ({
+      id: m.id.trim(),
+      name: (m.name ?? m.id).trim(),
+      policy_state: m.policy?.state ?? null,
+      billing_multiplier:
+        typeof m.billing?.multiplier === "number" ? m.billing.multiplier : null,
+      supports_vision: Boolean(m.capabilities?.supports?.vision),
+      supports_reasoning_effort: Boolean(m.capabilities?.supports?.reasoningEffort),
+    })),
+  };
+}
+
 async function handleHarnessTools(params: HarnessToolsParams): Promise<{
   tools: Array<{ name: string; description: string }>;
 }> {
@@ -2267,6 +2383,28 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       active_requests: activeRequests.size,
       active_sessions: activeSessions.size,
     });
+    return;
+  }
+
+  if (req.method === "copilot.auth_status") {
+    try {
+      const result = await handleCopilotAuthStatus();
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "copilot.models") {
+    try {
+      const result = await handleCopilotModels();
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(id, -32000, msg);
+    }
     return;
   }
 

@@ -755,10 +755,39 @@ export interface GuardrailsSettings {
   approval_timeout_secs: number;
 }
 
+export interface CopilotAuthStatus {
+  is_authenticated: boolean;
+  auth_type?: string | null;
+  host?: string | null;
+  login?: string | null;
+  status_message?: string | null;
+}
+
+export interface CopilotByokSettings {
+  type: "openai" | "azure" | "anthropic" | string;
+  wire_api: "completions" | "responses" | string;
+  base_url: string;
+  api_key_env: string;
+  api_key_configured: boolean;
+  bearer_token_env?: string | null;
+  bearer_token_configured: boolean;
+  azure_api_version?: string | null;
+}
+
+export interface CopilotSettings {
+  mode: "github" | "byok" | string;
+  model: string;
+  mock_mode: boolean;
+  github_token_configured: boolean;
+  native_auth?: CopilotAuthStatus | null;
+  byok?: CopilotByokSettings | null;
+}
+
 export interface SettingsResponse {
   config_path: string;
   daemon: SettingsDaemonInfo;
   default_working_directory: string;
+  copilot: CopilotSettings;
   notifications: NotificationsSettings;
   scheduler: SchedulerSettings;
   guardrails: GuardrailsSettings;
@@ -769,6 +798,18 @@ export interface SettingsResponse {
 export interface UpdateSettingsRequest {
   default_working_directory?: string;
   redact_secrets_in_logs?: boolean;
+  copilot?: {
+    mode?: "github" | "byok";
+    model?: string;
+    byok?: {
+      type?: "openai" | "azure" | "anthropic" | string;
+      wire_api?: "completions" | "responses" | string;
+      base_url?: string;
+      api_key_env?: string;
+      bearer_token_env?: string;
+      azure_api_version?: string;
+    };
+  };
   notifications?: {
     enabled?: boolean;
     notify_on_approval?: boolean;

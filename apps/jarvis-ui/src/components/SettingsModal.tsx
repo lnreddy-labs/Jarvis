@@ -30,6 +30,60 @@ interface SettingsModalProps {
 
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
+interface ByokPreset {
+  id: string;
+  label: string;
+  type: "openai" | "azure" | "anthropic";
+  wire_api: "completions" | "responses";
+  base_url: string;
+  api_key_env: string;
+  azure_api_version?: string;
+}
+
+const BYOK_PRESETS: ByokPreset[] = [
+  {
+    id: "gemini",
+    label: "Gemini",
+    type: "openai",
+    wire_api: "completions",
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+    api_key_env: "GEMINI_API_KEY",
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    type: "openai",
+    wire_api: "completions",
+    base_url: "https://api.openai.com/v1",
+    api_key_env: "OPENAI_API_KEY",
+  },
+  {
+    id: "azure",
+    label: "Azure OpenAI",
+    type: "azure",
+    wire_api: "completions",
+    base_url: "https://YOUR-RESOURCE.openai.azure.com",
+    api_key_env: "AZURE_OPENAI_API_KEY",
+    azure_api_version: "2024-10-21",
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic",
+    type: "anthropic",
+    wire_api: "completions",
+    base_url: "https://api.anthropic.com",
+    api_key_env: "ANTHROPIC_API_KEY",
+  },
+  {
+    id: "ollama",
+    label: "Ollama (Local)",
+    type: "openai",
+    wire_api: "completions",
+    base_url: "http://127.0.0.1:11434/v1",
+    api_key_env: "",
+  },
+];
+
 function formatHour(h: number): string {
   const padded = String(h).padStart(2, "0");
   return `${padded}:00`;
@@ -95,6 +149,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
 
+  // Copilot Native <-> BYOK switcher state
+  const [copilotUiMode, setCopilotUiMode] = useState<"github" | "byok">("github");
+  const [byokType, setByokType] = useState<"openai" | "azure" | "anthropic">("openai");
+  const [byokWireApi, setByokWireApi] = useState<"completions" | "responses">("completions");
+  const [byokBaseUrl, setByokBaseUrl] = useState(
+    "https://generativelanguage.googleapis.com/v1beta/openai"
+  );
+  const [byokApiKeyEnv, setByokApiKeyEnv] = useState("GEMINI_API_KEY");
+  const [byokAzureVersion, setByokAzureVersion] = useState("");
+  const [savingCopilot, setSavingCopilot] = useState(false);
+  const [checkingCopilotAuth, setCheckingCopilotAuth] = useState(false);
+
   // Folder picker state
   const [pickingFolder, setPickingFolder] = useState(false);
 
@@ -110,18 +176,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }, 1800);
   }, []);
 
+  const syncCopilotDraft = useCallback((data: SettingsResponse) => {
+    const cp = data.copilot;
+    if (!cp) return;
+    setCopilotUiMode(cp.mode === "byok" ? "byok" : "github");
+    if (cp.byok) {
+      const t = cp.byok.type?.toLowerCase();
+      setByokType(t === "azure" || t === "anthropic" ? t : "openai");
+      setByokWireApi(cp.byok.wire_api === "responses" ? "responses" : "completions");
+      setByokBaseUrl(cp.byok.base_url ?? "");
+      setByokApiKeyEnv(cp.byok.api_key_env ?? "");
+      setByokAzureVersion(cp.byok.azure_api_version ?? "");
+    }
+  }, []);
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const data = await jarvisClient.getSettings();
       setSettings(data);
+      syncCopilotDraft(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load settings");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [syncCopilotDraft]);
 
   useEffect(() => {
     if (!open) return;
@@ -247,11 +328,121 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setError(null);
     try {
       await onRefreshProviders();
+      const fresh = await jarvisClient.getSettings();
+      setSettings(fresh);
+      syncCopilotDraft(fresh);
       flashSaved("Models refreshed");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to refresh models");
     } finally {
       setRefreshingModels(false);
+    }
+  };
+
+  const handleSelectCopilotMode = async (nextMode: "github" | "byok") => {
+    setCopilotUiMode(nextMode);
+    const savedMode = settings?.copilot.mode === "byok" ? "byok" : "github";
+    if (nextMode === savedMode) return;
+
+    // Switching to BYOK when no Base URL is configured yet: show form so user can pick a preset/URL first
+    if (nextMode === "byok" && !settings?.copilot.byok?.base_url?.trim()) {
+      return;
+    }
+
+    setSavingCopilot(true);
+    setError(null);
+    try {
+      const updated = await jarvisClient.updateSettings({
+        copilot: { mode: nextMode },
+      });
+      setSettings(updated);
+      syncCopilotDraft(updated);
+      await onRefreshProviders();
+      // Reload settings so cached native auth populated during model discovery is shown immediately
+      const refreshed = await jarvisClient.getSettings();
+      setSettings(refreshed);
+      syncCopilotDraft(refreshed);
+      onSettingsMutated?.();
+      flashSaved(
+        nextMode === "github"
+          ? "Switched to GitHub Copilot"
+          : "Switched to Copilot BYOK"
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to switch Copilot mode");
+    } finally {
+      setSavingCopilot(false);
+    }
+  };
+
+  const handleSaveCopilotByok = async () => {
+    const trimmedUrl = byokBaseUrl.trim();
+    if (!trimmedUrl) {
+      setError("Enter a BYOK Base URL (or choose a preset above).");
+      return;
+    }
+    setSavingCopilot(true);
+    setError(null);
+    try {
+      const updated = await jarvisClient.updateSettings({
+        copilot: {
+          mode: "byok",
+          byok: {
+            type: byokType,
+            wire_api: byokWireApi,
+            base_url: trimmedUrl,
+            api_key_env: byokApiKeyEnv.trim(),
+            azure_api_version: byokType === "azure" ? byokAzureVersion.trim() : "",
+          },
+        },
+      });
+      setSettings(updated);
+      syncCopilotDraft(updated);
+      await onRefreshProviders();
+      onSettingsMutated?.();
+      flashSaved("Copilot BYOK saved");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save Copilot BYOK settings");
+    } finally {
+      setSavingCopilot(false);
+    }
+  };
+
+  const handleApplyByokPreset = (preset: ByokPreset) => {
+    setByokType(preset.type);
+    setByokWireApi(preset.wire_api);
+    setByokBaseUrl(preset.base_url);
+    setByokApiKeyEnv(preset.api_key_env);
+    setByokAzureVersion(preset.azure_api_version ?? "");
+  };
+
+  const handleCheckCopilotAuth = async () => {
+    setCheckingCopilotAuth(true);
+    setError(null);
+    try {
+      const auth = await jarvisClient.checkCopilotAuthStatus();
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              copilot: {
+                ...prev.copilot,
+                native_auth: auth,
+              },
+            }
+          : prev
+      );
+      if (auth.is_authenticated) {
+        await onRefreshProviders();
+        const refreshed = await jarvisClient.getSettings();
+        setSettings(refreshed);
+        syncCopilotDraft(refreshed);
+        flashSaved(auth.login ? `Signed in as @${auth.login}` : "Copilot authenticated");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to check Copilot auth status");
+    } finally {
+      setCheckingCopilotAuth(false);
     }
   };
 
@@ -531,7 +722,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <>
                 <div className="settings-group">
                   <div className="settings-group-label-row">
-                    <span className="settings-group-label">Default model</span>
+                    <span className="settings-group-label">Provider &amp; default model</span>
                     <button
                       type="button"
                       className="settings-text-btn"
@@ -545,20 +736,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-title">Provider</div>
-                      <div className="settings-row-desc">Active provider for Jarvis & agents</div>
+                      <div className="settings-row-desc">
+                        Unified AgentHarness for threads, tools, MCPs, and subagents
+                      </div>
                     </div>
                     <div className="settings-row-control">
                       <select
                         className="settings-select"
-                        value={providersStatus?.active_provider ?? ""}
+                        value="copilot"
                         disabled={switchingModel || !providersStatus}
                         onChange={(e) => void handleChangeProvider(e.target.value)}
                       >
-                        {(providersStatus?.providers ?? []).map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.label}
-                          </option>
-                        ))}
+                        <option value="copilot">Copilot SDK</option>
                       </select>
                     </div>
                   </div>
@@ -567,7 +756,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="settings-row-info">
                       <div className="settings-row-title">Model</div>
                       <div className="settings-row-desc">
-                        Persisted to config as default across restarts
+                        {copilotUiMode === "github"
+                          ? "Models from your GitHub Copilot subscription"
+                          : "Models from your configured BYOK endpoint"}
                       </div>
                     </div>
                     <div className="settings-row-control">
@@ -587,47 +778,216 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                <div className="settings-group">
-                  <div className="settings-group-label">Configured providers</div>
-                  <div className="settings-list">
-                    {(settings?.providers_env_status ?? []).map((env) => {
-                      const info = providersStatus?.providers.find((p) => p.id === env.id);
-                      const modelCount = info?.available_models.length ?? 0;
-                      const isActive = providersStatus?.active_provider === env.id;
-                      return (
-                        <div key={env.id} className="settings-provider-row">
+                {settings?.copilot && (
+                  <div className="settings-group">
+                    <div className="settings-group-label-row">
+                      <span className="settings-group-label">Copilot SDK authentication</span>
+                      {copilotUiMode === "github" && (
+                        <button
+                          type="button"
+                          className="settings-text-btn"
+                          disabled={checkingCopilotAuth || savingCopilot || !connected}
+                          onClick={() => void handleCheckCopilotAuth()}
+                        >
+                          {checkingCopilotAuth ? "Checking…" : "Check auth"}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="settings-row">
+                      <div className="settings-row-info">
+                        <div className="settings-row-title">Authentication mode</div>
+                        <div className="settings-row-desc">
+                          Models in the thread composer update automatically based on this selection
+                        </div>
+                      </div>
+                      <div className="settings-row-control">
+                        <div className="settings-segmented">
+                          <button
+                            type="button"
+                            disabled={savingCopilot || !connected}
+                            className={`settings-seg-btn ${copilotUiMode === "github" ? "is-active" : ""}`}
+                            onClick={() => void handleSelectCopilotMode("github")}
+                          >
+                            GitHub Copilot
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingCopilot || !connected}
+                            className={`settings-seg-btn ${copilotUiMode === "byok" ? "is-active" : ""}`}
+                            onClick={() => void handleSelectCopilotMode("byok")}
+                          >
+                            BYOK
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {copilotUiMode === "github" ? (
+                      <div className="settings-copilot-card">
+                        <div className="settings-copilot-auth-row">
                           <div className="settings-row-info">
                             <div className="settings-row-title">
-                              <span>{env.label}</span>
-                              {isActive && <span className="settings-badge-subtle">Active</span>}
+                              <span
+                                className={`settings-status-dot ${
+                                  settings.copilot.mock_mode ||
+                                  settings.copilot.native_auth?.is_authenticated ||
+                                  settings.copilot.github_token_configured
+                                    ? "is-ok"
+                                    : settings.copilot.native_auth?.is_authenticated === false
+                                      ? "is-warn"
+                                      : "is-muted"
+                                }`}
+                              />
+                              <span>
+                                {settings.copilot.mock_mode
+                                  ? "Mock mode enabled"
+                                  : settings.copilot.native_auth?.is_authenticated
+                                    ? settings.copilot.native_auth.login
+                                      ? `Signed in as @${settings.copilot.native_auth.login}`
+                                      : "GitHub Copilot authenticated"
+                                    : settings.copilot.native_auth?.is_authenticated === false
+                                      ? "Not signed in to GitHub Copilot"
+                                      : settings.copilot.github_token_configured
+                                        ? "Using GITHUB_TOKEN from .env"
+                                        : "Using local GitHub Copilot CLI login"}
+                              </span>
+                              {settings.copilot.native_auth?.auth_type && (
+                                <span className="settings-badge-subtle">
+                                  {settings.copilot.native_auth.auth_type}
+                                </span>
+                              )}
                             </div>
-                            <div className="settings-row-desc settings-mono-truncate">
-                              {env.endpoint
-                                ? env.endpoint
-                                : `${modelCount} model${modelCount === 1 ? "" : "s"}`}
-                              {env.endpoint && modelCount > 0 ? ` · ${modelCount} models` : ""}
+                            <div className="settings-row-desc">
+                              {settings.copilot.native_auth?.is_authenticated === false
+                                ? settings.copilot.native_auth.status_message ||
+                                  "Run `copilot /login` or `gh auth login`, or set GITHUB_TOKEN in .env, then click Check auth."
+                                : "Uses your personal or Enterprise Copilot subscription. Click Refresh models to discover all org-enabled models."}
                             </div>
-                          </div>
-                          <div className="settings-env-status">
-                            <span
-                              className={`settings-status-dot ${env.configured ? "is-ok" : "is-warn"}`}
-                            />
-                            <span className="settings-env-label">
-                              {env.configured
-                                ? env.env_var
-                                  ? `${env.env_var} set`
-                                  : "Ready"
-                                : `Missing ${env.env_var}`}
-                            </span>
                           </div>
                         </div>
-                      );
-                    })}
-                    {!settings && loading && (
-                      <div className="settings-empty">Loading providers…</div>
+                        {settings.copilot.byok?.base_url && (
+                          <div className="settings-copilot-footnote">
+                            Your saved BYOK config (<code>{settings.copilot.byok.base_url}</code>) is preserved if you switch back.
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="settings-copilot-card">
+                        <div className="settings-preset-row">
+                          <span className="settings-preset-label">Presets:</span>
+                          {BYOK_PRESETS.map((preset) => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              className={`settings-preset-chip ${
+                                byokBaseUrl.trim() === preset.base_url ? "is-active" : ""
+                              }`}
+                              onClick={() => handleApplyByokPreset(preset)}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="settings-byok-grid">
+                          <label className="settings-byok-field">
+                            <span>Provider type</span>
+                            <select
+                              className="settings-select"
+                              value={byokType}
+                              onChange={(e) =>
+                                setByokType(e.target.value as "openai" | "azure" | "anthropic")
+                              }
+                            >
+                              <option value="openai">OpenAI-compatible</option>
+                              <option value="azure">Azure OpenAI</option>
+                              <option value="anthropic">Anthropic</option>
+                            </select>
+                          </label>
+
+                          {byokType !== "anthropic" && (
+                            <label className="settings-byok-field">
+                              <span>Wire API</span>
+                              <select
+                                className="settings-select"
+                                value={byokWireApi}
+                                onChange={(e) =>
+                                  setByokWireApi(e.target.value as "completions" | "responses")
+                                }
+                              >
+                                <option value="completions">Chat Completions</option>
+                                <option value="responses">Responses API</option>
+                              </select>
+                            </label>
+                          )}
+
+                          <label className="settings-byok-field settings-byok-field-full">
+                            <span>Base URL</span>
+                            <input
+                              type="text"
+                              className="settings-input"
+                              value={byokBaseUrl}
+                              placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
+                              onChange={(e) => setByokBaseUrl(e.target.value)}
+                            />
+                          </label>
+
+                          <label className="settings-byok-field">
+                            <span>
+                              API key env var (.env)
+                              {settings.copilot.byok &&
+                                settings.copilot.byok.api_key_env === byokApiKeyEnv.trim() &&
+                                byokApiKeyEnv.trim() && (
+                                  <span className="settings-badge-subtle" style={{ marginLeft: 6 }}>
+                                    {settings.copilot.byok.api_key_configured ? "Set" : "Missing"}
+                                  </span>
+                                )}
+                            </span>
+                            <input
+                              type="text"
+                              className="settings-input"
+                              value={byokApiKeyEnv}
+                              placeholder="GEMINI_API_KEY (leave blank for Ollama)"
+                              onChange={(e) => setByokApiKeyEnv(e.target.value)}
+                            />
+                          </label>
+
+                          {byokType === "azure" && (
+                            <label className="settings-byok-field">
+                              <span>Azure API version</span>
+                              <input
+                                type="text"
+                                className="settings-input"
+                                value={byokAzureVersion}
+                                placeholder="2024-10-21"
+                                onChange={(e) => setByokAzureVersion(e.target.value)}
+                              />
+                            </label>
+                          )}
+                        </div>
+
+                        <div className="settings-byok-actions">
+                          <div className="settings-copilot-footnote">
+                            Saved directly to <code>jarvis.toml</code>. Secret keys stay in <code>.env</code>.
+                          </div>
+                          <button
+                            type="button"
+                            className="settings-btn-primary"
+                            disabled={savingCopilot || !connected || !byokBaseUrl.trim()}
+                            onClick={() => void handleSaveCopilotByok()}
+                          >
+                            {savingCopilot
+                              ? "Saving…"
+                              : settings.copilot.mode === "byok"
+                                ? "Save BYOK"
+                                : "Save & Enable BYOK"}
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
-                </div>
+                )}
               </>
             )}
 

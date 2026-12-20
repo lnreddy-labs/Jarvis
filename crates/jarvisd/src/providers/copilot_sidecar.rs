@@ -1,4 +1,4 @@
-use crate::harness::{AgentHarness, HarnessTurnRequest};
+use crate::harness::{AgentHarness, HarnessAuthStatus, HarnessTurnRequest};
 use crate::providers::{
     ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolSpec,
 };
@@ -8,7 +8,7 @@ use jarvis_core::config::{CopilotByokConfig, CopilotSidecarConfig};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -16,18 +16,48 @@ use uuid::Uuid;
 /// Provider registry entry for the GitHub Copilot SDK (BYOK or native).
 /// Reuses the single shared `AgentHarness` worker instead of spawning a duplicate sidecar process.
 pub struct CopilotSidecarProvider {
-    cfg: CopilotSidecarConfig,
+    cfg: Arc<RwLock<CopilotSidecarConfig>>,
     http: Client,
     harness: Arc<dyn AgentHarness>,
+    cached_native_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
 }
 
 impl CopilotSidecarProvider {
-    pub fn new(cfg: CopilotSidecarConfig, harness: Arc<dyn AgentHarness>) -> Self {
+    pub fn new(
+        cfg: Arc<RwLock<CopilotSidecarConfig>>,
+        harness: Arc<dyn AgentHarness>,
+        cached_native_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
+    ) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
             .expect("failed to build reqwest client");
-        Self { cfg, http, harness }
+        Self {
+            cfg,
+            http,
+            harness,
+            cached_native_auth,
+        }
+    }
+
+    fn current_cfg(&self) -> CopilotSidecarConfig {
+        self.cfg
+            .read()
+            .expect("copilot config rwlock poisoned")
+            .clone()
+    }
+
+    pub fn has_real_github_token() -> bool {
+        std::env::var("GITHUB_TOKEN")
+            .ok()
+            .map(|v| {
+                let t = v.trim().to_ascii_lowercase();
+                !t.is_empty()
+                    && t != "ghp_your_token_here"
+                    && !t.contains("your_token_here")
+                    && !t.contains("replace_me")
+            })
+            .unwrap_or(false)
     }
 
     fn is_local_byok(byok: &CopilotByokConfig) -> bool {
@@ -164,18 +194,16 @@ impl ModelProvider for CopilotSidecarProvider {
     }
 
     fn metadata(&self) -> ProviderMetadata {
-        let byok = self
-            .cfg
-            .byok
-            .as_ref()
-            .filter(|b| !b.base_url.trim().is_empty());
+        let cfg = self.current_cfg();
+        let byok = cfg.active_byok().cloned();
 
-        let (configured, status_note, default_label, fallback_models) = if let Some(byok) = byok {
+        let (configured, status_note, default_label, fallback_models) = if let Some(ref byok) = byok
+        {
             let (api_key, bearer_token) = Self::resolve_byok_credentials(byok);
             let is_local = Self::is_local_byok(byok);
             let is_gemini = Self::is_gemini_byok(byok);
             let ready =
-                self.cfg.mock_mode || is_local || api_key.is_some() || bearer_token.is_some();
+                cfg.mock_mode || is_local || api_key.is_some() || bearer_token.is_some();
 
             let label = if is_gemini {
                 "Copilot SDK (Gemini BYOK)".to_string()
@@ -183,7 +211,7 @@ impl ModelProvider for CopilotSidecarProvider {
                 format!("Copilot SDK (BYOK · {})", byok.provider_type)
             };
 
-            let note = if self.cfg.mock_mode {
+            let note = if cfg.mock_mode {
                 Some("Mock mode enabled (BYOK)".to_string())
             } else if ready {
                 Some(format!(
@@ -220,51 +248,81 @@ impl ModelProvider for CopilotSidecarProvider {
                     "gemini-3.1-pro-preview".to_string(),
                 ]
             } else {
-                vec![self.cfg.model.clone()]
+                vec![cfg.model.clone()]
             };
 
             (ready, note, label, models)
         } else {
-            let ready = self.cfg.mock_mode
-                || std::env::var("GITHUB_TOKEN")
-                    .map(|v| !v.trim().is_empty() && v.trim() != "ghp_your_token_here")
-                    .unwrap_or(false);
-            let note = if self.cfg.mock_mode {
-                Some("Mock mode enabled".to_string())
-            } else if ready {
-                None
+            let cached_auth = self
+                .cached_native_auth
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            let has_token = Self::has_real_github_token();
+            let (ready, note) = if cfg.mock_mode {
+                (true, Some("Mock mode enabled".to_string()))
+            } else if let Some(auth) = cached_auth {
+                if auth.is_authenticated {
+                    let who = match (auth.login.as_deref(), auth.auth_type.as_deref()) {
+                        (Some(login), Some(kind)) => format!("Signed in as @{login} ({kind})"),
+                        (Some(login), None) => format!("Signed in as @{login}"),
+                        (None, Some(kind)) => format!("GitHub Copilot authenticated ({kind})"),
+                        (None, None) => "GitHub Copilot authenticated".to_string(),
+                    };
+                    (true, Some(who))
+                } else {
+                    let msg = auth.status_message.unwrap_or_else(|| {
+                        "Not signed in — run `copilot /login`, `gh auth login`, or set GITHUB_TOKEN"
+                            .to_string()
+                    });
+                    (false, Some(msg))
+                }
+            } else if has_token {
+                (true, Some("Using GITHUB_TOKEN".to_string()))
             } else {
-                Some(
-                    "Optional: configure [providers.copilot.byok], GitHub Copilot CLI login, or GITHUB_TOKEN"
-                        .to_string(),
+                // Assume Copilot CLI logged-in user may be available so live discovery runs
+                (
+                    true,
+                    Some("Using GitHub Copilot CLI login (or GITHUB_TOKEN)".to_string()),
                 )
             };
             (
                 ready,
                 note,
-                "GitHub Copilot SDK".to_string(),
+                "GitHub Copilot".to_string(),
                 vec![
                     "gpt-4.1".to_string(),
+                    "claude-sonnet-4.5".to_string(),
+                    "gpt-5".to_string(),
+                    "claude-opus-4.5".to_string(),
                     "gpt-4o".to_string(),
-                    "claude-sonnet-4".to_string(),
                 ],
             )
         };
 
-        let label = self
-            .cfg
+        let label = cfg
             .label
             .clone()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                // Don't show a stale "BYOK" label when switched to Native GitHub Copilot mode
+                if byok.is_none() && trimmed.to_ascii_lowercase().contains("byok") {
+                    return false;
+                }
+                true
+            })
             .unwrap_or(default_label);
 
-        let mut models = if !self.cfg.available_models.is_empty() {
-            self.cfg.available_models.clone()
+        let mut models = if !cfg.available_models.is_empty() {
+            cfg.available_models.clone()
         } else {
             fallback_models
         };
-        if !models.contains(&self.cfg.model) {
-            models.insert(0, self.cfg.model.clone());
+        if !cfg.model.trim().is_empty() && !models.contains(&cfg.model) {
+            models.insert(0, cfg.model.clone());
         }
 
         ProviderMetadata {
@@ -275,7 +333,7 @@ impl ModelProvider for CopilotSidecarProvider {
             } else {
                 "copilot".to_string()
             },
-            default_model: self.cfg.model.clone(),
+            default_model: cfg.model.clone(),
             available_models: models,
             configured,
             status_note,
@@ -283,15 +341,21 @@ impl ModelProvider for CopilotSidecarProvider {
     }
 
     async fn fetch_models(&self) -> Result<Vec<String>> {
-        let Some(byok) = self
-            .cfg
-            .byok
-            .as_ref()
-            .filter(|b| !b.base_url.trim().is_empty())
-        else {
-            return Err(anyhow!(
-                "live model discovery requires [providers.copilot.byok] OpenAI-compatible endpoint"
-            ));
+        let cfg = self.current_cfg();
+        let Some(byok) = cfg.active_byok().cloned() else {
+            // Native GitHub Copilot subscription mode: discover models directly from @github/copilot-sdk
+            if let Ok(auth) = self.harness.copilot_auth_status().await {
+                if let Ok(mut guard) = self.cached_native_auth.write() {
+                    *guard = Some(auth);
+                }
+            }
+            let models = self.harness.list_native_models().await?;
+            if models.is_empty() {
+                return Err(anyhow!(
+                    "no models returned by GitHub Copilot SDK — verify Copilot login or subscription"
+                ));
+            }
+            return Ok(models);
         };
 
         if !byok.provider_type.eq_ignore_ascii_case("openai") {
@@ -300,9 +364,9 @@ impl ModelProvider for CopilotSidecarProvider {
             ));
         }
 
-        let (api_key, bearer_token) = Self::resolve_byok_credentials(byok);
+        let (api_key, bearer_token) = Self::resolve_byok_credentials(&byok);
         let auth_token = bearer_token.or(api_key);
-        if auth_token.is_none() && !Self::is_local_byok(byok) {
+        if auth_token.is_none() && !Self::is_local_byok(&byok) {
             return Err(anyhow!(
                 "missing BYOK credentials for Copilot SDK model discovery"
             ));
@@ -369,9 +433,10 @@ impl ModelProvider for CopilotSidecarProvider {
         messages: &[ChatMessage],
         _tools: &[ToolSpec],
     ) -> Result<ProviderResponse> {
+        let default_model = self.current_cfg().model;
         let model = model_override
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or(&self.cfg.model)
+            .unwrap_or(&default_model)
             .to_string();
 
         let mut system_parts = Vec::new();

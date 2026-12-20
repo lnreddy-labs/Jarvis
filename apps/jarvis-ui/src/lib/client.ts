@@ -9,6 +9,7 @@ import type {
   BrowserTabInfo,
   BusEvent,
   ClarificationRecord,
+  CopilotAuthStatus,
   CorrelationTrace,
   EvaluatorMetrics,
   ExternalThreadRecord,
@@ -113,6 +114,12 @@ export class JarvisClient {
     return this.request("/api/settings", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    });
+  }
+
+  checkCopilotAuthStatus(): Promise<CopilotAuthStatus> {
+    return this.request("/api/copilot/auth-status", {
+      method: "POST",
     });
   }
 

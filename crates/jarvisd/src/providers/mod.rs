@@ -2,10 +2,10 @@ pub mod copilot_sidecar;
 pub mod gemini;
 pub mod openai_compat;
 
-use crate::harness::AgentHarness;
+use crate::harness::{AgentHarness, HarnessAuthStatus};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use jarvis_core::config::ProvidersConfig;
+use jarvis_core::config::{CopilotSidecarConfig, ProvidersConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -98,28 +98,39 @@ struct ActiveProviderState {
 pub struct ProviderRegistry {
     active: RwLock<ActiveProviderState>,
     providers: HashMap<String, Arc<dyn ModelProvider>>,
+    /// Internal-only direct HTTP providers used solely for fast background utility calls
+    /// (e.g. thread auto-titling) without exposing standalone non-harness providers in the UI.
+    utility_providers: HashMap<String, Arc<dyn ModelProvider>>,
     discovered_models: RwLock<HashMap<String, Vec<String>>>,
 }
 
 impl ProviderRegistry {
-    pub fn from_config(cfg: &ProvidersConfig, harness: Arc<dyn AgentHarness>) -> Self {
+    pub fn from_config(
+        cfg: &ProvidersConfig,
+        copilot_cfg: Arc<RwLock<CopilotSidecarConfig>>,
+        copilot_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
+        harness: Arc<dyn AgentHarness>,
+    ) -> Self {
         let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         providers.insert(
+            "copilot".to_string(),
+            Arc::new(copilot_sidecar::CopilotSidecarProvider::new(
+                copilot_cfg,
+                harness,
+                copilot_auth,
+            )),
+        );
+
+        let mut utility_providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        utility_providers.insert(
             "gemini".to_string(),
             Arc::new(gemini::GeminiProvider::new(cfg.gemini.clone())),
         );
-        providers.insert(
+        utility_providers.insert(
             "openai_compat".to_string(),
             Arc::new(openai_compat::OpenAiCompatProvider::new(
                 "openai_compat".to_string(),
                 cfg.openai_compat.clone(),
-            )),
-        );
-        providers.insert(
-            "copilot".to_string(),
-            Arc::new(copilot_sidecar::CopilotSidecarProvider::new(
-                cfg.copilot.clone(),
-                harness,
             )),
         );
         for (id, custom_cfg) in &cfg.custom {
@@ -127,7 +138,7 @@ impl ProviderRegistry {
             if trimmed.is_empty() {
                 continue;
             }
-            providers.insert(
+            utility_providers.insert(
                 trimmed.to_string(),
                 Arc::new(openai_compat::OpenAiCompatProvider::new(
                     trimmed.to_string(),
@@ -136,22 +147,20 @@ impl ProviderRegistry {
             );
         }
 
-        let (initial_provider, initial_model) = match cfg.default.split_once(':') {
-            Some((p, m)) => (
-                p.trim().to_string(),
-                Some(m.trim().to_string()).filter(|s| !s.is_empty()),
-            ),
-            None => (cfg.default.trim().to_string(), None),
-        };
-        let (provider_id, model) = if providers.contains_key(&initial_provider) {
-            (initial_provider, initial_model)
-        } else {
-            ("gemini".to_string(), None)
+        let initial_model = match cfg.default.split_once(':') {
+            Some((p, m)) if p.trim() == "copilot" => {
+                Some(m.trim().to_string()).filter(|s| !s.is_empty())
+            }
+            _ => None,
         };
 
         Self {
-            active: RwLock::new(ActiveProviderState { provider_id, model }),
+            active: RwLock::new(ActiveProviderState {
+                provider_id: "copilot".to_string(),
+                model: initial_model,
+            }),
             providers,
+            utility_providers,
             discovered_models: RwLock::new(HashMap::new()),
         }
     }
@@ -321,6 +330,24 @@ impl ProviderRegistry {
         Ok(self.status())
     }
 
+    /// Clear cached live-discovered models for a provider (e.g. after switching Copilot Native <-> BYOK).
+    pub fn invalidate_discovered_models(&self, provider_id: &str) {
+        if let Ok(mut cache) = self.discovered_models.write() {
+            cache.remove(provider_id);
+        }
+    }
+
+    /// Update the active model only if `provider_id` is currently the active provider.
+    pub fn set_active_model_if_provider(&self, provider_id: &str, model: Option<String>) {
+        if let Ok(mut guard) = self.active.write() {
+            if guard.provider_id == provider_id {
+                guard.model = model
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty());
+            }
+        }
+    }
+
     pub fn resolve(
         &self,
         override_name: Option<&str>,
@@ -345,6 +372,7 @@ impl ProviderRegistry {
         let provider = self
             .providers
             .get(&key)
+            .or_else(|| self.providers.get("copilot"))
             .cloned()
             .ok_or_else(|| anyhow!("unknown model provider `{key}`"))?;
 
@@ -355,14 +383,14 @@ impl ProviderRegistry {
     /// tasks like auto-titling threads without spinning up a full Copilot SDK session.
     pub fn resolve_fast_utility(&self) -> Option<(Arc<dyn ModelProvider>, Option<String>)> {
         for preferred in ["gemini", "openai_compat"] {
-            if let Some(p) = self.providers.get(preferred) {
+            if let Some(p) = self.utility_providers.get(preferred) {
                 if p.metadata().configured {
                     return Some((Arc::clone(p), None));
                 }
             }
         }
-        for (id, p) in &self.providers {
-            if id != "copilot" && p.metadata().configured {
+        for p in self.utility_providers.values() {
+            if p.metadata().configured {
                 return Some((Arc::clone(p), None));
             }
         }

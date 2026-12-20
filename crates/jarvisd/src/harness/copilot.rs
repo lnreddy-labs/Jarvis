@@ -1,5 +1,6 @@
 use crate::harness::{
-    AgentHarness, HarnessEvent, HarnessToolExecution, HarnessTurnRequest, HarnessTurnResult,
+    AgentHarness, HarnessAuthStatus, HarnessEvent, HarnessToolExecution, HarnessTurnRequest,
+    HarnessTurnResult,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -9,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -102,18 +103,25 @@ impl Drop for CancelSessionTurnGuard {
 /// Session-native `@github/copilot-sdk` harness communicating with `sidecars/copilot-bridge`
 /// over persistent newline-delimited JSON-RPC 2.0 on stdio.
 pub struct CopilotSdkHarness {
-    cfg: CopilotSidecarConfig,
+    cfg: Arc<StdRwLock<CopilotSidecarConfig>>,
     worker: Mutex<Option<Arc<HarnessWorker>>>,
     cached_tools: RwLock<Option<Vec<HarnessToolSummary>>>,
 }
 
 impl CopilotSdkHarness {
-    pub fn new(cfg: CopilotSidecarConfig) -> Self {
+    pub fn new(cfg: Arc<StdRwLock<CopilotSidecarConfig>>) -> Self {
         Self {
             cfg,
             worker: Mutex::new(None),
             cached_tools: RwLock::new(None),
         }
+    }
+
+    fn current_cfg(&self) -> CopilotSidecarConfig {
+        self.cfg
+            .read()
+            .expect("copilot config rwlock poisoned")
+            .clone()
     }
 
     fn is_local_byok(byok: &CopilotByokConfig) -> bool {
@@ -141,10 +149,11 @@ impl CopilotSdkHarness {
     }
 
     fn build_byok_payload(&self) -> Result<Option<Value>> {
-        if self.cfg.mock_mode {
+        let cfg = self.current_cfg();
+        if cfg.mock_mode {
             return Ok(None);
         }
-        let Some(byok) = self.cfg.byok.as_ref() else {
+        let Some(byok) = cfg.active_byok() else {
             return Ok(None);
         };
         let base_url = byok.base_url.trim();
@@ -220,31 +229,31 @@ impl CopilotSdkHarness {
             }
         }
 
-        let mut cmd = Command::new(&self.cfg.command);
-        cmd.args(&self.cfg.args)
+        let cfg = self.current_cfg();
+        let mut cmd = Command::new(&cfg.command);
+        cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        if self.cfg.mock_mode {
+        if cfg.mock_mode {
             cmd.env("JARVIS_COPILOT_MOCK", "1");
         }
-        if let Some(byok) = &self.cfg.byok {
-            if !byok.base_url.trim().is_empty() {
-                cmd.env("JARVIS_COPILOT_BYOK_BASE_URL", byok.base_url.trim());
-                cmd.env("JARVIS_COPILOT_BYOK_TYPE", byok.provider_type.trim());
-                cmd.env("JARVIS_COPILOT_BYOK_WIRE_API", byok.wire_api.trim());
-                if !byok.api_key_env.trim().is_empty() {
-                    cmd.env("JARVIS_COPILOT_BYOK_API_KEY_ENV", byok.api_key_env.trim());
-                }
-            }
-        }
+        // Clear ambient BYOK env vars on the sidecar process so `jarvisd` is the single
+        // source of truth for live Native <-> BYOK switching via explicit `provider` RPC params.
+        cmd.env_remove("JARVIS_COPILOT_BYOK_BASE_URL")
+            .env_remove("JARVIS_COPILOT_BYOK_TYPE")
+            .env_remove("JARVIS_COPILOT_BYOK_WIRE_API")
+            .env_remove("JARVIS_COPILOT_BYOK_API_KEY_ENV")
+            .env_remove("JARVIS_COPILOT_BYOK_API_KEY")
+            .env_remove("JARVIS_COPILOT_BYOK_BEARER_TOKEN")
+            .env_remove("JARVIS_COPILOT_BYOK_AZURE_API_VERSION");
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
                 "failed to spawn Copilot SDK harness sidecar (`{} {:?}`). Run `npm run sidecar:build` first.",
-                self.cfg.command, self.cfg.args
+                cfg.command, cfg.args
             )
         })?;
 
@@ -718,8 +727,13 @@ impl AgentHarness for CopilotSdkHarness {
         };
 
         let mut params = json!({});
-        if let Some(provider_cfg) = byok {
-            params["provider"] = provider_cfg;
+        match byok {
+            Some(provider_cfg) => {
+                params["provider"] = provider_cfg;
+            }
+            None => {
+                params["provider"] = Value::Null;
+            }
         }
 
         match self
@@ -765,11 +779,12 @@ impl AgentHarness for CopilotSdkHarness {
         req: HarnessTurnRequest,
         event_tx: mpsc::UnboundedSender<HarnessEvent>,
     ) -> Result<HarnessTurnResult> {
+        let default_model = self.current_cfg().model;
         let model = req
             .model
             .as_deref()
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or(&self.cfg.model)
+            .unwrap_or(&default_model)
             .to_string();
 
         let byok_payload = self.build_byok_payload()?;
@@ -814,8 +829,13 @@ impl AgentHarness for CopilotSdkHarness {
         if !req.custom_tools.is_empty() {
             params["custom_tools"] = serde_json::to_value(&req.custom_tools)?;
         }
-        if let Some(provider_cfg) = byok_payload {
-            params["provider"] = provider_cfg;
+        match byok_payload {
+            Some(provider_cfg) => {
+                params["provider"] = provider_cfg;
+            }
+            None => {
+                params["provider"] = Value::Null;
+            }
         }
 
         let request = json!({
@@ -1095,5 +1115,64 @@ impl AgentHarness for CopilotSdkHarness {
             )
             .await?;
         Ok(())
+    }
+
+    async fn copilot_auth_status(&self) -> Result<HarnessAuthStatus> {
+        let worker = self.get_or_spawn_worker().await?;
+        let res = self
+            .call_rpc(&worker, "copilot.auth_status", json!({}), Duration::from_secs(20))
+            .await?;
+        let is_authenticated = res
+            .get("is_authenticated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auth_type = res
+            .get("auth_type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let host = res
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let login = res
+            .get("login")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let status_message = res
+            .get("status_message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        Ok(HarnessAuthStatus {
+            is_authenticated,
+            auth_type,
+            host,
+            login,
+            status_message,
+        })
+    }
+
+    async fn list_native_models(&self) -> Result<Vec<String>> {
+        let worker = self.get_or_spawn_worker().await?;
+        let res = self
+            .call_rpc(&worker, "copilot.models", json!({}), Duration::from_secs(25))
+            .await?;
+        let items = res
+            .get("models")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("missing `models` array in copilot.models response"))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in items {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
+            if seen.insert(id.to_ascii_lowercase()) {
+                out.push(id.to_string());
+            }
+        }
+        Ok(out)
     }
 }

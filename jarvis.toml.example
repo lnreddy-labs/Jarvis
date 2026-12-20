@@ -84,10 +84,11 @@ model = "gpt-4o-mini"
 api_key_env = "JARVIS_OPENAI_API_KEY"
 available_models = ["gpt-4o-mini", "gpt-4o", "gpt-4.1"]
 
-# GitHub Copilot SDK stdio sidecar (sidecars/copilot-bridge) with BYOK support.
-# Uses Gemini's OpenAI-compatible API endpoint via Copilot SDK BYOK (`type = "openai"`).
-# Remove [providers.copilot.byok] to use a GitHub Copilot subscription directly instead.
+# GitHub Copilot SDK stdio sidecar (sidecars/copilot-bridge) with Native & BYOK support.
+# Toggle live between Native GitHub Copilot ("github") and BYOK ("byok") in Settings -> Models
+# without manual edits — your [providers.copilot.byok] settings are preserved when switching.
 [providers.copilot]
+mode = "byok"
 label = "Copilot SDK (Gemini BYOK)"
 command = "node"
 args = ["./sidecars/copilot-bridge/dist/index.js"]

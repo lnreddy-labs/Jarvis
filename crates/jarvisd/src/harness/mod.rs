@@ -138,6 +138,19 @@ pub struct HarnessTurnResult {
     pub tool_executions: Vec<HarnessToolExecution>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessAuthStatus {
+    pub is_authenticated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+}
+
 /// Pluggable agent execution harness (Copilot SDK now; AGY or other runtimes later).
 #[async_trait]
 pub trait AgentHarness: Send + Sync {
@@ -187,4 +200,18 @@ pub trait AgentHarness: Send + Sync {
     async fn cancel_session(&self, session_id: &str, request_id: Option<&str>) -> Result<()>;
 
     async fn delete_session(&self, session_id: &str) -> Result<()>;
+
+    async fn copilot_auth_status(&self) -> Result<HarnessAuthStatus> {
+        Ok(HarnessAuthStatus {
+            is_authenticated: false,
+            auth_type: None,
+            host: None,
+            login: None,
+            status_message: Some("Native auth check is not supported by this harness".to_string()),
+        })
+    }
+
+    async fn list_native_models(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }

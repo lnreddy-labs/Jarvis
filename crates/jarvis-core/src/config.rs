@@ -86,6 +86,14 @@ impl JarvisConfig {
                 cfg.providers.copilot.mock_mode = true;
             }
         }
+        if let Ok(mode) = std::env::var("JARVIS_COPILOT_MODE") {
+            let trimmed = mode.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "github" | "native" | "default" | "copilot") {
+                cfg.providers.copilot.mode = Some("github".to_string());
+            } else if trimmed == "byok" {
+                cfg.providers.copilot.mode = Some("byok".to_string());
+            }
+        }
         if let Ok(base_url) = std::env::var("JARVIS_COPILOT_BYOK_BASE_URL") {
             let trimmed = base_url.trim().to_string();
             if !trimmed.is_empty() {
@@ -291,7 +299,7 @@ impl Default for ProvidersConfig {
 }
 
 fn default_provider_name() -> String {
-    "gemini".to_string()
+    "copilot".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +430,12 @@ pub struct CopilotSidecarConfig {
     pub command: String,
     #[serde(default = "default_copilot_args")]
     pub args: Vec<String>,
+    /// Authentication mode: `"byok"` or `"github"` (native GitHub Copilot subscription).
+    /// When omitted, defaults to `"byok"` if `[providers.copilot.byok]` has a non-empty `base_url`,
+    /// otherwise `"github"`. Keeping `mode` separate lets users toggle between Native Copilot and
+    /// BYOK in Settings without losing their saved BYOK endpoint configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(default = "default_copilot_model")]
     pub model: String,
     #[serde(default)]
@@ -433,12 +447,60 @@ pub struct CopilotSidecarConfig {
     pub byok: Option<CopilotByokConfig>,
 }
 
+impl CopilotSidecarConfig {
+    /// Returns `"byok"` when BYOK mode is active and configured, otherwise `"github"`.
+    pub fn effective_mode(&self) -> &'static str {
+        let has_byok_url = self
+            .byok
+            .as_ref()
+            .is_some_and(|b| !b.base_url.trim().is_empty());
+        match self
+            .mode
+            .as_deref()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("github") | Some("native") | Some("default") | Some("copilot") => "github",
+            Some("byok") => {
+                if has_byok_url {
+                    "byok"
+                } else {
+                    "github"
+                }
+            }
+            _ => {
+                if has_byok_url {
+                    "byok"
+                } else {
+                    "github"
+                }
+            }
+        }
+    }
+
+    /// Whether BYOK mode is currently active.
+    pub fn is_byok_mode(&self) -> bool {
+        self.effective_mode() == "byok"
+    }
+
+    /// Returns the active BYOK configuration only when BYOK mode is enabled.
+    pub fn active_byok(&self) -> Option<&CopilotByokConfig> {
+        if !self.is_byok_mode() {
+            return None;
+        }
+        self.byok
+            .as_ref()
+            .filter(|b| !b.base_url.trim().is_empty())
+    }
+}
+
 impl Default for CopilotSidecarConfig {
     fn default() -> Self {
         Self {
             label: None,
             command: default_node_cmd(),
             args: default_copilot_args(),
+            mode: None,
             model: default_copilot_model(),
             available_models: Vec::new(),
             mock_mode: false,
@@ -746,5 +808,35 @@ mod tests {
         assert!(!loaded.security.redact_secrets_in_logs);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copilot_mode_preserves_byok_when_switched_to_github() {
+        let mut cfg = CopilotSidecarConfig::default();
+        assert_eq!(cfg.effective_mode(), "github");
+        assert!(cfg.active_byok().is_none());
+
+        cfg.byok = Some(CopilotByokConfig {
+            provider_type: "openai".to_string(),
+            wire_api: "completions".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+            api_key_env: "GEMINI_API_KEY".to_string(),
+            bearer_token_env: None,
+            azure_api_version: None,
+        });
+        // Backward-compatible default: mode omitted with BYOK present -> byok
+        assert_eq!(cfg.effective_mode(), "byok");
+        assert!(cfg.active_byok().is_some());
+
+        // Switching to native github mode disables active_byok while preserving saved byok settings
+        cfg.mode = Some("github".to_string());
+        assert_eq!(cfg.effective_mode(), "github");
+        assert!(cfg.active_byok().is_none());
+        assert!(cfg.byok.is_some());
+
+        // Switching back to byok restores it immediately
+        cfg.mode = Some("byok".to_string());
+        assert_eq!(cfg.effective_mode(), "byok");
+        assert!(cfg.active_byok().is_some());
     }
 }

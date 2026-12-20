@@ -4,7 +4,9 @@ use crate::db::{
     derive_thread_title_from_prompt, is_generic_thread_title, sanitize_llm_thread_title,
     CreateThreadOptions, Database,
 };
-use crate::harness::{AgentHarness, HarnessEvent, HarnessMcpServer, HarnessTurnRequest};
+use crate::harness::{
+    AgentHarness, HarnessAuthStatus, HarnessEvent, HarnessMcpServer, HarnessTurnRequest,
+};
 use crate::mcp_store::{resolve_env_map, resolve_env_template, McpStore};
 use crate::providers::{ChatMessage, ModelProvider, ProviderRegistry};
 use crate::scheduler::SchedulerManager;
@@ -14,7 +16,7 @@ use anyhow::{anyhow, Result};
 use chrono::{Local, Utc};
 use jarvis_core::agent::load_agents_from_dir;
 use jarvis_core::config::{
-    GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
+    CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
 };
 use jarvis_core::{
     AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord, AutomationRunSummary,
@@ -102,10 +104,13 @@ pub struct AgentRuntime {
     pub live_guardrails: RwLock<GuardrailsConfig>,
     pub live_redact_secrets: RwLock<bool>,
     pub live_default_working_directory: RwLock<String>,
+    pub live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
+    pub live_copilot_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
     pub started_at: Instant,
 }
 
 impl AgentRuntime {
+    #[allow(dead_code)]
     pub fn new(
         cfg: JarvisConfig,
         db: Arc<Database>,
@@ -115,8 +120,26 @@ impl AgentRuntime {
         kb: Arc<KnowledgeBase>,
         agents_list: Vec<AgentDefinition>,
     ) -> Self {
+        let live_copilot = Arc::new(RwLock::new(cfg.providers.copilot.clone()));
+        Self::new_with_copilot_cfg(cfg, db, bus, harness, live_copilot, mcp_store, kb, agents_list)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_copilot_cfg(
+        cfg: JarvisConfig,
+        db: Arc<Database>,
+        bus: Arc<EventBus>,
+        harness: Arc<dyn AgentHarness>,
+        live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
+        mcp_store: Arc<McpStore>,
+        kb: Arc<KnowledgeBase>,
+        agents_list: Vec<AgentDefinition>,
+    ) -> Self {
+        let live_copilot_auth = Arc::new(RwLock::new(None));
         let providers = Arc::new(ProviderRegistry::from_config(
             &cfg.providers,
+            Arc::clone(&live_copilot),
+            Arc::clone(&live_copilot_auth),
             Arc::clone(&harness),
         ));
         let tools = Arc::new(ToolRegistry::new(cfg.clone(), db.clone(), bus.clone()));
@@ -169,6 +192,8 @@ impl AgentRuntime {
             live_guardrails,
             live_redact_secrets,
             live_default_working_directory,
+            live_copilot,
+            live_copilot_auth,
             started_at: Instant::now(),
         }
     }
@@ -213,6 +238,20 @@ impl AgentRuntime {
             .unwrap_or_else(|_| self.default_working_directory.clone())
     }
 
+    pub fn copilot_config(&self) -> CopilotSidecarConfig {
+        self.live_copilot
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.providers.copilot.clone())
+    }
+
+    pub fn cached_copilot_auth(&self) -> Option<HarnessAuthStatus> {
+        self.live_copilot_auth
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
     pub fn persist_settings_to_toml(&self) -> Result<()> {
         let mut disk_cfg = if self.config_path.exists() {
             JarvisConfig::load_raw(&self.config_path).unwrap_or_else(|_| self.cfg.clone())
@@ -232,6 +271,9 @@ impl AgentRuntime {
             Some(cwd_default)
         };
 
+        // Persist live Copilot SDK config (mode, model, preserved BYOK config, etc.)
+        disk_cfg.providers.copilot = self.copilot_config();
+
         // Keep active default provider & model in sync with live ProviderRegistry
         let provider_status = self.providers.status();
         disk_cfg.providers.default = provider_status.active_provider.clone();
@@ -240,7 +282,12 @@ impl AgentRuntime {
             match provider_status.active_provider.as_str() {
                 "gemini" => disk_cfg.providers.gemini.model = active_model,
                 "openai_compat" => disk_cfg.providers.openai_compat.model = active_model,
-                "copilot" => disk_cfg.providers.copilot.model = active_model,
+                "copilot" => {
+                    disk_cfg.providers.copilot.model = active_model.clone();
+                    if let Ok(mut guard) = self.live_copilot.write() {
+                        guard.model = active_model;
+                    }
+                }
                 other => {
                     if let Some(custom) = disk_cfg.providers.custom.get_mut(other) {
                         custom.model = active_model;

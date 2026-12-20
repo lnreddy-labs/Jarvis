@@ -132,16 +132,18 @@ pub async fn run_daemon(
         );
     }
 
+    let live_copilot = Arc::new(std::sync::RwLock::new(cfg.providers.copilot.clone()));
     let copilot_harness: Arc<dyn harness::AgentHarness> = Arc::new(
-        harness::copilot::CopilotSdkHarness::new(cfg.providers.copilot.clone()),
+        harness::copilot::CopilotSdkHarness::new(Arc::clone(&live_copilot)),
     );
 
     let runtime = Arc::new(
-        runtime::AgentRuntime::new(
+        runtime::AgentRuntime::new_with_copilot_cfg(
             cfg.clone(),
             db,
             bus.clone(),
             copilot_harness,
+            live_copilot,
             mcp_store,
             kb,
             agents,

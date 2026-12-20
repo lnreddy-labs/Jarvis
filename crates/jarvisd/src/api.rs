@@ -1,5 +1,7 @@
 use crate::db::CreateThreadOptions;
+use crate::harness::HarnessAuthStatus;
 use crate::mcp_store::probe_mcp_server;
+use crate::providers::copilot_sidecar::CopilotSidecarProvider;
 use crate::providers::ChatMessage;
 use crate::runtime::AgentRuntime;
 use crate::scheduler::validate_triggers;
@@ -12,7 +14,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use jarvis_core::config::{
-    GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
+    CopilotByokConfig, GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
 };
 use jarvis_core::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalStatus,
@@ -268,6 +270,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/settings", get(get_settings).patch(update_settings))
+        .route(
+            "/api/copilot/auth-status",
+            get(check_copilot_auth_status).post(check_copilot_auth_status),
+        )
         .route("/api/harness/status", get(harness_status))
         .route("/api/providers", get(list_providers))
         .route("/api/providers/select", post(select_provider))
@@ -435,10 +441,39 @@ struct ProviderEnvStatus {
 }
 
 #[derive(Debug, Serialize)]
+struct CopilotByokSettingsInfo {
+    #[serde(rename = "type")]
+    provider_type: String,
+    wire_api: String,
+    base_url: String,
+    api_key_env: String,
+    api_key_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bearer_token_env: Option<String>,
+    bearer_token_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    azure_api_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CopilotSettingsInfo {
+    /// Active mode: "github" (native Copilot subscription) or "byok"
+    mode: String,
+    model: String,
+    mock_mode: bool,
+    github_token_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_auth: Option<HarnessAuthStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byok: Option<CopilotByokSettingsInfo>,
+}
+
+#[derive(Debug, Serialize)]
 struct SettingsResponse {
     config_path: String,
     daemon: SettingsDaemonInfo,
     default_working_directory: String,
+    copilot: CopilotSettingsInfo,
     notifications: NotificationsConfig,
     scheduler: SchedulerConfig,
     guardrails: GuardrailsConfig,
@@ -501,11 +536,40 @@ struct GuardrailsPatch {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct CopilotByokPatch {
+    #[serde(rename = "type", default)]
+    provider_type: Option<String>,
+    #[serde(default)]
+    wire_api: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    bearer_token_env: Option<String>,
+    #[serde(default)]
+    azure_api_version: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopilotPatch {
+    /// "github" (native GitHub Copilot subscription) or "byok"
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    byok: Option<CopilotByokPatch>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct UpdateSettingsRequest {
     #[serde(default)]
     default_working_directory: Option<String>,
     #[serde(default)]
     redact_secrets_in_logs: Option<bool>,
+    #[serde(default)]
+    copilot: Option<CopilotPatch>,
     #[serde(default)]
     notifications: Option<NotificationsPatch>,
     #[serde(default)]
@@ -520,7 +584,14 @@ fn env_var_configured(name: &str) -> bool {
         return false;
     }
     std::env::var(trimmed)
-        .map(|v| !v.trim().is_empty())
+        .map(|v| {
+            let lower = v.trim().to_ascii_lowercase();
+            !lower.is_empty()
+                && lower != "ghp_your_token_here"
+                && lower != "sk-your-key-here"
+                && !lower.contains("your_token_here")
+                && !lower.contains("your-key-here")
+        })
         .unwrap_or(false)
 }
 
@@ -529,94 +600,119 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
     let scheduler = rt.scheduler_config();
     let guardrails = rt.guardrails_config();
     let redact = rt.redact_secrets_enabled();
+    let copilot_cfg = rt.copilot_config();
+    let cached_native_auth = rt.cached_copilot_auth();
+    let github_token_configured = CopilotSidecarProvider::has_real_github_token();
 
     let mut providers_env_status = Vec::new();
 
-    // Copilot SDK sidecar / BYOK status
-    let copilot_cfg = &rt.cfg.providers.copilot;
+    // Copilot SDK sidecar / BYOK status (live)
+    let active_byok = copilot_cfg.active_byok();
     let copilot_label = copilot_cfg
         .label
         .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Copilot SDK".to_string());
-    if let Some(ref byok) = copilot_cfg.byok {
+        .filter(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if active_byok.is_none() && trimmed.to_ascii_lowercase().contains("byok") {
+                return false;
+            }
+            true
+        })
+        .unwrap_or_else(|| {
+            if let Some(byok) = active_byok {
+                if byok
+                    .base_url
+                    .to_ascii_lowercase()
+                    .contains("generativelanguage.googleapis.com")
+                {
+                    "Copilot SDK (Gemini BYOK)".to_string()
+                } else {
+                    format!("Copilot SDK (BYOK · {})", byok.provider_type)
+                }
+            } else {
+                "GitHub Copilot".to_string()
+            }
+        });
+
+    if let Some(byok) = active_byok {
         let env_var = byok
             .bearer_token_env
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(byok.api_key_env.as_str())
             .to_string();
+        let is_local =
+            byok.base_url.contains("localhost") || byok.base_url.contains("127.0.0.1");
         providers_env_status.push(ProviderEnvStatus {
             id: "copilot".to_string(),
             label: copilot_label,
-            configured: if env_var.is_empty() {
-                true
-            } else {
-                env_var_configured(&env_var)
-            },
+            configured: is_local
+                || copilot_cfg.mock_mode
+                || env_var.is_empty()
+                || env_var_configured(&env_var),
             env_var,
             endpoint: Some(byok.base_url.clone()),
             byok_type: Some(byok.provider_type.clone()),
         });
     } else {
+        let native_configured = copilot_cfg.mock_mode
+            || github_token_configured
+            || cached_native_auth
+                .as_ref()
+                .map(|a| a.is_authenticated)
+                .unwrap_or(true);
+        let auth_label = if let Some(ref auth) = cached_native_auth {
+            if auth.is_authenticated {
+                auth.login
+                    .as_deref()
+                    .map(|l| format!("@{l}"))
+                    .or_else(|| auth.auth_type.clone())
+                    .unwrap_or_else(|| "GitHub Copilot".to_string())
+            } else {
+                "Copilot CLI login".to_string()
+            }
+        } else if github_token_configured {
+            "GITHUB_TOKEN".to_string()
+        } else {
+            "Copilot CLI / GITHUB_TOKEN".to_string()
+        };
         providers_env_status.push(ProviderEnvStatus {
             id: "copilot".to_string(),
             label: copilot_label,
-            env_var: "GITHUB_TOKEN".to_string(),
-            configured: env_var_configured("GITHUB_TOKEN") || !copilot_cfg.mock_mode,
+            env_var: auth_label,
+            configured: native_configured,
             endpoint: None,
             byok_type: None,
         });
     }
 
-    // Gemini direct
-    providers_env_status.push(ProviderEnvStatus {
-        id: "gemini".to_string(),
-        label: "Google Gemini".to_string(),
-        configured: env_var_configured(&rt.cfg.providers.gemini.api_key_env),
-        env_var: rt.cfg.providers.gemini.api_key_env.clone(),
-        endpoint: Some(rt.cfg.providers.gemini.base_url.clone()),
-        byok_type: None,
-    });
-
-    // OpenAI-compatible default
-    let openai_cfg = &rt.cfg.providers.openai_compat;
-    providers_env_status.push(ProviderEnvStatus {
-        id: "openai_compat".to_string(),
-        label: openai_cfg
-            .label
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "OpenAI Compatible".to_string()),
-        configured: env_var_configured(&openai_cfg.api_key_env),
-        env_var: openai_cfg.api_key_env.clone(),
-        endpoint: Some(openai_cfg.base_url.clone()),
-        byok_type: None,
-    });
-
-    // Custom OpenAI-compatible providers sorted deterministically
-    let mut custom_ids: Vec<&String> = rt.cfg.providers.custom.keys().collect();
-    custom_ids.sort();
-    for id in custom_ids {
-        if let Some(custom) = rt.cfg.providers.custom.get(id) {
-            providers_env_status.push(ProviderEnvStatus {
-                id: id.clone(),
-                label: custom
-                    .label
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| id.clone()),
-                configured: if custom.api_key_env.trim().is_empty() {
-                    true
-                } else {
-                    env_var_configured(&custom.api_key_env)
-                },
-                env_var: custom.api_key_env.clone(),
-                endpoint: Some(custom.base_url.clone()),
-                byok_type: None,
-            });
-        }
-    }
+    let copilot_settings = CopilotSettingsInfo {
+        mode: copilot_cfg.effective_mode().to_string(),
+        model: copilot_cfg.model.clone(),
+        mock_mode: copilot_cfg.mock_mode,
+        github_token_configured,
+        native_auth: cached_native_auth,
+        byok: copilot_cfg.byok.as_ref().map(|b| {
+            let bearer_configured = b
+                .bearer_token_env
+                .as_deref()
+                .map(env_var_configured)
+                .unwrap_or(false);
+            CopilotByokSettingsInfo {
+                provider_type: b.provider_type.clone(),
+                wire_api: b.wire_api.clone(),
+                base_url: b.base_url.clone(),
+                api_key_env: b.api_key_env.clone(),
+                api_key_configured: env_var_configured(&b.api_key_env),
+                bearer_token_env: b.bearer_token_env.clone(),
+                bearer_token_configured: bearer_configured,
+                azure_api_version: b.azure_api_version.clone(),
+            }
+        }),
+    };
 
     SettingsResponse {
         config_path: rt.config_path.to_string_lossy().to_string(),
@@ -631,6 +727,7 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
             knowledge_dir: rt.cfg.daemon.knowledge_dir.clone(),
         },
         default_working_directory: rt.current_default_working_directory(),
+        copilot: copilot_settings,
         security: SettingsSecurityInfo {
             redact_secrets_in_logs: redact,
             api_token_env: rt.cfg.security.api_token_env.clone(),
@@ -649,6 +746,30 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
 
 async fn get_settings(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     Json(build_settings_response(&rt))
+}
+
+async fn check_copilot_auth_status(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.harness.copilot_auth_status().await {
+        Ok(auth) => {
+            if let Ok(mut guard) = rt.live_copilot_auth.write() {
+                *guard = Some(auth.clone());
+            }
+            (StatusCode::OK, Json(json!(auth))).into_response()
+        }
+        Err(err) => {
+            let status = HarnessAuthStatus {
+                is_authenticated: false,
+                auth_type: None,
+                host: None,
+                login: None,
+                status_message: Some(err.to_string()),
+            };
+            if let Ok(mut guard) = rt.live_copilot_auth.write() {
+                *guard = Some(status.clone());
+            }
+            (StatusCode::OK, Json(json!(status))).into_response()
+        }
+    }
 }
 
 async fn update_settings(
@@ -760,6 +881,150 @@ async fn update_settings(
             if let Some(v) = patch.approval_timeout_secs {
                 guard.approval_timeout_secs = v.clamp(60, 604_800);
             }
+        }
+    }
+
+    if let Some(patch) = req.copilot {
+        let mut next_cfg = rt.copilot_config();
+        let prev_mode = next_cfg.effective_mode().to_string();
+        let prev_base_url = next_cfg
+            .byok
+            .as_ref()
+            .map(|b| b.base_url.trim().to_string())
+            .unwrap_or_default();
+
+        if let Some(byok_patch) = patch.byok {
+            let byok = next_cfg.byok.get_or_insert_with(|| CopilotByokConfig {
+                provider_type: "openai".to_string(),
+                wire_api: "completions".to_string(),
+                base_url: String::new(),
+                api_key_env: "GEMINI_API_KEY".to_string(),
+                bearer_token_env: None,
+                azure_api_version: None,
+            });
+            if let Some(t) = byok_patch.provider_type {
+                let norm = t.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "openai" | "azure" | "anthropic") {
+                    byok.provider_type = norm;
+                }
+            }
+            if let Some(w) = byok_patch.wire_api {
+                let norm = w.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "completions" | "responses") {
+                    byok.wire_api = norm;
+                }
+            }
+            if let Some(u) = byok_patch.base_url {
+                byok.base_url = u.trim().to_string();
+            }
+            if let Some(k) = byok_patch.api_key_env {
+                byok.api_key_env = k.trim().to_string();
+            }
+            if let Some(b) = byok_patch.bearer_token_env {
+                let trimmed = b.trim().to_string();
+                byok.bearer_token_env = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(v) = byok_patch.azure_api_version {
+                let trimmed = v.trim().to_string();
+                byok.azure_api_version = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+        }
+
+        if let Some(raw_mode) = patch.mode {
+            let norm = raw_mode.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "github" | "native" | "default" | "copilot" => {
+                    next_cfg.mode = Some("github".to_string());
+                }
+                "byok" => {
+                    let has_url = next_cfg
+                        .byok
+                        .as_ref()
+                        .is_some_and(|b| !b.base_url.trim().is_empty());
+                    if !has_url {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": "BYOK mode requires a Base URL (e.g. https://generativelanguage.googleapis.com/v1beta/openai)"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    next_cfg.mode = Some("byok".to_string());
+                }
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": format!("unsupported Copilot mode `{raw_mode}`; expected `github` or `byok`")
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+
+        let next_mode = next_cfg.effective_mode().to_string();
+        let next_base_url = next_cfg
+            .byok
+            .as_ref()
+            .map(|b| b.base_url.trim().to_string())
+            .unwrap_or_default();
+        let mode_changed = prev_mode != next_mode;
+        let endpoint_changed = prev_base_url != next_base_url;
+
+        if let Some(model) = patch.model {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                next_cfg.model = trimmed.to_string();
+            }
+        } else if mode_changed {
+            // Pick a sensible default model when toggling between Native GitHub Copilot and BYOK
+            if next_mode == "github" {
+                let lower = next_cfg.model.to_ascii_lowercase();
+                if lower.starts_with("gemini-4-")
+                    || lower.starts_with("gemini-3.")
+                    || next_cfg.model.trim().is_empty()
+                {
+                    next_cfg.model = "gpt-4.1".to_string();
+                }
+            } else if next_mode == "byok" {
+                let is_gemini = next_base_url
+                    .to_ascii_lowercase()
+                    .contains("generativelanguage.googleapis.com");
+                if is_gemini && !next_cfg.model.to_ascii_lowercase().starts_with("gemini-") {
+                    next_cfg.model = "gemini-4-hydrogen".to_string();
+                }
+            }
+        }
+
+        if mode_changed || endpoint_changed {
+            // Clear stale static model list & stale mode-specific label so dynamic metadata & live discovery take over
+            next_cfg.available_models.clear();
+            if let Some(ref lbl) = next_cfg.label {
+                let lower = lbl.to_ascii_lowercase();
+                if lower.contains("byok") || lower == "github copilot" || lower == "copilot sdk" {
+                    next_cfg.label = None;
+                }
+            }
+        }
+
+        let new_model = next_cfg.model.clone();
+        if let Ok(mut guard) = rt.live_copilot.write() {
+            *guard = next_cfg;
+        }
+        if mode_changed || endpoint_changed {
+            rt.providers.invalidate_discovered_models("copilot");
+            rt.providers
+                .set_active_model_if_provider("copilot", Some(new_model));
         }
     }
 
