@@ -65,7 +65,7 @@ const MCP_PRESETS: Array<{ label: string; data: Partial<McpFormState> }> = [
       transport: "stdio",
       command: "npx",
       argsText: "-y\n@modelcontextprotocol/server-github",
-      envText: "GITHUB_PERSONAL_ACCESS_TOKEN=${env:GITHUB_TOKEN}",
+      envText: "GITHUB_PERSONAL_ACCESS_TOKEN=${secret:GITHUB_TOKEN}",
       category: "dev",
       description: "Repositories, issues, and pull requests",
     },
@@ -87,7 +87,7 @@ const MCP_PRESETS: Array<{ label: string; data: Partial<McpFormState> }> = [
       name: "remote-mcp",
       transport: "http",
       url: "https://mcp.example.com/mcp",
-      headersText: "Authorization: Bearer ${env:MCP_API_TOKEN}",
+      headersText: "Authorization: Bearer ${secret:MCP_API_TOKEN}",
       category: "remote",
       description: "Remote Streamable HTTP endpoint",
     },
@@ -133,6 +133,11 @@ function formatKeyValueMap(map: Record<string, string> | undefined, separator: "
   return Object.entries(map)
     .map(([k, v]) => `${k}${separator}${v}`)
     .join("\n");
+}
+
+function hasRedactedValue(map: Record<string, string> | undefined): boolean {
+  if (!map) return false;
+  return Object.values(map).some((v) => v.includes("[REDACTED]"));
 }
 
 function integrationToForm(item: McpIntegration): McpFormState {
@@ -454,6 +459,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
               const note = getQuietHealthNote(item);
               const isChecking = checkingId === item.id;
               const isToggling = togglingId === item.id;
+              const hasRedacted = hasRedactedValue(item.env) || hasRedactedValue(item.headers);
 
               return (
                 <div
@@ -472,6 +478,14 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
                         <div className="mcp-row-title-line">
                           <span className="mcp-row-name">{item.name}</span>
                           <span className="mcp-transport-pill">{transport}</span>
+                          {hasRedacted && (
+                            <span
+                              className="mcp-redacted-pill"
+                              title="Inline secret values are redacted by the API. Reference encrypted secrets with ${secret:NAME} in Settings → Secrets."
+                            >
+                              Secret redacted
+                            </span>
+                          )}
                           {note && (
                             <span
                               className={`mcp-note ${
@@ -711,15 +725,29 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
                     <>
                       <div className="mcp-field">
                         <label>
-                          Environment variables <span>(KEY=VALUE, supports {"${env:VAR}"})</span>
+                          Environment variables{" "}
+                          <span>
+                            (KEY=VALUE, supports {"${secret:NAME}"} &amp; {"${env:VAR}"})
+                          </span>
                         </label>
                         <textarea
                           rows={2}
-                          placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=${env:GITHUB_TOKEN}"
+                          placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=${secret:GITHUB_TOKEN}"
                           value={form.envText}
                           onChange={(e) => setForm((p) => ({ ...p, envText: e.target.value }))}
                           spellCheck={false}
                         />
+                        <span className="mcp-field-hint">
+                          Store tokens in <strong>Settings → Secrets</strong> and reference them as{" "}
+                          <code>{"${secret:NAME}"}</code>.
+                        </span>
+                        {form.envText.includes("[REDACTED]") && (
+                          <span className="mcp-redacted-notice">
+                            <code>[REDACTED]</code> hides an inline secret returned by the API.
+                            Replace with <code>{"${secret:NAME}"}</code> or paste a new value to
+                            update it.
+                          </span>
+                        )}
                       </div>
                       <div className="mcp-field">
                         <label>Working directory</label>
@@ -734,15 +762,29 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
                   ) : (
                     <div className="mcp-field">
                       <label>
-                        Headers <span>(Header: Value, supports {"${env:VAR}"})</span>
+                        Headers{" "}
+                        <span>
+                          (Header: Value, supports {"${secret:NAME}"} &amp; {"${env:VAR}"})
+                        </span>
                       </label>
                       <textarea
                         rows={2}
-                        placeholder="Authorization: Bearer ${env:MCP_API_TOKEN}"
+                        placeholder="Authorization: Bearer ${secret:MCP_API_TOKEN}"
                         value={form.headersText}
                         onChange={(e) => setForm((p) => ({ ...p, headersText: e.target.value }))}
                         spellCheck={false}
                       />
+                      <span className="mcp-field-hint">
+                        Store tokens in <strong>Settings → Secrets</strong> and reference them as{" "}
+                        <code>{"${secret:NAME}"}</code>.
+                      </span>
+                      {form.headersText.includes("[REDACTED]") && (
+                        <span className="mcp-redacted-notice">
+                          <code>[REDACTED]</code> hides an inline header value returned by the API.
+                          Replace with <code>{"${secret:NAME}"}</code> or paste a new value to
+                          update it.
+                        </span>
+                      )}
                     </div>
                   )}
                   <div className="mcp-field">
@@ -825,7 +867,8 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
             </div>
             <div className="mcp-modal-foot">
               <span className="mcp-modal-hint">
-                Supports <code>{"${env:VAR}"}</code> placeholders
+                Supports <code>{"${secret:NAME}"}</code> (encrypted vault) and{" "}
+                <code>{"${env:VAR}"}</code> placeholders
               </span>
               <div className="mcp-modal-actions">
                 <button

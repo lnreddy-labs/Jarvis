@@ -968,3 +968,42 @@ export interface NewThreadDefaults {
   permission_mode: ThreadPermissionMode;
   agent_mode: ThreadAgentMode;
 }
+
+export type SecretScope = "provider" | "mcp" | "notification" | "security" | "custom";
+export type SecretSource = "vault" | "env" | "dotenv" | "missing";
+
+export interface SecretSummary {
+  name: string;
+  scope: SecretScope;
+  description: string;
+  source: SecretSource;
+  configured: boolean;
+  stored_in_vault: boolean;
+  masked_hint: string | null;
+  referenced_by: string[];
+  updated_at: string | null;
+}
+
+export interface SecretsListResponse {
+  backend: string;
+  backend_label: string;
+  backend_healthy: boolean;
+  backend_detail: string;
+  scrub_subprocess_env: boolean;
+  dotenv_migratable_count: number;
+  dotenv_migratable_keys: string[];
+  secrets: SecretSummary[];
+}
+
+export interface UpsertSecretRequest {
+  value: string;
+  scope?: SecretScope;
+  description?: string;
+}
+
+export interface ImportDotenvResponse {
+  imported: string[];
+  skipped: string[];
+  scrubbed_dotenv: boolean;
+  dotenv_path: string | null;
+}

@@ -1,4 +1,5 @@
 use crate::bus::EventBus;
+use crate::secrets::SecretStore;
 use crate::tools::teams_webhook;
 use chrono::{Datelike, Local, Timelike, Weekday};
 use jarvis_core::{BusEvent, EventKind, NotificationsConfig};
@@ -81,6 +82,7 @@ impl NotificationRouter {
     pub fn spawn(
         cfg: Arc<RwLock<NotificationsConfig>>,
         bus: Arc<EventBus>,
+        secrets: Arc<SecretStore>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let initial = cfg
@@ -119,7 +121,7 @@ impl NotificationRouter {
                                 if !snapshot.enabled {
                                     continue;
                                 }
-                                Self::handle_event(&snapshot, &bus, &mut dedup, &event);
+                                Self::handle_event(&snapshot, &bus, &secrets, &mut dedup, &event);
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 warn!(skipped, "NotificationRouter lagged behind EventBus");
@@ -138,6 +140,7 @@ impl NotificationRouter {
     fn handle_event(
         cfg: &NotificationsConfig,
         bus: &Arc<EventBus>,
+        secrets: &Arc<SecretStore>,
         dedup: &mut DedupCache,
         event: &BusEvent,
     ) {
@@ -197,34 +200,31 @@ impl NotificationRouter {
         // 2. Optionally dispatch an Adaptive Card to Microsoft Teams without blocking.
         let webhook_env = cfg.teams_webhook_url_env.trim();
         if !webhook_env.is_empty() {
-            if let Ok(webhook_url) = std::env::var(webhook_env) {
-                let webhook_url = webhook_url.trim().to_string();
-                if !webhook_url.is_empty() {
-                    let title = notification.title;
-                    let body = notification.body;
-                    let severity = notification.severity;
-                    let action_url = notification.action_url;
-                    let source_kind = notification.source_kind;
-                    let facts = notification.facts;
-                    tokio::spawn(async move {
-                        if let Err(err) = teams_webhook::post_teams_notification(
-                            &webhook_url,
-                            &title,
-                            &body,
-                            severity,
-                            Some(&action_url),
-                            &facts,
-                        )
-                        .await
-                        {
-                            warn!(
-                                source_kind,
-                                error = %err,
-                                "Failed to post Microsoft Teams notification"
-                            );
-                        }
-                    });
-                }
+            if let Some(webhook_url) = secrets.get_non_placeholder(webhook_env) {
+                let title = notification.title;
+                let body = notification.body;
+                let severity = notification.severity;
+                let action_url = notification.action_url;
+                let source_kind = notification.source_kind;
+                let facts = notification.facts;
+                tokio::spawn(async move {
+                    if let Err(err) = teams_webhook::post_teams_notification(
+                        &webhook_url,
+                        &title,
+                        &body,
+                        severity,
+                        Some(&action_url),
+                        &facts,
+                    )
+                    .await
+                    {
+                        warn!(
+                            source_kind,
+                            error = %err,
+                            "Failed to post Microsoft Teams notification"
+                        );
+                    }
+                });
             }
         }
     }

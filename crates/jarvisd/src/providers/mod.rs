@@ -3,6 +3,7 @@ pub mod gemini;
 pub mod openai_compat;
 
 use crate::harness::{AgentHarness, HarnessAuthStatus};
+use crate::secrets::SecretStore;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use jarvis_core::config::{CopilotSidecarConfig, ProvidersConfig};
@@ -110,6 +111,7 @@ impl ProviderRegistry {
         copilot_cfg: Arc<RwLock<CopilotSidecarConfig>>,
         copilot_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
         harness: Arc<dyn AgentHarness>,
+        secrets: Arc<SecretStore>,
     ) -> Self {
         let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         providers.insert(
@@ -118,19 +120,24 @@ impl ProviderRegistry {
                 copilot_cfg,
                 harness,
                 copilot_auth,
+                Arc::clone(&secrets),
             )),
         );
 
         let mut utility_providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         utility_providers.insert(
             "gemini".to_string(),
-            Arc::new(gemini::GeminiProvider::new(cfg.gemini.clone())),
+            Arc::new(gemini::GeminiProvider::new(
+                cfg.gemini.clone(),
+                Arc::clone(&secrets),
+            )),
         );
         utility_providers.insert(
             "openai_compat".to_string(),
             Arc::new(openai_compat::OpenAiCompatProvider::new(
                 "openai_compat".to_string(),
                 cfg.openai_compat.clone(),
+                Arc::clone(&secrets),
             )),
         );
         for (id, custom_cfg) in &cfg.custom {
@@ -143,6 +150,7 @@ impl ProviderRegistry {
                 Arc::new(openai_compat::OpenAiCompatProvider::new(
                     trimmed.to_string(),
                     custom_cfg.clone(),
+                    Arc::clone(&secrets),
                 )),
             );
         }

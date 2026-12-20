@@ -1,3 +1,5 @@
+use crate::redact;
+use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use jarvis_core::config::McpServerConfig;
@@ -7,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -81,6 +83,7 @@ pub struct McpStore {
     config_path: PathBuf,
     servers: RwLock<Vec<McpServerConfig>>,
     probes: RwLock<HashMap<String, McpProbeResult>>,
+    secrets: Option<Arc<SecretStore>>,
 }
 
 impl McpStore {
@@ -118,7 +121,51 @@ impl McpStore {
             config_path,
             servers: RwLock::new(servers),
             probes: RwLock::new(HashMap::new()),
+            secrets: None,
         })
+    }
+
+    pub fn with_secrets(mut self, secrets: Arc<SecretStore>) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// Returns `(secret_name, mcp_server_name)` pairs for every `${secret:NAME}` / `${env:NAME}`
+    /// template referenced across configured MCP servers.
+    pub fn collect_secret_references(&self) -> Vec<(String, String)> {
+        let guard = self
+            .servers
+            .read()
+            .expect("mcp_store servers rwlock poisoned");
+        let mut refs = Vec::new();
+        for srv in guard.iter() {
+            let mut seen_for_srv = Vec::new();
+            for v in srv.env.values() {
+                for name in extract_template_refs(v) {
+                    if !seen_for_srv.contains(&name) {
+                        seen_for_srv.push(name);
+                    }
+                }
+            }
+            for v in srv.headers.values() {
+                for name in extract_template_refs(v) {
+                    if !seen_for_srv.contains(&name) {
+                        seen_for_srv.push(name);
+                    }
+                }
+            }
+            if let Some(ref url) = srv.url {
+                for name in extract_template_refs(url) {
+                    if !seen_for_srv.contains(&name) {
+                        seen_for_srv.push(name);
+                    }
+                }
+            }
+            for name in seen_for_srv {
+                refs.push((name, srv.name.clone()));
+            }
+        }
+        refs
     }
 
     #[allow(dead_code)]
@@ -244,6 +291,23 @@ impl McpStore {
         {
             return Err(anyhow!("MCP server `{}` already exists", server.name));
         }
+        // Preserve existing stored values when the UI echoes back `[REDACTED]` placeholders
+        let existing = &guard[idx];
+        for (k, v) in server.env.iter_mut() {
+            if v == redact::REDACTED {
+                if let Some(orig) = existing.env.get(k) {
+                    *v = orig.clone();
+                }
+            }
+        }
+        for (k, v) in server.headers.iter_mut() {
+            if v == redact::REDACTED {
+                if let Some(orig) = existing.headers.get(k) {
+                    *v = orig.clone();
+                }
+            }
+        }
+
         let mut next = guard.clone();
         next[idx] = server.clone();
         self.persist(&next)?;
@@ -366,12 +430,12 @@ impl McpStore {
                     info,
                 )
             } else {
-                let missing_envs = find_missing_env_refs(srv);
+                let missing_envs = find_missing_env_refs(srv, self.secrets.as_deref());
                 if !missing_envs.is_empty() {
                     (
                         "needs_config".to_string(),
                         format!(
-                            "Missing environment variable(s): {}",
+                            "Missing secret / environment variable(s): {}",
                             missing_envs.join(", ")
                         ),
                         None,
@@ -397,6 +461,9 @@ impl McpStore {
         let mut header_keys: Vec<String> = srv.headers.keys().cloned().collect();
         header_keys.sort();
 
+        let masked_env = mask_mcp_map(&srv.env);
+        let masked_headers = mask_mcp_map(&srv.headers);
+
         json!({
             "id": srv.name,
             "name": srv.name,
@@ -406,8 +473,8 @@ impl McpStore {
             "command": srv.command,
             "args": srv.args,
             "url": srv.url,
-            "env": srv.env,
-            "headers": srv.headers,
+            "env": masked_env,
+            "headers": masked_headers,
             "cwd": srv.cwd,
             "allowed_tools": srv.tools,
             "timeout_ms": srv.timeout_ms,
@@ -514,16 +581,83 @@ fn infer_category(srv: &McpServerConfig) -> String {
     }
 }
 
-/// Resolve `${env:VAR_NAME}` placeholders in a string using process environment variables.
-pub fn resolve_env_template(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+fn is_template_reference(val: &str) -> bool {
+    val.contains("${secret:") || val.contains("${env:")
+}
+
+fn should_mask_mcp_value(key: &str, val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed == redact::REDACTED || is_template_reference(trimmed) {
+        return false;
+    }
+    let normalized_key = key.replace('-', "_");
+    if redact::is_sensitive_key(&normalized_key) {
+        return true;
+    }
+    let lower_val = trimmed.to_ascii_lowercase();
+    if lower_val.starts_with("bearer ") || lower_val.starts_with("basic ") {
+        return true;
+    }
+    redact::redact_str(trimmed) != trimmed
+}
+
+fn mask_mcp_map(map: &HashMap<String, String>) -> HashMap<String, String> {
+    map.iter()
+        .map(|(k, v)| {
+            if should_mask_mcp_value(k, v) {
+                (k.clone(), redact::REDACTED.to_string())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+fn find_next_template_token(s: &str) -> Option<(usize, usize)> {
+    let env_pos = s.find("${env:").map(|pos| (pos, 6usize));
+    let secret_pos = s.find("${secret:").map(|pos| (pos, 9usize));
+    match (env_pos, secret_pos) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Extracts all variable names referenced via `${secret:NAME}` or `${env:NAME}`.
+pub fn extract_template_refs(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
     let mut rest = raw;
-    while let Some(start) = rest.find("${env:") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 6..];
+    while let Some((start, prefix_len)) = find_next_template_token(rest) {
+        let after = &rest[start + prefix_len..];
         if let Some(end) = after.find('}') {
             let var_name = after[..end].trim();
-            if let Ok(val) = std::env::var(var_name) {
+            if !var_name.is_empty() && !out.iter().any(|existing| existing == var_name) {
+                out.push(var_name.to_string());
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Resolve `${secret:NAME}` and `${env:NAME}` placeholders through `SecretStore` (or `std::env::var` fallback).
+pub fn resolve_template_with_secrets(raw: &str, secrets: Option<&SecretStore>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((start, prefix_len)) = find_next_template_token(rest) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + prefix_len..];
+        if let Some(end) = after.find('}') {
+            let var_name = after[..end].trim();
+            let resolved = if let Some(store) = secrets {
+                store.get(var_name)
+            } else {
+                std::env::var(var_name).ok()
+            };
+            if let Some(val) = resolved {
                 out.push_str(&val);
             }
             rest = &after[end + 1..];
@@ -537,43 +671,51 @@ pub fn resolve_env_template(raw: &str) -> String {
     out
 }
 
-pub fn resolve_env_map(map: &HashMap<String, String>) -> HashMap<String, String> {
+pub fn resolve_map_with_secrets(
+    map: &HashMap<String, String>,
+    secrets: Option<&SecretStore>,
+) -> HashMap<String, String> {
     map.iter()
-        .map(|(k, v)| (k.clone(), resolve_env_template(v)))
+        .map(|(k, v)| (k.clone(), resolve_template_with_secrets(v, secrets)))
         .collect()
 }
 
-fn collect_missing_refs(raw: &str, missing: &mut Vec<String>) {
-    let mut rest = raw;
-    while let Some(start) = rest.find("${env:") {
-        let after = &rest[start + 6..];
-        if let Some(end) = after.find('}') {
-            let var_name = after[..end].trim();
-            if !var_name.is_empty()
-                && std::env::var(var_name)
-                    .map(|v| v.trim().is_empty())
-                    .unwrap_or(true)
-                && !missing.iter().any(|m| m == var_name)
-            {
-                missing.push(var_name.to_string());
-            }
-            rest = &after[end + 1..];
+/// Resolve `${secret:NAME}` and `${env:NAME}` placeholders using process environment variables.
+#[allow(dead_code)]
+pub fn resolve_env_template(raw: &str) -> String {
+    resolve_template_with_secrets(raw, None)
+}
+
+#[allow(dead_code)]
+pub fn resolve_env_map(map: &HashMap<String, String>) -> HashMap<String, String> {
+    resolve_map_with_secrets(map, None)
+}
+
+fn collect_missing_refs(raw: &str, secrets: Option<&SecretStore>, missing: &mut Vec<String>) {
+    for var_name in extract_template_refs(raw) {
+        let is_present = if let Some(store) = secrets {
+            store.get(&var_name).map(|v| !v.trim().is_empty()).unwrap_or(false)
         } else {
-            break;
+            std::env::var(&var_name)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
+        if !is_present && !missing.iter().any(|m| m == &var_name) {
+            missing.push(var_name);
         }
     }
 }
 
-fn find_missing_env_refs(srv: &McpServerConfig) -> Vec<String> {
+fn find_missing_env_refs(srv: &McpServerConfig, secrets: Option<&SecretStore>) -> Vec<String> {
     let mut missing = Vec::new();
     for v in srv.env.values() {
-        collect_missing_refs(v, &mut missing);
+        collect_missing_refs(v, secrets, &mut missing);
     }
     for v in srv.headers.values() {
-        collect_missing_refs(v, &mut missing);
+        collect_missing_refs(v, secrets, &mut missing);
     }
     if let Some(ref url) = srv.url {
-        collect_missing_refs(url, &mut missing);
+        collect_missing_refs(url, secrets, &mut missing);
     }
     missing
 }
@@ -669,6 +811,15 @@ pub async fn probe_mcp_server(
     srv: &McpServerConfig,
     playwright_cdp_endpoint: Option<String>,
 ) -> McpProbeResult {
+    probe_mcp_server_with_secrets(srv, playwright_cdp_endpoint, None).await
+}
+
+/// Live connection & tool discovery probe using `SecretStore` for `${secret:...}` / `${env:...}` resolution.
+pub async fn probe_mcp_server_with_secrets(
+    srv: &McpServerConfig,
+    playwright_cdp_endpoint: Option<String>,
+    secrets: Option<&SecretStore>,
+) -> McpProbeResult {
     let checked_at = Utc::now().to_rfc3339();
     if !srv.enabled {
         return McpProbeResult {
@@ -682,12 +833,12 @@ pub async fn probe_mcp_server(
         };
     }
 
-    let missing_envs = find_missing_env_refs(srv);
+    let missing_envs = find_missing_env_refs(srv, secrets);
     if !missing_envs.is_empty() {
         return McpProbeResult {
             status: "needs_config".to_string(),
             health_detail: format!(
-                "Missing required env var(s): {}",
+                "Missing required secret / env var(s): {}",
                 missing_envs.join(", ")
             ),
             checked_at,
@@ -701,9 +852,9 @@ pub async fn probe_mcp_server(
     let started = Instant::now();
     let transport = srv.effective_transport();
     let res = if transport == "http" || transport == "sse" {
-        probe_http_mcp(srv).await
+        probe_http_mcp(srv, secrets).await
     } else {
-        probe_stdio_mcp(srv, playwright_cdp_endpoint).await
+        probe_stdio_mcp(srv, playwright_cdp_endpoint, secrets).await
     };
     let latency_ms = started.elapsed().as_millis() as u64;
 
@@ -749,6 +900,7 @@ pub async fn probe_mcp_server(
 async fn probe_stdio_mcp(
     srv: &McpServerConfig,
     playwright_cdp_endpoint: Option<String>,
+    secrets: Option<&SecretStore>,
 ) -> Result<(Option<String>, Option<String>, Vec<McpToolInfo>)> {
     let mut args = srv.args.clone();
     let is_playwright = srv.name.eq_ignore_ascii_case("playwright")
@@ -785,7 +937,16 @@ async fn probe_stdio_mcp(
             cmd.current_dir(cwd);
         }
     }
-    let resolved_env = resolve_env_map(&srv.env);
+    if let Some(store) = secrets {
+        if store.scrub_subprocess_env() {
+            for (k, _) in std::env::vars() {
+                if redact::is_sensitive_key(&k) || store.is_managed_secret_key(&k) {
+                    cmd.env_remove(&k);
+                }
+            }
+        }
+    }
+    let resolved_env = resolve_map_with_secrets(&srv.env, secrets);
     for (k, v) in resolved_env {
         cmd.env(k, v);
     }
@@ -942,6 +1103,7 @@ async fn probe_stdio_mcp(
 
 async fn probe_http_mcp(
     srv: &McpServerConfig,
+    secrets: Option<&SecretStore>,
 ) -> Result<(Option<String>, Option<String>, Vec<McpToolInfo>)> {
     let raw_url = srv
         .url
@@ -949,7 +1111,7 @@ async fn probe_http_mcp(
         .map(str::trim)
         .filter(|u| !u.is_empty())
         .ok_or_else(|| anyhow!("missing URL"))?;
-    let url = resolve_env_template(raw_url);
+    let url = resolve_template_with_secrets(raw_url, secrets);
     let timeout_secs = srv
         .timeout_ms
         .map(|ms| (ms / 1000).clamp(5, 30))
@@ -959,7 +1121,7 @@ async fn probe_http_mcp(
         .timeout(Duration::from_secs(timeout_secs))
         .build()?;
 
-    let resolved_headers = resolve_env_map(&srv.headers);
+    let resolved_headers = resolve_map_with_secrets(&srv.headers, secrets);
     let apply_headers = |mut req: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
         req = req
             .header("Content-Type", "application/json")
@@ -1185,5 +1347,87 @@ mod tests {
             "Bearer secret-val!"
         );
         std::env::remove_var("JARVIS_TEST_MCP_KEY");
+    }
+
+    #[test]
+    fn secret_template_resolution_and_api_masking_round_trip() {
+        let dir = std::env::temp_dir().join(format!("jarvis-mcp-secret-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Database::open(&dir.join("jarvis.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(db, true));
+        secrets
+            .set_secret("MCP_GITHUB_PAT", "ghp_vault_token_999999", "mcp", "GitHub MCP token")
+            .unwrap();
+
+        assert_eq!(
+            resolve_template_with_secrets("Bearer ${secret:MCP_GITHUB_PAT}", Some(&secrets)),
+            "Bearer ghp_vault_token_999999"
+        );
+        assert_eq!(
+            resolve_template_with_secrets("Bearer ${env:MCP_GITHUB_PAT}", Some(&secrets)),
+            "Bearer ghp_vault_token_999999"
+        );
+
+        let store = McpStore::load_or_migrate(dir.join("mcp.json"), &[])
+            .unwrap()
+            .with_secrets(Arc::clone(&secrets));
+
+        let mut env_map = HashMap::new();
+        env_map.insert("GITHUB_TOKEN".to_string(), "${secret:MCP_GITHUB_PAT}".to_string());
+        env_map.insert("RAW_API_KEY".to_string(), "sk-raw-secret-literal-12345".to_string());
+        env_map.insert("LOG_LEVEL".to_string(), "info".to_string());
+
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".to_string(), "Bearer raw-inline-jwt-9999".to_string());
+        headers.insert("X-API-Key".to_string(), "${secret:MCP_GITHUB_PAT}".to_string());
+
+        let srv = store
+            .add_server(McpServerConfig {
+                name: "secure-mcp".to_string(),
+                transport_type: Some("http".to_string()),
+                command: String::new(),
+                args: Vec::new(),
+                url: Some("https://mcp.example.com".to_string()),
+                headers,
+                env: env_map,
+                cwd: None,
+                tools: Vec::new(),
+                timeout_ms: None,
+                description: None,
+                category: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // API JSON preserves ${secret:...} templates and non-sensitive values, masks raw literals
+        let api_val = store.server_to_api_json(&srv);
+        assert_eq!(api_val["status"], "ready");
+        assert_eq!(api_val["env"]["GITHUB_TOKEN"], "${secret:MCP_GITHUB_PAT}");
+        assert_eq!(api_val["env"]["RAW_API_KEY"], "[REDACTED]");
+        assert_eq!(api_val["env"]["LOG_LEVEL"], "info");
+        assert_eq!(api_val["headers"]["Authorization"], "[REDACTED]");
+        assert_eq!(api_val["headers"]["X-API-Key"], "${secret:MCP_GITHUB_PAT}");
+
+        // Updating server with echoed `[REDACTED]` preserves the original stored literal
+        let mut patch = srv.clone();
+        patch.env.insert("RAW_API_KEY".to_string(), "[REDACTED]".to_string());
+        patch.headers.insert("Authorization".to_string(), "[REDACTED]".to_string());
+        patch.description = Some("Updated description".to_string());
+        let updated = store.update_server("secure-mcp", patch).unwrap();
+        assert_eq!(
+            updated.env.get("RAW_API_KEY").map(String::as_str),
+            Some("sk-raw-secret-literal-12345")
+        );
+        assert_eq!(
+            updated.headers.get("Authorization").map(String::as_str),
+            Some("Bearer raw-inline-jwt-9999")
+        );
+
+        // Secret references include MCP_GITHUB_PAT -> secure-mcp
+        let refs = store.collect_secret_references();
+        assert!(refs.contains(&("MCP_GITHUB_PAT".to_string(), "secure-mcp".to_string())));
+
+        redact::set_runtime_secrets(Vec::new());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

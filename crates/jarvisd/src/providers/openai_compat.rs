@@ -1,12 +1,14 @@
 use crate::providers::{
     ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolCallRequest, ToolSpec,
 };
+use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jarvis_core::config::OpenAiCompatConfig;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Direct OpenAI-compatible HTTP provider.
@@ -15,15 +17,27 @@ pub struct OpenAiCompatProvider {
     id: String,
     cfg: OpenAiCompatConfig,
     client: Client,
+    secrets: Arc<SecretStore>,
 }
 
 impl OpenAiCompatProvider {
-    pub fn new(id: String, cfg: OpenAiCompatConfig) -> Self {
+    pub fn new(id: String, cfg: OpenAiCompatConfig, secrets: Arc<SecretStore>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(90))
             .build()
             .expect("failed to build reqwest client");
-        Self { id, cfg, client }
+        Self {
+            id,
+            cfg,
+            client,
+            secrets,
+        }
+    }
+
+    fn api_key(&self) -> String {
+        self.secrets
+            .get(&self.cfg.api_key_env)
+            .unwrap_or_default()
     }
 
     fn is_local_endpoint(&self) -> bool {
@@ -77,7 +91,7 @@ impl ModelProvider for OpenAiCompatProvider {
     }
 
     fn metadata(&self) -> ProviderMetadata {
-        let api_key = std::env::var(&self.cfg.api_key_env).unwrap_or_default();
+        let api_key = self.api_key();
         let is_local = self.is_local_endpoint();
         let configured = is_local || !api_key.trim().is_empty();
         let mut models = self.cfg.available_models.clone();
@@ -103,7 +117,7 @@ impl ModelProvider for OpenAiCompatProvider {
                 None
             }
         } else {
-            Some(format!("Set {} in .env", self.cfg.api_key_env))
+            Some(format!("Configure {} in Settings → Secrets", self.cfg.api_key_env))
         };
 
         ProviderMetadata {
@@ -118,7 +132,7 @@ impl ModelProvider for OpenAiCompatProvider {
     }
 
     async fn fetch_models(&self) -> Result<Vec<String>> {
-        let api_key = std::env::var(&self.cfg.api_key_env).unwrap_or_default();
+        let api_key = self.api_key();
         if api_key.trim().is_empty() && !self.is_local_endpoint() {
             return Err(anyhow!(
                 "missing API key in env var `{}` for `{}` provider",
@@ -189,7 +203,7 @@ impl ModelProvider for OpenAiCompatProvider {
         messages: &[ChatMessage],
         tools: &[ToolSpec],
     ) -> Result<ProviderResponse> {
-        let api_key = std::env::var(&self.cfg.api_key_env).unwrap_or_default();
+        let api_key = self.api_key();
         if api_key.trim().is_empty() && !self.is_local_endpoint() {
             return Err(anyhow!(
                 "missing API key in env var `{}` for `{}` provider",

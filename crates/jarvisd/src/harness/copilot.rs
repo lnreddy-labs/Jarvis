@@ -2,6 +2,7 @@ use crate::harness::{
     AgentHarness, HarnessAuthStatus, HarnessContextUsageEvent, HarnessEvent, HarnessToolExecution,
     HarnessTurnRequest, HarnessTurnResult, HarnessUsageEvent,
 };
+use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jarvis_core::config::{CopilotByokConfig, CopilotSidecarConfig};
@@ -106,14 +107,16 @@ impl Drop for CancelSessionTurnGuard {
 /// over persistent newline-delimited JSON-RPC 2.0 on stdio.
 pub struct CopilotSdkHarness {
     cfg: Arc<StdRwLock<CopilotSidecarConfig>>,
+    secrets: Arc<SecretStore>,
     worker: Mutex<Option<Arc<HarnessWorker>>>,
     cached_tools: RwLock<Option<Vec<HarnessToolSummary>>>,
 }
 
 impl CopilotSdkHarness {
-    pub fn new(cfg: Arc<StdRwLock<CopilotSidecarConfig>>) -> Self {
+    pub fn new(cfg: Arc<StdRwLock<CopilotSidecarConfig>>, secrets: Arc<SecretStore>) -> Self {
         Self {
             cfg,
+            secrets,
             worker: Mutex::new(None),
             cached_tools: RwLock::new(None),
         }
@@ -130,12 +133,9 @@ impl CopilotSdkHarness {
         byok.base_url.contains("localhost") || byok.base_url.contains("127.0.0.1")
     }
 
-    fn resolve_byok_credentials(byok: &CopilotByokConfig) -> (Option<String>, Option<String>) {
+    fn resolve_byok_credentials(&self, byok: &CopilotByokConfig) -> (Option<String>, Option<String>) {
         let api_key = if !byok.api_key_env.trim().is_empty() {
-            std::env::var(byok.api_key_env.trim())
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
+            self.secrets.get(byok.api_key_env.trim())
         } else {
             None
         };
@@ -144,9 +144,7 @@ impl CopilotSdkHarness {
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .and_then(|name| std::env::var(name).ok())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+            .and_then(|name| self.secrets.get(name));
         (api_key, bearer_token)
     }
 
@@ -163,7 +161,7 @@ impl CopilotSdkHarness {
             return Ok(None);
         }
 
-        let (api_key, bearer_token) = Self::resolve_byok_credentials(byok);
+        let (api_key, bearer_token) = self.resolve_byok_credentials(byok);
         if api_key.is_none() && bearer_token.is_none() && !Self::is_local_byok(byok) {
             let env_hint = byok
                 .bearer_token_env
@@ -175,7 +173,7 @@ impl CopilotSdkHarness {
                     byok.api_key_env.trim()
                 });
             return Err(anyhow!(
-                "missing BYOK credentials in env var `{env_hint}` for Copilot SDK harness — set it in .env and restart jarvisd"
+                "missing BYOK credentials `{env_hint}` for Copilot SDK harness — configure it in Settings → Secrets"
             ));
         }
 
@@ -241,6 +239,24 @@ impl CopilotSdkHarness {
 
         if cfg.mock_mode {
             cmd.env("JARVIS_COPILOT_MOCK", "1");
+        }
+        // Scrub sensitive ambient environment variables from the child sidecar process
+        // while preserving OS runtime vars and native GitHub Copilot auth when not in BYOK mode.
+        let is_byok = cfg.is_byok_mode();
+        if self.secrets.scrub_subprocess_env() {
+            let keys_to_remove = collect_scrubbed_env_keys(
+                std::env::vars().map(|(k, _)| k),
+                is_byok,
+                &self.secrets,
+            );
+            for k in keys_to_remove {
+                cmd.env_remove(&k);
+            }
+        }
+        if !is_byok {
+            if let Some(token) = self.secrets.get_non_placeholder("GITHUB_TOKEN") {
+                cmd.env("GITHUB_TOKEN", token);
+            }
         }
         // Clear ambient BYOK env vars on the sidecar process so `jarvisd` is the single
         // source of truth for live Native <-> BYOK switching via explicit `provider` RPC params.
@@ -1331,5 +1347,128 @@ impl AgentHarness for CopilotSdkHarness {
             snapshots,
             fetched_at: chrono::Utc::now(),
         })
+    }
+}
+
+const SAFE_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "NODE_ENV",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+];
+
+fn is_safe_system_env_key(key: &str) -> bool {
+    SAFE_SUBPROCESS_ENV_KEYS
+        .iter()
+        .any(|safe| safe.eq_ignore_ascii_case(key))
+}
+
+/// Computes which environment variable names must be stripped when spawning a Copilot sidecar
+/// subprocess with `scrub_subprocess_env` enabled.
+pub fn collect_scrubbed_env_keys<I>(
+    env_keys: I,
+    is_byok_mode: bool,
+    secrets: &SecretStore,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut to_remove = Vec::new();
+    for k in env_keys {
+        if is_safe_system_env_key(&k) {
+            continue;
+        }
+        let is_github_auth =
+            k.eq_ignore_ascii_case("GITHUB_TOKEN") || k.eq_ignore_ascii_case("GH_TOKEN");
+        if is_github_auth && !is_byok_mode {
+            continue;
+        }
+        let normalized = k.replace('-', "_");
+        if crate::redact::is_sensitive_key(&normalized) || secrets.is_managed_secret_key(&k) {
+            to_remove.push(k);
+        }
+    }
+    to_remove
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+
+    #[test]
+    fn subprocess_env_scrubbing_strips_secrets_and_preserves_os_vars() {
+        let dir = std::env::temp_dir().join(format!("jarvis-scrub-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let secrets = SecretStore::new_in_memory(db, true);
+        secrets
+            .set_secret("CUSTOM_CORP_KEY", "super-secret-corp-value", "custom", "test")
+            .unwrap();
+
+        let sample_env = vec![
+            "PATH".to_string(),
+            "SYSTEMROOT".to_string(),
+            "USERPROFILE".to_string(),
+            "APPDATA".to_string(),
+            "LOCALAPPDATA".to_string(),
+            "TEMP".to_string(),
+            "HOME".to_string(),
+            "GEMINI_API_KEY".to_string(),
+            "TEAMS_WEBHOOK_URL".to_string(),
+            "JARVIS_API_TOKEN".to_string(),
+            "GITHUB_TOKEN".to_string(),
+            "CUSTOM_CORP_KEY".to_string(),
+            "MY_DB_PASSWORD".to_string(),
+        ];
+
+        // In BYOK mode: strip all secrets including GITHUB_TOKEN, keep OS vars
+        let byok_removed = collect_scrubbed_env_keys(sample_env.clone(), true, &secrets);
+        assert!(byok_removed.contains(&"GEMINI_API_KEY".to_string()));
+        assert!(byok_removed.contains(&"TEAMS_WEBHOOK_URL".to_string()));
+        assert!(byok_removed.contains(&"JARVIS_API_TOKEN".to_string()));
+        assert!(byok_removed.contains(&"GITHUB_TOKEN".to_string()));
+        assert!(byok_removed.contains(&"CUSTOM_CORP_KEY".to_string()));
+        assert!(byok_removed.contains(&"MY_DB_PASSWORD".to_string()));
+        for safe in ["PATH", "SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "HOME"] {
+            assert!(!byok_removed.contains(&safe.to_string()), "{safe} must not be scrubbed");
+        }
+
+        // In native GitHub Copilot mode: preserve GITHUB_TOKEN, still strip all other secrets
+        let native_removed = collect_scrubbed_env_keys(sample_env, false, &secrets);
+        assert!(!native_removed.contains(&"GITHUB_TOKEN".to_string()));
+        assert!(native_removed.contains(&"GEMINI_API_KEY".to_string()));
+        assert!(native_removed.contains(&"TEAMS_WEBHOOK_URL".to_string()));
+        assert!(native_removed.contains(&"CUSTOM_CORP_KEY".to_string()));
+
+        crate::redact::set_runtime_secrets(Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,12 +1,14 @@
 use crate::providers::{
     ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolCallRequest, ToolSpec,
 };
+use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jarvis_core::config::GeminiConfig;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -15,19 +17,26 @@ use uuid::Uuid;
 pub struct GeminiProvider {
     cfg: GeminiConfig,
     client: Client,
+    secrets: Arc<SecretStore>,
 }
 
 impl GeminiProvider {
-    pub fn new(cfg: GeminiConfig) -> Self {
+    pub fn new(cfg: GeminiConfig, secrets: Arc<SecretStore>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(90))
             .build()
             .expect("failed to build reqwest client");
-        Self { cfg, client }
+        Self {
+            cfg,
+            client,
+            secrets,
+        }
     }
 
     fn api_key(&self) -> String {
-        std::env::var(&self.cfg.api_key_env).unwrap_or_default()
+        self.secrets
+            .get(&self.cfg.api_key_env)
+            .unwrap_or_default()
     }
 }
 
@@ -135,7 +144,7 @@ impl ModelProvider for GeminiProvider {
             status_note: if configured {
                 None
             } else {
-                Some(format!("Set {} in .env", self.cfg.api_key_env))
+                Some(format!("Configure {} in Settings → Secrets", self.cfg.api_key_env))
             },
         }
     }
@@ -226,7 +235,7 @@ impl ModelProvider for GeminiProvider {
         let api_key = self.api_key();
         if api_key.trim().is_empty() {
             return Err(anyhow!(
-                "missing API key in env var `{}` for gemini provider — add it to .env and restart jarvisd",
+                "missing API key `{}` for gemini provider — add it in Settings → Secrets",
                 self.cfg.api_key_env
             ));
         }

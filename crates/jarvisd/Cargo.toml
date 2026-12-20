@@ -11,12 +11,14 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 cron.workspace = true
 futures-util.workspace = true
 jarvis-core = { path = "../jarvis-core" }
 reqwest.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,6 +28,12 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+windows-sys = { version = "0.52", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Foundation"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

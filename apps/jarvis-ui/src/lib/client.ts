@@ -18,6 +18,7 @@ import type {
   HarnessStatusResponse,
   HealthResponse,
   ImageAttachment,
+  ImportDotenvResponse,
   McpConfigResponse,
   McpIntegration,
   MemoryRecord,
@@ -26,6 +27,8 @@ import type {
   ProvidersStatusResponse,
   RunAuditBundle,
   RunRecord,
+  SecretsListResponse,
+  SecretSummary,
   SettingsResponse,
   StandingRule,
   SubagentRunRecord,
@@ -35,6 +38,7 @@ import type {
   UpdateSettingsRequest,
   UpsertAutomationRequest,
   UpsertMcpServerRequest,
+  UpsertSecretRequest,
   UsageRange,
   WikiLintReport,
   WikiOverview,
@@ -118,6 +122,30 @@ export class JarvisClient {
     return this.request("/api/settings", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    });
+  }
+
+  listSecrets(): Promise<SecretsListResponse> {
+    return this.request("/api/secrets");
+  }
+
+  upsertSecret(name: string, payload: UpsertSecretRequest): Promise<SecretSummary> {
+    return this.request(`/api/secrets/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteSecret(name: string): Promise<{ deleted: boolean; name: string }> {
+    return this.request(`/api/secrets/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    });
+  }
+
+  importDotenvSecrets(scrubDotenv = true): Promise<ImportDotenvResponse> {
+    return this.request("/api/secrets/import-dotenv", {
+      method: "POST",
+      body: JSON.stringify({ scrub_dotenv: scrubDotenv }),
     });
   }
 

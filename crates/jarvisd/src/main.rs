@@ -10,6 +10,7 @@ mod providers;
 mod redact;
 mod runtime;
 mod scheduler;
+mod secrets;
 mod tools;
 mod wiki;
 mod windows_service;
@@ -18,7 +19,6 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use jarvis_core::agent::load_agents_from_dir;
 use jarvis_core::JarvisConfig;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -48,8 +48,6 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
-    load_dotenv_if_present(Path::new(".env"));
-
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Run {
         config: PathBuf::from("jarvis.toml"),
@@ -74,6 +72,14 @@ pub async fn run_daemon(
     config_path: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    // Load raw config first so configured secret env var names are known BEFORE reading `.env`.
+    let raw_cfg = JarvisConfig::load_raw(&config_path).unwrap_or_default();
+    let extra_secret_keys = secrets::collect_configured_secret_names(&raw_cfg);
+    let dotenv_path = resolve_dotenv_path(&config_path);
+    // Isolate all sensitive keys from `.env` inside SecretStore (never call std::env::set_var for secrets).
+    let isolated_dotenv_secrets =
+        secrets::load_non_sensitive_dotenv(&dotenv_path, &extra_secret_keys);
+
     let cfg = JarvisConfig::load(&config_path)?;
 
     let filter = EnvFilter::try_from_default_env()
@@ -81,6 +87,12 @@ pub async fn run_daemon(
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let db = Arc::new(db::Database::open(Path::new(&cfg.daemon.db_path))?);
+    let secret_store = Arc::new(secrets::SecretStore::open(
+        Arc::clone(&db),
+        &cfg,
+        dotenv_path,
+        isolated_dotenv_secrets,
+    ));
     if let Ok(recovered) = db.recover_orphaned_runs() {
         if recovered > 0 {
             info!(
@@ -107,10 +119,13 @@ pub async fn run_daemon(
         .ok()
         .map(|p| p.to_string_lossy().to_string());
 
-    let mcp_store = Arc::new(mcp_store::McpStore::load_or_migrate(
-        PathBuf::from(&cfg.daemon.mcp_config_path),
-        &cfg.mcp_servers,
-    )?);
+    let mcp_store = Arc::new(
+        mcp_store::McpStore::load_or_migrate(
+            PathBuf::from(&cfg.daemon.mcp_config_path),
+            &cfg.mcp_servers,
+        )?
+        .with_secrets(Arc::clone(&secret_store)),
+    );
     let kb = Arc::new(wiki::KnowledgeBase::open(PathBuf::from(
         &cfg.daemon.knowledge_dir,
     ))?);
@@ -134,7 +149,10 @@ pub async fn run_daemon(
 
     let live_copilot = Arc::new(std::sync::RwLock::new(cfg.providers.copilot.clone()));
     let copilot_harness: Arc<dyn harness::AgentHarness> = Arc::new(
-        harness::copilot::CopilotSdkHarness::new(Arc::clone(&live_copilot)),
+        harness::copilot::CopilotSdkHarness::new(
+            Arc::clone(&live_copilot),
+            Arc::clone(&secret_store),
+        ),
     );
 
     let runtime = Arc::new(
@@ -145,6 +163,7 @@ pub async fn run_daemon(
             copilot_harness,
             live_copilot,
             mcp_store,
+            Arc::clone(&secret_store),
             kb,
             agents,
         )
@@ -154,6 +173,7 @@ pub async fn run_daemon(
     notifications::NotificationRouter::spawn(
         Arc::clone(&runtime.live_notifications),
         bus,
+        secret_store,
         shutdown_rx.clone(),
     );
 
@@ -177,22 +197,14 @@ pub async fn run_daemon(
     Ok(())
 }
 
-/// Minimal zero-dependency .env loader for local Windows dev convenience.
-fn load_dotenv_if_present(path: &Path) {
-    let Ok(contents) = fs::read_to_string(path) else {
-        return;
-    };
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((key, val)) = trimmed.split_once('=') {
-            let k = key.trim();
-            let v = val.trim().trim_matches('"').trim_matches('\'');
-            if !k.is_empty() && std::env::var(k).is_err() {
-                std::env::set_var(k, v);
-            }
+/// Resolves the `.env` file path relative to `config_path` (for Windows Service compatibility),
+/// falling back to `./.env` in the current working directory.
+fn resolve_dotenv_path(config_path: &Path) -> PathBuf {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let candidate = parent.join(".env");
+        if candidate.exists() || !Path::new(".env").exists() {
+            return candidate;
         }
     }
+    PathBuf::from(".env")
 }

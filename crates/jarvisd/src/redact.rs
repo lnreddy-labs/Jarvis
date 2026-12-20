@@ -1,6 +1,48 @@
 use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
 
 pub const REDACTED: &str = "[REDACTED]";
+
+static RUNTIME_SECRETS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+
+/// Updates the global runtime exact-value secret registry used by `redact_str` and `redact_json`.
+/// Strings shorter than 6 characters or equal to `[REDACTED]` are ignored to avoid false positives.
+/// Values are deduplicated and sorted longest-first so longer tokens/URLs match before substrings.
+pub fn set_runtime_secrets(secrets: Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut cleaned: Vec<String> = secrets
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.chars().count() >= 6 && s != REDACTED)
+        .filter(|s| seen.insert(s.clone()))
+        .collect();
+    cleaned.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let lock = RUNTIME_SECRETS.get_or_init(|| RwLock::new(Vec::new()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = cleaned;
+    }
+}
+
+fn redact_runtime_secrets(input: &str) -> String {
+    let Some(lock) = RUNTIME_SECRETS.get() else {
+        return input.to_string();
+    };
+    let Ok(guard) = lock.read() else {
+        return input.to_string();
+    };
+    if guard.is_empty() {
+        return input.to_string();
+    }
+    let mut out = input.to_string();
+    for secret in guard.iter() {
+        if out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), REDACTED);
+        }
+    }
+    out
+}
 
 const SENSITIVE_KEY_TERMS: &[&str] = &[
     "password",
@@ -80,13 +122,14 @@ pub fn redact_json(value: &Value) -> Value {
     }
 }
 
-/// Redacts inline secret patterns (Bearer tokens, well-known API key prefixes,
-/// and inline sensitive `key=value` / `"key": "value"` pairs) from a string.
+/// Redacts exact registered runtime secrets as well as inline secret patterns
+/// (Bearer tokens, well-known API key prefixes, and inline sensitive `key=value` / `"key": "value"` pairs).
 pub fn redact_str(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let step1 = redact_bearer_tokens(input);
+    let step0 = redact_runtime_secrets(input);
+    let step1 = redact_bearer_tokens(&step0);
     let step2 = redact_prefixed_tokens(&step1);
     redact_inline_kv_pairs(&step2)
 }
@@ -512,5 +555,36 @@ mod tests {
             redact_str("🚀 Deploy failed for café: Bearer secret_tok_99"),
             "🚀 Deploy failed for café: Bearer [REDACTED]"
         );
+    }
+
+    #[test]
+    fn dynamic_runtime_secrets_exact_redaction_and_length_filter() {
+        set_runtime_secrets(vec![
+            "short".to_string(), // < 6 chars, ignored
+            "my-custom-webhook-token-xyz".to_string(),
+            "https://hooks.internal.example.com/trigger/abc123def456".to_string(),
+            "abc123def456".to_string(), // substring of URL above; longest-first ensures whole URL is scrubbed
+        ]);
+
+        let raw = "Posting to https://hooks.internal.example.com/trigger/abc123def456 with my-custom-webhook-token-xyz and short word";
+        let scrubbed = redact_str(raw);
+        assert_eq!(
+            scrubbed,
+            "Posting to [REDACTED] with [REDACTED] and short word"
+        );
+        // Idempotent on second pass
+        assert_eq!(redact_str(&scrubbed), scrubbed);
+
+        // Also scrubs inside redact_json
+        let val = json!({
+            "message": "Webhook failed at https://hooks.internal.example.com/trigger/abc123def456",
+            "safe": "short"
+        });
+        let rval = redact_json(&val);
+        assert_eq!(rval["message"], "Webhook failed at [REDACTED]");
+        assert_eq!(rval["safe"], "short");
+
+        // Clean up global state so parallel tests are unaffected
+        set_runtime_secrets(Vec::new());
     }
 }

@@ -43,9 +43,21 @@ allowed_origins = [
 ]
 # Set JARVIS_API_TOKEN in .env to require Bearer auth on /api/* and /ws
 api_token_env = "JARVIS_API_TOKEN"
-# Set JARVIS_INBOX_SECRET in .env to validate X-Jarvis-Inbox-Secret on POST /api/inbox/:source
+# Set JARVIS_INBOX_SECRET in Settings -> Secrets (or .env) to validate X-Jarvis-Inbox-Secret on POST /api/inbox/:source
 inbox_secret_env = "JARVIS_INBOX_SECRET"
 redact_secrets_in_logs = true
+
+# Encrypted Secrets Vault & subprocess environment guardrails
+# Secrets are encrypted at rest in SQLite with AES-256-GCM using a 32-byte master key
+# stored in Windows Credential Manager (fallback: DPAPI file ./data/.jarvis_master.dpapi).
+# In mcp.json / [[mcp_servers]], reference vault secrets with `${secret:NAME}` (or `${env:NAME}`).
+[secrets]
+# Master key backend: "auto" | "keyring" | "dpapi" | "env_only"
+backend = "auto"
+# Credential Manager target namespace (`<service_name>:master-key`)
+service_name = "jarvisd"
+# Strip sensitive ambient environment variables from spawned child processes (sidecars & MCP)
+scrub_subprocess_env = true
 
 # Background cron/interval scheduling guardrails
 [scheduler]
@@ -151,9 +163,11 @@ enabled = true
 # args = ["-y", "mcp-remote", "https://mcp.atlassian.com/v1/sse"]
 # enabled = true
 
-# Optional: GitHub MCP server (uses GITHUB_TOKEN / GITHUB_PERSONAL_ACCESS_TOKEN from environment)
+# Optional: GitHub MCP server (reference vault secrets using `${secret:NAME}` or `${env:NAME}`)
 # [[mcp_servers]]
 # name = "github"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-github"]
 # enabled = true
+# [mcp_servers.env]
+# GITHUB_PERSONAL_ACCESS_TOKEN = "${secret:GITHUB_PERSONAL_ACCESS_TOKEN}"

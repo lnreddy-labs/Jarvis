@@ -15,6 +15,8 @@ pub struct JarvisConfig {
     #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
+    pub secrets: SecretsConfig,
+    #[serde(default)]
     pub scheduler: SchedulerConfig,
     #[serde(default)]
     pub providers: ProvidersConfig,
@@ -31,6 +33,7 @@ impl Default for JarvisConfig {
             guardrails: GuardrailsConfig::default(),
             notifications: NotificationsConfig::default(),
             security: SecurityConfig::default(),
+            secrets: SecretsConfig::default(),
             scheduler: SchedulerConfig::default(),
             providers: ProvidersConfig::default(),
             docker: DockerConfig::default(),
@@ -726,6 +729,37 @@ fn default_inbox_secret_env() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretsConfig {
+    /// Master key backend: "auto" | "keyring" | "dpapi" | "env_only"
+    #[serde(default = "default_secrets_backend")]
+    pub backend: String,
+    /// Credential target namespace / service name (e.g. "jarvisd" -> "jarvisd:master-key")
+    #[serde(default = "default_secrets_service_name")]
+    pub service_name: String,
+    /// Strip sensitive ambient environment variables when spawning child subprocesses (sidecars/MCP).
+    #[serde(default = "default_true")]
+    pub scrub_subprocess_env: bool,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_secrets_backend(),
+            service_name: default_secrets_service_name(),
+            scrub_subprocess_env: true,
+        }
+    }
+}
+
+fn default_secrets_backend() -> String {
+    "auto".to_string()
+}
+
+fn default_secrets_service_name() -> String {
+    "jarvisd".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchedulerConfig {
     /// Prevent overlapping scheduled runs while an agent already has a running or blocked run.
     #[serde(default = "default_true")]
@@ -790,6 +824,9 @@ mod tests {
         cfg.scheduler.quiet_hours_start = Some(23);
         cfg.scheduler.quiet_hours_end = Some(6);
         cfg.security.redact_secrets_in_logs = false;
+        cfg.secrets.backend = "dpapi".to_string();
+        cfg.secrets.service_name = "jarvisd-custom".to_string();
+        cfg.secrets.scrub_subprocess_env = false;
 
         cfg.save(&path).expect("save config");
         let loaded = JarvisConfig::load_raw(&path).expect("load_raw config");
@@ -806,6 +843,9 @@ mod tests {
         assert_eq!(loaded.scheduler.quiet_hours_start, Some(23));
         assert_eq!(loaded.scheduler.quiet_hours_end, Some(6));
         assert!(!loaded.security.redact_secrets_in_logs);
+        assert_eq!(loaded.secrets.backend, "dpapi");
+        assert_eq!(loaded.secrets.service_name, "jarvisd-custom");
+        assert!(!loaded.secrets.scrub_subprocess_env);
 
         let _ = fs::remove_dir_all(&dir);
     }

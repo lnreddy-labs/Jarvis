@@ -7,9 +7,10 @@ use crate::db::{
 use crate::harness::{
     AgentHarness, HarnessAuthStatus, HarnessEvent, HarnessMcpServer, HarnessTurnRequest,
 };
-use crate::mcp_store::{resolve_env_map, resolve_env_template, McpStore};
+use crate::mcp_store::{resolve_map_with_secrets, resolve_template_with_secrets, McpStore};
 use crate::providers::{ChatMessage, ModelProvider, ProviderRegistry};
 use crate::scheduler::SchedulerManager;
+use crate::secrets::SecretStore;
 use crate::tools::ToolRegistry;
 use crate::wiki::KnowledgeBase;
 use anyhow::{anyhow, Result};
@@ -100,6 +101,7 @@ pub struct AgentRuntime {
     pub cfg: JarvisConfig,
     pub config_path: PathBuf,
     pub mcp_store: Arc<McpStore>,
+    pub secrets: Arc<SecretStore>,
     pub kb: Arc<KnowledgeBase>,
     pub db: Arc<Database>,
     pub bus: Arc<EventBus>,
@@ -136,7 +138,21 @@ impl AgentRuntime {
         agents_list: Vec<AgentDefinition>,
     ) -> Self {
         let live_copilot = Arc::new(RwLock::new(cfg.providers.copilot.clone()));
-        Self::new_with_copilot_cfg(cfg, db, bus, harness, live_copilot, mcp_store, kb, agents_list)
+        let secrets = Arc::new(SecretStore::new_in_memory(
+            Arc::clone(&db),
+            cfg.secrets.scrub_subprocess_env,
+        ));
+        Self::new_with_copilot_cfg(
+            cfg,
+            db,
+            bus,
+            harness,
+            live_copilot,
+            mcp_store,
+            secrets,
+            kb,
+            agents_list,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -147,6 +163,7 @@ impl AgentRuntime {
         harness: Arc<dyn AgentHarness>,
         live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
         mcp_store: Arc<McpStore>,
+        secrets: Arc<SecretStore>,
         kb: Arc<KnowledgeBase>,
         agents_list: Vec<AgentDefinition>,
     ) -> Self {
@@ -156,6 +173,7 @@ impl AgentRuntime {
             Arc::clone(&live_copilot),
             Arc::clone(&live_copilot_auth),
             Arc::clone(&harness),
+            Arc::clone(&secrets),
         ));
         let tools = Arc::new(ToolRegistry::new(cfg.clone(), db.clone(), bus.clone()));
         let mut map = HashMap::new();
@@ -189,6 +207,7 @@ impl AgentRuntime {
             cfg,
             config_path: PathBuf::from("jarvis.toml"),
             mcp_store,
+            secrets,
             kb,
             db,
             bus,
@@ -3069,14 +3088,14 @@ impl AgentRuntime {
                 let Some(raw_url) = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
                     continue;
                 };
-                let resolved_headers = resolve_env_map(&srv.headers);
+                let resolved_headers = resolve_map_with_secrets(&srv.headers, Some(&self.secrets));
                 out.insert(
                     srv.name.clone(),
                     HarnessMcpServer {
                         transport_type: transport.to_string(),
                         command: None,
                         args: Vec::new(),
-                        url: Some(resolve_env_template(raw_url)),
+                        url: Some(resolve_template_with_secrets(raw_url, Some(&self.secrets))),
                         headers: if resolved_headers.is_empty() {
                             None
                         } else {
@@ -3127,7 +3146,7 @@ impl AgentRuntime {
                 }
             }
 
-            let resolved_env = resolve_env_map(&srv.env);
+            let resolved_env = resolve_map_with_secrets(&srv.env, Some(&self.secrets));
             out.insert(
                 srv.name.clone(),
                 HarnessMcpServer {

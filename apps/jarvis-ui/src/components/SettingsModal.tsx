@@ -9,8 +9,9 @@ import type {
   ThreadPermissionMode,
   UpdateSettingsRequest,
 } from "../types/jarvis";
+import { SecretsSettingsSection } from "./SecretsSettingsSection";
 
-type SettingsSection = "general" | "models" | "notifications" | "system";
+type SettingsSection = "general" | "models" | "secrets" | "notifications" | "system";
 
 interface SettingsModalProps {
   open: boolean;
@@ -136,6 +137,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSettingsMutated,
 }) => {
   const [section, setSection] = useState<SettingsSection>("general");
+  const [focusedSecretName, setFocusedSecretName] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [savingHint, setSavingHint] = useState<string | null>(null);
@@ -205,17 +207,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [syncCopilotDraft]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setFocusedSecretName(null);
+      return;
+    }
     setNameDraft(preferredName ?? "");
     setMaintenanceNote(null);
     setError(null);
     void loadSettings();
   }, [open, preferredName, loadSettings]);
 
+  const openSecretInVault = useCallback((secretName?: string) => {
+    setFocusedSecretName(secretName?.trim() || null);
+    setSection("secrets");
+  }, []);
+
+  const handleSecretsMutated = useCallback(() => {
+    void loadSettings();
+    onSettingsMutated?.();
+  }, [loadSettings, onSettingsMutated]);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
         onClose();
       }
@@ -498,6 +513,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const navItems: Array<{ id: SettingsSection; label: string }> = [
     { id: "general", label: "General" },
     { id: "models", label: "Models" },
+    { id: "secrets", label: "Secrets" },
     { id: "notifications", label: "Notifications & Schedule" },
     { id: "system", label: "System & Privacy" },
   ];
@@ -523,7 +539,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className={`settings-nav-item ${section === item.id ? "is-active" : ""}`}
                 onClick={() => setSection(item.id)}
               >
-                {item.label}
+                {item.id === "secrets" && (
+                  <svg
+                    className="settings-nav-icon"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    <circle cx="12" cy="11" r="2" />
+                    <path d="M12 13v3" />
+                  </svg>
+                )}
+                <span>{item.label}</span>
               </button>
             ))}
           </div>
@@ -849,7 +883,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                     : settings.copilot.native_auth?.is_authenticated === false
                                       ? "Not signed in to GitHub Copilot"
                                       : settings.copilot.github_token_configured
-                                        ? "Using GITHUB_TOKEN from .env"
+                                        ? "Using GITHUB_TOKEN from Secrets / .env"
                                         : "Using local GitHub Copilot CLI login"}
                               </span>
                               {settings.copilot.native_auth?.auth_type && (
@@ -861,10 +895,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <div className="settings-row-desc">
                               {settings.copilot.native_auth?.is_authenticated === false
                                 ? settings.copilot.native_auth.status_message ||
-                                  "Run `copilot /login` or `gh auth login`, or set GITHUB_TOKEN in .env, then click Check auth."
+                                  "Run `copilot /login` or `gh auth login`, or configure GITHUB_TOKEN in Secrets, then click Check auth."
                                 : "Uses your personal or Enterprise Copilot subscription. Click Refresh models to discover all org-enabled models."}
                             </div>
                           </div>
+                          <button
+                            type="button"
+                            className="settings-secret-link"
+                            onClick={() => openSecretInVault("GITHUB_TOKEN")}
+                          >
+                            Manage in Secrets →
+                          </button>
                         </div>
                         {settings.copilot.byok?.base_url && (
                           <div className="settings-copilot-footnote">
@@ -933,25 +974,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             />
                           </label>
 
-                          <label className="settings-byok-field">
-                            <span>
-                              API key env var (.env)
-                              {settings.copilot.byok &&
-                                settings.copilot.byok.api_key_env === byokApiKeyEnv.trim() &&
-                                byokApiKeyEnv.trim() && (
-                                  <span className="settings-badge-subtle" style={{ marginLeft: 6 }}>
-                                    {settings.copilot.byok.api_key_configured ? "Set" : "Missing"}
-                                  </span>
-                                )}
-                            </span>
+                          <div className="settings-byok-field">
+                            <div className="settings-byok-label-row">
+                              <label htmlFor="settings-byok-api-key-env" className="settings-byok-label-main">
+                                <span>API key secret / env var</span>
+                                {settings.copilot.byok &&
+                                  settings.copilot.byok.api_key_env === byokApiKeyEnv.trim() &&
+                                  byokApiKeyEnv.trim() && (
+                                    <span className="settings-badge-subtle">
+                                      {settings.copilot.byok.api_key_configured ? "Set" : "Missing"}
+                                    </span>
+                                  )}
+                              </label>
+                              <button
+                                type="button"
+                                className="settings-secret-link"
+                                onClick={() =>
+                                  openSecretInVault(byokApiKeyEnv.trim() || undefined)
+                                }
+                              >
+                                Manage in Secrets →
+                              </button>
+                            </div>
                             <input
+                              id="settings-byok-api-key-env"
                               type="text"
                               className="settings-input"
                               value={byokApiKeyEnv}
                               placeholder="GEMINI_API_KEY (leave blank for Ollama)"
                               onChange={(e) => setByokApiKeyEnv(e.target.value)}
                             />
-                          </label>
+                          </div>
 
                           {byokType === "azure" && (
                             <label className="settings-byok-field">
@@ -969,7 +1022,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                         <div className="settings-byok-actions">
                           <div className="settings-copilot-footnote">
-                            Saved directly to <code>jarvis.toml</code>. Secret keys stay in <code>.env</code>.
+                            Saved to <code>jarvis.toml</code>. Store API keys in encrypted{" "}
+                            <button
+                              type="button"
+                              className="settings-inline-link"
+                              onClick={() =>
+                                openSecretInVault(byokApiKeyEnv.trim() || undefined)
+                              }
+                            >
+                              Secrets
+                            </button>{" "}
+                            or <code>.env</code>.
                           </div>
                           <button
                             type="button"
@@ -989,6 +1052,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </>
+            )}
+
+            {section === "secrets" && (
+              <SecretsSettingsSection
+                connected={connected}
+                initialFocusSecret={focusedSecretName}
+                onClearInitialFocus={() => setFocusedSecretName(null)}
+                onRefreshProviders={onRefreshProviders}
+                onSettingsMutated={handleSecretsMutated}
+                onFlashSaved={flashSaved}
+                onError={setError}
+              />
             )}
 
             {section === "notifications" && (
@@ -1166,6 +1241,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="settings-env-label">
                         {settings?.security.teams_webhook_configured ? "Configured" : "Not set"}
                       </span>
+                      <button
+                        type="button"
+                        className="settings-secret-link"
+                        onClick={() =>
+                          openSecretInVault(
+                            settings?.security.teams_webhook_env ?? "TEAMS_WEBHOOK_URL"
+                          )
+                        }
+                      >
+                        Secrets →
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1314,6 +1400,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="settings-env-label">
                         {settings?.security.api_token_configured ? "Enabled" : "Local only"}
                       </span>
+                      <button
+                        type="button"
+                        className="settings-secret-link"
+                        onClick={() =>
+                          openSecretInVault(
+                            settings?.security.api_token_env ?? "JARVIS_API_TOKEN"
+                          )
+                        }
+                      >
+                        Secrets →
+                      </button>
                     </div>
                   </div>
 
@@ -1334,6 +1431,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="settings-env-label">
                         {settings?.security.inbox_secret_configured ? "Configured" : "Not set"}
                       </span>
+                      <button
+                        type="button"
+                        className="settings-secret-link"
+                        onClick={() =>
+                          openSecretInVault(
+                            settings?.security.inbox_secret_env ?? "JARVIS_INBOX_SECRET"
+                          )
+                        }
+                      >
+                        Secrets →
+                      </button>
                     </div>
                   </div>
                 </div>

@@ -1,10 +1,14 @@
 use crate::db::CreateThreadOptions;
 use crate::harness::HarnessAuthStatus;
-use crate::mcp_store::probe_mcp_server;
+use crate::mcp_store::probe_mcp_server_with_secrets;
 use crate::providers::copilot_sidecar::CopilotSidecarProvider;
 use crate::providers::ChatMessage;
 use crate::runtime::AgentRuntime;
 use crate::scheduler::validate_triggers;
+use crate::secrets::{
+    collect_configured_secret_names, default_description_for_key, infer_scope_for_key,
+    normalize_scope, validate_secret_name, KnownSecretSlot,
+};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -272,6 +276,9 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/settings", get(get_settings).patch(update_settings))
+        .route("/api/secrets", get(list_secrets))
+        .route("/api/secrets/import-dotenv", post(import_dotenv_secrets))
+        .route("/api/secrets/:name", put(upsert_secret).delete(delete_secret))
         .route(
             "/api/copilot/auth-status",
             get(check_copilot_auth_status).post(check_copilot_auth_status),
@@ -583,23 +590,6 @@ struct UpdateSettingsRequest {
     guardrails: Option<GuardrailsPatch>,
 }
 
-fn env_var_configured(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    std::env::var(trimmed)
-        .map(|v| {
-            let lower = v.trim().to_ascii_lowercase();
-            !lower.is_empty()
-                && lower != "ghp_your_token_here"
-                && lower != "sk-your-key-here"
-                && !lower.contains("your_token_here")
-                && !lower.contains("your-key-here")
-        })
-        .unwrap_or(false)
-}
-
 fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
     let notifications = rt.notifications_config();
     let scheduler = rt.scheduler_config();
@@ -607,7 +597,7 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
     let redact = rt.redact_secrets_enabled();
     let copilot_cfg = rt.copilot_config();
     let cached_native_auth = rt.cached_copilot_auth();
-    let github_token_configured = CopilotSidecarProvider::has_real_github_token();
+    let github_token_configured = CopilotSidecarProvider::has_real_github_token_in(&rt.secrets);
 
     let mut providers_env_status = Vec::new();
 
@@ -657,7 +647,7 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
             configured: is_local
                 || copilot_cfg.mock_mode
                 || env_var.is_empty()
-                || env_var_configured(&env_var),
+                || rt.secrets.is_configured(&env_var),
             env_var,
             endpoint: Some(byok.base_url.clone()),
             byok_type: Some(byok.provider_type.clone()),
@@ -704,14 +694,14 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
             let bearer_configured = b
                 .bearer_token_env
                 .as_deref()
-                .map(env_var_configured)
+                .map(|name| rt.secrets.is_configured(name))
                 .unwrap_or(false);
             CopilotByokSettingsInfo {
                 provider_type: b.provider_type.clone(),
                 wire_api: b.wire_api.clone(),
                 base_url: b.base_url.clone(),
                 api_key_env: b.api_key_env.clone(),
-                api_key_configured: env_var_configured(&b.api_key_env),
+                api_key_configured: rt.secrets.is_configured(&b.api_key_env),
                 bearer_token_env: b.bearer_token_env.clone(),
                 bearer_token_configured: bearer_configured,
                 azure_api_version: b.azure_api_version.clone(),
@@ -736,11 +726,13 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
         security: SettingsSecurityInfo {
             redact_secrets_in_logs: redact,
             api_token_env: rt.cfg.security.api_token_env.clone(),
-            api_token_configured: env_var_configured(&rt.cfg.security.api_token_env),
+            api_token_configured: rt.secrets.is_configured(&rt.cfg.security.api_token_env),
             inbox_secret_env: rt.cfg.security.inbox_secret_env.clone(),
-            inbox_secret_configured: env_var_configured(&rt.cfg.security.inbox_secret_env),
+            inbox_secret_configured: rt.secrets.is_configured(&rt.cfg.security.inbox_secret_env),
             teams_webhook_env: notifications.teams_webhook_url_env.clone(),
-            teams_webhook_configured: env_var_configured(&notifications.teams_webhook_url_env),
+            teams_webhook_configured: rt
+                .secrets
+                .is_configured(&notifications.teams_webhook_url_env),
         },
         notifications,
         scheduler,
@@ -2554,7 +2546,7 @@ async fn check_mcp_integration(
         None
     };
 
-    let probe = probe_mcp_server(&srv, cdp).await;
+    let probe = probe_mcp_server_with_secrets(&srv, cdp, Some(&rt.secrets)).await;
     rt.mcp_store.record_probe(&id, probe);
 
     (StatusCode::OK, Json(rt.mcp_store.server_to_api_json(&srv))).into_response()
@@ -4833,10 +4825,10 @@ async fn api_auth_middleware(
         return next.run(req).await;
     }
 
-    let expected_token = std::env::var(&rt.cfg.security.api_token_env)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let expected_token = rt
+        .secrets
+        .get(&rt.cfg.security.api_token_env)
+        .filter(|s| !s.trim().is_empty());
 
     if let Some(expected) = expected_token {
         let provided = extract_bearer_or_header(req.headers(), "x-jarvis-token")
@@ -4859,14 +4851,14 @@ async fn ingest_inbox_event(
     headers: HeaderMap,
     Json(req): Json<InboxEventRequest>,
 ) -> impl IntoResponse {
-    let expected_inbox = std::env::var(&rt.cfg.security.inbox_secret_env)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let expected_api = std::env::var(&rt.cfg.security.api_token_env)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let expected_inbox = rt
+        .secrets
+        .get(&rt.cfg.security.inbox_secret_env)
+        .filter(|s| !s.trim().is_empty());
+    let expected_api = rt
+        .secrets
+        .get(&rt.cfg.security.api_token_env)
+        .filter(|s| !s.trim().is_empty());
 
     if expected_inbox.is_some() || expected_api.is_some() {
         let provided = extract_bearer_or_header(&headers, "x-jarvis-inbox-secret")
@@ -5084,4 +5076,518 @@ fn pick_folder_native(initial_dir: Option<String>, title: &str) -> Result<Option
     }
     let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok((!picked.is_empty()).then_some(picked))
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Secrets Vault API (Write-Only: NEVER returns plaintext values)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct UpsertSecretRequest {
+    value: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImportDotenvRequest {
+    #[serde(default = "default_true_bool")]
+    scrub_dotenv: bool,
+}
+
+fn collect_known_secret_slots(rt: &AgentRuntime) -> Vec<KnownSecretSlot> {
+    let mut slots: Vec<KnownSecretSlot> = Vec::new();
+    let mut push_slot = |name: &str, scope: &str, description: &str, reference: String| {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        slots.push(KnownSecretSlot {
+            name: trimmed.to_string(),
+            scope: scope.to_string(),
+            description: description.to_string(),
+            referenced_by: vec![reference],
+        });
+    };
+
+    // Providers
+    push_slot(
+        &rt.cfg.providers.gemini.api_key_env,
+        "provider",
+        "Google Gemini API key",
+        "providers.gemini".to_string(),
+    );
+    push_slot(
+        &rt.cfg.providers.openai_compat.api_key_env,
+        "provider",
+        "OpenAI-compatible provider API key",
+        "providers.openai_compat".to_string(),
+    );
+
+    let copilot_cfg = rt.copilot_config();
+    push_slot(
+        "GITHUB_TOKEN",
+        "provider",
+        "GitHub Copilot / GitHub personal access token",
+        "providers.copilot".to_string(),
+    );
+    if let Some(ref byok) = copilot_cfg.byok {
+        if !byok.api_key_env.trim().is_empty() {
+            push_slot(
+                &byok.api_key_env,
+                "provider",
+                default_description_for_key(&byok.api_key_env),
+                "providers.copilot.byok".to_string(),
+            );
+        }
+        if let Some(ref bearer) = byok.bearer_token_env {
+            if !bearer.trim().is_empty() {
+                push_slot(
+                    bearer,
+                    "provider",
+                    "Copilot SDK BYOK bearer token",
+                    "providers.copilot.byok".to_string(),
+                );
+            }
+        }
+    }
+    for (id, custom) in &rt.cfg.providers.custom {
+        if !custom.api_key_env.trim().is_empty() {
+            push_slot(
+                &custom.api_key_env,
+                "provider",
+                &format!("API key for custom provider `{id}`"),
+                format!("providers.custom.{id}"),
+            );
+        }
+    }
+
+    // Notifications
+    let notifications = rt.notifications_config();
+    if !notifications.teams_webhook_url_env.trim().is_empty() {
+        push_slot(
+            &notifications.teams_webhook_url_env,
+            "notification",
+            "Microsoft Teams incoming webhook URL",
+            "notifications.teams".to_string(),
+        );
+    }
+
+    // Security
+    if !rt.cfg.security.api_token_env.trim().is_empty() {
+        push_slot(
+            &rt.cfg.security.api_token_env,
+            "security",
+            "Bearer token protecting /api/* and /ws",
+            "security.api_token".to_string(),
+        );
+    }
+    if !rt.cfg.security.inbox_secret_env.trim().is_empty() {
+        push_slot(
+            &rt.cfg.security.inbox_secret_env,
+            "security",
+            "Shared secret validating POST /api/inbox/:source",
+            "security.inbox_secret".to_string(),
+        );
+    }
+
+    // MCP server `${secret:...}` / `${env:...}` references
+    for (secret_name, server_name) in rt.mcp_store.collect_secret_references() {
+        push_slot(
+            &secret_name,
+            "mcp",
+            &format!("Referenced by MCP server `{server_name}`"),
+            format!("mcp.{server_name}"),
+        );
+    }
+
+    slots
+}
+
+async fn list_secrets(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let slots = collect_known_secret_slots(&rt);
+    Json(rt.secrets.status_response(slots))
+}
+
+async fn upsert_secret(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(raw_name): Path<String>,
+    Json(req): Json<UpsertSecretRequest>,
+) -> impl IntoResponse {
+    let name = match validate_secret_name(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if req.value.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "secret value must not be empty" })),
+        )
+            .into_response();
+    }
+    if !rt.secrets.is_vault_writable() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!(
+                    "encrypted secrets vault is unavailable ({}): {}",
+                    rt.secrets.backend_kind().as_str(),
+                    rt.secrets.backend_detail()
+                )
+            })),
+        )
+            .into_response();
+    }
+
+    let slots = collect_known_secret_slots(&rt);
+    let matched_slot = slots.iter().find(|s| s.name == name);
+    let scope = req
+        .scope
+        .as_deref()
+        .map(normalize_scope)
+        .unwrap_or_else(|| {
+            matched_slot
+                .map(|s| s.scope.clone())
+                .unwrap_or_else(|| infer_scope_for_key(&name).to_string())
+        });
+    let description = req
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            matched_slot
+                .map(|s| s.description.clone())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| default_description_for_key(&name).to_string())
+        });
+
+    if let Err(err) = rt.secrets.set_secret(&name, &req.value, &scope, &description) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+
+    if scope == "provider" {
+        rt.providers.invalidate_discovered_models("copilot");
+    }
+
+    let summary = rt.secrets.summary_for_name(&name, &slots);
+    (StatusCode::OK, Json(summary)).into_response()
+}
+
+async fn delete_secret(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(raw_name): Path<String>,
+) -> impl IntoResponse {
+    let name = match validate_secret_name(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    match rt.secrets.delete_secret(&name) {
+        Ok(true) => {
+            rt.providers.invalidate_discovered_models("copilot");
+            (
+                StatusCode::OK,
+                Json(json!({ "deleted": true, "name": name })),
+            )
+                .into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "deleted": false,
+                "name": name,
+                "error": format!("secret `{name}` is not stored in vault")
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn import_dotenv_secrets(
+    State(rt): State<Arc<AgentRuntime>>,
+    body: Option<Json<ImportDotenvRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or(ImportDotenvRequest {
+        scrub_dotenv: true,
+    });
+    if !rt.secrets.is_vault_writable() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!(
+                    "encrypted secrets vault is unavailable ({}): {}",
+                    rt.secrets.backend_kind().as_str(),
+                    rt.secrets.backend_detail()
+                )
+            })),
+        )
+            .into_response();
+    }
+
+    let mut extra_keys = collect_configured_secret_names(&rt.cfg);
+    for (secret_name, _) in rt.mcp_store.collect_secret_references() {
+        if !extra_keys.contains(&secret_name) {
+            extra_keys.push(secret_name);
+        }
+    }
+
+    match rt.secrets.import_dotenv(req.scrub_dotenv, &extra_keys) {
+        Ok(res) => {
+            if !res.imported.is_empty() {
+                rt.providers.invalidate_discovered_models("copilot");
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::copilot::CopilotSdkHarness;
+    use crate::mcp_store::McpStore;
+    use crate::secrets::{load_non_sensitive_dotenv, SecretStore};
+    use crate::wiki::KnowledgeBase;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use jarvis_core::JarvisConfig;
+    use std::sync::RwLock as StdRwLock;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    fn build_test_router(
+        dotenv_contents: Option<&str>,
+    ) -> (Router, Arc<AgentRuntime>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jarvis-api-secrets-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dotenv_path = dir.join(".env");
+        if let Some(content) = dotenv_contents {
+            fs::write(&dotenv_path, content).unwrap();
+        }
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.providers.copilot.mock_mode = true;
+
+        let db = Arc::new(Database::open(std::path::Path::new(&cfg.daemon.db_path)).unwrap());
+        let isolated = if dotenv_path.exists() {
+            load_non_sensitive_dotenv(&dotenv_path, &collect_configured_secret_names(&cfg))
+        } else {
+            HashMap::new()
+        };
+        let key = [0x42u8; 32];
+        let secrets = Arc::new(SecretStore::new_with_key(
+            Arc::clone(&db),
+            key,
+            true,
+            dotenv_path,
+            isolated,
+        ));
+        let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+        let mcp_store = Arc::new(
+            McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+                .unwrap()
+                .with_secrets(Arc::clone(&secrets)),
+        );
+        let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+        let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+        let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+            Arc::clone(&live_copilot),
+            Arc::clone(&secrets),
+        ));
+        let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
+            cfg,
+            db,
+            bus,
+            harness,
+            live_copilot,
+            mcp_store,
+            secrets,
+            kb,
+            Vec::new(),
+        ));
+        let router = build_router(Arc::clone(&rt));
+        (router, rt, dir)
+    }
+
+    async fn read_body_string(resp: axum::response::Response) -> String {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn secrets_api_write_only_crud_and_never_returns_plaintext() {
+        let (app, _rt, dir) = build_test_router(None);
+        let plaintext_secret = "AIzaUltraSensitiveApiKey99887766";
+
+        // 1. PUT /api/secrets/CUSTOM_PROVIDER_KEY
+        let put_req = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/secrets/CUSTOM_PROVIDER_KEY")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "value": plaintext_secret,
+                    "scope": "provider",
+                    "description": "Custom provider key"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let put_resp = app.clone().oneshot(put_req).await.unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_body = read_body_string(put_resp).await;
+        assert!(
+            !put_body.contains(plaintext_secret),
+            "PUT /api/secrets response must NEVER include plaintext secret"
+        );
+        let put_json: serde_json::Value = serde_json::from_str(&put_body).unwrap();
+        assert_eq!(put_json["name"], "CUSTOM_PROVIDER_KEY");
+        assert_eq!(put_json["scope"], "provider");
+        assert_eq!(put_json["source"], "vault");
+        assert_eq!(put_json["configured"], true);
+        assert_eq!(put_json["stored_in_vault"], true);
+        assert_eq!(put_json["masked_hint"], "AIza••••7766");
+
+        // 2. GET /api/secrets lists it and never returns plaintext
+        let get_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/secrets")
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body = read_body_string(get_resp).await;
+        assert!(
+            !get_body.contains(plaintext_secret),
+            "GET /api/secrets response must NEVER include plaintext secret"
+        );
+        let get_json: serde_json::Value = serde_json::from_str(&get_body).unwrap();
+        assert_eq!(get_json["backend_healthy"], true);
+        assert_eq!(get_json["scrub_subprocess_env"], true);
+        let secrets_arr = get_json["secrets"].as_array().unwrap();
+        let entry = secrets_arr
+            .iter()
+            .find(|s| s["name"] == "CUSTOM_PROVIDER_KEY")
+            .expect("stored secret present in listing");
+        assert_eq!(entry["source"], "vault");
+        assert_eq!(entry["masked_hint"], "AIza••••7766");
+
+        // 3. Invalid name / empty value rejected with 400
+        let bad_req = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/secrets/CUSTOM_PROVIDER_KEY")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "value": "   " }).to_string()))
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. DELETE /api/secrets/CUSTOM_PROVIDER_KEY
+        let del_req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/secrets/CUSTOM_PROVIDER_KEY")
+            .body(Body::empty())
+            .unwrap();
+        let del_resp = app.clone().oneshot(del_req).await.unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(del_resp).await).unwrap();
+        assert_eq!(del_json["deleted"], true);
+        assert_eq!(del_json["name"], "CUSTOM_PROVIDER_KEY");
+
+        crate::redact::set_runtime_secrets(Vec::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn secrets_api_import_dotenv_and_live_api_token_rotation() {
+        let secret_key = format!("JARVIS_IMPORT_TEST_API_KEY_{}", Uuid::new_v4().simple());
+        let dotenv = format!("# Demo\n{secret_key}=sk-imported-value-123456\n");
+        let (app, rt, dir) = build_test_router(Some(&dotenv));
+
+        // Import and scrub .env via HTTP endpoint
+        let imp_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/secrets/import-dotenv")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "scrub_dotenv": true }).to_string()))
+            .unwrap();
+        let imp_resp = app.clone().oneshot(imp_req).await.unwrap();
+        assert_eq!(imp_resp.status(), StatusCode::OK);
+        let imp_body = read_body_string(imp_resp).await;
+        assert!(!imp_body.contains("sk-imported-value-123456"));
+        let imp_json: serde_json::Value = serde_json::from_str(&imp_body).unwrap();
+        assert_eq!(imp_json["scrubbed_dotenv"], true);
+        assert!(imp_json["imported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(secret_key.as_str())));
+
+        // Live API bearer token set in vault takes effect immediately on auth middleware
+        rt.secrets
+            .set_secret(
+                &rt.cfg.security.api_token_env,
+                "live-rotated-api-token-9999",
+                "security",
+                "API token",
+            )
+            .unwrap();
+
+        let unauth_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/secrets")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/secrets")
+            .header("authorization", "Bearer live-rotated-api-token-9999")
+            .body(Body::empty())
+            .unwrap();
+        let auth_resp = app.clone().oneshot(auth_req).await.unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::OK);
+
+        crate::redact::set_runtime_secrets(Vec::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

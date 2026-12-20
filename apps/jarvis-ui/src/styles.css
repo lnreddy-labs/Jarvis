@@ -9673,8 +9673,8 @@ select:focus-visible {
 
 .settings-modal {
   width: 100%;
-  max-width: 740px;
-  height: min(610px, calc(100vh - 56px));
+  max-width: 780px;
+  height: min(620px, calc(100vh - 56px));
   display: grid;
   grid-template-columns: 196px minmax(0, 1fr);
   border-radius: 14px;
@@ -9709,6 +9709,9 @@ select:focus-visible {
 
 .settings-nav-item {
   width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
   text-align: left;
   padding: 7px 10px;
   border: none;
@@ -9722,14 +9725,29 @@ select:focus-visible {
   transition: background 0.14s ease, color 0.14s ease;
 }
 
+.settings-nav-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+  transition: opacity 0.14s ease, color 0.14s ease;
+}
+
 .settings-nav-item:hover {
   background: var(--bg-hover);
   color: var(--text-0);
 }
 
+.settings-nav-item:hover .settings-nav-icon {
+  opacity: 1;
+}
+
 .settings-nav-item.is-active {
   background: var(--bg-elevated);
   color: var(--text-0);
+}
+
+.settings-nav-item.is-active .settings-nav-icon {
+  color: var(--accent);
+  opacity: 1;
 }
 
 .settings-nav-foot {
@@ -11058,6 +11076,775 @@ select:focus-visible {
 .usage-thread-arrow {
   margin-left: 4px;
   opacity: 0.5;
+}
+
+/* ============================================================================
+   Encrypted Secrets Vault UI (Settings -> Secrets & MCP Secret Hints)
+   ============================================================================ */
+
+.settings-byok-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-byok-label-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings-secret-link {
+  border: none;
+  background: transparent;
+  color: var(--accent-text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.settings-secret-link:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.settings-inline-link {
+  border: none;
+  background: transparent;
+  color: var(--accent-text-muted);
+  font: inherit;
+  font-weight: 500;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.settings-inline-link:hover {
+  color: var(--accent-text);
+}
+
+.secrets-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.secrets-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.secrets-status-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.secrets-status-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.secrets-status-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.secrets-shield-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.secrets-shield-badge.is-ok {
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+}
+
+.secrets-shield-badge.is-warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+
+.secrets-backend-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-0);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.secrets-health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.secrets-health-pill.is-ok {
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+}
+
+.secrets-health-pill.is-warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+
+.secrets-backend-detail {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.secrets-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.secrets-status-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.secrets-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  color: var(--text-1);
+}
+
+.secrets-meta-pill.is-ok {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.secrets-feedback-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.secrets-feedback-banner.is-ok {
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+}
+
+.secrets-feedback-banner.is-warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+
+.secrets-banner-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 3px;
+  flex-shrink: 0;
+}
+
+.secrets-migration-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-tint);
+}
+
+.secrets-migration-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.secrets-migration-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.secrets-migration-title code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.secrets-migration-desc {
+  font-size: 11.5px;
+  color: var(--text-1);
+  line-height: 1.4;
+}
+
+.secrets-migration-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.secrets-migration-key-chip {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-0);
+}
+
+.secrets-migration-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.secrets-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-1);
+  cursor: pointer;
+}
+
+.secrets-checkbox-label input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin: 0;
+  cursor: pointer;
+}
+
+.secrets-add-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 13px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: var(--bg-elevated);
+}
+
+.secrets-add-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.secrets-add-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.secrets-add-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.secrets-mono-input {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.secrets-mono-input.is-invalid {
+  border-color: var(--err-border-strong);
+}
+
+.secrets-field-error {
+  font-size: 11px;
+  color: var(--err-text);
+}
+
+.secrets-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.secrets-password-wrap .settings-input {
+  padding-right: 34px;
+}
+
+.secrets-eye-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.secrets-eye-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.secrets-security-note {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-tint-2);
+  border: 1px solid var(--border);
+}
+
+.secrets-add-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.secrets-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.secrets-scope-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.secrets-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.secrets-chip-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.secrets-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.secrets-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-2);
+  display: inline-flex;
+  pointer-events: none;
+}
+
+.secrets-search-input {
+  padding-left: 30px;
+  padding-right: 28px;
+}
+
+.secrets-search-clear {
+  position: absolute;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.secrets-search-clear:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.secrets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.secrets-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.secrets-card.is-editing {
+  border-color: var(--accent-border);
+}
+
+.secrets-card.is-highlighted {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.secrets-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.secrets-card-ident {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.secrets-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.secrets-name {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-0);
+  overflow-wrap: anywhere;
+}
+
+.secrets-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.secrets-copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+  border-color: var(--border-strong);
+}
+
+.secrets-copy-btn.is-copied {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.secrets-badges-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.secrets-scope-pill {
+  text-transform: capitalize;
+}
+
+.secrets-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.secrets-source-vault {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.secrets-source-env {
+  background: rgba(56, 189, 248, 0.13);
+  border-color: rgba(56, 189, 248, 0.34);
+  color: #7dd3fc;
+}
+
+:root[data-theme="light"] .secrets-source-env {
+  background: rgba(2, 132, 199, 0.1);
+  border-color: rgba(2, 132, 199, 0.3);
+  color: #0369a1;
+}
+
+.secrets-source-dotenv {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.secrets-source-missing {
+  background: var(--bg-tint-2);
+  border-color: var(--border);
+  color: var(--text-2);
+}
+
+.secrets-masked-hint {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-1);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+}
+
+.secrets-updated-at {
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.secrets-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.secrets-btn-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+
+.secrets-btn-danger {
+  background: var(--err-soft);
+  border-color: var(--err-border);
+  color: var(--err-text);
+}
+
+.secrets-btn-danger:hover:not(:disabled) {
+  background: var(--err-soft-hover);
+  border-color: var(--err-border-strong);
+}
+
+.secrets-btn-danger-hover:hover:not(:disabled) {
+  color: var(--err-text);
+  border-color: var(--err-border);
+  background: var(--err-soft);
+}
+
+.secrets-confirm-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.secrets-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.secrets-card-desc {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+.secrets-refs-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.secrets-refs-label {
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.secrets-ref-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-tint-2);
+  border: 1px solid var(--border);
+  color: var(--text-1);
+}
+
+.secrets-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 9px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+}
+
+.secrets-inline-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.secrets-writeonly-hint {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.secrets-inline-editor-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* MCP Secret Reference & Redacted Value Helpers */
+
+.mcp-redacted-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  white-space: nowrap;
+}
+
+.mcp-field-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+.mcp-field-hint code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-1);
+}
+
+.mcp-redacted-notice {
+  display: block;
+  margin-top: 5px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.4;
+  background: var(--warn-tint);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+
+.mcp-redacted-notice code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+@media (max-width: 680px) {
+  .secrets-add-grid {
+    grid-template-columns: 1fr;
+  }
+  .secrets-status-top {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .secrets-status-actions {
+    justify-content: flex-end;
+  }
 }
 
 

@@ -2,6 +2,7 @@ use crate::harness::{AgentHarness, HarnessAuthStatus, HarnessTurnRequest};
 use crate::providers::{
     ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolSpec,
 };
+use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jarvis_core::config::{CopilotByokConfig, CopilotSidecarConfig};
@@ -20,6 +21,7 @@ pub struct CopilotSidecarProvider {
     http: Client,
     harness: Arc<dyn AgentHarness>,
     cached_native_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
+    secrets: Arc<SecretStore>,
 }
 
 impl CopilotSidecarProvider {
@@ -27,6 +29,7 @@ impl CopilotSidecarProvider {
         cfg: Arc<RwLock<CopilotSidecarConfig>>,
         harness: Arc<dyn AgentHarness>,
         cached_native_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
+        secrets: Arc<SecretStore>,
     ) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
@@ -37,6 +40,7 @@ impl CopilotSidecarProvider {
             http,
             harness,
             cached_native_auth,
+            secrets,
         }
     }
 
@@ -47,17 +51,12 @@ impl CopilotSidecarProvider {
             .clone()
     }
 
-    pub fn has_real_github_token() -> bool {
-        std::env::var("GITHUB_TOKEN")
-            .ok()
-            .map(|v| {
-                let t = v.trim().to_ascii_lowercase();
-                !t.is_empty()
-                    && t != "ghp_your_token_here"
-                    && !t.contains("your_token_here")
-                    && !t.contains("replace_me")
-            })
-            .unwrap_or(false)
+    pub fn has_real_github_token_in(secrets: &SecretStore) -> bool {
+        secrets.get_non_placeholder("GITHUB_TOKEN").is_some()
+    }
+
+    fn has_real_github_token(&self) -> bool {
+        Self::has_real_github_token_in(&self.secrets)
     }
 
     fn is_local_byok(byok: &CopilotByokConfig) -> bool {
@@ -70,12 +69,9 @@ impl CopilotSidecarProvider {
             .contains("generativelanguage.googleapis.com")
     }
 
-    fn resolve_byok_credentials(byok: &CopilotByokConfig) -> (Option<String>, Option<String>) {
+    fn resolve_byok_credentials(&self, byok: &CopilotByokConfig) -> (Option<String>, Option<String>) {
         let api_key = if !byok.api_key_env.trim().is_empty() {
-            std::env::var(byok.api_key_env.trim())
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
+            self.secrets.get(byok.api_key_env.trim())
         } else {
             None
         };
@@ -84,9 +80,7 @@ impl CopilotSidecarProvider {
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .and_then(|name| std::env::var(name).ok())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+            .and_then(|name| self.secrets.get(name));
         (api_key, bearer_token)
     }
 }
@@ -199,7 +193,7 @@ impl ModelProvider for CopilotSidecarProvider {
 
         let (configured, status_note, default_label, fallback_models) = if let Some(ref byok) = byok
         {
-            let (api_key, bearer_token) = Self::resolve_byok_credentials(byok);
+            let (api_key, bearer_token) = self.resolve_byok_credentials(byok);
             let is_local = Self::is_local_byok(byok);
             let is_gemini = Self::is_gemini_byok(byok);
             let ready =
@@ -233,7 +227,7 @@ impl ModelProvider for CopilotSidecarProvider {
                     } else {
                         byok.api_key_env.trim()
                     });
-                Some(format!("Set {key_env} in .env for Copilot BYOK"))
+                Some(format!("Configure {key_env} in Settings → Secrets for Copilot BYOK"))
             };
 
             let models = if is_gemini {
@@ -258,7 +252,7 @@ impl ModelProvider for CopilotSidecarProvider {
                 .read()
                 .ok()
                 .and_then(|g| g.clone());
-            let has_token = Self::has_real_github_token();
+            let has_token = self.has_real_github_token();
             let (ready, note) = if cfg.mock_mode {
                 (true, Some("Mock mode enabled".to_string()))
             } else if let Some(auth) = cached_auth {
@@ -364,7 +358,7 @@ impl ModelProvider for CopilotSidecarProvider {
             ));
         }
 
-        let (api_key, bearer_token) = Self::resolve_byok_credentials(&byok);
+        let (api_key, bearer_token) = self.resolve_byok_credentials(&byok);
         let auth_token = bearer_token.or(api_key);
         if auth_token.is_none() && !Self::is_local_byok(&byok) {
             return Err(anyhow!(
