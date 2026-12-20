@@ -20,6 +20,7 @@ interface CommandPaletteProps {
   onSelectThread: (threadId: string) => void;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => void;
   onApproveNext: (approvalId: string) => void;
+  onOpenSettings?: () => void;
   onToggleInspector: () => void;
   onToggleSplitView: () => void;
   themePreference: ThemePreference;
@@ -38,6 +39,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSelectThread,
   onTriggerAgent,
   onApproveNext,
+  onOpenSettings,
   onToggleInspector,
   onToggleSplitView,
   themePreference,
@@ -120,6 +122,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         hint: "Add / Test / Replay",
         run: () => onNavigate("integrations"),
       },
+      ...(onOpenSettings
+        ? [
+            {
+              id: "open-settings",
+              group: "Workspace",
+              label: "Open Settings",
+              hint: "Ctrl/Cmd + ,",
+              run: onOpenSettings,
+            },
+          ]
+        : []),
       {
         id: "layout-inspector",
         group: "Workspace",

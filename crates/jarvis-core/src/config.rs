@@ -145,6 +145,34 @@ impl JarvisConfig {
 
         Ok(cfg)
     }
+
+    /// Parse a config file without applying environment overrides (used before persisting edits).
+    pub fn load_raw(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))
+    }
+
+    /// Persist this configuration cleanly as pretty TOML (atomic temp-file rename with fallback).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let serialized = toml::to_string_pretty(self)
+            .with_context(|| format!("failed to serialize config {}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, &serialized)?;
+        if fs::rename(&tmp_path, path).is_err() {
+            fs::write(path, &serialized)?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +189,8 @@ pub struct DaemonConfig {
     pub knowledge_dir: String,
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_working_directory: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -172,6 +202,7 @@ impl Default for DaemonConfig {
             mcp_config_path: default_mcp_config_path(),
             knowledge_dir: default_knowledge_dir(),
             log_level: default_log_level(),
+            default_working_directory: None,
         }
     }
 }
@@ -670,4 +701,50 @@ fn default_failure_backoff_base_secs() -> u64 {
 
 fn default_failure_backoff_max_secs() -> u64 {
     1800
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_save_and_load_raw_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis_cfg_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("jarvis.toml");
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.default_working_directory = Some("D:/Projects/Demo".to_string());
+        cfg.notifications.enabled = false;
+        cfg.notifications.quiet_hours_start = Some(22);
+        cfg.notifications.quiet_hours_end = Some(7);
+        cfg.notifications.weekdays_only = true;
+        cfg.scheduler.single_flight_per_agent = false;
+        cfg.scheduler.quiet_hours_start = Some(23);
+        cfg.scheduler.quiet_hours_end = Some(6);
+        cfg.security.redact_secrets_in_logs = false;
+
+        cfg.save(&path).expect("save config");
+        let loaded = JarvisConfig::load_raw(&path).expect("load_raw config");
+
+        assert_eq!(
+            loaded.daemon.default_working_directory.as_deref(),
+            Some("D:/Projects/Demo")
+        );
+        assert!(!loaded.notifications.enabled);
+        assert_eq!(loaded.notifications.quiet_hours_start, Some(22));
+        assert_eq!(loaded.notifications.quiet_hours_end, Some(7));
+        assert!(loaded.notifications.weekdays_only);
+        assert!(!loaded.scheduler.single_flight_per_agent);
+        assert_eq!(loaded.scheduler.quiet_hours_start, Some(23));
+        assert_eq!(loaded.scheduler.quiet_hours_end, Some(6));
+        assert!(!loaded.security.redact_secrets_in_logs);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

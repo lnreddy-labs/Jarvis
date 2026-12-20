@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { jarvisClient } from "../lib/client";
 import type {
   AgentSummary,
   ApprovalRecord,
@@ -35,6 +34,7 @@ interface SidebarProps {
   onTriggerAgent: (agentId: string, dryRun?: boolean) => void;
   onOpenStudio: () => void;
   onOpenPalette: () => void;
+  onOpenSettings: () => void;
   onToggleSidebar: () => void;
   onToggleInspector: () => void;
 }
@@ -105,23 +105,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   runningAutomationCount = 0,
   runningSubagentCount = 0,
   subagents = [],
-  inspectorOpen,
   agents,
   threads,
   runs,
   approvals,
   clarifications = [],
   selectedThreadId,
-  connected,
-  providerName,
-  providersStatus,
   onSelectTab,
   onSelectThread,
   onNewSession,
   onDeleteThread,
   onOpenPalette,
+  onOpenSettings,
   onToggleSidebar,
-  onToggleInspector,
 }) => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [filter, setFilter] = useState("");
@@ -317,19 +313,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     nowMs,
   ]);
 
-  const activeModelShort = useMemo(() => {
-    if (!providersStatus) return providerName;
-    if (providersStatus.active_model) return providersStatus.active_model;
-    return providersStatus.active_label || providersStatus.active_provider;
-  }, [providersStatus, providerName]);
-
-  const activeProviderFull = useMemo(() => {
-    if (!providersStatus) return providerName;
-    return providersStatus.active_model
-      ? `${providersStatus.active_label || providersStatus.active_provider} · ${providersStatus.active_model}`
-      : providersStatus.active_label || providersStatus.active_provider;
-  }, [providersStatus, providerName]);
-
   const handleDeleteClick = async (e: React.MouseEvent, threadId: string) => {
     e.stopPropagation();
     if (deletingThreadId) return;
@@ -523,27 +506,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
-  const [pickingFolder, setPickingFolder] = useState(false);
-
-  const handlePickFolderNewThread = async () => {
-    if (pickingFolder) return;
-    setPickingFolder(true);
-    try {
-      const activeThread = threads.find((t) => t.id === selectedThreadId);
-      const res = await jarvisClient.pickWorkspaceFolder(
-        activeThread?.working_directory ?? null,
-        "Open Folder in New Thread"
-      );
-      if (!res.canceled && res.path) {
-        onNewSession(res.path);
-      }
-    } catch {
-      // ignore
-    } finally {
-      setPickingFolder(false);
-    }
-  };
-
   return (
     <aside className="sidebar" aria-label="Workspace sidebar">
       {/* Top Brand & Utility Bar */}
@@ -592,6 +554,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             className="sidebar-icon-btn"
+            title="Settings (Cmd/Ctrl + ,)"
+            aria-label="Open Settings"
+            onClick={onOpenSettings}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="sidebar-icon-btn"
             title="Collapse sidebar (Cmd/Ctrl + B)"
             aria-label="Collapse sidebar"
             onClick={onToggleSidebar}
@@ -606,34 +580,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Primary Action + Core Workflow Nav (Clean Single-Column Hierarchy) */}
       <nav className="sb-primary-nav" aria-label="Primary navigation">
-        <div className="sb-new-thread-row">
-          <button
-            type="button"
-            className="sb-new-thread-btn"
-            title="Start a fresh workspace thread"
-            onClick={() => onNewSession()}
-          >
-            <span className="sb-new-thread-icon" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 5v14" />
-                <path d="M5 12h14" />
-              </svg>
-            </span>
-            <span>New thread</span>
-          </button>
-          <button
-            type="button"
-            className="sb-open-folder-btn"
-            title="Pick a folder and start a new thread there…"
-            aria-label="Pick working directory folder for new thread"
-            disabled={pickingFolder}
-            onClick={() => void handlePickFolderNewThread()}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+        <button
+          type="button"
+          className="sb-new-thread-btn"
+          title="Start a fresh workspace thread"
+          onClick={() => onNewSession()}
+        >
+          <span className="sb-new-thread-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
             </svg>
-          </button>
-        </div>
+          </span>
+          <span>New thread</span>
+        </button>
 
         <button
           type="button"
@@ -918,7 +878,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className={`sb-dock-btn ${activeTab === "integrations" ? "active" : ""}`}
-          title="MCP Servers & Evaluators"
+          title="MCP Servers"
           onClick={() => onSelectTab("integrations")}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -944,30 +904,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <path d="M6 9v3a6 6 0 0 0 6 6h3" />
           </svg>
           <span>Traces</span>
-        </button>
-      </div>
-
-      {/* Compact Daemon & Inspector Status Footer */}
-      <div className="sidebar-footer">
-        <div
-          className="sidebar-provider-status"
-          title={connected ? activeProviderFull : "Daemon offline"}
-        >
-          <span className={`dot ${connected ? "online" : "offline"}`} />
-          <span className="truncate">{connected ? activeModelShort : "Daemon offline"}</span>
-        </div>
-        <button
-          type="button"
-          className={`sidebar-inspector-btn ${inspectorOpen ? "active" : ""}`}
-          title="Toggle Telemetry Inspector (Cmd/Ctrl + \)"
-          aria-label="Toggle Telemetry Inspector"
-          onClick={onToggleInspector}
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="3" y="3" width="18" height="18" rx="2" />
-            <line x1="15" y1="3" x2="15" y2="21" />
-          </svg>
-          <span>⌘\</span>
         </button>
       </div>
     </aside>

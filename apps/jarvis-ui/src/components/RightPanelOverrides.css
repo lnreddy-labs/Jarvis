@@ -385,72 +385,11 @@
    Native Working Directory Folder Picker Controls
    ============================================================================ */
 
-.sb-new-thread-row {
-  display: flex;
-  align-items: stretch;
-  gap: 6px;
-}
-
-.sb-new-thread-row .sb-new-thread-btn {
-  flex: 1;
-  min-width: 0;
-}
-
-.sb-open-folder-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  flex-shrink: 0;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-1);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-.sb-open-folder-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-0);
-  border-color: var(--accent-border);
-}
-
-.sb-open-folder-btn:disabled {
-  opacity: 0.5;
-  cursor: wait;
-}
-
-.mc-folder-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-.mc-folder-browse-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-2);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-.mc-folder-browse-icon:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-0);
-  border-color: var(--border);
-}
-
 .mc-dir-browse-btn {
-  padding: 2px 8px;
-  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  height: 20px;
   border-radius: 5px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);

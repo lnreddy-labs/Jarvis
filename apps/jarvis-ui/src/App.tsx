@@ -6,12 +6,20 @@ import { CommandPalette } from "./components/CommandPalette";
 import { IntegrationsPanel } from "./components/IntegrationsPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
 import { RightPanel } from "./components/RightPanel";
+import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SubagentMonitor } from "./components/SubagentMonitor";
 import { ThreadChat } from "./components/ThreadChat";
 import { ThemeToggleButton } from "./components/ThemeToggleButton";
 import { TraceGraph } from "./components/TraceGraph";
 import { jarvisClient, type ApprovalDecisionPayload } from "./lib/client";
+import {
+  extractPreferredNameFromMemories,
+  persistStoredPreferredName,
+  PREFERRED_NAME_MEMORY_KEY,
+  readStoredPreferredName,
+  sanitizePreferredName,
+} from "./lib/greetings";
 import {
   applyDomTheme,
   persistThemePreference,
@@ -39,6 +47,7 @@ import type {
   McpIntegration,
   MemoryRecord,
   MessageRecord,
+  NewThreadDefaults,
   ProvidersStatusResponse,
   RightPanelTab,
   RunRecord,
@@ -77,7 +86,7 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   approvals: "Approvals",
   studio: "Agent Studio",
   memory: "Knowledge Base",
-  integrations: "MCP & Evaluators",
+  integrations: "MCP Servers",
   traces: "Workflow Traces",
 };
 
@@ -162,6 +171,27 @@ function buildNotificationDedupeKey(
   return `${kind}:${target}`;
 }
 
+const NEW_THREAD_DEFAULTS_KEY = "jarvis.newThreadDefaults.v1";
+
+function readNewThreadDefaults(): NewThreadDefaults {
+  try {
+    const raw = window.localStorage.getItem(NEW_THREAD_DEFAULTS_KEY);
+    if (!raw) return { permission_mode: "manual", agent_mode: "interactive" };
+    const parsed = JSON.parse(raw) as Partial<NewThreadDefaults>;
+    const perm =
+      parsed.permission_mode === "assisted" || parsed.permission_mode === "allow-all"
+        ? parsed.permission_mode
+        : "manual";
+    const mode =
+      parsed.agent_mode === "plan" || parsed.agent_mode === "autopilot"
+        ? parsed.agent_mode
+        : "interactive";
+    return { permission_mode: perm, agent_mode: mode };
+  } catch {
+    return { permission_mode: "manual", agent_mode: "interactive" };
+  }
+}
+
 export const App: React.FC = () => {
   const initialVp = getViewportMode();
   const initialDeepLinkRef = useRef<InitialDeepLink | null>(null);
@@ -204,6 +234,10 @@ export const App: React.FC = () => {
   const [rightPanelMaximized, setRightPanelMaximized] = useState(false);
   const [splitMode, setSplitMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [newThreadDefaults, setNewThreadDefaults] = useState<NewThreadDefaults>(() =>
+    readNewThreadDefaults()
+  );
   const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
     readStoredThemePreference()
   );
@@ -242,6 +276,10 @@ export const App: React.FC = () => {
   const [a2aTasks, setA2aTasks] = useState<A2ATaskRecord[]>([]);
   const [traces, setTraces] = useState<CorrelationTrace[]>([]);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
+  const [preferredName, setPreferredName] = useState<string | null>(() =>
+    readStoredPreferredName()
+  );
+  const [kbRevision, setKbRevision] = useState(0);
   const [integrations, setIntegrations] = useState<McpIntegration[]>([]);
   const [metrics, setMetrics] = useState<EvaluatorMetrics | null>(null);
   const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
@@ -280,6 +318,39 @@ export const App: React.FC = () => {
     mq.addEventListener("change", syncTheme);
     return () => mq.removeEventListener("change", syncTheme);
   }, [themePreference]);
+
+  useEffect(() => {
+    const fromMemories = extractPreferredNameFromMemories(memories);
+    if (fromMemories) {
+      setPreferredName(fromMemories);
+      persistStoredPreferredName(fromMemories);
+    }
+  }, [memories]);
+
+  const handleSavePreferredName = useCallback(
+    async (rawName: string) => {
+      const cleaned = sanitizePreferredName(rawName);
+      setPreferredName(cleaned);
+      persistStoredPreferredName(cleaned);
+      try {
+        if (cleaned) {
+          await jarvisClient.saveMemory("global", PREFERRED_NAME_MEMORY_KEY, cleaned);
+        } else {
+          const existing = memories.find(
+            (m) => m.key.trim().toLowerCase() === PREFERRED_NAME_MEMORY_KEY
+          );
+          if (existing) {
+            await jarvisClient.deleteMemory(existing.id);
+          }
+        }
+        const updated = await jarvisClient.listMemory();
+        setMemories(updated);
+      } catch {
+        // localStorage already updated cleanly; daemon memory sync best-effort
+      }
+    },
+    [memories]
+  );
 
   const handleSetTheme = useCallback((next: ThemePreference) => {
     setThemePreference(next);
@@ -446,6 +517,9 @@ export const App: React.FC = () => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((prev) => !prev);
       } else if ((e.metaKey || e.ctrlKey) && isBackslashKey) {
         e.preventDefault();
         if (e.shiftKey) {
@@ -674,6 +748,12 @@ export const App: React.FC = () => {
               prev.map((t) => (t.id === tid ? { ...t, title: nextTitle } : t))
             );
             return;
+          }
+          if (
+            evt.topic === "control_plane.kb_updated" ||
+            evt.topic === "control_plane.memory_updated"
+          ) {
+            setKbRevision((rev) => rev + 1);
           }
         }
 
@@ -1034,25 +1114,26 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleUpdateNewThreadDefaults = useCallback((next: NewThreadDefaults) => {
+    setNewThreadDefaults(next);
+    try {
+      window.localStorage.setItem(NEW_THREAD_DEFAULTS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const handleNewChat = async (agentId: string, workingDirectory?: string) => {
     const currentThread = threads.find((t) => t.id === selectedThreadId);
-    const rawPerm = currentThread?.permission_mode;
-    const normalizedPerm =
-      rawPerm === "autopilot" || rawPerm === "allow-all"
-        ? "allow-all"
-        : rawPerm === "assisted"
-          ? "assisted"
-          : "manual";
-    // New interactive chats always start in "interactive" mode so they never
-    // inherit "autopilot" looping from a previously viewed automation thread.
     const created = await jarvisClient.createThread(agentId, {
       title: agentId === "jarvis" ? "New thread" : undefined,
       working_directory:
         workingDirectory ??
+        harnessStatus?.default_working_directory ??
         currentThread?.working_directory ??
-        harnessStatus?.default_working_directory,
-      permission_mode: normalizedPerm,
-      agent_mode: "interactive",
+        undefined,
+      permission_mode: newThreadDefaults.permission_mode,
+      agent_mode: newThreadDefaults.agent_mode,
     });
     setRightPanelMaximized(false);
     setThreads((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
@@ -1467,6 +1548,7 @@ export const App: React.FC = () => {
           onTriggerAgent={handleTriggerAgent}
           onOpenStudio={() => handleSelectTab("studio")}
           onOpenPalette={() => setPaletteOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
           onToggleSidebar={handleToggleSidebar}
           onToggleInspector={handleToggleInspector}
         />
@@ -1597,6 +1679,8 @@ export const App: React.FC = () => {
                 refreshingProviders={refreshingProviders}
                 onSelectProvider={handleSelectProvider}
                 onRefreshProviders={handleRefreshProviders}
+                preferredName={preferredName}
+                onSavePreferredName={handleSavePreferredName}
               />
               {splitMode && !isMobile && (
                 <ThreadChat
@@ -1642,6 +1726,8 @@ export const App: React.FC = () => {
                   refreshingProviders={refreshingProviders}
                   onSelectProvider={handleSelectProvider}
                   onRefreshProviders={handleRefreshProviders}
+                  preferredName={preferredName}
+                  onSavePreferredName={handleSavePreferredName}
                 />
               )}
             </div>
@@ -1711,6 +1797,7 @@ export const App: React.FC = () => {
             <MemoryPanel
               agents={agents}
               memories={memories}
+              kbRevision={kbRevision}
               onRefresh={refreshAll}
               onOpenThread={handleSelectThread}
             />
@@ -1782,12 +1869,29 @@ export const App: React.FC = () => {
         onSelectThread={handleSelectThread}
         onTriggerAgent={handleTriggerAgent}
         onApproveNext={(id) => void handleDecideApproval(id, { approved: true })}
+        onOpenSettings={() => setSettingsOpen(true)}
         onToggleInspector={handleToggleInspector}
         onToggleSplitView={handleToggleSplit}
         themePreference={themePreference}
         resolvedTheme={resolvedTheme}
         onSetTheme={handleSetTheme}
         onToggleTheme={handleToggleTheme}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        connected={connected}
+        preferredName={preferredName}
+        onSavePreferredName={handleSavePreferredName}
+        themePreference={themePreference}
+        onSetTheme={handleSetTheme}
+        newThreadDefaults={newThreadDefaults}
+        onUpdateNewThreadDefaults={handleUpdateNewThreadDefaults}
+        providersStatus={providersStatus}
+        onSelectProvider={handleSelectProvider}
+        onRefreshProviders={handleRefreshProviders}
+        onSettingsMutated={() => void refreshAll()}
       />
     </div>
   );

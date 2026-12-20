@@ -26,6 +26,13 @@ impl ToolRegistry {
 
     /// Return the default risk tier for a tool before per-agent AGENT.md overrides.
     pub fn declared_risk(&self, tool_name: &str) -> TrustTier {
+        if crate::app_tools::is_app_tool(tool_name) {
+            return if crate::app_tools::is_destructive_app_tool(tool_name) {
+                TrustTier::RequireApproval
+            } else {
+                TrustTier::AutoRun
+            };
+        }
         match tool_name {
             // Read-only tools auto-run safely
             "github_list_recent_prs"

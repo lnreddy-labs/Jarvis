@@ -13,7 +13,9 @@ use crate::wiki::KnowledgeBase;
 use anyhow::{anyhow, Result};
 use chrono::{Local, Utc};
 use jarvis_core::agent::load_agents_from_dir;
-use jarvis_core::config::McpServerConfig;
+use jarvis_core::config::{
+    GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
+};
 use jarvis_core::{
     AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord, AutomationRunSummary,
     BusEvent, ClarificationRecord, CorrelationContext, EventKind, HarnessStatusResponse,
@@ -22,7 +24,7 @@ use jarvis_core::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -80,6 +82,7 @@ async fn wait_canceled(rx: &mut watch::Receiver<bool>) {
 
 pub struct AgentRuntime {
     pub cfg: JarvisConfig,
+    pub config_path: PathBuf,
     pub mcp_store: Arc<McpStore>,
     pub kb: Arc<KnowledgeBase>,
     pub db: Arc<Database>,
@@ -94,6 +97,11 @@ pub struct AgentRuntime {
     pub pending_harness_approvals: Arc<RwLock<HashMap<String, PendingHarnessApproval>>>,
     pub pending_harness_clarifications: Arc<RwLock<HashMap<String, PendingHarnessClarification>>>,
     pub default_working_directory: String,
+    pub live_notifications: Arc<RwLock<NotificationsConfig>>,
+    pub live_scheduler: RwLock<SchedulerConfig>,
+    pub live_guardrails: RwLock<GuardrailsConfig>,
+    pub live_redact_secrets: RwLock<bool>,
+    pub live_default_working_directory: RwLock<String>,
     pub started_at: Instant,
 }
 
@@ -116,17 +124,32 @@ impl AgentRuntime {
         for a in agents_list {
             map.insert(a.meta.id.clone(), a);
         }
-        let default_working_directory = std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".to_string());
+        let default_working_directory = cfg
+            .daemon
+            .default_working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ".".to_string())
+            });
         let browser_profile_dir = Path::new(&cfg.daemon.db_path)
             .parent()
             .unwrap_or_else(|| Path::new("./data"))
             .join("chromium-profile");
+        let live_notifications = Arc::new(RwLock::new(cfg.notifications.clone()));
+        let live_scheduler = RwLock::new(cfg.scheduler.clone());
+        let live_guardrails = RwLock::new(cfg.guardrails.clone());
+        let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
+        let live_default_working_directory = RwLock::new(default_working_directory.clone());
 
         Self {
             cfg,
+            config_path: PathBuf::from("jarvis.toml"),
             mcp_store,
             kb,
             db,
@@ -141,8 +164,92 @@ impl AgentRuntime {
             pending_harness_approvals: Arc::new(RwLock::new(HashMap::new())),
             pending_harness_clarifications: Arc::new(RwLock::new(HashMap::new())),
             default_working_directory,
+            live_notifications,
+            live_scheduler,
+            live_guardrails,
+            live_redact_secrets,
+            live_default_working_directory,
             started_at: Instant::now(),
         }
+    }
+
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = path;
+        self
+    }
+
+    pub fn scheduler_config(&self) -> SchedulerConfig {
+        self.live_scheduler
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.scheduler.clone())
+    }
+
+    pub fn notifications_config(&self) -> NotificationsConfig {
+        self.live_notifications
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.notifications.clone())
+    }
+
+    pub fn guardrails_config(&self) -> GuardrailsConfig {
+        self.live_guardrails
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.guardrails.clone())
+    }
+
+    pub fn redact_secrets_enabled(&self) -> bool {
+        self.live_redact_secrets
+            .read()
+            .map(|g| *g)
+            .unwrap_or(self.cfg.security.redact_secrets_in_logs)
+    }
+
+    pub fn current_default_working_directory(&self) -> String {
+        self.live_default_working_directory
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.default_working_directory.clone())
+    }
+
+    pub fn persist_settings_to_toml(&self) -> Result<()> {
+        let mut disk_cfg = if self.config_path.exists() {
+            JarvisConfig::load_raw(&self.config_path).unwrap_or_else(|_| self.cfg.clone())
+        } else {
+            self.cfg.clone()
+        };
+
+        disk_cfg.notifications = self.notifications_config();
+        disk_cfg.scheduler = self.scheduler_config();
+        disk_cfg.guardrails = self.guardrails_config();
+        disk_cfg.security.redact_secrets_in_logs = self.redact_secrets_enabled();
+
+        let cwd_default = self.current_default_working_directory();
+        disk_cfg.daemon.default_working_directory = if cwd_default.trim().is_empty() {
+            None
+        } else {
+            Some(cwd_default)
+        };
+
+        // Keep active default provider & model in sync with live ProviderRegistry
+        let provider_status = self.providers.status();
+        disk_cfg.providers.default = provider_status.active_provider.clone();
+        let active_model = provider_status.active_model.clone();
+        if !active_model.trim().is_empty() {
+            match provider_status.active_provider.as_str() {
+                "gemini" => disk_cfg.providers.gemini.model = active_model,
+                "openai_compat" => disk_cfg.providers.openai_compat.model = active_model,
+                "copilot" => disk_cfg.providers.copilot.model = active_model,
+                other => {
+                    if let Some(custom) = disk_cfg.providers.custom.get_mut(other) {
+                        custom.model = active_model;
+                    }
+                }
+            }
+        }
+
+        disk_cfg.save(&self.config_path)
     }
 
     pub fn default_enabled_mcp_names(&self) -> Vec<String> {
@@ -163,7 +270,7 @@ impl AgentRuntime {
             active_harness: self.harness.name().to_string(),
             capabilities: self.harness.capabilities(),
             builtin_tools,
-            default_working_directory: self.default_working_directory.clone(),
+            default_working_directory: self.current_default_working_directory(),
         }
     }
 
@@ -340,10 +447,11 @@ impl AgentRuntime {
         let loaded = load_agents_from_dir(Path::new(&self.cfg.daemon.agents_dir))?;
         let default_mcp = self.default_enabled_mcp_names();
         if let Some(primary) = loaded.iter().find(|a| a.meta.id == "jarvis") {
+            let default_dir = self.current_default_working_directory();
             let _ = self.db.get_or_create_default_thread_with_defaults(
                 &primary.meta.id,
                 "New thread",
-                Some(&self.default_working_directory),
+                Some(&default_dir),
                 &default_mcp,
             );
         }
@@ -541,28 +649,32 @@ impl AgentRuntime {
                     enabled_mcp_servers: Some(agent.meta.mcp_servers.clone()),
                     model: agent.meta.model.clone(),
                 };
+                let default_dir = self.current_default_working_directory();
                 self.db.create_thread_with_options(
                     &agent.meta.id,
                     &title,
                     opts,
-                    Some(&self.default_working_directory),
+                    Some(&default_dir),
                     &default_mcp,
                 )?
             }
-            None => self.db.get_or_create_default_thread_with_defaults(
-                &agent.meta.id,
-                &agent.meta.name,
-                agent
-                    .meta
-                    .working_directory
-                    .as_deref()
-                    .or(Some(&self.default_working_directory)),
-                if agent.meta.mcp_servers.is_empty() {
-                    &default_mcp
-                } else {
-                    &agent.meta.mcp_servers
-                },
-            )?,
+            None => {
+                let default_dir = self.current_default_working_directory();
+                self.db.get_or_create_default_thread_with_defaults(
+                    &agent.meta.id,
+                    &agent.meta.name,
+                    agent
+                        .meta
+                        .working_directory
+                        .as_deref()
+                        .or(Some(default_dir.as_str())),
+                    if agent.meta.mcp_servers.is_empty() {
+                        &default_mcp
+                    } else {
+                        &agent.meta.mcp_servers
+                    },
+                )?
+            }
         };
 
         let trigger_prompt = prompt.unwrap_or_else(|| {
@@ -917,17 +1029,27 @@ impl AgentRuntime {
         // Legacy non-harness provider path: execute tool in Rust and resume run
         let agent = self.get_agent(&decided.agent_id)?;
         if approved {
-            let exec_result = self
-                .tools
-                .execute(
-                    &agent,
-                    &decided.thread_id,
-                    &decided.run_id,
-                    &correlation,
-                    &decided.tool_name,
-                    &decided.tool_args,
-                )
-                .await;
+            let exec_result = if crate::app_tools::is_app_tool(&decided.tool_name) {
+                let ctx = crate::app_tools::AppToolContext {
+                    agent_id: decided.agent_id.clone(),
+                    thread_id: decided.thread_id.clone(),
+                    run_id: decided.run_id.clone(),
+                    correlation: correlation.clone(),
+                };
+                crate::app_tools::execute_app_tool(self, &ctx, &decided.tool_name, &decided.tool_args)
+                    .await
+            } else {
+                self.tools
+                    .execute(
+                        &agent,
+                        &decided.thread_id,
+                        &decided.run_id,
+                        &correlation,
+                        &decided.tool_name,
+                        &decided.tool_args,
+                    )
+                    .await
+            };
 
             let summary = match exec_result {
                 Ok(val) => format!(
@@ -1349,7 +1471,7 @@ impl AgentRuntime {
                 },
                 model: agent.meta.model.clone(),
             },
-            Some(&self.default_working_directory),
+            Some(&self.current_default_working_directory()),
             &default_mcp,
         )?;
 
@@ -1447,7 +1569,7 @@ impl AgentRuntime {
         let mut events = self.db.list_events_for_run(run_id, 500)?;
         let mut subagents = self.db.list_subagent_runs_for_run(run_id)?;
 
-        if self.cfg.security.redact_secrets_in_logs {
+        if self.redact_secrets_enabled() {
             if let Some(ref err) = run.error {
                 run.error = Some(crate::redact::redact_str(err));
             }
@@ -1595,7 +1717,7 @@ impl AgentRuntime {
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_harness_run(
-        &self,
+        self: &Arc<Self>,
         agent: &AgentDefinition,
         thread: &ThreadRecord,
         run: &mut RunRecord,
@@ -1628,14 +1750,15 @@ impl AgentRuntime {
             }
         }
 
-        let system_instruction = self.build_harness_system_instruction(agent, dry_run);
+        let system_instruction = self.build_harness_system_instruction(agent, thread, dry_run);
         let working_directory = thread
             .working_directory
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| self.default_working_directory.clone());
+            .unwrap_or_else(|| self.current_default_working_directory());
 
         let mcp_servers = self.build_thread_mcp_servers(thread).await;
+        let custom_tools = crate::app_tools::harness_specs_for_agent(agent);
 
         let req = HarnessTurnRequest {
             session_id: session_id.clone(),
@@ -1650,6 +1773,7 @@ impl AgentRuntime {
             permission_mode: thread.permission_mode.clone(),
             agent_mode: thread.agent_mode.clone(),
             mcp_servers,
+            custom_tools,
             timeout_ms: Some(300_000),
         };
 
@@ -1657,6 +1781,7 @@ impl AgentRuntime {
         let steps_counter = Arc::new(AtomicUsize::new(0));
 
         // Spawn live HarnessEvent consumer task
+        let consumer_runtime = Arc::clone(self);
         let consumer_db = Arc::clone(&self.db);
         let consumer_bus = Arc::clone(&self.bus);
         let consumer_approvals = Arc::clone(&self.pending_harness_approvals);
@@ -2300,6 +2425,48 @@ impl AgentRuntime {
                             }
                         }
                     }
+                    HarnessEvent::ToolInvoke {
+                        invocation_id,
+                        tool_call_id: _,
+                        tool_name,
+                        arguments,
+                    } => {
+                        let rt = Arc::clone(&consumer_runtime);
+                        let ctx = crate::app_tools::AppToolContext {
+                            agent_id: c_agent_id.clone(),
+                            thread_id: c_thread_id.clone(),
+                            run_id: c_run_id.clone(),
+                            correlation: c_corr.clone(),
+                        };
+                        tokio::spawn(async move {
+                            let outcome =
+                                crate::app_tools::execute_app_tool(&rt, &ctx, &tool_name, &arguments)
+                                    .await;
+                            let (ok, result_text, err_msg) = match outcome {
+                                Ok(val) => {
+                                    let text = serde_json::to_string_pretty(&val)
+                                        .unwrap_or_else(|_| val.to_string());
+                                    (true, text, None)
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    (false, format!("Error: {msg}"), Some(msg))
+                                }
+                            };
+                            if let Err(send_err) = rt
+                                .harness
+                                .respond_tool_invocation(&invocation_id, ok, result_text, err_msg)
+                                .await
+                            {
+                                error!(
+                                    invocation_id = %invocation_id,
+                                    tool = %tool_name,
+                                    %send_err,
+                                    "Failed to deliver custom tool response to harness"
+                                );
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -2504,7 +2671,12 @@ impl AgentRuntime {
         }
     }
 
-    fn build_harness_system_instruction(&self, agent: &AgentDefinition, dry_run: bool) -> String {
+    fn build_harness_system_instruction(
+        &self,
+        agent: &AgentDefinition,
+        thread: &ThreadRecord,
+        dry_run: bool,
+    ) -> String {
         let memories = self.db.list_memories(&agent.meta.id).unwrap_or_default();
         let memory_block = if memories.is_empty() {
             String::new()
@@ -2518,6 +2690,20 @@ impl AgentRuntime {
 
         let kb_block = self.kb.prompt_context();
 
+        let control_plane_block = format!(
+            "\n\n## Jarvis Control-Plane Context\n\
+             - Current Thread ID: `{}` (`{}`)\n\
+             - Thread Permission Mode: `{}` | Agent Mode: `{}`\n\
+             - Current Local Time: `{}` | UTC: `{}`\n\
+             - You have native `jarvis_*` control-plane tools attached to this session. Use them directly to inspect/manage automations, threads, agents, subagents, workflow traces, pending approvals/clarifications, MCP servers, providers, SQLite memory, and the Personal Knowledge Base without guessing or running shell workarounds.",
+            thread.id,
+            thread.title,
+            thread.permission_mode,
+            thread.agent_mode,
+            Local::now().format("%Y-%m-%d %H:%M %Z"),
+            Utc::now().format("%Y-%m-%d %H:%M UTC"),
+        );
+
         let dry_run_note = if dry_run {
             "\n\n## Dry-Run Mode\nDry-run mode is enabled: analyze and propose a step-by-step plan without executing destructive writes, external mutations, or form submissions."
         } else {
@@ -2525,8 +2711,14 @@ impl AgentRuntime {
         };
 
         format!(
-            "You are `{}` ({}), running inside the Jarvis personal AI control plane.\nFollow your AGENT.md runbook carefully. When uncertain about user intent or missing required values, ask a concise clarifying question.\n\n## Runbook\n{}{}{}{}",
-            agent.meta.name, agent.meta.id, agent.instructions, kb_block, memory_block, dry_run_note
+            "You are `{}` ({}), running inside the Jarvis personal AI control plane.\nFollow your AGENT.md runbook carefully. When uncertain about user intent or missing required values, ask a concise clarifying question.\n\n## Runbook\n{}{}{}{}{}",
+            agent.meta.name,
+            agent.meta.id,
+            agent.instructions,
+            control_plane_block,
+            kb_block,
+            memory_block,
+            dry_run_note
         )
     }
 
@@ -2636,7 +2828,7 @@ impl AgentRuntime {
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_legacy_provider_run(
-        &self,
+        self: &Arc<Self>,
         agent: &AgentDefinition,
         thread_id: &str,
         run: &mut RunRecord,
@@ -2678,11 +2870,18 @@ impl AgentRuntime {
             run.error = Some(note);
         };
 
-        let tool_specs = self.tools.specs_for_agent(agent);
+        let mut tool_specs = self.tools.specs_for_agent(agent);
+        let mut seen_names: std::collections::HashSet<String> =
+            tool_specs.iter().map(|s| s.name.clone()).collect();
+        for app_spec in crate::app_tools::provider_specs_for_agent(agent) {
+            if seen_names.insert(app_spec.name.clone()) {
+                tool_specs.push(app_spec);
+            }
+        }
         let max_steps = agent
             .meta
             .max_steps
-            .min(self.cfg.guardrails.default_max_steps)
+            .min(self.guardrails_config().default_max_steps)
             .max(1);
 
         for step in 1..=max_steps {
@@ -2859,14 +3058,34 @@ impl AgentRuntime {
                                 finalize_canceled(run, step);
                                 return;
                             }
-                            res = self.tools.execute(
-                                agent,
-                                thread_id,
-                                &run.id,
-                                &correlation,
-                                &call.name,
-                                &call.arguments,
-                            ) => res,
+                            res = async {
+                                if crate::app_tools::is_app_tool(&call.name) {
+                                    let ctx = crate::app_tools::AppToolContext {
+                                        agent_id: agent.meta.id.clone(),
+                                        thread_id: thread_id.to_string(),
+                                        run_id: run.id.clone(),
+                                        correlation: correlation.clone(),
+                                    };
+                                    crate::app_tools::execute_app_tool(
+                                        self,
+                                        &ctx,
+                                        &call.name,
+                                        &call.arguments,
+                                    )
+                                    .await
+                                } else {
+                                    self.tools
+                                        .execute(
+                                            agent,
+                                            thread_id,
+                                            &run.id,
+                                            &correlation,
+                                            &call.name,
+                                            &call.arguments,
+                                        )
+                                        .await
+                                }
+                            } => res,
                         };
 
                         match outcome {

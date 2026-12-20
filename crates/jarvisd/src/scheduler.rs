@@ -250,7 +250,7 @@ fn has_single_flight_blocker(
     agent_id: &str,
     trigger_kind: &str,
 ) -> bool {
-    if !runtime.cfg.scheduler.single_flight_per_agent {
+    if !runtime.scheduler_config().single_flight_per_agent {
         return false;
     }
     match runtime.db.has_active_or_blocked_run_for_agent(agent_id) {
@@ -308,7 +308,7 @@ fn spawn_cron_trigger(
                     if *shutdown_rx.borrow() || *gen_rx.borrow() {
                         break;
                     }
-                    if is_within_quiet_hours(Local::now(), &runtime.cfg.scheduler) {
+                    if is_within_quiet_hours(Local::now(), &runtime.scheduler_config()) {
                         info!(
                             agent_id = %agent_id,
                             "Skipping scheduled cron trigger during quiet hours"
@@ -360,10 +360,11 @@ fn spawn_interval_trigger(
             if *shutdown_rx.borrow() || *gen_rx.borrow() {
                 break;
             }
+            let sched_cfg = runtime.scheduler_config();
             let backoff_secs = compute_backoff_secs(
                 consecutive_failures,
-                runtime.cfg.scheduler.failure_backoff_base_secs,
-                runtime.cfg.scheduler.failure_backoff_max_secs,
+                sched_cfg.failure_backoff_base_secs,
+                sched_cfg.failure_backoff_max_secs,
             );
             let sleep_secs = every_secs.saturating_add(backoff_secs);
             let next_run_at = Utc::now()
@@ -377,7 +378,7 @@ fn spawn_interval_trigger(
                     if *shutdown_rx.borrow() || *gen_rx.borrow() {
                         break;
                     }
-                    if is_within_quiet_hours(Local::now(), &runtime.cfg.scheduler) {
+                    if is_within_quiet_hours(Local::now(), &runtime.scheduler_config()) {
                         info!(
                             agent_id = %agent_id,
                             "Skipping interval polling trigger during quiet hours"
@@ -412,10 +413,11 @@ fn spawn_interval_trigger(
                         }
                         Err(err) => {
                             consecutive_failures = consecutive_failures.saturating_add(1);
+                            let sched_cfg = runtime.scheduler_config();
                             let next_backoff = compute_backoff_secs(
                                 consecutive_failures,
-                                runtime.cfg.scheduler.failure_backoff_base_secs,
-                                runtime.cfg.scheduler.failure_backoff_max_secs,
+                                sched_cfg.failure_backoff_base_secs,
+                                sched_cfg.failure_backoff_max_secs,
                             );
                             error!(
                                 agent_id = %agent_id,

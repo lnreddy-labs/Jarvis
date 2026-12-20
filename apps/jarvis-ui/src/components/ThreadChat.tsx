@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
+import { buildDynamicGreeting } from "../lib/greetings";
 import type {
   A2ATaskRecord,
   ApprovalRecord,
@@ -120,6 +121,8 @@ interface ThreadChatProps {
   refreshingProviders?: boolean;
   onSelectProvider?: (provider: string, model?: string) => Promise<void>;
   onRefreshProviders?: () => Promise<void>;
+  preferredName?: string | null;
+  onSavePreferredName?: (name: string) => Promise<void> | void;
 }
 
 const MAX_ATTACHMENTS = 4;
@@ -423,6 +426,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   refreshingProviders = false,
   onSelectProvider,
   onRefreshProviders,
+  preferredName = null,
+  onSavePreferredName,
 }) => {
   const [draft, setDraft] = useState("");
   const [dryRunMode, setDryRunMode] = useState(false);
@@ -439,6 +444,12 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [editingDir, setEditingDir] = useState(false);
   const [dirDraft, setDirDraft] = useState("");
   const [savingWorkspace, setSavingWorkspace] = useState(false);
+
+  // Dynamic home greeting clock + inline preferred name editor
+  const [greetingNow, setGreetingNow] = useState<number>(() => Date.now());
+  const [editingPreferredName, setEditingPreferredName] = useState(false);
+  const [preferredNameDraft, setPreferredNameDraft] = useState("");
+  const preferredNameInputRef = useRef<HTMLInputElement>(null);
 
   // Composer inline popovers
   const [openPopover, setOpenPopover] = useState<ComposerPopover>(null);
@@ -864,6 +875,44 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     !streamingText &&
     !activeRun;
 
+  useEffect(() => {
+    if (!isEmptyThread) return;
+    setGreetingNow(Date.now());
+    const id = window.setInterval(() => setGreetingNow(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, [isEmptyThread, thread?.id]);
+
+  useEffect(() => {
+    if (editingPreferredName) {
+      preferredNameInputRef.current?.focus();
+      preferredNameInputRef.current?.select();
+    }
+  }, [editingPreferredName]);
+
+  const dynamicGreeting = useMemo(
+    () =>
+      buildDynamicGreeting({
+        preferredName,
+        now: new Date(greetingNow),
+        seedKey: thread?.id ?? "home",
+      }),
+    [preferredName, greetingNow, thread?.id]
+  );
+
+  const openPreferredNameEditor = () => {
+    setPreferredNameDraft(preferredName ?? "");
+    setEditingPreferredName(true);
+  };
+
+  const commitPreferredName = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const next = preferredNameDraft.trim();
+    setEditingPreferredName(false);
+    if (onSavePreferredName) {
+      await onSavePreferredName(next);
+    }
+  };
+
   if (!thread) {
     return (
       <div className="chat-pane-inner">
@@ -1024,37 +1073,22 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               </button>
             </div>
           ) : (
-            <div className="mc-folder-group">
-              <button
-                type="button"
-                className="mc-folder-chip"
-                title={
-                  effectiveWorkingDir
-                    ? `Workspace: ${effectiveWorkingDir} (click to edit path)`
-                    : "Click to set working directory"
-                }
-                disabled={!onUpdateThread || savingWorkspace}
-                onClick={startEditingDir}
-              >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                </svg>
-                <span className="truncate">{workingDirBasename}</span>
-              </button>
-              <button
-                type="button"
-                className="mc-folder-browse-icon"
-                title="Browse working directory folder…"
-                aria-label="Browse working directory folder"
-                disabled={!onUpdateThread || savingWorkspace || pickingDir}
-                onClick={() => void handleBrowseWorkingDir()}
-              >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m21 21-4.3-4.3" />
-                </svg>
-              </button>
-            </div>
+            <button
+              type="button"
+              className="mc-folder-chip"
+              title={
+                effectiveWorkingDir
+                  ? `Workspace: ${effectiveWorkingDir} (click to change)`
+                  : "Click to set working directory"
+              }
+              disabled={!onUpdateThread || savingWorkspace}
+              onClick={startEditingDir}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span className="truncate">{workingDirBasename}</span>
+            </button>
           )}
 
           {isAutomationThread && (
@@ -1071,18 +1105,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         </div>
 
         <div className="mc-header-right">
-          {(activeRun || sending) && onCancelRun ? (
-            <button
-              key="header-stop-btn"
-              type="button"
-              className="header-stop-btn"
-              disabled={cancelling || !stopArmed}
-              onClick={() => void onCancelRun(activeRun?.id ?? "", thread.id)}
-              title="Stop active run and all sub-agents"
-            >
-              {cancelling ? "Stopping…" : "■ Stop"}
-            </button>
-          ) : isAutomationThread ? (
+          {!activeRun && !sending && isAutomationThread ? (
             <button
               key="header-run-btn"
               type="button"
@@ -1166,27 +1189,69 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           {isEmptyThread ? (
             <div className="mc-empty-hero">
               <div className="mc-empty-context">
-                <button
-                  type="button"
-                  className="mc-empty-dir-pill"
-                  title={
-                    effectiveWorkingDir
-                      ? `${effectiveWorkingDir} — click to browse folder`
-                      : "Click to pick working directory folder"
-                  }
-                  disabled={!onUpdateThread || pickingDir}
-                  onClick={() => void handleBrowseWorkingDir()}
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  </svg>
-                  <span>{pickingDir ? "Choosing folder…" : workingDirBasename}</span>
-                </button>
-                <span className="mc-empty-meta-dot" aria-hidden="true">·</span>
                 <span className="mc-empty-harness">{harnessLabel}</span>
+                {onSavePreferredName && !preferredName && !editingPreferredName && (
+                  <>
+                    <span className="mc-empty-meta-dot" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      className="mc-empty-name-pill"
+                      onClick={openPreferredNameEditor}
+                      title="Set your preferred name for personalized greetings"
+                    >
+                      Set your name
+                    </button>
+                  </>
+                )}
               </div>
 
-              <h1 className="mc-empty-heading">What are we working on?</h1>
+              <h1 className="mc-empty-heading" aria-label={dynamicGreeting.fullText}>
+                {dynamicGreeting.beforeName}
+                {dynamicGreeting.name &&
+                  (onSavePreferredName ? (
+                    <button
+                      type="button"
+                      className="mc-empty-name"
+                      onClick={openPreferredNameEditor}
+                      title="Click to update your preferred name"
+                    >
+                      {dynamicGreeting.name}
+                    </button>
+                  ) : (
+                    <span className="mc-empty-name-static">{dynamicGreeting.name}</span>
+                  ))}
+                {dynamicGreeting.afterName}
+              </h1>
+
+              {editingPreferredName && (
+                <form className="mc-empty-name-form" onSubmit={(e) => void commitPreferredName(e)}>
+                  <input
+                    ref={preferredNameInputRef}
+                    type="text"
+                    className="mc-empty-name-input"
+                    value={preferredNameDraft}
+                    maxLength={32}
+                    placeholder="What should Jarvis call you?"
+                    aria-label="Preferred name"
+                    onChange={(e) => setPreferredNameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setEditingPreferredName(false);
+                      }
+                    }}
+                  />
+                  <button type="submit" className="mc-empty-name-save">
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    className="mc-empty-name-cancel"
+                    onClick={() => setEditingPreferredName(false)}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              )}
 
               <div className="mc-starter-grid">
                 {QUICK_PROMPTS.map((item) => (
@@ -1422,10 +1487,6 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   tasks={liveTasks}
                   threadEvents={liveEvents}
                   reasoningText={reasoningText}
-                  cancelling={cancelling}
-                  onCancel={(runId) => {
-                    if (onCancelRun) void onCancelRun(runId);
-                  }}
                   onOpenThread={onOpenThread}
                 />
               )}

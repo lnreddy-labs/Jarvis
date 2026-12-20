@@ -627,6 +627,30 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
                 allow_freeform,
             })
         }
+        "session.tool_invoke" => {
+            let invocation_id = params
+                .get("invocation_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())?
+                .to_string();
+            let tool_call_id = params
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let tool_name = params
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())?
+                .to_string();
+            let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+            Some(HarnessEvent::ToolInvoke {
+                invocation_id,
+                tool_call_id,
+                tool_name,
+                arguments,
+            })
+        }
         _ => None,
     }
 }
@@ -786,6 +810,9 @@ impl AgentHarness for CopilotSdkHarness {
         }
         if !req.mcp_servers.is_empty() {
             params["mcp_servers"] = serde_json::to_value(&req.mcp_servers)?;
+        }
+        if !req.custom_tools.is_empty() {
+            params["custom_tools"] = serde_json::to_value(&req.custom_tools)?;
         }
         if let Some(provider_cfg) = byok_payload {
             params["provider"] = provider_cfg;
@@ -1009,6 +1036,32 @@ impl AgentHarness for CopilotSdkHarness {
                 params,
                 Duration::from_secs(15),
             )
+            .await?;
+        Ok(())
+    }
+
+    async fn respond_tool_invocation(
+        &self,
+        invocation_id: &str,
+        ok: bool,
+        result_text: String,
+        error: Option<String>,
+    ) -> Result<()> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Err(anyhow!(
+                "Copilot harness worker is not running; cannot respond to tool invocation `{invocation_id}`"
+            ));
+        };
+        let mut params = json!({
+            "invocation_id": invocation_id,
+            "ok": ok,
+            "result_text": result_text,
+        });
+        if let Some(err) = error.filter(|s| !s.trim().is_empty()) {
+            params["error"] = json!(err);
+        }
+        let _ = self
+            .call_rpc(&worker, "tool.respond", params, Duration::from_secs(15))
             .await?;
         Ok(())
     }

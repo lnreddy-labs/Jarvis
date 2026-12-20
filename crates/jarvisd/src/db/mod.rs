@@ -921,64 +921,140 @@ impl Database {
         Ok(affected > 0)
     }
 
+    pub fn delete_memory_by_key(&self, scope: &str, key: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let affected = conn.execute(
+            "DELETE FROM memories WHERE scope = ?1 AND key = ?2",
+            params![scope, key],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn count_messages_by_thread(&self) -> Result<std::collections::HashMap<String, usize>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT thread_id, COUNT(*) FROM messages GROUP BY thread_id")?;
+        let rows = stmt.query_map([], |row| {
+            let tid: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((tid, count.max(0) as usize))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (tid, count) = r?;
+            out.insert(tid, count);
+        }
+        Ok(out)
+    }
+
     pub fn search_memories(
         &self,
         query: &str,
         scope: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>> {
-        let pattern = format!("%{}%", query.trim().to_ascii_lowercase());
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut out = Vec::new();
-        if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, key, value, updated_at
-                 FROM memories
-                 WHERE (scope = ?1 OR scope = 'global')
-                   AND (LOWER(key) LIKE ?2 OR LOWER(value) LIKE ?2)
-                 ORDER BY updated_at DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![sc, pattern, limit as i64], |row| {
-                let updated_at = parse_dt(&row.get::<_, String>(4)?);
-                Ok(MemoryRecord {
-                    id: row.get(0)?,
-                    scope: row.get(1)?,
-                    key: row.get(2)?,
-                    value: row.get(3)?,
-                    embedding_model: None,
-                    created_at: updated_at,
-                    updated_at,
-                })
-            })?;
-            for r in rows {
-                out.push(r?);
+        let q_lower = query.trim().to_ascii_lowercase();
+        let all = {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            let mut out = Vec::new();
+            if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
+                let mut stmt = conn.prepare(
+                    "SELECT id, scope, key, value, updated_at
+                     FROM memories
+                     WHERE scope = ?1 OR scope IN ('global', 'workspace')
+                     ORDER BY updated_at DESC
+                     LIMIT 500",
+                )?;
+                let rows = stmt.query_map(params![sc], |row| {
+                    let updated_at = parse_dt(&row.get::<_, String>(4)?);
+                    Ok(MemoryRecord {
+                        id: row.get(0)?,
+                        scope: row.get(1)?,
+                        key: row.get(2)?,
+                        value: row.get(3)?,
+                        embedding_model: None,
+                        created_at: updated_at,
+                        updated_at,
+                    })
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, scope, key, value, updated_at
+                     FROM memories
+                     ORDER BY updated_at DESC
+                     LIMIT 500",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    let updated_at = parse_dt(&row.get::<_, String>(4)?);
+                    Ok(MemoryRecord {
+                        id: row.get(0)?,
+                        scope: row.get(1)?,
+                        key: row.get(2)?,
+                        value: row.get(3)?,
+                        embedding_model: None,
+                        created_at: updated_at,
+                        updated_at,
+                    })
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
+            out
+        };
+
+        if q_lower.is_empty() {
+            return Ok(all.into_iter().take(limit).collect());
+        }
+
+        let terms: Vec<String> = q_lower
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.')
+            .filter(|t| t.len() >= 2)
+            .map(|t| t.to_string())
+            .collect();
+        let effective_terms = if terms.is_empty() {
+            vec![q_lower.clone()]
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, key, value, updated_at
-                 FROM memories
-                 WHERE LOWER(key) LIKE ?1 OR LOWER(value) LIKE ?1
-                 ORDER BY updated_at DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![pattern, limit as i64], |row| {
-                let updated_at = parse_dt(&row.get::<_, String>(4)?);
-                Ok(MemoryRecord {
-                    id: row.get(0)?,
-                    scope: row.get(1)?,
-                    key: row.get(2)?,
-                    value: row.get(3)?,
-                    embedding_model: None,
-                    created_at: updated_at,
-                    updated_at,
-                })
-            })?;
-            for r in rows {
-                out.push(r?);
+            terms
+        };
+
+        let mut scored: Vec<(f32, MemoryRecord)> = Vec::new();
+        for rec in all {
+            let key_lower = rec.key.to_ascii_lowercase();
+            let val_lower = rec.value.to_ascii_lowercase();
+            let scope_lower = rec.scope.to_ascii_lowercase();
+            let mut score = 0.0f32;
+            if key_lower.contains(&q_lower) {
+                score += 6.0;
+            }
+            if val_lower.contains(&q_lower) {
+                score += 4.0;
+            }
+            for term in &effective_terms {
+                if key_lower.contains(term) {
+                    score += 3.0;
+                }
+                if val_lower.contains(term) {
+                    score += 1.5;
+                }
+                if scope_lower == *term {
+                    score += 1.0;
+                }
+            }
+            if score > 0.0 {
+                scored.push((score, rec));
             }
         }
-        Ok(out)
+
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+        });
+        Ok(scored.into_iter().take(limit).map(|(_, r)| r).collect())
     }
 
     pub fn count_memories(&self) -> Result<usize> {

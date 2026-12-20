@@ -414,6 +414,7 @@ impl ModelProvider for CopilotSidecarProvider {
                     permission_mode: "allow-all".to_string(),
                     agent_mode: "interactive".to_string(),
                     mcp_servers: HashMap::new(),
+                    custom_tools: Vec::new(),
                     timeout_ms: Some(120_000),
                 },
                 event_tx,

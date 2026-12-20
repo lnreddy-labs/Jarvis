@@ -26,8 +26,11 @@ import type {
   SubagentFailedEvent,
   SubagentSelectedEvent,
   SubagentStartedEvent,
+  Tool,
   ToolExecutionCompleteEvent,
   ToolExecutionStartEvent,
+  ToolInvocation,
+  ToolResultObject,
 } from "@github/copilot-sdk";
 
 type UserInputHandler = NonNullable<SessionConfigBase["onUserInputRequest"]>;
@@ -53,6 +56,15 @@ interface IncomingToolSpec {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+}
+
+interface IncomingCustomToolSpec {
+  name: string;
+  title?: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  skip_permission?: boolean;
+  idempotent?: boolean;
 }
 
 interface IncomingByokProvider {
@@ -120,6 +132,7 @@ interface SessionSendParams {
   permission_mode?: string;
   agent_mode?: string;
   mcp_servers?: Record<string, IncomingMcpServerConfig>;
+  custom_tools?: IncomingCustomToolSpec[];
   provider?: IncomingByokProvider;
   timeout_ms?: number;
 }
@@ -151,6 +164,13 @@ interface UserInputRespondParams {
   answer?: string;
   was_freeform?: boolean;
   dismissed?: boolean;
+}
+
+interface ToolRespondParams {
+  invocation_id?: string;
+  ok?: boolean;
+  result_text?: string;
+  error?: string;
 }
 
 interface RpcRequest {
@@ -209,6 +229,7 @@ interface ManagedSession {
   workingDirectory: string | undefined;
   additionalDirectoriesHash: string;
   mcpHash: string;
+  toolsHash: string;
   providerHash: string;
   isByok: boolean;
   state: ManagedSessionState;
@@ -230,6 +251,13 @@ interface PendingUserInputEntry {
   resolve: (response: UserInputResponse) => void;
 }
 
+interface PendingToolInvocationEntry {
+  invocationId: string;
+  sessionId: string;
+  requestId: string;
+  resolve: (result: ToolResultObject) => void;
+}
+
 // ---------------------------------------------------------------------------
 // Process-Wide State Maps
 // ---------------------------------------------------------------------------
@@ -238,6 +266,7 @@ const activeRequests = new Map<string, ActiveRequestHandle>();
 const activeSessions = new Map<string, ManagedSession>();
 const pendingPermissions = new Map<string, PendingPermissionEntry>();
 const pendingUserInputs = new Map<string, PendingUserInputEntry>();
+const pendingToolInvocations = new Map<string, PendingToolInvocationEntry>();
 
 const MOCK_BUILTIN_TOOLS: Array<{ name: string; description: string }> = [
   { name: "powershell", description: "Execute PowerShell commands in the workspace" },
@@ -445,6 +474,21 @@ function cancelPendingForTarget(filter: {
       entry.resolve({
         answer: "Session canceled by user.",
         wasFreeform: true,
+      });
+    }
+  }
+
+  for (const [invocationId, entry] of pendingToolInvocations.entries()) {
+    const matches =
+      filter.all ||
+      (filter.requestId && entry.requestId === filter.requestId) ||
+      (filter.sessionId && entry.sessionId === filter.sessionId);
+    if (matches) {
+      pendingToolInvocations.delete(invocationId);
+      entry.resolve({
+        textResultForLlm: "Tool call canceled by Jarvis host.",
+        resultType: "rejected",
+        error: "Session canceled",
       });
     }
   }
@@ -1021,6 +1065,84 @@ function createSessionUserInputHandler(state: ManagedSessionState): UserInputHan
   };
 }
 
+function buildSdkCustomTools(
+  specs: IncomingCustomToolSpec[] | undefined,
+  state: ManagedSessionState
+): Tool<Record<string, unknown>>[] | undefined {
+  if (!Array.isArray(specs) || specs.length === 0) {
+    return undefined;
+  }
+
+  const tools: Tool<Record<string, unknown>>[] = [];
+  for (const spec of specs) {
+    const name = spec?.name?.trim();
+    if (!name) continue;
+    const parameters =
+      spec.parameters && typeof spec.parameters === "object"
+        ? spec.parameters
+        : { type: "object", properties: {} };
+
+    tools.push({
+      name,
+      title: spec.title?.trim() || name,
+      description: spec.description?.trim() || `Jarvis control-plane tool ${name}`,
+      parameters,
+      skipPermission: Boolean(spec.skip_permission),
+      idempotent: Boolean(spec.idempotent),
+      defer: "never",
+      handler: async (
+        args: Record<string, unknown>,
+        invocation: ToolInvocation
+      ): Promise<ToolResultObject> => {
+        const turn = state.currentTurn;
+        const invocationId = crypto.randomUUID();
+        const requestId = turn?.requestId ?? "";
+
+        return await new Promise<ToolResultObject>((resolve) => {
+          const onAbort = () => {
+            if (pendingToolInvocations.delete(invocationId)) {
+              resolve({
+                textResultForLlm: "Tool call aborted.",
+                resultType: "rejected",
+                error: "Aborted",
+              });
+            }
+          };
+
+          if (invocation.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          invocation.signal?.addEventListener("abort", onAbort, { once: true });
+
+          pendingToolInvocations.set(invocationId, {
+            invocationId,
+            sessionId: state.sessionId,
+            requestId,
+            resolve: (result) => {
+              invocation.signal?.removeEventListener("abort", onAbort);
+              resolve(result);
+            },
+          });
+
+          sendNotification("session.tool_invoke", {
+            request_id: requestId,
+            session_id: state.sessionId,
+            thread_id: turn?.threadId ?? null,
+            run_id: turn?.runId ?? null,
+            invocation_id: invocationId,
+            tool_call_id: invocation.toolCallId ?? "",
+            tool_name: name,
+            arguments: args ?? {},
+          });
+        });
+      },
+    });
+  }
+
+  return tools.length > 0 ? tools : undefined;
+}
+
 async function applyLiveSessionModes(
   session: CopilotSession,
   state: ManagedSessionState,
@@ -1052,6 +1174,7 @@ async function getOrCreateManagedSession(opts: {
   workingDirectory: string | undefined;
   additionalDirectories: string[] | undefined;
   mcpServers: Record<string, MCPServerConfig> | undefined;
+  customTools: IncomingCustomToolSpec[] | undefined;
   systemInstruction: string | undefined;
   permissionMode: SessionPermissionMode;
   agentMode: SessionAgentMode;
@@ -1064,6 +1187,7 @@ async function getOrCreateManagedSession(opts: {
     workingDirectory,
     additionalDirectories,
     mcpServers,
+    customTools,
     systemInstruction,
     permissionMode,
     agentMode,
@@ -1072,6 +1196,7 @@ async function getOrCreateManagedSession(opts: {
 
   const isByok = Boolean(byokProvider);
   const mcpHash = sha256(stableStringify(mcpServers ?? {}));
+  const toolsHash = sha256(stableStringify(customTools ?? []));
   const providerHash = sha256(stableStringify(byokProvider ?? null));
   const additionalDirectoriesHash = sha256(
     stableStringify(additionalDirectories ?? [])
@@ -1082,6 +1207,7 @@ async function getOrCreateManagedSession(opts: {
     const configMatches =
       existing.workingDirectory === workingDirectory &&
       existing.mcpHash === mcpHash &&
+      existing.toolsHash === toolsHash &&
       existing.isByok === isByok &&
       existing.providerHash === providerHash &&
       existing.additionalDirectoriesHash === additionalDirectoriesHash;
@@ -1157,6 +1283,10 @@ async function getOrCreateManagedSession(opts: {
   if (mcpServers) {
     baseConfig.mcpServers = mcpServers;
   }
+  const sdkCustomTools = buildSdkCustomTools(customTools, state);
+  if (sdkCustomTools) {
+    baseConfig.tools = sdkCustomTools;
+  }
 
   let session: CopilotSession;
   try {
@@ -1187,6 +1317,7 @@ async function getOrCreateManagedSession(opts: {
     workingDirectory,
     additionalDirectoriesHash,
     mcpHash,
+    toolsHash,
     providerHash,
     isByok,
     state,
@@ -1343,13 +1474,81 @@ async function handleMockSessionSend(
     });
   }
 
+  let customToolNote = "";
+  if (lowerPrompt.includes("mock_custom_tool") && Array.isArray(params.custom_tools) && params.custom_tools.length > 0) {
+    const targetTool =
+      params.custom_tools.find((t) => lowerPrompt.includes(t.name.toLowerCase())) ??
+      params.custom_tools[0];
+    const toolCallId = crypto.randomUUID();
+    const invocationId = crypto.randomUUID();
+    const toolArgs = {};
+
+    sendNotification("session.tool_start", {
+      request_id: requestId,
+      session_id: sessionId,
+      thread_id: threadId ?? null,
+      run_id: runId ?? null,
+      tool_call_id: toolCallId,
+      tool_name: targetTool.name,
+      arguments: toolArgs,
+    });
+
+    const toolRes = await new Promise<ToolResultObject>((resolve) => {
+      pendingToolInvocations.set(invocationId, {
+        invocationId,
+        sessionId,
+        requestId,
+        resolve,
+      });
+      sendNotification("session.tool_invoke", {
+        request_id: requestId,
+        session_id: sessionId,
+        thread_id: threadId ?? null,
+        run_id: runId ?? null,
+        invocation_id: invocationId,
+        tool_call_id: toolCallId,
+        tool_name: targetTool.name,
+        arguments: toolArgs,
+      });
+    });
+
+    if (handle.aborted) {
+      throw new Error("Session turn canceled by Jarvis host.");
+    }
+
+    const ok = toolRes.resultType === "success";
+    const preview = truncatePreview(toolRes.textResultForLlm, 1200);
+    toolExecutions.push({
+      tool_call_id: toolCallId,
+      tool_name: targetTool.name,
+      arguments: toolArgs,
+      success: ok,
+      result_preview: preview,
+      error: toolRes.error ?? null,
+    });
+    sendNotification("session.tool_complete", {
+      request_id: requestId,
+      session_id: sessionId,
+      thread_id: threadId ?? null,
+      run_id: runId ?? null,
+      tool_call_id: toolCallId,
+      tool_name: targetTool.name,
+      success: ok,
+      result_preview: preview,
+      error: toolRes.error ?? null,
+    });
+    customToolNote = ` Custom tool ${targetTool.name} (${toolRes.resultType}): ${preview ?? ""}`;
+  }
+
   const sleepMs = lowerPrompt.includes("slow_cancel_test") ? 180 : 16;
   const mcpCount = params.mcp_servers ? Object.keys(params.mcp_servers).length : 0;
+  const customToolCount = Array.isArray(params.custom_tools) ? params.custom_tools.length : 0;
   const chunks = [
     `[Copilot Harness Mock · ${model}] `,
-    `Session ${sessionId} (${permissionMode}, ${mcpCount} MCP server${mcpCount === 1 ? "" : "s"}). `,
+    `Session ${sessionId} (${permissionMode}, ${mcpCount} MCP server${mcpCount === 1 ? "" : "s"}, ${customToolCount} custom tool${customToolCount === 1 ? "" : "s"}). `,
     `Reply to: "${prompt.slice(0, 120)}"`,
     userAnswerNote,
+    customToolNote,
   ];
 
   let full = "";
@@ -1447,6 +1646,7 @@ async function handleSessionSend(
       workingDirectory,
       additionalDirectories,
       mcpServers,
+      customTools: params.custom_tools,
       systemInstruction,
       permissionMode,
       agentMode,
@@ -2180,6 +2380,33 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, { resolved: true, clarification_id: clarificationId });
     } else {
       sendResult(id, { resolved: false, clarification_id: clarificationId });
+    }
+    return;
+  }
+
+  if (req.method === "tool.respond") {
+    const params = (req.params ?? {}) as ToolRespondParams;
+    const invocationId = params.invocation_id ? String(params.invocation_id) : "";
+    const pending = invocationId
+      ? pendingToolInvocations.get(invocationId)
+      : undefined;
+    if (pending) {
+      pendingToolInvocations.delete(invocationId);
+      const ok = params.ok !== false;
+      const resultText =
+        typeof params.result_text === "string"
+          ? params.result_text
+          : ok
+            ? "ok"
+            : params.error ?? "Tool execution failed";
+      pending.resolve({
+        textResultForLlm: resultText,
+        resultType: ok ? "success" : "failure",
+        ...(params.error ? { error: String(params.error) } : {}),
+      });
+      sendResult(id, { resolved: true, invocation_id: invocationId });
+    } else {
+      sendResult(id, { resolved: false, invocation_id: invocationId });
     }
     return;
   }

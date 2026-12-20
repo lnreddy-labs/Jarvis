@@ -695,3 +695,110 @@ export interface RunAuditBundle {
   events: BusEvent[];
   subagents: SubagentRunRecord[];
 }
+
+export interface SettingsDaemonInfo {
+  version: string;
+  bind_addr: string;
+  uptime_secs: number;
+  active_harness: string;
+  agents_dir: string;
+  db_path: string;
+  mcp_config_path: string;
+  knowledge_dir: string;
+}
+
+export interface SettingsSecurityInfo {
+  redact_secrets_in_logs: boolean;
+  api_token_env: string;
+  api_token_configured: boolean;
+  inbox_secret_env: string;
+  inbox_secret_configured: boolean;
+  teams_webhook_env: string;
+  teams_webhook_configured: boolean;
+}
+
+export interface ProviderEnvStatus {
+  id: string;
+  label: string;
+  env_var: string;
+  configured: boolean;
+  endpoint?: string | null;
+  byok_type?: string | null;
+}
+
+export interface NotificationsSettings {
+  enabled: boolean;
+  teams_webhook_url_env: string;
+  notify_on_approval: boolean;
+  notify_on_clarification: boolean;
+  notify_on_auth_required: boolean;
+  notify_on_failure: boolean;
+  ui_base_url: string;
+  quiet_hours_start: number | null;
+  quiet_hours_end: number | null;
+  weekdays_only: boolean;
+  dedup_window_secs: number;
+}
+
+export interface SchedulerSettings {
+  single_flight_per_agent: boolean;
+  quiet_hours_start: number | null;
+  quiet_hours_end: number | null;
+  weekdays_only: boolean;
+  failure_backoff_base_secs: number;
+  failure_backoff_max_secs: number;
+}
+
+export interface GuardrailsSettings {
+  max_event_hops: number;
+  default_max_steps: number;
+  approval_timeout_secs: number;
+}
+
+export interface SettingsResponse {
+  config_path: string;
+  daemon: SettingsDaemonInfo;
+  default_working_directory: string;
+  notifications: NotificationsSettings;
+  scheduler: SchedulerSettings;
+  guardrails: GuardrailsSettings;
+  security: SettingsSecurityInfo;
+  providers_env_status: ProviderEnvStatus[];
+}
+
+export interface UpdateSettingsRequest {
+  default_working_directory?: string;
+  redact_secrets_in_logs?: boolean;
+  notifications?: {
+    enabled?: boolean;
+    notify_on_approval?: boolean;
+    notify_on_clarification?: boolean;
+    notify_on_auth_required?: boolean;
+    notify_on_failure?: boolean;
+    ui_base_url?: string;
+    quiet_hours_start?: number;
+    quiet_hours_end?: number;
+    clear_quiet_hours?: boolean;
+    weekdays_only?: boolean;
+    dedup_window_secs?: number;
+  };
+  scheduler?: {
+    single_flight_per_agent?: boolean;
+    quiet_hours_start?: number;
+    quiet_hours_end?: number;
+    clear_quiet_hours?: boolean;
+    weekdays_only?: boolean;
+    failure_backoff_base_secs?: number;
+    failure_backoff_max_secs?: number;
+  };
+  guardrails?: {
+    max_event_hops?: number;
+    default_max_steps?: number;
+    approval_timeout_secs?: number;
+  };
+}
+
+export interface NewThreadDefaults {
+  permission_mode: ThreadPermissionMode;
+  agent_mode: ThreadAgentMode;
+}

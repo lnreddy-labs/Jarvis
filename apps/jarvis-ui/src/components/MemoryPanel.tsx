@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
 import type {
   AgentSummary,
@@ -14,6 +14,7 @@ import { MarkdownBody } from "./MarkdownBody";
 interface MemoryPanelProps {
   agents: AgentSummary[];
   memories: MemoryRecord[];
+  kbRevision?: number;
   onRefresh: () => Promise<void>;
   onOpenThread?: (threadId: string) => void;
 }
@@ -42,6 +43,7 @@ function stripFrontmatterForDisplay(md: string): string {
 }
 
 export const MemoryPanel: React.FC<MemoryPanelProps> = ({
+  kbRevision = 0,
   onRefresh,
   onOpenThread,
 }) => {
@@ -52,6 +54,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   const [loadingPage, setLoadingPage] = useState(false);
 
   const [editing, setEditing] = useState(false);
+  const editingRef = useRef(false);
+  editingRef.current = editing;
   const [draftContent, setDraftContent] = useState("");
   const [savingPage, setSavingPage] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -128,13 +132,13 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
   useEffect(() => {
     void loadOverview();
-  }, [loadOverview]);
+  }, [loadOverview, kbRevision]);
 
   useEffect(() => {
-    if (selectedPath) {
+    if (selectedPath && !editingRef.current) {
       void loadPage(selectedPath);
     }
-  }, [selectedPath, loadPage]);
+  }, [selectedPath, loadPage, kbRevision]);
 
   const groupedWikiPages = useMemo(() => {
     const map = new Map<string, WikiPageSummary[]>();

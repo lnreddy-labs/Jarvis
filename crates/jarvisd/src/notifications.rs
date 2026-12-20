@@ -4,7 +4,7 @@ use chrono::{Datelike, Local, Timelike, Weekday};
 use jarvis_core::{BusEvent, EventKind, NotificationsConfig};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
@@ -79,27 +79,27 @@ pub struct NotificationRouter;
 
 impl NotificationRouter {
     pub fn spawn(
-        cfg: NotificationsConfig,
+        cfg: Arc<RwLock<NotificationsConfig>>,
         bus: Arc<EventBus>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
-        if !cfg.enabled {
-            info!("Notifications router disabled via config");
-            return;
-        }
-
+        let initial = cfg
+            .read()
+            .expect("notifications config rwlock poisoned")
+            .clone();
         let mut rx = bus.subscribe();
         info!(
-            teams_env = %cfg.teams_webhook_url_env,
-            dedup_window_secs = cfg.dedup_window_secs,
-            weekdays_only = cfg.weekdays_only,
-            quiet_start = ?cfg.quiet_hours_start,
-            quiet_end = ?cfg.quiet_hours_end,
+            enabled = initial.enabled,
+            teams_env = %initial.teams_webhook_url_env,
+            dedup_window_secs = initial.dedup_window_secs,
+            weekdays_only = initial.weekdays_only,
+            quiet_start = ?initial.quiet_hours_start,
+            quiet_end = ?initial.quiet_hours_end,
             "NotificationRouter started"
         );
 
         tokio::spawn(async move {
-            let mut dedup = DedupCache::new(cfg.dedup_window_secs);
+            let mut dedup = DedupCache::new(initial.dedup_window_secs);
 
             loop {
                 tokio::select! {
@@ -112,7 +112,14 @@ impl NotificationRouter {
                     recv = rx.recv() => {
                         match recv {
                             Ok(event) => {
-                                Self::handle_event(&cfg, &bus, &mut dedup, &event);
+                                let snapshot = cfg
+                                    .read()
+                                    .expect("notifications config rwlock poisoned")
+                                    .clone();
+                                if !snapshot.enabled {
+                                    continue;
+                                }
+                                Self::handle_event(&snapshot, &bus, &mut dedup, &event);
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 warn!(skipped, "NotificationRouter lagged behind EventBus");

@@ -23,10 +23,12 @@ import type {
   ProvidersStatusResponse,
   RunAuditBundle,
   RunRecord,
+  SettingsResponse,
   StandingRule,
   SubagentRunRecord,
   ThreadRecord,
   ThreadWorkspacePatch,
+  UpdateSettingsRequest,
   UpsertAutomationRequest,
   UpsertMcpServerRequest,
   WikiLintReport,
@@ -101,6 +103,17 @@ export class JarvisClient {
 
   health(): Promise<HealthResponse> {
     return this.request("/api/health");
+  }
+
+  getSettings(): Promise<SettingsResponse> {
+    return this.request("/api/settings");
+  }
+
+  updateSettings(patch: UpdateSettingsRequest): Promise<SettingsResponse> {
+    return this.request("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
   }
 
   getHarnessStatus(): Promise<HarnessStatusResponse> {

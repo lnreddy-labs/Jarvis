@@ -9,11 +9,11 @@ import type {
 
 interface IntegrationsPanelProps {
   integrations: McpIntegration[];
-  metrics: EvaluatorMetrics | null;
-  runs: RunRecord[];
-  replayingRunId: string | null;
+  metrics?: EvaluatorMetrics | null;
+  runs?: RunRecord[];
+  replayingRunId?: string | null;
   onRefresh: () => Promise<void>;
-  onReplayRun: (runId: string) => Promise<void>;
+  onReplayRun?: (runId: string) => Promise<void>;
 }
 
 interface McpFormState {
@@ -55,7 +55,7 @@ const MCP_PRESETS: Array<{ label: string; data: Partial<McpFormState> }> = [
       command: "npx",
       argsText: "-y\n@modelcontextprotocol/server-filesystem\n.",
       category: "data",
-      description: "Read and manage workspace files via official MCP Filesystem server",
+      description: "Read and manage workspace files",
     },
   },
   {
@@ -67,7 +67,7 @@ const MCP_PRESETS: Array<{ label: string; data: Partial<McpFormState> }> = [
       argsText: "-y\n@modelcontextprotocol/server-github",
       envText: "GITHUB_PERSONAL_ACCESS_TOKEN=${env:GITHUB_TOKEN}",
       category: "dev",
-      description: "GitHub repositories, issues, PRs, and code search",
+      description: "Repositories, issues, and pull requests",
     },
   },
   {
@@ -89,7 +89,7 @@ const MCP_PRESETS: Array<{ label: string; data: Partial<McpFormState> }> = [
       url: "https://mcp.example.com/mcp",
       headersText: "Authorization: Bearer ${env:MCP_API_TOKEN}",
       category: "remote",
-      description: "Remote Streamable HTTP MCP endpoint",
+      description: "Remote Streamable HTTP endpoint",
     },
   },
 ];
@@ -156,15 +156,44 @@ function integrationToForm(item: McpIntegration): McpFormState {
   };
 }
 
+function getEndpointSummary(item: McpIntegration): string {
+  if (item.transport_type === "http" || item.transport_type === "sse") {
+    return item.url || "";
+  }
+  return `${item.command || ""} ${(item.args ?? []).join(" ")}`.trim();
+}
+
+function getStatusTone(item: McpIntegration): "ok" | "warn" | "err" | "off" {
+  if (!item.enabled || item.status === "disabled") return "off";
+  if (item.status === "error") return "err";
+  if (item.status === "needs_config") return "warn";
+  return "ok";
+}
+
+function getQuietHealthNote(item: McpIntegration): string | null {
+  if (!item.enabled) return null;
+  if (item.status === "error" || item.status === "needs_config") {
+    return item.health_detail || null;
+  }
+  if (item.status === "connected") {
+    const parts: string[] = [];
+    if (item.tools && item.tools.length > 0) {
+      parts.push(`${item.tools.length} tool${item.tools.length === 1 ? "" : "s"}`);
+    }
+    if (typeof item.latency_ms === "number") {
+      parts.push(`${item.latency_ms}ms`);
+    }
+    return parts.length > 0 ? parts.join(" · ") : "Connected";
+  }
+  return null;
+}
+
 export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
   integrations,
-  metrics,
-  runs,
-  replayingRunId,
   onRefresh,
-  onReplayRun,
 }) => {
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [configPath, setConfigPath] = useState<string>("./data/mcp.json");
   const [rawJsonOpen, setRawJsonOpen] = useState(false);
   const [rawJsonText, setRawJsonText] = useState("");
@@ -172,6 +201,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
 
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState<McpFormState>(EMPTY_FORM);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [savingForm, setSavingForm] = useState(false);
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -190,15 +220,33 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
       });
   }, [integrations.length]);
 
-  const openAddForm = () => {
-    setForm(EMPTY_FORM);
+  useEffect(() => {
+    if (!formOpen && !rawJsonOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setFormOpen(false);
+        setRawJsonOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [formOpen, rawJsonOpen]);
+
+  const enabledCount = integrations.filter((i) => i.enabled).length;
+
+  const openAddForm = (preset?: Partial<McpFormState>) => {
+    const next = preset ? { ...EMPTY_FORM, ...preset } : EMPTY_FORM;
+    setForm(next);
+    setShowAdvanced(Boolean(next.envText || next.cwd || next.headersText || next.description));
     setRawJsonOpen(false);
     setFormOpen(true);
     setFeedback(null);
   };
 
   const openEditForm = (item: McpIntegration) => {
-    setForm(integrationToForm(item));
+    const next = integrationToForm(item);
+    setForm(next);
+    setShowAdvanced(Boolean(next.envText || next.cwd || next.headersText || next.description));
     setRawJsonOpen(false);
     setFormOpen(true);
     setFeedback(null);
@@ -244,16 +292,10 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
 
       if (form.originalId) {
         await jarvisClient.updateMcpIntegration(form.originalId, payload);
-        setFeedback({
-          kind: "ok",
-          text: `Updated MCP server "${payload.name}" in mcp.json.`,
-        });
+        setFeedback({ kind: "ok", text: `Updated ${payload.name}.` });
       } else {
         await jarvisClient.createMcpIntegration(payload);
-        setFeedback({
-          kind: "ok",
-          text: `Added MCP server "${payload.name}" to mcp.json.`,
-        });
+        setFeedback({ kind: "ok", text: `Added ${payload.name}.` });
       }
       setFormOpen(false);
       await onRefresh();
@@ -275,7 +317,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
       await onRefresh();
       setFeedback({
         kind: "ok",
-        text: `Saved ${res.servers.length} MCP server(s) to ${res.path}.`,
+        text: `Saved ${res.servers.length} server${res.servers.length === 1 ? "" : "s"} to mcp.json.`,
       });
     } catch (err) {
       setFeedback({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -285,12 +327,16 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
   };
 
   const handleToggle = async (item: McpIntegration) => {
+    if (togglingId === item.id) return;
+    setTogglingId(item.id);
     setFeedback(null);
     try {
       await jarvisClient.toggleMcpIntegration(item.id, !item.enabled);
       await onRefresh();
     } catch (err) {
       setFeedback({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTogglingId(null);
     }
   };
 
@@ -304,7 +350,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
       await jarvisClient.deleteMcpIntegration(id);
       setConfirmDeleteId(null);
       await onRefresh();
-      setFeedback({ kind: "ok", text: `Removed MCP server "${id}" from mcp.json.` });
+      setFeedback({ kind: "ok", text: `Removed ${id}.` });
     } catch (err) {
       setFeedback({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
@@ -330,468 +376,478 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
-  const handleReplay = async (runId: string) => {
-    setFeedback(null);
-    try {
-      await onReplayRun(runId);
-      setFeedback({ kind: "ok", text: "Started dry-run replay in a fresh thread." });
-    } catch (err) {
-      setFeedback({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    }
-  };
-
   return (
-    <div className="workspace-view">
-      <div className="view-header view-header-row">
-        <div>
-          <h2>MCP Servers &amp; Run Evaluators</h2>
-          <p className="muted">
-            Standard <code>mcp.json</code> (<code>mcpServers</code>) configuration compatible with Claude Desktop, Cursor, VS Code &amp; Copilot CLI. Stored at <code title={configPath}>{configPath}</code>.
-          </p>
-        </div>
-        <div className="btn-row">
-          <button type="button" className="btn-secondary" onClick={() => void openRawJsonEditor()}>
-            Edit mcp.json
-          </button>
-          <button type="button" className="btn-primary" onClick={openAddForm}>
-            + Add MCP Server
-          </button>
-        </div>
-      </div>
-
-      {feedback && (
-        <div className={`feedback-banner ${feedback.kind === "ok" ? "feedback-ok" : "feedback-err"}`}>
-          {feedback.text}
-        </div>
-      )}
-
-      {/* Raw mcp.json Editor (supports copy/paste from Claude Desktop, Cursor, VS Code) */}
-      {rawJsonOpen && (
-        <div className="kb-drawer">
-          <div className="kb-drawer-head">
-            <div>
-              <strong>Edit Standard <code>mcp.json</code></strong>
-              <div className="muted" style={{ fontSize: 11.5 }}>
-                Paste any standard <code>{`{ "mcpServers": { ... } }`}</code> or VS Code <code>{`{ "servers": { ... } }`}</code> config. Supports <code>{`\${env:VAR_NAME}`}</code> interpolation.
-              </div>
-            </div>
-            <button type="button" className="btn-ghost btn-xs" onClick={() => setRawJsonOpen(false)}>
-              Close
-            </button>
+    <div className="workspace-view mcp-view">
+      <div className="mcp-shell">
+        <header className="mcp-header">
+          <div className="mcp-header-text">
+            <h2>MCP Servers</h2>
+            <p className="mcp-subtitle">
+              {integrations.length === 0
+                ? "Connect external tools via mcp.json"
+                : `${enabledCount} of ${integrations.length} active`}
+            </p>
           </div>
-          <textarea
-            className="studio-editor"
-            style={{ minHeight: 240 }}
-            value={rawJsonText}
-            onChange={(e) => setRawJsonText(e.target.value)}
-            spellCheck={false}
-          />
-          <div className="btn-row">
+          <div className="mcp-header-actions">
             <button
               type="button"
-              className="btn-primary"
-              disabled={savingRaw}
-              onClick={() => void handleSaveRawJson()}
+              className="btn-ghost btn-sm"
+              onClick={() => void openRawJsonEditor()}
+              title={configPath}
             >
-              {savingRaw ? "Saving..." : "Save mcp.json"}
+              mcp.json
             </button>
-            <button type="button" className="btn-ghost" onClick={() => setRawJsonOpen(false)}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Add / Edit MCP Server Form */}
-      {formOpen && (
-        <form className="kb-drawer" onSubmit={handleSaveForm}>
-          <div className="kb-drawer-head">
-            <strong>{form.originalId ? `Edit MCP Server: ${form.originalId}` : "Add MCP Server"}</strong>
-            <button type="button" className="btn-ghost btn-xs" onClick={() => setFormOpen(false)}>
-              Close
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => openAddForm()}
+            >
+              + Add server
             </button>
           </div>
+        </header>
 
-          {!form.originalId && (
-            <div className="mcp-presets-row">
-              <span className="field-label">Quick Presets:</span>
+        {feedback && (
+          <div
+            className={`mcp-toast ${feedback.kind === "ok" ? "mcp-toast-ok" : "mcp-toast-err"}`}
+            role="status"
+          >
+            <span>{feedback.text}</span>
+            <button
+              type="button"
+              className="mcp-toast-close"
+              aria-label="Dismiss"
+              onClick={() => setFeedback(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        {integrations.length === 0 ? (
+          <div className="mcp-empty">
+            <p className="mcp-empty-title">No MCP servers yet</p>
+            <p className="mcp-empty-sub">
+              Add a local stdio command or remote HTTP server, or start from a template.
+            </p>
+            <div className="mcp-empty-presets">
               {MCP_PRESETS.map((preset) => (
                 <button
                   key={preset.label}
                   type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() =>
-                    setForm({
-                      ...EMPTY_FORM,
-                      ...preset.data,
-                    })
-                  }
+                  className="mcp-preset-chip"
+                  onClick={() => openAddForm(preset.data)}
                 >
                   + {preset.label}
                 </button>
               ))}
             </div>
-          )}
-
-          <div className="kb-form-grid">
-            <div className="studio-selector-group" style={{ flex: 1 }}>
-              <label className="field-label">Server Name (ID)</label>
-              <input
-                type="text"
-                placeholder="e.g., github, filesystem, jira"
-                value={form.name}
-                onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
-                required
-              />
-            </div>
-
-            <div className="studio-selector-group">
-              <label className="field-label">Transport</label>
-              <select
-                value={form.transport}
-                onChange={(e) =>
-                  setForm((p) => ({
-                    ...p,
-                    transport: e.target.value as "stdio" | "http" | "sse",
-                  }))
-                }
-              >
-                <option value="stdio">Local Stdio (command + args)</option>
-                <option value="http">Remote Streamable HTTP (URL)</option>
-                <option value="sse">Remote SSE (URL)</option>
-              </select>
-            </div>
-
-            <div className="studio-selector-group">
-              <label className="field-label">Category</label>
-              <input
-                type="text"
-                placeholder="dev / browser / data / remote"
-                value={form.category}
-                onChange={(e) => setForm((p) => ({ ...p, category: e.target.value }))}
-              />
-            </div>
-          </div>
-
-          <div className="studio-selector-group">
-            <label className="field-label">Description</label>
-            <input
-              type="text"
-              placeholder="What tools or capabilities this MCP server provides..."
-              value={form.description}
-              onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
-            />
-          </div>
-
-          {form.transport === "stdio" ? (
-            <>
-              <div className="kb-form-grid">
-                <div className="studio-selector-group">
-                  <label className="field-label">Command</label>
-                  <input
-                    type="text"
-                    placeholder="npx / uvx / node / python"
-                    value={form.command}
-                    onChange={(e) => setForm((p) => ({ ...p, command: e.target.value }))}
-                    required
-                  />
-                </div>
-                <div className="studio-selector-group" style={{ flex: 1 }}>
-                  <label className="field-label">Working Directory (optional)</label>
-                  <input
-                    type="text"
-                    placeholder="Leave blank for active workspace"
-                    value={form.cwd}
-                    onChange={(e) => setForm((p) => ({ ...p, cwd: e.target.value }))}
-                  />
-                </div>
-              </div>
-              <div className="kb-form-grid">
-                <div className="studio-selector-group" style={{ flex: 1 }}>
-                  <label className="field-label">Arguments (one per line or space-separated)</label>
-                  <textarea
-                    className="kb-textarea"
-                    rows={3}
-                    placeholder={"-y\n@modelcontextprotocol/server-github"}
-                    value={form.argsText}
-                    onChange={(e) => setForm((p) => ({ ...p, argsText: e.target.value }))}
-                  />
-                </div>
-                <div className="studio-selector-group" style={{ flex: 1 }}>
-                  <label className="field-label">
-                    Environment Variables (<code>KEY=VALUE</code>, supports <code>{"${env:VAR}"}</code>)
-                  </label>
-                  <textarea
-                    className="kb-textarea"
-                    rows={3}
-                    placeholder={"GITHUB_PERSONAL_ACCESS_TOKEN=${env:GITHUB_TOKEN}"}
-                    value={form.envText}
-                    onChange={(e) => setForm((p) => ({ ...p, envText: e.target.value }))}
-                  />
-                </div>
-              </div>
-            </>
-          ) : (
-            <div className="kb-form-grid">
-              <div className="studio-selector-group" style={{ flex: 1 }}>
-                <label className="field-label">Endpoint URL</label>
-                <input
-                  type="url"
-                  placeholder="https://mcp.example.com/mcp"
-                  value={form.url}
-                  onChange={(e) => setForm((p) => ({ ...p, url: e.target.value }))}
-                  required
-                />
-              </div>
-              <div className="studio-selector-group" style={{ flex: 1 }}>
-                <label className="field-label">
-                  HTTP Headers (<code>Header: Value</code>, supports <code>{"${env:VAR}"}</code>)
-                </label>
-                <textarea
-                  className="kb-textarea"
-                  rows={3}
-                  placeholder={"Authorization: Bearer ${env:MY_API_KEY}"}
-                  value={form.headersText}
-                  onChange={(e) => setForm((p) => ({ ...p, headersText: e.target.value }))}
-                />
-              </div>
-            </div>
-          )}
-
-          <div className="kb-drawer-footer">
-            <label className="kb-checkbox-label">
-              <input
-                type="checkbox"
-                checked={form.enabled}
-                onChange={(e) => setForm((p) => ({ ...p, enabled: e.target.checked }))}
-              />
-              <span>Enabled by default for new threads</span>
-            </label>
-            <div className="btn-row">
-              <button type="submit" className="btn-primary" disabled={savingForm || !form.name.trim()}>
-                {savingForm ? "Saving..." : form.originalId ? "Save Changes" : "Add MCP Server"}
-              </button>
-              <button type="button" className="btn-ghost" onClick={() => setFormOpen(false)}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        </form>
-      )}
-
-      {metrics && (
-        <section className="eval-summary-row">
-          <div className="eval-metric">
-            <span className="muted">Total Runs</span>
-            <strong>{metrics.total_runs}</strong>
-          </div>
-          <div className="eval-metric">
-            <span className="muted">Completed / Failed</span>
-            <strong>
-              {metrics.completed} / {metrics.failed}
-            </strong>
-          </div>
-          <div className="eval-metric">
-            <span className="muted">Dry Runs</span>
-            <strong>{metrics.dry_runs}</strong>
-          </div>
-          <div className="eval-metric">
-            <span className="muted">Avg Latency</span>
-            <strong>
-              {metrics.avg_duration_ms > 0
-                ? `${(metrics.avg_duration_ms / 1000).toFixed(1)}s`
-                : "—"}
-            </strong>
-          </div>
-          <div className="eval-metric">
-            <span className="muted">Approval Rate</span>
-            <strong>
-              {metrics.approval_rate_pct !== null
-                ? `${metrics.approval_rate_pct}% (${metrics.decided_approvals})`
-                : "—"}
-            </strong>
-          </div>
-        </section>
-      )}
-
-      <section className="memory-section">
-        <div className="section-label">CONFIGURED MCP SERVERS ({integrations.length})</div>
-        {integrations.length === 0 ? (
-          <div className="empty-state-box">
-            No MCP servers configured yet. Click <strong>+ Add MCP Server</strong> or <strong>Edit mcp.json</strong> to connect tools.
           </div>
         ) : (
-          <div className="mcp-grid">
+          <div className="mcp-list" role="list">
             {integrations.map((item) => {
               const tools = item.tools ?? [];
               const toolsExpanded = Boolean(expandedToolsIds[item.id]);
-              const transport = (item.transport_type || "stdio").toUpperCase();
+              const transport = (item.transport_type || "stdio").toLowerCase();
+              const endpoint = getEndpointSummary(item);
+              const tone = getStatusTone(item);
+              const note = getQuietHealthNote(item);
+              const isChecking = checkingId === item.id;
+              const isToggling = togglingId === item.id;
+
               return (
-                <div key={item.id} className="mcp-card">
-                  <div className="mcp-card-top">
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <strong>{item.name}</strong>
-                        <span className="kb-mini-tag">{transport}</span>
-                      </div>
-                      <div className="meta-line" style={{ marginTop: 3 }}>
-                        <span>{item.category}</span>
-                        <span>·</span>
-                        <span className={`status-text status-mcp-${item.status}`}>
-                          {item.status.replace("_", " ")}
-                        </span>
-                        {typeof item.latency_ms === "number" && (
-                          <>
-                            <span>·</span>
-                            <span>{item.latency_ms}ms</span>
-                          </>
+                <div
+                  key={item.id}
+                  role="listitem"
+                  className={`mcp-row ${item.enabled ? "" : "is-disabled"}`}
+                >
+                  <div className="mcp-row-main">
+                    <div className="mcp-row-left">
+                      <span
+                        className={`mcp-dot mcp-dot-${tone}`}
+                        title={item.status.replace("_", " ")}
+                        aria-hidden="true"
+                      />
+                      <div className="mcp-row-info">
+                        <div className="mcp-row-title-line">
+                          <span className="mcp-row-name">{item.name}</span>
+                          <span className="mcp-transport-pill">{transport}</span>
+                          {note && (
+                            <span
+                              className={`mcp-note ${
+                                tone === "err"
+                                  ? "is-err"
+                                  : tone === "warn"
+                                    ? "is-warn"
+                                    : ""
+                              }`}
+                            >
+                              {note}
+                            </span>
+                          )}
+                        </div>
+                        {endpoint && (
+                          <div className="mcp-row-cmd" title={endpoint}>
+                            {endpoint}
+                          </div>
                         )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className={item.enabled ? "btn-secondary btn-xs" : "btn-ghost btn-xs"}
-                      onClick={() => void handleToggle(item)}
-                    >
-                      {item.enabled ? "Enabled" : "Disabled"}
-                    </button>
-                  </div>
 
-                  <p className="agent-desc">{item.description}</p>
-
-                  <div className="mcp-command-preview mono-id">
-                    {item.transport_type === "http" || item.transport_type === "sse"
-                      ? item.url
-                      : `${item.command} ${(item.args ?? []).join(" ")}`.trim()}
-                  </div>
-
-                  {((item.env_vars && item.env_vars.length > 0) ||
-                    (item.header_keys && item.header_keys.length > 0)) && (
-                    <div className="meta-line" style={{ marginTop: 6 }}>
-                      {item.env_vars.length > 0 && <span>Env: {item.env_vars.join(", ")}</span>}
-                      {item.header_keys && item.header_keys.length > 0 && (
-                        <span>Headers: {item.header_keys.join(", ")}</span>
+                    <div className="mcp-row-right">
+                      {tools.length > 0 && (
+                        <button
+                          type="button"
+                          className="mcp-action-btn"
+                          onClick={() =>
+                            setExpandedToolsIds((prev) => ({
+                              ...prev,
+                              [item.id]: !prev[item.id],
+                            }))
+                          }
+                        >
+                          {tools.length} tool{tools.length === 1 ? "" : "s"}
+                        </button>
                       )}
-                    </div>
-                  )}
-
-                  <div className="mcp-health">{item.health_detail}</div>
-
-                  {tools.length > 0 && (
-                    <div className="mcp-tools-block">
                       <button
                         type="button"
-                        className="kb-inline-link"
-                        onClick={() =>
-                          setExpandedToolsIds((prev) => ({
-                            ...prev,
-                            [item.id]: !prev[item.id],
-                          }))
-                        }
+                        className="mcp-action-btn"
+                        disabled={isChecking || !item.enabled}
+                        onClick={() => void handleCheck(item.id)}
+                        title="Test connection and discover tools"
                       >
-                        {toolsExpanded ? "▾" : "▸"} Discovered Tools ({tools.length})
+                        {isChecking ? "Testing…" : "Test"}
                       </button>
-                      {toolsExpanded && (
-                        <div className="mcp-tools-list">
-                          {tools.map((t) => (
-                            <div key={t.name} className="mcp-tool-item">
-                              <code>{t.name}</code>
-                              {t.description && (
-                                <span className="muted"> — {t.description}</span>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="mcp-footer">
-                    <div className="btn-row">
                       <button
                         type="button"
-                        className="btn-ghost btn-xs"
+                        className="mcp-action-btn"
                         onClick={() => openEditForm(item)}
                       >
                         Edit
                       </button>
                       {confirmDeleteId === item.id ? (
-                        <>
+                        <span className="mcp-confirm-group">
                           <button
                             type="button"
-                            className="btn-danger-ghost btn-xs"
+                            className="mcp-action-btn is-danger"
                             onClick={() => void handleDelete(item.id)}
                           >
-                            Confirm
+                            Delete
                           </button>
                           <button
                             type="button"
-                            className="btn-ghost btn-xs"
+                            className="mcp-action-btn"
                             onClick={() => setConfirmDeleteId(null)}
                           >
                             Cancel
                           </button>
-                        </>
+                        </span>
                       ) : (
                         <button
                           type="button"
-                          className="btn-danger-ghost btn-xs"
+                          className="mcp-action-btn is-danger-hover"
                           onClick={() => void handleDelete(item.id)}
                         >
                           Remove
                         </button>
                       )}
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={item.enabled}
+                        aria-label={`${item.enabled ? "Disable" : "Enable"} ${item.name}`}
+                        disabled={isToggling}
+                        className={`mcp-switch ${item.enabled ? "is-on" : ""}`}
+                        onClick={() => void handleToggle(item)}
+                      >
+                        <span className="mcp-switch-thumb" />
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      disabled={checkingId === item.id || !item.enabled}
-                      onClick={() => void handleCheck(item.id)}
-                    >
-                      {checkingId === item.id ? "Probing..." : "Test Connection"}
-                    </button>
                   </div>
+
+                  {tools.length > 0 && toolsExpanded && (
+                    <div className="mcp-row-tools">
+                      {tools.map((t) => (
+                        <div key={t.name} className="mcp-row-tool-chip" title={t.description || t.name}>
+                          <code>{t.name}</code>
+                          {t.description && <span>{t.description}</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             })}
           </div>
         )}
-      </section>
+      </div>
 
-      <section className="memory-section">
-        <div className="section-label">RUN EVALUATOR &amp; DRY-RUN REPLAY ({runs.length})</div>
-        {runs.length === 0 ? (
-          <div className="empty-state-box">
-            No runs recorded yet. Trigger an agent to benchmark steps, latency, and dry-run replay accuracy.
-          </div>
-        ) : (
-          <div className="eval-table">
-            {runs.slice(0, 15).map((r) => (
-              <div key={r.id} className="eval-row">
-                <div className="eval-row-main">
-                  <strong>{r.agent_id}</strong>
-                  <span className={`status-text status-text-${r.status}`}>
-                    {r.status.replace("_", " ")}
-                  </span>
-                  <span className="muted">
-                    {r.trigger_source} · {r.steps_taken} steps
-                    {typeof r.duration_ms === "number" ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : ""}
-                    {r.dry_run ? " · dry run" : ""}
-                  </span>
+      {/* Focused Modal: Add / Edit MCP Server */}
+      {formOpen && (
+        <div
+          className="mcp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={form.originalId ? `Edit ${form.originalId}` : "Add MCP server"}
+          onClick={() => setFormOpen(false)}
+        >
+          <form
+            className="mcp-modal"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSaveForm}
+          >
+            <div className="mcp-modal-head">
+              <h3>{form.originalId ? `Edit ${form.originalId}` : "Add MCP server"}</h3>
+              <button
+                type="button"
+                className="mcp-modal-close"
+                aria-label="Close"
+                onClick={() => setFormOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            {!form.originalId && (
+              <div className="mcp-modal-presets">
+                {MCP_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    className="mcp-preset-chip"
+                    onClick={() => {
+                      const next = { ...EMPTY_FORM, ...preset.data };
+                      setForm(next);
+                      setShowAdvanced(
+                        Boolean(next.envText || next.cwd || next.headersText)
+                      );
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="mcp-modal-body">
+              <div className="mcp-field-row">
+                <div className="mcp-field" style={{ flex: 1 }}>
+                  <label>Name</label>
+                  <input
+                    type="text"
+                    placeholder="github, filesystem, linear…"
+                    value={form.name}
+                    onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+                    autoFocus
+                    required
+                  />
                 </div>
+                <div className="mcp-field" style={{ width: 150 }}>
+                  <label>Transport</label>
+                  <select
+                    value={form.transport}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        transport: e.target.value as "stdio" | "http" | "sse",
+                      }))
+                    }
+                  >
+                    <option value="stdio">Stdio</option>
+                    <option value="http">HTTP</option>
+                    <option value="sse">SSE</option>
+                  </select>
+                </div>
+              </div>
+
+              {form.transport === "stdio" ? (
+                <>
+                  <div className="mcp-field">
+                    <label>Command</label>
+                    <input
+                      type="text"
+                      placeholder="npx, uvx, node, python…"
+                      value={form.command}
+                      onChange={(e) => setForm((p) => ({ ...p, command: e.target.value }))}
+                      required
+                    />
+                  </div>
+                  <div className="mcp-field">
+                    <label>Arguments</label>
+                    <textarea
+                      rows={3}
+                      placeholder={"-y\n@modelcontextprotocol/server-github"}
+                      value={form.argsText}
+                      onChange={(e) => setForm((p) => ({ ...p, argsText: e.target.value }))}
+                      spellCheck={false}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="mcp-field">
+                  <label>Endpoint URL</label>
+                  <input
+                    type="url"
+                    placeholder="https://mcp.example.com/mcp"
+                    value={form.url}
+                    onChange={(e) => setForm((p) => ({ ...p, url: e.target.value }))}
+                    required
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="mcp-advanced-toggle"
+                onClick={() => setShowAdvanced((v) => !v)}
+              >
+                {showAdvanced ? "▾ Hide advanced" : "▸ Env, headers & options"}
+              </button>
+
+              {showAdvanced && (
+                <div className="mcp-advanced-fields">
+                  {form.transport === "stdio" ? (
+                    <>
+                      <div className="mcp-field">
+                        <label>
+                          Environment variables <span>(KEY=VALUE, supports {"${env:VAR}"})</span>
+                        </label>
+                        <textarea
+                          rows={2}
+                          placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=${env:GITHUB_TOKEN}"
+                          value={form.envText}
+                          onChange={(e) => setForm((p) => ({ ...p, envText: e.target.value }))}
+                          spellCheck={false}
+                        />
+                      </div>
+                      <div className="mcp-field">
+                        <label>Working directory</label>
+                        <input
+                          type="text"
+                          placeholder="Default workspace"
+                          value={form.cwd}
+                          onChange={(e) => setForm((p) => ({ ...p, cwd: e.target.value }))}
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <div className="mcp-field">
+                      <label>
+                        Headers <span>(Header: Value, supports {"${env:VAR}"})</span>
+                      </label>
+                      <textarea
+                        rows={2}
+                        placeholder="Authorization: Bearer ${env:MCP_API_TOKEN}"
+                        value={form.headersText}
+                        onChange={(e) => setForm((p) => ({ ...p, headersText: e.target.value }))}
+                        spellCheck={false}
+                      />
+                    </div>
+                  )}
+                  <div className="mcp-field">
+                    <label>Description</label>
+                    <input
+                      type="text"
+                      placeholder="Optional short note"
+                      value={form.description}
+                      onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="mcp-modal-foot">
+              <label className="mcp-check-inline">
+                <input
+                  type="checkbox"
+                  checked={form.enabled}
+                  onChange={(e) => setForm((p) => ({ ...p, enabled: e.target.checked }))}
+                />
+                <span>Enabled</span>
+              </label>
+              <div className="mcp-modal-actions">
                 <button
                   type="button"
-                  className="btn-secondary btn-xs"
-                  disabled={replayingRunId === r.id}
-                  onClick={() => void handleReplay(r.id)}
+                  className="btn-ghost btn-sm"
+                  onClick={() => setFormOpen(false)}
                 >
-                  {replayingRunId === r.id ? "Replaying..." : "Replay (Dry Run)"}
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary btn-sm"
+                  disabled={savingForm || !form.name.trim()}
+                >
+                  {savingForm ? "Saving…" : form.originalId ? "Save" : "Add server"}
                 </button>
               </div>
-            ))}
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Focused Modal: Raw mcp.json Editor */}
+      {rawJsonOpen && (
+        <div
+          className="mcp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit mcp.json"
+          onClick={() => setRawJsonOpen(false)}
+        >
+          <div
+            className="mcp-modal mcp-modal-wide"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mcp-modal-head">
+              <div>
+                <h3>mcp.json</h3>
+                <p className="mcp-modal-path">{configPath}</p>
+              </div>
+              <button
+                type="button"
+                className="mcp-modal-close"
+                aria-label="Close"
+                onClick={() => setRawJsonOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="mcp-modal-body">
+              <textarea
+                className="mcp-json-editor"
+                value={rawJsonText}
+                onChange={(e) => setRawJsonText(e.target.value)}
+                spellCheck={false}
+              />
+            </div>
+            <div className="mcp-modal-foot">
+              <span className="mcp-modal-hint">
+                Supports <code>{"${env:VAR}"}</code> placeholders
+              </span>
+              <div className="mcp-modal-actions">
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => setRawJsonOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  disabled={savingRaw}
+                  onClick={() => void handleSaveRawJson()}
+                >
+                  {savingRaw ? "Saving…" : "Save"}
+                </button>
+              </div>
+            </div>
           </div>
-        )}
-      </section>
+        </div>
+      )}
     </div>
   );
 };

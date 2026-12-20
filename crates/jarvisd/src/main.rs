@@ -1,4 +1,5 @@
 mod api;
+mod app_tools;
 mod browser;
 mod bus;
 mod db;
@@ -99,12 +100,6 @@ pub async fn run_daemon(
         cfg.security.redact_secrets_in_logs,
     ));
 
-    notifications::NotificationRouter::spawn(
-        cfg.notifications.clone(),
-        bus.clone(),
-        shutdown_rx.clone(),
-    );
-
     let agents = load_agents_from_dir(Path::new(&cfg.daemon.agents_dir))?;
     info!(count = agents.len(), dir = %cfg.daemon.agents_dir, "Loaded AGENT.md definitions");
 
@@ -141,15 +136,24 @@ pub async fn run_daemon(
         harness::copilot::CopilotSdkHarness::new(cfg.providers.copilot.clone()),
     );
 
-    let runtime = Arc::new(runtime::AgentRuntime::new(
-        cfg.clone(),
-        db,
+    let runtime = Arc::new(
+        runtime::AgentRuntime::new(
+            cfg.clone(),
+            db,
+            bus.clone(),
+            copilot_harness,
+            mcp_store,
+            kb,
+            agents,
+        )
+        .with_config_path(config_path),
+    );
+
+    notifications::NotificationRouter::spawn(
+        Arc::clone(&runtime.live_notifications),
         bus,
-        copilot_harness,
-        mcp_store,
-        kb,
-        agents,
-    ));
+        shutdown_rx.clone(),
+    );
 
     runtime
         .scheduler

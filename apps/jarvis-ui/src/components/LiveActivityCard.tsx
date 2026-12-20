@@ -7,8 +7,6 @@ interface LiveActivityCardProps {
   tasks: A2ATaskRecord[];
   threadEvents: BusEvent[];
   reasoningText?: string | null;
-  cancelling: boolean;
-  onCancel: (runId: string) => void;
   onOpenThread?: (threadId: string) => void;
 }
 
@@ -156,21 +154,15 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
   tasks,
   threadEvents,
   reasoningText = null,
-  cancelling,
-  onCancel,
   onOpenThread,
 }) => {
   const [elapsedMs, setElapsedMs] = useState(() =>
     Math.max(0, Date.now() - Date.parse(activeRun.started_at))
   );
-  const [stopArmed, setStopArmed] = useState(false);
   const [traceExpanded, setTraceExpanded] = useState(false);
 
   useEffect(() => {
-    setStopArmed(false);
     setTraceExpanded(false);
-    const guardTimer = window.setTimeout(() => setStopArmed(true), 650);
-    return () => window.clearTimeout(guardTimer);
   }, [activeRun.id]);
 
   useEffect(() => {
@@ -492,24 +484,6 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
               </span>
             </button>
           )}
-
-          <button
-            type="button"
-            className="btn-stop btn-xs"
-            disabled={cancelling || !stopArmed}
-            onClick={() => onCancel(activeRun.id)}
-            title="Stop this run and all active sub-agents immediately"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "5px",
-            }}
-          >
-            <svg width="9" height="9" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
-              <rect x="1.5" y="1.5" width="7" height="7" rx="1.2" />
-            </svg>
-            <span>{cancelling ? "Stopping..." : "Stop"}</span>
-          </button>
         </div>
       </div>
 

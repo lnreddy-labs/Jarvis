@@ -11,12 +11,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use jarvis_core::config::McpServerConfig;
+use jarvis_core::config::{
+    GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
+};
 use jarvis_core::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalStatus,
-    BusEvent, CorrelationContext, CreateMessageRequest, HealthResponse, InboxEventRequest,
-    RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest, TriggerSpec,
-    UpdateThreadRequest, UpsertAutomationRequest,
+    BusEvent, CorrelationContext, CreateMessageRequest, EventKind, HealthResponse,
+    InboxEventRequest, RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest,
+    TriggerSpec, UpdateThreadRequest, UpsertAutomationRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -265,6 +267,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/settings", get(get_settings).patch(update_settings))
         .route("/api/harness/status", get(harness_status))
         .route("/api/providers", get(list_providers))
         .route("/api/providers/select", post(select_provider))
@@ -382,13 +385,403 @@ async fn select_provider(
     Json(req): Json<SelectProviderRequest>,
 ) -> impl IntoResponse {
     match rt.providers.set_active(&req.provider, req.model) {
-        Ok(status) => (StatusCode::OK, Json(json!(status))).into_response(),
+        Ok(status) => {
+            if let Err(err) = rt.persist_settings_to_toml() {
+                tracing::debug!(error = %err, "failed to persist selected provider to config");
+            }
+            (StatusCode::OK, Json(json!(status))).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsDaemonInfo {
+    version: String,
+    bind_addr: String,
+    uptime_secs: u64,
+    active_harness: String,
+    agents_dir: String,
+    db_path: String,
+    mcp_config_path: String,
+    knowledge_dir: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsSecurityInfo {
+    redact_secrets_in_logs: bool,
+    api_token_env: String,
+    api_token_configured: bool,
+    inbox_secret_env: String,
+    inbox_secret_configured: bool,
+    teams_webhook_env: String,
+    teams_webhook_configured: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ProviderEnvStatus {
+    id: String,
+    label: String,
+    env_var: String,
+    configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byok_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsResponse {
+    config_path: String,
+    daemon: SettingsDaemonInfo,
+    default_working_directory: String,
+    notifications: NotificationsConfig,
+    scheduler: SchedulerConfig,
+    guardrails: GuardrailsConfig,
+    security: SettingsSecurityInfo,
+    providers_env_status: Vec<ProviderEnvStatus>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NotificationsPatch {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    notify_on_approval: Option<bool>,
+    #[serde(default)]
+    notify_on_clarification: Option<bool>,
+    #[serde(default)]
+    notify_on_auth_required: Option<bool>,
+    #[serde(default)]
+    notify_on_failure: Option<bool>,
+    #[serde(default)]
+    ui_base_url: Option<String>,
+    #[serde(default)]
+    quiet_hours_start: Option<u8>,
+    #[serde(default)]
+    quiet_hours_end: Option<u8>,
+    #[serde(default)]
+    clear_quiet_hours: Option<bool>,
+    #[serde(default)]
+    weekdays_only: Option<bool>,
+    #[serde(default)]
+    dedup_window_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SchedulerPatch {
+    #[serde(default)]
+    single_flight_per_agent: Option<bool>,
+    #[serde(default)]
+    quiet_hours_start: Option<u8>,
+    #[serde(default)]
+    quiet_hours_end: Option<u8>,
+    #[serde(default)]
+    clear_quiet_hours: Option<bool>,
+    #[serde(default)]
+    weekdays_only: Option<bool>,
+    #[serde(default)]
+    failure_backoff_base_secs: Option<u64>,
+    #[serde(default)]
+    failure_backoff_max_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GuardrailsPatch {
+    #[serde(default)]
+    max_event_hops: Option<u8>,
+    #[serde(default)]
+    default_max_steps: Option<usize>,
+    #[serde(default)]
+    approval_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpdateSettingsRequest {
+    #[serde(default)]
+    default_working_directory: Option<String>,
+    #[serde(default)]
+    redact_secrets_in_logs: Option<bool>,
+    #[serde(default)]
+    notifications: Option<NotificationsPatch>,
+    #[serde(default)]
+    scheduler: Option<SchedulerPatch>,
+    #[serde(default)]
+    guardrails: Option<GuardrailsPatch>,
+}
+
+fn env_var_configured(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    std::env::var(trimmed)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
+    let notifications = rt.notifications_config();
+    let scheduler = rt.scheduler_config();
+    let guardrails = rt.guardrails_config();
+    let redact = rt.redact_secrets_enabled();
+
+    let mut providers_env_status = Vec::new();
+
+    // Copilot SDK sidecar / BYOK status
+    let copilot_cfg = &rt.cfg.providers.copilot;
+    let copilot_label = copilot_cfg
+        .label
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Copilot SDK".to_string());
+    if let Some(ref byok) = copilot_cfg.byok {
+        let env_var = byok
+            .bearer_token_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(byok.api_key_env.as_str())
+            .to_string();
+        providers_env_status.push(ProviderEnvStatus {
+            id: "copilot".to_string(),
+            label: copilot_label,
+            configured: if env_var.is_empty() {
+                true
+            } else {
+                env_var_configured(&env_var)
+            },
+            env_var,
+            endpoint: Some(byok.base_url.clone()),
+            byok_type: Some(byok.provider_type.clone()),
+        });
+    } else {
+        providers_env_status.push(ProviderEnvStatus {
+            id: "copilot".to_string(),
+            label: copilot_label,
+            env_var: "GITHUB_TOKEN".to_string(),
+            configured: env_var_configured("GITHUB_TOKEN") || !copilot_cfg.mock_mode,
+            endpoint: None,
+            byok_type: None,
+        });
+    }
+
+    // Gemini direct
+    providers_env_status.push(ProviderEnvStatus {
+        id: "gemini".to_string(),
+        label: "Google Gemini".to_string(),
+        configured: env_var_configured(&rt.cfg.providers.gemini.api_key_env),
+        env_var: rt.cfg.providers.gemini.api_key_env.clone(),
+        endpoint: Some(rt.cfg.providers.gemini.base_url.clone()),
+        byok_type: None,
+    });
+
+    // OpenAI-compatible default
+    let openai_cfg = &rt.cfg.providers.openai_compat;
+    providers_env_status.push(ProviderEnvStatus {
+        id: "openai_compat".to_string(),
+        label: openai_cfg
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "OpenAI Compatible".to_string()),
+        configured: env_var_configured(&openai_cfg.api_key_env),
+        env_var: openai_cfg.api_key_env.clone(),
+        endpoint: Some(openai_cfg.base_url.clone()),
+        byok_type: None,
+    });
+
+    // Custom OpenAI-compatible providers sorted deterministically
+    let mut custom_ids: Vec<&String> = rt.cfg.providers.custom.keys().collect();
+    custom_ids.sort();
+    for id in custom_ids {
+        if let Some(custom) = rt.cfg.providers.custom.get(id) {
+            providers_env_status.push(ProviderEnvStatus {
+                id: id.clone(),
+                label: custom
+                    .label
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| id.clone()),
+                configured: if custom.api_key_env.trim().is_empty() {
+                    true
+                } else {
+                    env_var_configured(&custom.api_key_env)
+                },
+                env_var: custom.api_key_env.clone(),
+                endpoint: Some(custom.base_url.clone()),
+                byok_type: None,
+            });
+        }
+    }
+
+    SettingsResponse {
+        config_path: rt.config_path.to_string_lossy().to_string(),
+        daemon: SettingsDaemonInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            bind_addr: rt.cfg.daemon.bind_addr.clone(),
+            uptime_secs: rt.started_at.elapsed().as_secs(),
+            active_harness: rt.harness.name().to_string(),
+            agents_dir: rt.cfg.daemon.agents_dir.clone(),
+            db_path: rt.cfg.daemon.db_path.clone(),
+            mcp_config_path: rt.cfg.daemon.mcp_config_path.clone(),
+            knowledge_dir: rt.cfg.daemon.knowledge_dir.clone(),
+        },
+        default_working_directory: rt.current_default_working_directory(),
+        security: SettingsSecurityInfo {
+            redact_secrets_in_logs: redact,
+            api_token_env: rt.cfg.security.api_token_env.clone(),
+            api_token_configured: env_var_configured(&rt.cfg.security.api_token_env),
+            inbox_secret_env: rt.cfg.security.inbox_secret_env.clone(),
+            inbox_secret_configured: env_var_configured(&rt.cfg.security.inbox_secret_env),
+            teams_webhook_env: notifications.teams_webhook_url_env.clone(),
+            teams_webhook_configured: env_var_configured(&notifications.teams_webhook_url_env),
+        },
+        notifications,
+        scheduler,
+        guardrails,
+        providers_env_status,
+    }
+}
+
+async fn get_settings(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    Json(build_settings_response(&rt))
+}
+
+async fn update_settings(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<UpdateSettingsRequest>,
+) -> impl IntoResponse {
+    if let Some(raw_dir) = req.default_working_directory {
+        let trimmed = raw_dir.trim().to_string();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(&trimmed);
+            if !p.exists() || !p.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("default working directory `{trimmed}` does not exist or is not a folder") })),
+                )
+                    .into_response();
+            }
+            if let Ok(mut guard) = rt.live_default_working_directory.write() {
+                *guard = trimmed;
+            }
+        }
+    }
+
+    if let Some(redact) = req.redact_secrets_in_logs {
+        if let Ok(mut guard) = rt.live_redact_secrets.write() {
+            *guard = redact;
+        }
+    }
+
+    if let Some(patch) = req.notifications {
+        if let Ok(mut guard) = rt.live_notifications.write() {
+            if let Some(v) = patch.enabled {
+                guard.enabled = v;
+            }
+            if let Some(v) = patch.notify_on_approval {
+                guard.notify_on_approval = v;
+            }
+            if let Some(v) = patch.notify_on_clarification {
+                guard.notify_on_clarification = v;
+            }
+            if let Some(v) = patch.notify_on_auth_required {
+                guard.notify_on_auth_required = v;
+            }
+            if let Some(v) = patch.notify_on_failure {
+                guard.notify_on_failure = v;
+            }
+            if let Some(v) = patch.ui_base_url {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    guard.ui_base_url = trimmed.to_string();
+                }
+            }
+            if patch.clear_quiet_hours == Some(true) {
+                guard.quiet_hours_start = None;
+                guard.quiet_hours_end = None;
+            } else {
+                if let Some(h) = patch.quiet_hours_start {
+                    guard.quiet_hours_start = Some(h.min(23));
+                }
+                if let Some(h) = patch.quiet_hours_end {
+                    guard.quiet_hours_end = Some(h.min(23));
+                }
+            }
+            if let Some(v) = patch.weekdays_only {
+                guard.weekdays_only = v;
+            }
+            if let Some(v) = patch.dedup_window_secs {
+                guard.dedup_window_secs = v.min(86_400);
+            }
+        }
+    }
+
+    if let Some(patch) = req.scheduler {
+        if let Ok(mut guard) = rt.live_scheduler.write() {
+            if let Some(v) = patch.single_flight_per_agent {
+                guard.single_flight_per_agent = v;
+            }
+            if patch.clear_quiet_hours == Some(true) {
+                guard.quiet_hours_start = None;
+                guard.quiet_hours_end = None;
+            } else {
+                if let Some(h) = patch.quiet_hours_start {
+                    guard.quiet_hours_start = Some(h.min(23));
+                }
+                if let Some(h) = patch.quiet_hours_end {
+                    guard.quiet_hours_end = Some(h.min(23));
+                }
+            }
+            if let Some(v) = patch.weekdays_only {
+                guard.weekdays_only = v;
+            }
+            if let Some(v) = patch.failure_backoff_base_secs {
+                guard.failure_backoff_base_secs = v.clamp(5, 3600);
+            }
+            if let Some(v) = patch.failure_backoff_max_secs {
+                guard.failure_backoff_max_secs = v.clamp(30, 86_400);
+            }
+        }
+    }
+
+    if let Some(patch) = req.guardrails {
+        if let Ok(mut guard) = rt.live_guardrails.write() {
+            if let Some(v) = patch.max_event_hops {
+                guard.max_event_hops = v.clamp(1, 16);
+            }
+            if let Some(v) = patch.default_max_steps {
+                guard.default_max_steps = v.clamp(1, 100);
+            }
+            if let Some(v) = patch.approval_timeout_secs {
+                guard.approval_timeout_secs = v.clamp(60, 604_800);
+            }
+        }
+    }
+
+    if let Err(err) = rt.persist_settings_to_toml() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("settings updated in memory but failed to save config: {err}") })),
+        )
+            .into_response();
+    }
+
+    rt.bus.publish_ephemeral(BusEvent::new(
+        "control_plane.settings_updated",
+        EventKind::CustomTopic,
+        None,
+        None,
+        None,
+        CorrelationContext::root(),
+        json!({ "source": "settings_api" }),
+    ));
+
+    (StatusCode::OK, Json(build_settings_response(&rt))).into_response()
 }
 
 async fn list_agents(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
@@ -1174,11 +1567,12 @@ async fn create_thread(
     };
     let default_mcp = rt.default_enabled_mcp_names();
 
+    let default_dir = rt.current_default_working_directory();
     match rt.db.create_thread_with_options(
         agent_id,
         &title,
         opts,
-        Some(&rt.default_working_directory),
+        Some(&default_dir),
         &default_mcp,
     ) {
         Ok(thread) => (StatusCode::OK, Json(json!(thread))).into_response(),
@@ -2568,10 +2962,11 @@ struct WorkspaceEntry {
 }
 
 fn resolve_workspace_root(rt: &AgentRuntime, requested: Option<&str>) -> Result<PathBuf, String> {
+    let fallback_dir = rt.current_default_working_directory();
     let raw = requested
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&rt.default_working_directory);
+        .unwrap_or(&fallback_dir);
     let path = PathBuf::from(raw);
     let canon = fs::canonicalize(&path)
         .map_err(|err| format!("workspace directory `{raw}` is not accessible: {err}"))?;
@@ -4125,7 +4520,7 @@ async fn workspace_pick_folder(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .or_else(|| Some(rt.default_working_directory.clone()));
+        .or_else(|| Some(rt.current_default_working_directory()));
     let title = req
         .title
         .as_deref()

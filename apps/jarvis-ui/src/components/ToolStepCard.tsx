@@ -97,12 +97,19 @@ function summarizeToolOutcome(content: string): { status: ToolOutcomeStatus; sum
     const parsed = JSON.parse(content) as {
       ok?: boolean;
       error?: string;
+      summary?: string;
       result?: Record<string, unknown>;
     };
     if (parsed.ok === false || parsed.error) {
       return {
         status: "err",
         summary: parsed.error ? truncateInline(String(parsed.error), 72) : "failed",
+      };
+    }
+    if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+      return {
+        status: "ok",
+        summary: truncateInline(parsed.summary, 76),
       };
     }
     if (parsed.result && typeof parsed.result === "object") {

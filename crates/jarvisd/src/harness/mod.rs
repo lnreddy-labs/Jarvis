@@ -28,6 +28,19 @@ pub struct HarnessMcpServer {
     pub tools: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessCustomToolSpec {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub description: String,
+    pub parameters: Value,
+    #[serde(default)]
+    pub skip_permission: bool,
+    #[serde(default)]
+    pub idempotent: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct HarnessTurnRequest {
     pub session_id: String,
@@ -42,6 +55,7 @@ pub struct HarnessTurnRequest {
     pub permission_mode: String,
     pub agent_mode: String,
     pub mcp_servers: HashMap<String, HarnessMcpServer>,
+    pub custom_tools: Vec<HarnessCustomToolSpec>,
     pub timeout_ms: Option<u64>,
 }
 
@@ -91,6 +105,13 @@ pub enum HarnessEvent {
         question: String,
         choices: Vec<String>,
         allow_freeform: bool,
+    },
+    ToolInvoke {
+        invocation_id: String,
+        #[allow(dead_code)]
+        tool_call_id: String,
+        tool_name: String,
+        arguments: Value,
     },
 }
 
@@ -153,6 +174,14 @@ pub trait AgentHarness: Send + Sync {
         answer: String,
         was_freeform: bool,
         dismissed: bool,
+    ) -> Result<()>;
+
+    async fn respond_tool_invocation(
+        &self,
+        invocation_id: &str,
+        ok: bool,
+        result_text: String,
+        error: Option<String>,
     ) -> Result<()>;
 
     async fn cancel_session(&self, session_id: &str, request_id: Option<&str>) -> Result<()>;
