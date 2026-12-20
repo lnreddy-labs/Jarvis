@@ -12,6 +12,7 @@ import { SubagentMonitor } from "./components/SubagentMonitor";
 import { ThreadChat } from "./components/ThreadChat";
 import { ThemeToggleButton } from "./components/ThemeToggleButton";
 import { TraceGraph } from "./components/TraceGraph";
+import { UsageDashboard } from "./components/UsageDashboard";
 import { jarvisClient, type ApprovalDecisionPayload } from "./lib/client";
 import {
   extractPreferredNameFromMemories,
@@ -35,13 +36,16 @@ import {
 } from "./lib/notifications";
 import type {
   A2ATaskRecord,
+  AccountQuotaResponse,
   AgentSummary,
   ApprovalRecord,
   AutomationRecord,
   BusEvent,
   ClarificationRecord,
+  ContextUsageSnapshot,
   CorrelationTrace,
   EvaluatorMetrics,
+  GlobalUsageResponse,
   HarnessStatusResponse,
   ImageAttachment,
   McpIntegration,
@@ -54,7 +58,9 @@ import type {
   StandingRule,
   SubagentRunRecord,
   ThreadRecord,
+  ThreadUsageResponse,
   ThreadWorkspacePatch,
+  UsageSummary,
   WorkspaceTab,
 } from "./types/jarvis";
 
@@ -88,6 +94,7 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   memory: "Knowledge Base",
   integrations: "MCP Servers",
   traces: "Workflow Traces",
+  usage: "Usage & Quota",
 };
 
 const VALID_WORKSPACE_TABS = new Set<WorkspaceTab>([
@@ -96,6 +103,7 @@ const VALID_WORKSPACE_TABS = new Set<WorkspaceTab>([
   "subagents",
   "approvals",
   "traces",
+  "usage",
   "studio",
   "memory",
   "integrations",
@@ -260,6 +268,9 @@ export const App: React.FC = () => {
   const [secondaryThreadId, setSecondaryThreadId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [secondaryMessages, setSecondaryMessages] = useState<MessageRecord[]>([]);
+  const [threadUsageById, setThreadUsageById] = useState<Record<string, ThreadUsageResponse>>({});
+  const [todayUsage, setTodayUsage] = useState<GlobalUsageResponse | null>(null);
+  const [accountQuota, setAccountQuota] = useState<AccountQuotaResponse | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [clarifications, setClarifications] = useState<ClarificationRecord[]>([]);
@@ -416,6 +427,8 @@ export const App: React.FC = () => {
       harnessData,
       subagentList,
       automationList,
+      todayUsageData,
+      quotaData,
     ] = await Promise.all([
       jarvisClient.listAgents().catch(() => null),
       jarvisClient.listThreads().catch(() => null),
@@ -433,6 +446,8 @@ export const App: React.FC = () => {
       jarvisClient.getHarnessStatus().catch(() => null),
       jarvisClient.listSubagents().catch(() => null),
       jarvisClient.listAutomations().catch(() => null),
+      jarvisClient.getGlobalUsage("today").catch(() => null),
+      jarvisClient.getAccountQuota(false).catch(() => null),
     ]);
 
     if (agentList) setAgents(agentList);
@@ -449,6 +464,8 @@ export const App: React.FC = () => {
     setIntegrations(mcpList);
     if (metricsData) setMetrics(metricsData);
     if (harnessData) setHarnessStatus(harnessData);
+    if (todayUsageData) setTodayUsage(todayUsageData);
+    if (quotaData) setAccountQuota(quotaData);
     if (providersData) {
       setProvidersStatus(providersData);
       setProviderName(providersData.active_label || providersData.active_provider);
@@ -478,9 +495,15 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const list = await jarvisClient.listMessages(threadId);
+      const [list, usage] = await Promise.all([
+        jarvisClient.listMessages(threadId),
+        jarvisClient.getThreadUsage(threadId).catch(() => null),
+      ]);
       if (isSecondary) setSecondaryMessages(list);
       else setMessages(list);
+      if (usage) {
+        setThreadUsageById((prev) => ({ ...prev, [threadId]: usage }));
+      }
     } catch {
       // ignore transient network errors
     }
@@ -1017,6 +1040,93 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (evt.kind === "usage_updated") {
+          const payload = evt.payload as {
+            thread_usage?: ThreadUsageResponse | null;
+            run_usage?: UsageSummary | null;
+            subagent_id?: string | null;
+            subagent_record_id?: string | null;
+            subagent_usage?: UsageSummary | null;
+          } | null;
+          if (payload?.thread_usage && payload.thread_usage.thread_id) {
+            const incoming = payload.thread_usage;
+            setThreadUsageById((prev) => ({
+              ...prev,
+              [incoming.thread_id]: {
+                ...incoming,
+                context: incoming.context ?? prev[incoming.thread_id]?.context ?? null,
+              },
+            }));
+          }
+          if (payload?.run_usage && evt.run_id) {
+            const runId = evt.run_id;
+            const runUsage = payload.run_usage;
+            setRuns((prev) => {
+              const idx = prev.findIndex((r) => r.id === runId);
+              if (idx === -1) return prev;
+              const next = prev.slice();
+              next[idx] = { ...next[idx], usage: runUsage };
+              return next;
+            });
+          }
+          if (payload?.subagent_usage && (payload.subagent_record_id || payload.subagent_id)) {
+            const subRecId = payload.subagent_record_id;
+            const subId = payload.subagent_id;
+            const subUsage = payload.subagent_usage;
+            setSubagents((prev) => {
+              const idx = prev.findIndex(
+                (s) =>
+                  (subRecId && s.id === subRecId) ||
+                  (subId &&
+                    s.run_id === evt.run_id &&
+                    (s.subagent_id === subId || s.tool_call_id === subId))
+              );
+              if (idx === -1) return prev;
+              const next = prev.slice();
+              next[idx] = {
+                ...next[idx],
+                usage: subUsage,
+                total_tokens: subUsage.total_tokens,
+              };
+              return next;
+            });
+          }
+          void jarvisClient
+            .getGlobalUsage("today")
+            .then((u) => setTodayUsage(u))
+            .catch(() => {});
+          return;
+        }
+
+        if (evt.kind === "context_updated") {
+          const payload = evt.payload as { context?: ContextUsageSnapshot | null } | null;
+          if (tid && payload?.context) {
+            const ctx = payload.context;
+            setThreadUsageById((prev) => {
+              const existing = prev[tid];
+              return {
+                ...prev,
+                [tid]: existing
+                  ? { ...existing, context: ctx }
+                  : {
+                      thread_id: tid,
+                      summary: {
+                        calls: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        reasoning_tokens: 0,
+                        total_tokens: 0,
+                      },
+                      context: ctx,
+                    },
+              };
+            });
+          }
+          return;
+        }
+
         if (
           evt.kind === "tool_call_started" ||
           evt.kind === "tool_call_completed" ||
@@ -1541,6 +1651,8 @@ export const App: React.FC = () => {
           connected={connected}
           providerName={providerName}
           providersStatus={providersStatus}
+          todayUsage={todayUsage}
+          accountQuota={accountQuota}
           onSelectTab={handleSelectTab}
           onSelectThread={handleSelectThread}
           onNewSession={handleNewSession}
@@ -1623,6 +1735,9 @@ export const App: React.FC = () => {
               <ThreadChat
                 thread={selectedThread}
                 messages={messages}
+                threadUsage={
+                  selectedThread ? threadUsageById[selectedThread.id] ?? null : null
+                }
                 pendingApprovals={primaryPending}
                 pendingClarifications={primaryClarifications}
                 streamingText={primaryStreamingText}
@@ -1686,6 +1801,9 @@ export const App: React.FC = () => {
                 <ThreadChat
                   thread={secondaryThread}
                   messages={secondaryMessages}
+                  threadUsage={
+                    secondaryThread ? threadUsageById[secondaryThread.id] ?? null : null
+                  }
                   pendingApprovals={secondaryPending}
                   pendingClarifications={secondaryClarifications}
                   streamingText={secondaryStreamingText}
@@ -1811,6 +1929,15 @@ export const App: React.FC = () => {
               replayingRunId={replayingRunId}
               onRefresh={refreshAll}
               onReplayRun={handleReplayRun}
+            />
+          )}
+
+          {activeTab === "usage" && (
+            <UsageDashboard
+              quota={accountQuota}
+              onQuotaUpdated={(next) => setAccountQuota(next)}
+              onOpenThread={handleSelectThread}
+              onOpenSettings={() => setSettingsOpen(true)}
             />
           )}
         </div>

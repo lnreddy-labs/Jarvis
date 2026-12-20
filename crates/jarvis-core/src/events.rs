@@ -47,6 +47,8 @@ pub enum EventKind {
     ClarificationRequested,
     ClarificationAnswered,
     SubagentEvent,
+    UsageUpdated,
+    ContextUpdated,
     NotificationDispatched,
     InboxEventReceived,
     CustomTopic,

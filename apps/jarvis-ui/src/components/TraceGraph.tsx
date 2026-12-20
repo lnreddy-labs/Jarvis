@@ -1,5 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { jarvisClient } from "../lib/client";
+import {
+  formatCompactNumber,
+  formatExactTokens,
+  formatTokens,
+  getCacheHitPercent,
+  getCreditBadgeText,
+} from "../lib/usage";
 import type { CorrelationTrace, RunRecord } from "../types/jarvis";
 
 interface TraceGraphProps {
@@ -297,6 +304,17 @@ export const TraceGraph: React.FC<TraceGraphProps> = ({
                         <span>{dur}</span>
                       </>
                     )}
+                    {trace.usage && trace.usage.calls > 0 && (
+                      <>
+                        <span>·</span>
+                        <span className="usage-inline-stat">
+                          {formatTokens(trace.usage.total_tokens)}
+                          {getCreditBadgeText(trace.usage)
+                            ? ` · ${getCreditBadgeText(trace.usage)}`
+                            : ""}
+                        </span>
+                      </>
+                    )}
                     <span>·</span>
                     <span>{formatTraceTime(trace.started_at)}</span>
                   </div>
@@ -334,6 +352,28 @@ export const TraceGraph: React.FC<TraceGraphProps> = ({
                       <>
                         <span>·</span>
                         <span>{formatDuration(activeTrace.duration_ms)}</span>
+                      </>
+                    )}
+                    {activeTrace.usage && activeTrace.usage.calls > 0 && (
+                      <>
+                        <span>·</span>
+                        <span
+                          className="usage-inline-pill"
+                          title={`Input: ${formatExactTokens(activeTrace.usage.input_tokens)} · Output: ${formatExactTokens(activeTrace.usage.output_tokens)}${
+                            activeTrace.usage.cache_read_tokens > 0
+                              ? ` · Cache read: ${formatExactTokens(activeTrace.usage.cache_read_tokens)}`
+                              : ""
+                          }${
+                            activeTrace.usage.reasoning_tokens > 0
+                              ? ` · Reasoning: ${formatExactTokens(activeTrace.usage.reasoning_tokens)}`
+                              : ""
+                          }`}
+                        >
+                          {formatTokens(activeTrace.usage.total_tokens)}
+                          {getCreditBadgeText(activeTrace.usage)
+                            ? ` · ${getCreditBadgeText(activeTrace.usage)}`
+                            : ""}
+                        </span>
                       </>
                     )}
                   </div>
@@ -397,6 +437,40 @@ export const TraceGraph: React.FC<TraceGraphProps> = ({
                                 </>
                               )}
                             </div>
+                            {run.usage && run.usage.calls > 0 && (
+                              <div className="trace-run-usage">
+                                <span
+                                  className="trace-usage-chip"
+                                  title={`Total: ${formatExactTokens(run.usage.total_tokens)} tokens across ${run.usage.calls} API call${run.usage.calls === 1 ? "" : "s"}`}
+                                >
+                                  {formatTokens(run.usage.total_tokens)}
+                                </span>
+                                <span className="trace-usage-detail">
+                                  {formatCompactNumber(run.usage.input_tokens)} in /{" "}
+                                  {formatCompactNumber(run.usage.output_tokens)} out
+                                </span>
+                                {run.usage.cache_read_tokens > 0 && (
+                                  <span className="trace-usage-detail">
+                                    · {formatCompactNumber(run.usage.cache_read_tokens)} cached
+                                    {getCacheHitPercent(run.usage) !== null
+                                      ? ` (${getCacheHitPercent(run.usage)}%)`
+                                      : ""}
+                                  </span>
+                                )}
+                                {run.usage.reasoning_tokens > 0 && (
+                                  <span className="trace-usage-detail">
+                                    · {formatCompactNumber(run.usage.reasoning_tokens)} rsn
+                                  </span>
+                                )}
+                                {getCreditBadgeText(run.usage) ? (
+                                  <span className="trace-usage-credit-chip">
+                                    {getCreditBadgeText(run.usage)}
+                                  </span>
+                                ) : run.usage.has_byok ? (
+                                  <span className="kb-mini-tag">BYOK</span>
+                                ) : null}
+                              </div>
+                            )}
                             {run.error && <div className="error-inline">{run.error}</div>}
                             <div className="btn-row" style={{ marginTop: 10 }}>
                               <button

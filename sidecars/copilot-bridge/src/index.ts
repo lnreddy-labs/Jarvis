@@ -7,6 +7,7 @@ import type {
   AssistantMessageDeltaEvent,
   AssistantMessageEvent,
   AssistantReasoningDeltaEvent,
+  AssistantUsageEvent,
   CopilotClient,
   CopilotClientOptions,
   CopilotSession,
@@ -31,6 +32,7 @@ import type {
   ToolExecutionStartEvent,
   ToolInvocation,
   ToolResultObject,
+  UsageInfoEvent,
 } from "@github/copilot-sdk";
 
 type UserInputHandler = NonNullable<SessionConfigBase["onUserInputRequest"]>;
@@ -1113,7 +1115,7 @@ function buildSdkCustomTools(
       parameters,
       skipPermission: Boolean(spec.skip_permission),
       idempotent: Boolean(spec.idempotent),
-      defer: "never",
+      defer: "auto",
       handler: async (
         args: Record<string, unknown>,
         invocation: ToolInvocation
@@ -1283,6 +1285,10 @@ async function getOrCreateManagedSession(opts: {
       maxContinues: 5,
     },
     infiniteSessions: { enabled: true },
+    toolSearch: {
+      enabled: true,
+      deferThreshold: 8,
+    },
     enableFileChangeTracking: true,
     interactiveUser: true,
     onPermissionRequest: createSessionPermissionHandler(state),
@@ -1588,6 +1594,47 @@ async function handleMockSessionSend(
       delta: part,
     });
   }
+
+  const mockInputTokens = Math.max(240, Math.round(prompt.length * 1.4) + 320);
+  const mockOutputTokens = Math.max(48, Math.round(full.length / 3.5));
+  const mockIsByok = Boolean(resolveByokProvider(params.provider));
+
+  sendNotification("session.usage", {
+    request_id: requestId,
+    session_id: sessionId,
+    thread_id: threadId ?? null,
+    run_id: runId ?? null,
+    subagent_id: null,
+    model,
+    model_display_name: model,
+    is_byok: mockIsByok,
+    interaction_type: "conversation-agent",
+    initiator: null,
+    input_tokens: mockInputTokens,
+    output_tokens: mockOutputTokens,
+    cache_read_tokens: 120,
+    cache_write_tokens: 0,
+    reasoning_tokens: 42,
+    cost: mockIsByok ? null : 1,
+    nano_aiu: null,
+    ai_credits_status: mockIsByok ? "unavailable" : "complete",
+    duration_ms: 180,
+    api_call_id: `mock-${crypto.randomUUID().slice(0, 8)}`,
+  });
+
+  sendNotification("session.usage_info", {
+    request_id: requestId,
+    session_id: sessionId,
+    thread_id: threadId ?? null,
+    run_id: runId ?? null,
+    subagent_id: null,
+    current_tokens: mockInputTokens + mockOutputTokens + 1800,
+    token_limit: 128000,
+    messages_length: 4,
+    system_tokens: 1200,
+    conversation_tokens: mockInputTokens + mockOutputTokens,
+    tool_definitions_tokens: 600,
+  });
 
   return {
     session_id: sessionId,
@@ -2017,6 +2064,118 @@ async function handleSessionSend(
       })
     );
 
+    unsubscribers.push(
+      session.on("assistant.usage", (evt: AssistantUsageEvent) => {
+        if (handle.aborted) return;
+        const data = evt.data;
+        if (!data) return;
+        const subagentId = resolveSubagentId(evt.agentId, data.parentToolCallId);
+        const inputTokens =
+          typeof data.inputTokens === "number" && Number.isFinite(data.inputTokens)
+            ? Math.max(0, Math.round(data.inputTokens))
+            : 0;
+        const outputTokens =
+          typeof data.outputTokens === "number" && Number.isFinite(data.outputTokens)
+            ? Math.max(0, Math.round(data.outputTokens))
+            : 0;
+        const cacheReadTokens =
+          typeof data.cacheReadTokens === "number" && Number.isFinite(data.cacheReadTokens)
+            ? Math.max(0, Math.round(data.cacheReadTokens))
+            : 0;
+        const cacheWriteTokens =
+          typeof data.cacheWriteTokens === "number" && Number.isFinite(data.cacheWriteTokens)
+            ? Math.max(0, Math.round(data.cacheWriteTokens))
+            : 0;
+        const reasoningTokens =
+          typeof data.reasoningTokens === "number" && Number.isFinite(data.reasoningTokens)
+            ? Math.max(0, Math.round(data.reasoningTokens))
+            : 0;
+        const cost =
+          typeof data.cost === "number" && Number.isFinite(data.cost) && data.cost >= 0
+            ? data.cost
+            : null;
+        const nanoAiu =
+          typeof data.copilotUsage?.totalNanoAiu === "number" &&
+          Number.isFinite(data.copilotUsage.totalNanoAiu) &&
+          data.copilotUsage.totalNanoAiu >= 0
+            ? data.copilotUsage.totalNanoAiu
+            : null;
+        const isByok =
+          typeof data.isByok === "boolean" ? data.isByok : Boolean(byokProvider);
+        const durationMs =
+          typeof data.duration === "number" && Number.isFinite(data.duration) && data.duration >= 0
+            ? Math.round(data.duration)
+            : null;
+
+        sendNotification("session.usage", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          subagent_id: subagentId,
+          model: data.model || model,
+          model_display_name: data.modelDisplayName ?? null,
+          is_byok: isByok,
+          interaction_type: data.interactionType ?? null,
+          initiator: data.initiator ?? null,
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          cache_read_tokens: cacheReadTokens,
+          cache_write_tokens: cacheWriteTokens,
+          reasoning_tokens: reasoningTokens,
+          cost,
+          nano_aiu: nanoAiu,
+          ai_credits_status: data.aiCreditsStatus ?? null,
+          duration_ms: durationMs,
+          api_call_id: data.apiCallId ?? null,
+        });
+      })
+    );
+
+    unsubscribers.push(
+      session.on("session.usage_info", (evt: UsageInfoEvent) => {
+        if (handle.aborted) return;
+        const data = evt.data;
+        if (!data) return;
+        const currentTokens =
+          typeof data.currentTokens === "number" && Number.isFinite(data.currentTokens)
+            ? Math.max(0, Math.round(data.currentTokens))
+            : 0;
+        const tokenLimit =
+          typeof data.tokenLimit === "number" && Number.isFinite(data.tokenLimit)
+            ? Math.max(0, Math.round(data.tokenLimit))
+            : 0;
+        if (tokenLimit <= 0 && currentTokens <= 0) return;
+
+        sendNotification("session.usage_info", {
+          request_id: requestId,
+          session_id: session.sessionId,
+          thread_id: threadId ?? null,
+          run_id: runId ?? null,
+          subagent_id: evt.agentId?.trim() || null,
+          current_tokens: currentTokens,
+          token_limit: tokenLimit,
+          messages_length:
+            typeof data.messagesLength === "number" && Number.isFinite(data.messagesLength)
+              ? Math.max(0, Math.round(data.messagesLength))
+              : 0,
+          system_tokens:
+            typeof data.systemTokens === "number" && Number.isFinite(data.systemTokens)
+              ? Math.max(0, Math.round(data.systemTokens))
+              : null,
+          conversation_tokens:
+            typeof data.conversationTokens === "number" && Number.isFinite(data.conversationTokens)
+              ? Math.max(0, Math.round(data.conversationTokens))
+              : null,
+          tool_definitions_tokens:
+            typeof data.toolDefinitionsTokens === "number" &&
+            Number.isFinite(data.toolDefinitionsTokens)
+              ? Math.max(0, Math.round(data.toolDefinitionsTokens))
+              : null,
+        });
+      })
+    );
+
     try {
       const sendPayload: MessageOptions = { prompt };
       if (materialized.files.length > 0) {
@@ -2183,6 +2342,139 @@ async function handleCopilotAuthStatus(): Promise<{
     host: auth?.host ?? null,
     login: auth?.login ?? null,
     status_message: auth?.statusMessage ?? null,
+  };
+}
+
+function formatQuotaLabel(key: string): string {
+  switch (key.trim().toLowerCase()) {
+    case "premium_interactions":
+      return "Premium Requests";
+    case "chat":
+      return "Chat";
+    case "completions":
+      return "Code Completions";
+    default:
+      return key
+        .split(/[_\-\s]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(" ");
+  }
+}
+
+async function handleCopilotQuota(): Promise<{
+  available: boolean;
+  mode: string;
+  note: string | null;
+  snapshots: Array<{
+    key: string;
+    label: string;
+    is_unlimited: boolean;
+    entitlement_requests: number;
+    used_requests: number;
+    remaining_percentage: number;
+    overage: number;
+    overage_allowed: boolean;
+    usage_allowed_when_exhausted: boolean;
+    reset_date: string | null;
+  }>;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return {
+      available: true,
+      mode: "mock",
+      note: "Mock mode quota snapshot",
+      snapshots: [
+        {
+          key: "premium_interactions",
+          label: "Premium Requests",
+          is_unlimited: false,
+          entitlement_requests: 300,
+          used_requests: 64,
+          remaining_percentage: 78.7,
+          overage: 0,
+          overage_allowed: false,
+          usage_allowed_when_exhausted: false,
+          reset_date: new Date(Date.now() + 12 * 86_400_000).toISOString(),
+        },
+        {
+          key: "chat",
+          label: "Chat",
+          is_unlimited: true,
+          entitlement_requests: -1,
+          used_requests: 0,
+          remaining_percentage: 100,
+          overage: 0,
+          overage_allowed: false,
+          usage_allowed_when_exhausted: true,
+          reset_date: null,
+        },
+      ],
+    };
+  }
+
+  const { client } = await getSharedClient(false);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const rpcAccount = (client as any)?.rpc?.account;
+  if (!rpcAccount || typeof rpcAccount.getQuota !== "function") {
+    return {
+      available: false,
+      mode: "unavailable",
+      note: "account.getQuota RPC is not supported by this Copilot runtime version.",
+      snapshots: [],
+    };
+  }
+
+  const res = await rpcAccount.getQuota({});
+  const rawMap = (res?.quotaSnapshots ?? {}) as Record<
+    string,
+    {
+      isUnlimitedEntitlement?: boolean;
+      entitlementRequests?: number;
+      usedRequests?: number;
+      remainingPercentage?: number;
+      overage?: number;
+      overageAllowedWithExhaustedQuota?: boolean;
+      usageAllowedWithExhaustedQuota?: boolean;
+      resetDate?: string;
+    } | null
+  >;
+
+  const snapshots = Object.entries(rawMap)
+    .filter(([, val]) => Boolean(val && typeof val === "object"))
+    .map(([key, snap]) => ({
+      key,
+      label: formatQuotaLabel(key),
+      is_unlimited: Boolean(snap?.isUnlimitedEntitlement),
+      entitlement_requests:
+        typeof snap?.entitlementRequests === "number" && Number.isFinite(snap.entitlementRequests)
+          ? snap.entitlementRequests
+          : 0,
+      used_requests:
+        typeof snap?.usedRequests === "number" && Number.isFinite(snap.usedRequests)
+          ? snap.usedRequests
+          : 0,
+      remaining_percentage:
+        typeof snap?.remainingPercentage === "number" && Number.isFinite(snap.remainingPercentage)
+          ? Math.max(0, Math.min(100, snap.remainingPercentage))
+          : 0,
+      overage:
+        typeof snap?.overage === "number" && Number.isFinite(snap.overage) ? snap.overage : 0,
+      overage_allowed: Boolean(snap?.overageAllowedWithExhaustedQuota),
+      usage_allowed_when_exhausted: Boolean(snap?.usageAllowedWithExhaustedQuota),
+      reset_date: typeof snap?.resetDate === "string" && snap.resetDate.trim() ? snap.resetDate : null,
+    }))
+    .sort((a, b) => {
+      const rank = (k: string) =>
+        k === "premium_interactions" ? 0 : k === "chat" ? 1 : k === "completions" ? 2 : 3;
+      return rank(a.key) - rank(b.key) || a.key.localeCompare(b.key);
+    });
+
+  return {
+    available: snapshots.length > 0,
+    mode: "github",
+    note: snapshots.length > 0 ? null : "No quota snapshots returned for the signed-in GitHub account.",
+    snapshots,
   };
 }
 
@@ -2389,6 +2681,17 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
   if (req.method === "copilot.auth_status") {
     try {
       const result = await handleCopilotAuthStatus();
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "copilot.quota") {
+    try {
+      const result = await handleCopilotQuota();
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

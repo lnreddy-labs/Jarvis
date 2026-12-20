@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AccountQuotaResponse,
   AgentSummary,
   ApprovalRecord,
   ClarificationRecord,
+  GlobalUsageResponse,
   ProvidersStatusResponse,
   RunRecord,
   SubagentRunRecord,
   ThreadRecord,
   WorkspaceTab,
 } from "../types/jarvis";
+import { formatCompactNumber, getCreditBadgeText } from "../lib/usage";
 
 interface SidebarProps {
   activeTab: WorkspaceTab;
@@ -27,6 +30,8 @@ interface SidebarProps {
   connected: boolean;
   providerName: string;
   providersStatus: ProvidersStatusResponse | null;
+  todayUsage?: GlobalUsageResponse | null;
+  accountQuota?: AccountQuotaResponse | null;
   onSelectTab: (tab: WorkspaceTab) => void;
   onSelectThread: (threadId: string) => void;
   onNewSession: (workingDirectory?: string) => void;
@@ -111,6 +116,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   approvals,
   clarifications = [],
   selectedThreadId,
+  todayUsage = null,
+  accountQuota = null,
   onSelectTab,
   onSelectThread,
   onNewSession,
@@ -845,6 +852,90 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
       </div>
+
+      {/* Compact Usage & Copilot Quota Strip (1-click to open Usage & Quota view) */}
+      {(() => {
+        const primaryQuota =
+          accountQuota?.available && accountQuota.snapshots.length > 0
+            ? accountQuota.snapshots.find((s) => s.key === "premium_interactions") ??
+              accountQuota.snapshots[0]
+            : null;
+        const todaySummary = todayUsage?.summary ?? null;
+        const todayTokens = todaySummary?.total_tokens ?? 0;
+        const todayCredit = getCreditBadgeText(todaySummary);
+        const quotaPct = primaryQuota
+          ? primaryQuota.is_unlimited
+            ? 100
+            : Math.max(0, Math.min(100, Math.round(primaryQuota.remaining_percentage)))
+          : null;
+        const quotaToneClass =
+          primaryQuota && !primaryQuota.is_unlimited
+            ? primaryQuota.remaining_percentage <= 10
+              ? "tone-danger"
+              : primaryQuota.remaining_percentage <= 25
+                ? "tone-warn"
+                : "tone-normal"
+            : "tone-normal";
+
+        return (
+          <button
+            type="button"
+            className={`sb-usage-strip ${activeTab === "usage" ? "active" : ""}`}
+            title={
+              primaryQuota
+                ? `Copilot ${primaryQuota.label}: ${
+                    primaryQuota.is_unlimited
+                      ? "Unlimited"
+                      : `${quotaPct}% remaining (${Math.round(primaryQuota.used_requests)}/${Math.round(primaryQuota.entitlement_requests)} used)`
+                  } · Click for full Usage & Quota`
+                : `Today's usage: ${todayTokens.toLocaleString()} tokens · Click for full Usage & Quota`
+            }
+            onClick={() => onSelectTab("usage")}
+          >
+            <div className="sb-usage-strip-top">
+              <span className="sb-usage-strip-title">
+                {primaryQuota ? "Copilot Quota" : "Usage · Today"}
+              </span>
+              <span className={`sb-usage-strip-val ${primaryQuota ? quotaToneClass : ""}`}>
+                {primaryQuota
+                  ? primaryQuota.is_unlimited
+                    ? "Unlimited"
+                    : `${quotaPct}% left`
+                  : `${formatCompactNumber(todayTokens)} tok`}
+              </span>
+            </div>
+
+            {primaryQuota ? (
+              <>
+                <div className="sb-usage-bar-track" aria-hidden="true">
+                  <div
+                    className={`sb-usage-bar-fill ${quotaToneClass}`}
+                    style={{ width: `${Math.max(3, quotaPct ?? 0)}%` }}
+                  />
+                </div>
+                <div className="sb-usage-strip-sub">
+                  <span>Today: {formatCompactNumber(todayTokens)} tok</span>
+                  {todayCredit && <span className="mc-usage-credit-pill">{todayCredit}</span>}
+                </div>
+              </>
+            ) : (
+              <div className="sb-usage-strip-sub">
+                <span>
+                  {todaySummary && todaySummary.calls > 0
+                    ? `${todaySummary.calls} ${todaySummary.calls === 1 ? "call" : "calls"}`
+                    : "No calls yet"}
+                </span>
+                <span className="sb-usage-mode-pill">
+                  {todayCredit ??
+                    (accountQuota?.mode === "byok" || todaySummary?.has_byok
+                      ? "BYOK"
+                      : "Details →")}
+                </span>
+              </div>
+            )}
+          </button>
+        );
+      })()}
 
       {/* Bottom Secondary Tools Dock (1-click access without top clutter) */}
       <div className="sb-tools-dock" role="navigation" aria-label="Workspace tools">

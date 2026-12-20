@@ -4,6 +4,14 @@ import type {
   SubagentToolCallRecord,
   ThreadRecord,
 } from "../types/jarvis";
+import {
+  formatCompactNumber,
+  formatCredits,
+  formatExactTokens,
+  formatPremiumRequests,
+  formatTokens as formatUsageTokens,
+  getCreditBadgeText,
+} from "../lib/usage";
 import { MarkdownBody } from "./MarkdownBody";
 
 function formatDurationMs(ms?: number | null): string {
@@ -17,9 +25,7 @@ function formatDurationMs(ms?: number | null): string {
 }
 
 function formatTokens(tokens?: number | null): string {
-  if (tokens === undefined || tokens === null) return "—";
-  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k tok`;
-  return `${tokens} tok`;
+  return formatUsageTokens(tokens);
 }
 
 function summarizeToolArgs(args: unknown): string | null {
@@ -229,9 +235,35 @@ const SubagentDetailView: React.FC<SubagentDetailViewProps> = ({
             <span className="subagent-meta-chip">
               {toolCount} {toolCount === 1 ? "tool" : "tools"}
             </span>
-            {typeof record.total_tokens === "number" && (
+            {typeof (record.usage?.total_tokens ?? record.total_tokens) === "number" && (
+              <span
+                className="subagent-meta-chip"
+                title={
+                  record.usage
+                    ? `Total: ${formatExactTokens(record.usage.total_tokens)} (${formatCompactNumber(record.usage.input_tokens)} in / ${formatCompactNumber(record.usage.output_tokens)} out${
+                        record.usage.cache_read_tokens > 0
+                          ? ` · ${formatCompactNumber(record.usage.cache_read_tokens)} cached`
+                          : ""
+                      }${
+                        record.usage.reasoning_tokens > 0
+                          ? ` · ${formatCompactNumber(record.usage.reasoning_tokens)} reasoning`
+                          : ""
+                      })`
+                    : undefined
+                }
+              >
+                {formatTokens(record.usage?.total_tokens ?? record.total_tokens)}
+              </span>
+            )}
+            {record.usage && record.usage.input_tokens + record.usage.output_tokens > 0 && (
               <span className="subagent-meta-chip">
-                {formatTokens(record.total_tokens)}
+                {formatCompactNumber(record.usage.input_tokens)} in ·{" "}
+                {formatCompactNumber(record.usage.output_tokens)} out
+              </span>
+            )}
+            {getCreditBadgeText(record.usage) && (
+              <span className="subagent-meta-chip chip-credit">
+                {getCreditBadgeText(record.usage)}
               </span>
             )}
           </div>
@@ -457,15 +489,39 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
     let failed = 0;
     let totalTools = 0;
     let totalTokens = 0;
+    let totalAiCredits = 0;
+    let hasAiCredits = false;
+    let totalPremiumRequests = 0;
+    let hasPremiumRequests = false;
     for (const s of scoped) {
       const norm = normalizeStatus(s.status);
       if (norm === "running") running += 1;
       else if (norm === "failed") failed += 1;
       else completed += 1;
       totalTools += Math.max(s.total_tool_calls || 0, s.tool_calls.length);
-      if (typeof s.total_tokens === "number") totalTokens += s.total_tokens;
+      const tok = s.usage?.total_tokens ?? s.total_tokens;
+      if (typeof tok === "number") totalTokens += tok;
+      if (typeof s.usage?.ai_credits === "number") {
+        totalAiCredits += s.usage.ai_credits;
+        hasAiCredits = true;
+      }
+      if (
+        typeof s.usage?.premium_requests === "number" &&
+        (s.usage.has_copilot || s.usage.premium_requests > 0)
+      ) {
+        totalPremiumRequests += s.usage.premium_requests;
+        hasPremiumRequests = true;
+      }
     }
-    return { running, completed, failed, totalTools, totalTokens };
+    return {
+      running,
+      completed,
+      failed,
+      totalTools,
+      totalTokens,
+      totalAiCredits: hasAiCredits ? totalAiCredits : null,
+      totalPremiumRequests: hasPremiumRequests ? totalPremiumRequests : null,
+    };
   }, [scoped]);
 
   const selectedRecord = useMemo(() => {
@@ -504,6 +560,19 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
               <span className="subagent-kpi-label">Tokens</span>
             </div>
           )}
+          {stats.totalAiCredits !== null ? (
+            <div className="subagent-kpi">
+              <span className="subagent-kpi-val">{formatCredits(stats.totalAiCredits)}</span>
+              <span className="subagent-kpi-label">AI Credits</span>
+            </div>
+          ) : stats.totalPremiumRequests !== null ? (
+            <div className="subagent-kpi">
+              <span className="subagent-kpi-val">
+                {formatPremiumRequests(stats.totalPremiumRequests)}
+              </span>
+              <span className="subagent-kpi-label">Premium Reqs</span>
+            </div>
+          ) : null}
         </div>
 
         <div className="subagent-filter-bar">
@@ -600,6 +669,17 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
                     <>
                       <span>·</span>
                       <span className="truncate">{rec.model}</span>
+                    </>
+                  )}
+                  {typeof (rec.usage?.total_tokens ?? rec.total_tokens) === "number" && (
+                    <>
+                      <span>·</span>
+                      <span className="usage-inline-stat">
+                        {formatTokens(rec.usage?.total_tokens ?? rec.total_tokens)}
+                        {getCreditBadgeText(rec.usage)
+                          ? ` · ${getCreditBadgeText(rec.usage)}`
+                          : ""}
+                      </span>
                     </>
                   )}
                 </div>
@@ -734,8 +814,13 @@ export const InlineSubagentStrip: React.FC<InlineSubagentStripProps> = ({
                   <span>
                     {toolCount} {toolCount === 1 ? "tool" : "tools"}
                   </span>
-                  {typeof rec.total_tokens === "number" && (
-                    <span>{formatTokens(rec.total_tokens)}</span>
+                  {typeof (rec.usage?.total_tokens ?? rec.total_tokens) === "number" && (
+                    <span>
+                      {formatTokens(rec.usage?.total_tokens ?? rec.total_tokens)}
+                      {getCreditBadgeText(rec.usage)
+                        ? ` · ${getCreditBadgeText(rec.usage)}`
+                        : ""}
+                    </span>
                   )}
                   <span className="inline-subagent-inspect-cta">Inspect →</span>
                 </div>

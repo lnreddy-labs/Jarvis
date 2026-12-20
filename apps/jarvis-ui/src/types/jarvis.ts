@@ -4,9 +4,12 @@ export type WorkspaceTab =
   | "subagents"
   | "approvals"
   | "traces"
+  | "usage"
   | "studio"
   | "memory"
   | "integrations";
+
+export type UsageRange = "today" | "7d" | "30d" | "all";
 
 export interface HealthResponse {
   status: string;
@@ -174,6 +177,8 @@ export type EventKind =
   | "clarification_requested"
   | "clarification_answered"
   | "subagent_event"
+  | "usage_updated"
+  | "context_updated"
   | "a2a_task_updated"
   | "notification_dispatched"
   | "inbox_event_received"
@@ -196,6 +201,123 @@ export interface BusEvent {
   created_at: string;
 }
 
+export interface ContextUsageSnapshot {
+  current_tokens: number;
+  token_limit: number;
+  messages_length: number;
+  system_tokens?: number | null;
+  conversation_tokens?: number | null;
+  tool_definitions_tokens?: number | null;
+  updated_at?: string | null;
+}
+
+export interface ModelUsageBreakdown {
+  model: string;
+  is_byok?: boolean;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  premium_requests?: number | null;
+  ai_credits?: number | null;
+}
+
+export interface UsageSummary {
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  subagent_tokens?: number;
+  subagent_calls?: number;
+  premium_requests?: number | null;
+  ai_credits?: number | null;
+  ai_credits_status?: "complete" | "partial" | "unavailable" | string | null;
+  has_byok?: boolean;
+  has_copilot?: boolean;
+  by_model?: ModelUsageBreakdown[];
+}
+
+export interface ThreadUsageResponse {
+  thread_id: string;
+  summary: UsageSummary;
+  context?: ContextUsageSnapshot | null;
+}
+
+export interface AccountQuotaSnapshotRecord {
+  key: string;
+  label: string;
+  is_unlimited: boolean;
+  entitlement_requests: number;
+  used_requests: number;
+  remaining_percentage: number;
+  overage: number;
+  overage_allowed: boolean;
+  usage_allowed_when_exhausted: boolean;
+  reset_date?: string | null;
+}
+
+export interface AccountQuotaResponse {
+  available: boolean;
+  mode: "github" | "byok" | "mock" | "unavailable" | string;
+  note?: string | null;
+  snapshots: AccountQuotaSnapshotRecord[];
+  fetched_at: string;
+}
+
+export interface AgentUsageBreakdown {
+  agent_id: string;
+  agent_name: string;
+  runs: number;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  premium_requests?: number | null;
+  ai_credits?: number | null;
+}
+
+export interface DailyUsageBucket {
+  date: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  premium_requests?: number | null;
+  ai_credits?: number | null;
+}
+
+export interface ThreadUsageRankItem {
+  thread_id: string;
+  title: string;
+  agent_id: string;
+  agent_name: string;
+  calls: number;
+  total_tokens: number;
+  cache_read_tokens: number;
+  premium_requests?: number | null;
+  ai_credits?: number | null;
+  last_used_at: string;
+}
+
+export interface GlobalUsageResponse {
+  range: UsageRange | string;
+  summary: UsageSummary;
+  runs: number;
+  active_threads: number;
+  by_agent: AgentUsageBreakdown[];
+  by_day: DailyUsageBucket[];
+  top_threads: ThreadUsageRankItem[];
+}
+
 export interface RunRecord {
   id: string;
   agent_id: string;
@@ -216,6 +338,7 @@ export interface RunRecord {
     | "failed";
   steps_taken: number;
   duration_ms?: number | null;
+  usage?: UsageSummary | null;
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
@@ -309,6 +432,7 @@ export interface CorrelationTrace {
   dry_run?: boolean;
   thread_id?: string | null;
   duration_ms?: number | null;
+  usage?: UsageSummary | null;
   started_at: string;
   max_hop: number;
   run_count: number;
@@ -530,6 +654,7 @@ export interface SubagentRunRecord {
   error?: string | null;
   total_tool_calls: number;
   total_tokens?: number | null;
+  usage?: UsageSummary | null;
   duration_ms?: number | null;
   started_at: string;
   finished_at?: string | null;

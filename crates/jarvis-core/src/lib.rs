@@ -12,10 +12,13 @@ pub use config::{JarvisConfig, NotificationsConfig, SchedulerConfig, SecurityCon
 pub use events::{BusEvent, CorrelationContext, EventKind};
 pub use policy::{PolicyDecision, PolicyEvaluator};
 pub use protocol::{
-    AgentSummary, ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus, AutomationRecord,
-    AutomationRunSummary, ClarificationRecord, CreateMessageRequest, ExternalThreadRecord,
-    HarnessCapabilities, HarnessStatusResponse, HarnessToolSummary, HealthResponse,
-    InboxEventRequest, InboxEventResponse, MessageRecord, RunAuditBundle, RunRecord, RunStatus,
-    SubagentRunRecord, SubagentToolCallRecord, ThreadRecord, ToggleAutomationRequest,
-    TriggerAgentRequest, UpdateThreadRequest, UpsertAutomationRequest,
+    AccountQuotaResponse, AccountQuotaSnapshotRecord, AgentSummary, AgentUsageBreakdown,
+    ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus, AutomationRecord,
+    AutomationRunSummary, ClarificationRecord, ContextUsageSnapshot, CreateMessageRequest,
+    DailyUsageBucket, ExternalThreadRecord, GlobalUsageResponse, HarnessCapabilities,
+    HarnessStatusResponse, HarnessToolSummary, HealthResponse, InboxEventRequest,
+    InboxEventResponse, MessageRecord, ModelUsageBreakdown, RunAuditBundle, RunRecord, RunStatus,
+    SubagentRunRecord, SubagentToolCallRecord, ThreadRecord, ThreadUsageRankItem,
+    ThreadUsageResponse, ToggleAutomationRequest, TriggerAgentRequest, UpdateThreadRequest,
+    UpsertAutomationRequest, UsageSummary,
 };

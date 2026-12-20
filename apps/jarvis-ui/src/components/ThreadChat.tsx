@@ -16,6 +16,7 @@ import type {
   ThreadAgentMode,
   ThreadPermissionMode,
   ThreadRecord,
+  ThreadUsageResponse,
   ThreadWorkspacePatch,
 } from "../types/jarvis";
 import { ApprovalCard } from "./ApprovalCard";
@@ -25,6 +26,7 @@ import { MarkdownBody } from "./MarkdownBody";
 import { ProviderSwitcher } from "./ProviderSwitcher";
 import { InlineSubagentStrip } from "./SubagentMonitor";
 import { ThemeToggleButton } from "./ThemeToggleButton";
+import { ThreadUsagePill } from "./ThreadUsagePill";
 import { ToolStepCard } from "./ToolStepCard";
 import type { ResolvedTheme, ThemePreference } from "../lib/theme";
 
@@ -71,6 +73,7 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 interface ThreadChatProps {
   thread: ThreadRecord | null;
   messages: MessageRecord[];
+  threadUsage?: ThreadUsageResponse | null;
   pendingApprovals: ApprovalRecord[];
   pendingClarifications?: ClarificationRecord[];
   streamingText?: string | null;
@@ -380,11 +383,12 @@ const ToolBatchGroup: React.FC<{
   );
 };
 
-type ComposerPopover = null | "mode" | "permissions" | "tools";
+type ComposerPopover = null | "mode" | "permissions" | "tools" | "usage";
 
 export const ThreadChat: React.FC<ThreadChatProps> = ({
   thread,
   messages,
+  threadUsage = null,
   pendingApprovals,
   pendingClarifications = [],
   streamingText = null,
@@ -1754,6 +1758,14 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </div>
 
             <div className="composer-tools-right">
+              <ThreadUsagePill
+                usage={threadUsage}
+                open={openPopover === "usage"}
+                onToggle={() =>
+                  setOpenPopover((cur) => (cur === "usage" ? null : "usage"))
+                }
+              />
+
               <input
                 ref={fileInputRef}
                 type="file"

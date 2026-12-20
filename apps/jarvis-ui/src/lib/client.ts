@@ -1,6 +1,7 @@
 import type {
   A2AAgentCard,
   A2ATaskRecord,
+  AccountQuotaResponse,
   AgentRawResponse,
   AgentSummary,
   ApprovalRecord,
@@ -13,6 +14,7 @@ import type {
   CorrelationTrace,
   EvaluatorMetrics,
   ExternalThreadRecord,
+  GlobalUsageResponse,
   HarnessStatusResponse,
   HealthResponse,
   ImageAttachment,
@@ -28,10 +30,12 @@ import type {
   StandingRule,
   SubagentRunRecord,
   ThreadRecord,
+  ThreadUsageResponse,
   ThreadWorkspacePatch,
   UpdateSettingsRequest,
   UpsertAutomationRequest,
   UpsertMcpServerRequest,
+  UsageRange,
   WikiLintReport,
   WikiOverview,
   WikiPageDetail,
@@ -303,6 +307,18 @@ export class JarvisClient {
 
   listMessages(threadId: string): Promise<MessageRecord[]> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`);
+  }
+
+  getThreadUsage(threadId: string): Promise<ThreadUsageResponse> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}/usage`);
+  }
+
+  getGlobalUsage(range: UsageRange = "7d"): Promise<GlobalUsageResponse> {
+    return this.request(`/api/usage/summary?range=${encodeURIComponent(range)}`);
+  }
+
+  getAccountQuota(refresh = false): Promise<AccountQuotaResponse> {
+    return this.request(`/api/usage/quota${refresh ? "?refresh=true" : ""}`);
   }
 
   postMessage(

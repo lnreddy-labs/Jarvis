@@ -2,7 +2,7 @@ use crate::browser::BrowserManager;
 use crate::bus::EventBus;
 use crate::db::{
     derive_thread_title_from_prompt, is_generic_thread_title, sanitize_llm_thread_title,
-    CreateThreadOptions, Database,
+    CreateThreadOptions, Database, UsageRecordInput,
 };
 use crate::harness::{
     AgentHarness, HarnessAuthStatus, HarnessEvent, HarnessMcpServer, HarnessTurnRequest,
@@ -19,10 +19,11 @@ use jarvis_core::config::{
     CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
 };
 use jarvis_core::{
-    AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord, AutomationRunSummary,
-    BusEvent, ClarificationRecord, CorrelationContext, EventKind, HarnessStatusResponse,
-    InboxEventRequest, InboxEventResponse, JarvisConfig, PolicyDecision, PolicyEvaluator,
-    RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord, SubagentToolCallRecord, ThreadRecord,
+    AccountQuotaResponse, AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord,
+    AutomationRunSummary, BusEvent, ClarificationRecord, ContextUsageSnapshot, CorrelationContext,
+    EventKind, HarnessStatusResponse, InboxEventRequest, InboxEventResponse, JarvisConfig,
+    PolicyDecision, PolicyEvaluator, RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord,
+    SubagentToolCallRecord, ThreadRecord,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -119,6 +120,7 @@ pub struct AgentRuntime {
     pub live_default_working_directory: RwLock<String>,
     pub live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
     pub live_copilot_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
+    pub live_copilot_quota: RwLock<Option<(Instant, AccountQuotaResponse)>>,
     pub started_at: Instant,
 }
 
@@ -207,6 +209,7 @@ impl AgentRuntime {
             live_default_working_directory,
             live_copilot,
             live_copilot_auth,
+            live_copilot_quota: RwLock::new(None),
             started_at: Instant::now(),
         }
     }
@@ -265,6 +268,52 @@ impl AgentRuntime {
             .and_then(|g| g.clone())
     }
 
+    pub async fn get_account_quota(&self, force_refresh: bool) -> AccountQuotaResponse {
+        let copilot_cfg = self.copilot_config();
+        let is_byok = !copilot_cfg.mock_mode && copilot_cfg.active_byok().is_some();
+
+        if is_byok {
+            return AccountQuotaResponse {
+                available: false,
+                mode: "byok".to_string(),
+                note: Some(
+                    "BYOK mode active — token usage is tracked locally in SQLite. Switch to Native GitHub Copilot in Settings → Models for live account quota."
+                        .to_string(),
+                ),
+                snapshots: Vec::new(),
+                fetched_at: Utc::now(),
+            };
+        }
+
+        if !force_refresh {
+            if let Ok(guard) = self.live_copilot_quota.read() {
+                if let Some((ts, ref cached)) = *guard {
+                    if ts.elapsed() < Duration::from_secs(60)
+                        && (cached.mode == "github" || cached.mode == "mock")
+                    {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+
+        let fresh = match self.harness.copilot_quota().await {
+            Ok(resp) => resp,
+            Err(err) => AccountQuotaResponse {
+                available: false,
+                mode: "unavailable".to_string(),
+                note: Some(format!("Unable to fetch Copilot quota: {err}")),
+                snapshots: Vec::new(),
+                fetched_at: Utc::now(),
+            },
+        };
+
+        if let Ok(mut guard) = self.live_copilot_quota.write() {
+            *guard = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
     pub fn persist_settings_to_toml(&self) -> Result<()> {
         let mut disk_cfg = if self.config_path.exists() {
             JarvisConfig::load_raw(&self.config_path).unwrap_or_else(|_| self.cfg.clone())
@@ -314,6 +363,18 @@ impl AgentRuntime {
 
     pub fn default_enabled_mcp_names(&self) -> Vec<String> {
         self.mcp_store.default_enabled_names()
+    }
+
+    /// Default MCP servers attached to new general chat threads (`jarvis`).
+    /// Heavy browser automation MCPs (`playwright`) stay opt-in per chat thread (1-click in Tools)
+    /// so casual chats don't spin up Chromium or inject ~25 browser tool schemas, while browser
+    /// automations that explicitly declare `mcp_servers: [playwright]` still get it automatically.
+    pub fn default_chat_mcp_names(&self) -> Vec<String> {
+        self.mcp_store
+            .default_enabled_names()
+            .into_iter()
+            .filter(|name| !name.eq_ignore_ascii_case("playwright"))
+            .collect()
     }
 
     pub fn mcp_servers_snapshot(&self) -> Vec<McpServerConfig> {
@@ -505,7 +566,7 @@ impl AgentRuntime {
 
     pub fn reload_agents(&self) -> Result<usize> {
         let loaded = load_agents_from_dir(Path::new(&self.cfg.daemon.agents_dir))?;
-        let default_mcp = self.default_enabled_mcp_names();
+        let default_mcp = self.default_chat_mcp_names();
         if let Some(primary) = loaded.iter().find(|a| a.meta.id == "jarvis") {
             let default_dir = self.current_default_working_directory();
             let _ = self.db.get_or_create_default_thread_with_defaults(
@@ -2072,6 +2133,7 @@ impl AgentRuntime {
                                     error: None,
                                     total_tool_calls: 0,
                                     total_tokens: None,
+                                    usage: None,
                                     duration_ms: None,
                                     started_at: Utc::now(),
                                     finished_at: None,
@@ -2362,6 +2424,7 @@ impl AgentRuntime {
                                     error: None,
                                     total_tool_calls: 0,
                                     total_tokens: None,
+                                    usage: None,
                                     duration_ms: None,
                                     started_at: now,
                                     finished_at: None,
@@ -2627,6 +2690,109 @@ impl AgentRuntime {
                             }
                         });
                     }
+                    HarnessEvent::Usage(u) => {
+                        let input = UsageRecordInput {
+                            thread_id: c_thread_id.clone(),
+                            run_id: c_run_id.clone(),
+                            agent_id: c_agent_id.clone(),
+                            subagent_id: u.subagent_id.clone(),
+                            model: u.model.clone(),
+                            is_byok: u.is_byok,
+                            interaction_type: u.interaction_type.clone(),
+                            initiator: u.initiator.clone(),
+                            input_tokens: u.input_tokens,
+                            output_tokens: u.output_tokens,
+                            cache_read_tokens: u.cache_read_tokens,
+                            cache_write_tokens: u.cache_write_tokens,
+                            reasoning_tokens: u.reasoning_tokens,
+                            premium_cost: u.cost,
+                            nano_aiu: u.nano_aiu,
+                            ai_credits_status: u.ai_credits_status.clone(),
+                            duration_ms: u.duration_ms,
+                            api_call_id: u.api_call_id.clone(),
+                        };
+                        if let Err(err) = consumer_db.insert_usage_record(&input) {
+                            warn!(run_id = %c_run_id, %err, "Failed to persist usage record");
+                        }
+
+                        let thread_usage = consumer_db.get_thread_usage(&c_thread_id).ok();
+                        let run_usage = consumer_db.get_run_usage(&c_run_id).ok().flatten();
+                        let mut subagent_record_id: Option<String> = None;
+                        let subagent_usage = if let Some(ref sid) = u.subagent_id {
+                            let sub_u = consumer_db
+                                .get_subagent_usage(&c_run_id, sid)
+                                .ok()
+                                .flatten();
+                            let state_key = if subagent_states.contains_key(sid) {
+                                Some(sid.clone())
+                            } else {
+                                subagent_states
+                                    .iter()
+                                    .find(|(_, rec)| rec.tool_call_id.as_deref() == Some(sid.as_str()))
+                                    .map(|(k, _)| k.clone())
+                            };
+                            if let Some(key) = state_key {
+                                if let Some(rec) = subagent_states.get_mut(&key) {
+                                    subagent_record_id = Some(rec.id.clone());
+                                    if let Some(ref su) = sub_u {
+                                        rec.usage = Some(su.clone());
+                                        rec.total_tokens = Some(su.total_tokens);
+                                    }
+                                    let _ = consumer_db.upsert_subagent_run(rec);
+                                }
+                            }
+                            sub_u
+                        } else {
+                            None
+                        };
+
+                        consumer_bus.publish_ephemeral(BusEvent::new(
+                            format!("thread.{c_thread_id}.usage"),
+                            EventKind::UsageUpdated,
+                            Some(c_agent_id.clone()),
+                            Some(c_thread_id.clone()),
+                            Some(c_run_id.clone()),
+                            c_corr.clone(),
+                            json!({
+                                "thread_usage": thread_usage,
+                                "run_usage": run_usage,
+                                "subagent_id": u.subagent_id,
+                                "subagent_record_id": subagent_record_id,
+                                "subagent_usage": subagent_usage,
+                            }),
+                        ));
+                    }
+                    HarnessEvent::ContextUsage(ctx) => {
+                        if ctx.subagent_id.is_none() {
+                            let snapshot = ContextUsageSnapshot {
+                                current_tokens: ctx.current_tokens,
+                                token_limit: ctx.token_limit,
+                                messages_length: ctx.messages_length,
+                                system_tokens: ctx.system_tokens,
+                                conversation_tokens: ctx.conversation_tokens,
+                                tool_definitions_tokens: ctx.tool_definitions_tokens,
+                                updated_at: Some(Utc::now()),
+                            };
+                            if let Err(err) =
+                                consumer_db.update_thread_context_usage(&c_thread_id, &snapshot)
+                            {
+                                warn!(
+                                    thread_id = %c_thread_id,
+                                    %err,
+                                    "Failed to persist thread context usage snapshot"
+                                );
+                            }
+                            consumer_bus.publish_ephemeral(BusEvent::new(
+                                format!("thread.{c_thread_id}.context"),
+                                EventKind::ContextUpdated,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({ "context": snapshot }),
+                            ));
+                        }
+                    }
                 }
             }
         });
@@ -2851,27 +3017,24 @@ impl AgentRuntime {
         let kb_block = self.kb.prompt_context();
 
         let control_plane_block = format!(
-            "\n\n## Jarvis Control-Plane Context\n\
-             - Current Thread ID: `{}` (`{}`)\n\
-             - Thread Permission Mode: `{}` | Agent Mode: `{}`\n\
-             - Current Local Time: `{}` | UTC: `{}`\n\
-             - You have native `jarvis_*` control-plane tools attached to this session. Use them directly to inspect/manage automations, threads, agents, subagents, workflow traces, pending approvals/clarifications, MCP servers, providers, SQLite memory, and the Personal Knowledge Base without guessing or running shell workarounds.",
+            "\n\n## Session Context\n\
+             - Thread: `{}` (`{}`) | Mode: `{}` / `{}` | Date: `{}`\n\
+             - Native `jarvis_*` control-plane tools are available (via tool search if deferred).",
             thread.id,
             thread.title,
-            thread.permission_mode,
             thread.agent_mode,
-            Local::now().format("%Y-%m-%d %H:%M %Z"),
-            Utc::now().format("%Y-%m-%d %H:%M UTC"),
+            thread.permission_mode,
+            Local::now().format("%Y-%m-%d %Z"),
         );
 
         let dry_run_note = if dry_run {
-            "\n\n## Dry-Run Mode\nDry-run mode is enabled: analyze and propose a step-by-step plan without executing destructive writes, external mutations, or form submissions."
+            "\n\n## Dry-Run Mode\nAnalyze and propose steps only; do not perform destructive writes, external mutations, or form submissions."
         } else {
             ""
         };
 
         format!(
-            "You are `{}` ({}), running inside the Jarvis personal AI control plane.\nFollow your AGENT.md runbook carefully. When uncertain about user intent or missing required values, ask a concise clarifying question.\n\n## Runbook\n{}{}{}{}{}",
+            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}",
             agent.meta.name,
             agent.meta.id,
             agent.instructions,

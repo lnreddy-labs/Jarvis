@@ -240,6 +240,8 @@ struct CorrelationTrace {
     thread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<jarvis_core::UsageSummary>,
     started_at: String,
     max_hop: u8,
     run_count: usize,
@@ -296,6 +298,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/:id", patch(update_thread).delete(delete_thread))
         .route("/api/threads/:id/messages", get(list_messages).post(post_message))
+        .route("/api/threads/:id/usage", get(get_thread_usage))
         .route("/api/threads/:id/cancel", post(cancel_thread_runs))
         .route("/api/approvals", get(list_approvals))
         .route("/api/approvals/:id/decide", post(decide_approval))
@@ -333,6 +336,8 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/a2a/tasks", get(list_a2a_tasks))
         .route("/api/a2a/agents", get(list_a2a_agents))
         .route("/api/metrics", get(get_metrics))
+        .route("/api/usage/summary", get(get_global_usage))
+        .route("/api/usage/quota", get(get_usage_quota))
         .route("/api/events", get(list_events))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/:id/replay", post(replay_run))
@@ -1830,7 +1835,12 @@ async fn create_thread(
         enabled_mcp_servers: req.enabled_mcp_servers,
         model: req.model,
     };
-    let default_mcp = rt.default_enabled_mcp_names();
+    let default_mcp = rt
+        .get_agent(agent_id)
+        .ok()
+        .filter(|a| !a.meta.mcp_servers.is_empty())
+        .map(|a| a.meta.mcp_servers)
+        .unwrap_or_else(|| rt.default_chat_mcp_names());
 
     let default_dir = rt.current_default_working_directory();
     match rt.db.create_thread_with_options(
@@ -1913,6 +1923,20 @@ async fn list_messages(
 ) -> impl IntoResponse {
     match rt.db.list_messages(&thread_id, 200) {
         Ok(msgs) => (StatusCode::OK, Json(json!(msgs))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_thread_usage(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(thread_id): Path<String>,
+) -> impl IntoResponse {
+    match rt.db.get_thread_usage(&thread_id) {
+        Ok(usage) => (StatusCode::OK, Json(json!(usage))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -2741,6 +2765,7 @@ async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
             let run_count = c_runs.len();
             let has_runs = run_count > 0;
             let dry_run = c_runs.iter().any(|r| r.dry_run);
+            let usage = merge_run_usages(&c_runs);
 
             CorrelationTrace {
                 correlation_id,
@@ -2752,6 +2777,7 @@ async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
                 dry_run,
                 thread_id,
                 duration_ms,
+                usage,
                 started_at,
                 max_hop,
                 run_count,
@@ -2765,6 +2791,103 @@ async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     traces.truncate(60);
 
     Json(traces)
+}
+
+fn merge_run_usages(runs: &[RunRecord]) -> Option<jarvis_core::UsageSummary> {
+    let mut merged = jarvis_core::UsageSummary::default();
+    let mut has_any = false;
+    let mut premium_sum = 0.0_f64;
+    let mut has_premium = false;
+    let mut ai_credits_sum = 0.0_f64;
+    let mut any_ai_credits = false;
+    let mut all_ai_credits_complete = true;
+    let mut by_model: HashMap<(String, bool), jarvis_core::ModelUsageBreakdown> = HashMap::new();
+
+    for run in runs {
+        let Some(ref u) = run.usage else {
+            continue;
+        };
+        if u.calls == 0 {
+            continue;
+        }
+        has_any = true;
+        merged.calls = merged.calls.saturating_add(u.calls);
+        merged.input_tokens = merged.input_tokens.saturating_add(u.input_tokens);
+        merged.output_tokens = merged.output_tokens.saturating_add(u.output_tokens);
+        merged.cache_read_tokens = merged.cache_read_tokens.saturating_add(u.cache_read_tokens);
+        merged.cache_write_tokens = merged.cache_write_tokens.saturating_add(u.cache_write_tokens);
+        merged.reasoning_tokens = merged.reasoning_tokens.saturating_add(u.reasoning_tokens);
+        merged.total_tokens = merged.total_tokens.saturating_add(u.total_tokens);
+        merged.subagent_tokens = merged.subagent_tokens.saturating_add(u.subagent_tokens);
+        merged.subagent_calls = merged.subagent_calls.saturating_add(u.subagent_calls);
+        merged.has_byok |= u.has_byok;
+        merged.has_copilot |= u.has_copilot;
+
+        if let Some(p) = u.premium_requests {
+            premium_sum += p;
+            has_premium = true;
+        }
+        if let Some(c) = u.ai_credits {
+            ai_credits_sum += c;
+            any_ai_credits = true;
+            if u.ai_credits_status.as_deref() != Some("complete") {
+                all_ai_credits_complete = false;
+            }
+        } else {
+            all_ai_credits_complete = false;
+        }
+
+        for m in &u.by_model {
+            let entry = by_model
+                .entry((m.model.clone(), m.is_byok))
+                .or_insert_with(|| jarvis_core::ModelUsageBreakdown {
+                    model: m.model.clone(),
+                    is_byok: m.is_byok,
+                    ..Default::default()
+                });
+            entry.calls = entry.calls.saturating_add(m.calls);
+            entry.input_tokens = entry.input_tokens.saturating_add(m.input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(m.output_tokens);
+            entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(m.cache_read_tokens);
+            entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(m.cache_write_tokens);
+            entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(m.reasoning_tokens);
+            entry.total_tokens = entry.total_tokens.saturating_add(m.total_tokens);
+            if let Some(p) = m.premium_requests {
+                entry.premium_requests = Some(entry.premium_requests.unwrap_or(0.0) + p);
+            }
+            if let Some(c) = m.ai_credits {
+                entry.ai_credits = Some(entry.ai_credits.unwrap_or(0.0) + c);
+            }
+        }
+    }
+
+    if !has_any {
+        return None;
+    }
+
+    merged.premium_requests = has_premium.then_some(premium_sum);
+    if any_ai_credits {
+        merged.ai_credits = Some(ai_credits_sum);
+        merged.ai_credits_status = Some(
+            if all_ai_credits_complete && !merged.has_byok {
+                "complete"
+            } else {
+                "partial"
+            }
+            .to_string(),
+        );
+    } else {
+        merged.ai_credits_status = Some("unavailable".to_string());
+    }
+
+    let mut models: Vec<jarvis_core::ModelUsageBreakdown> = by_model.into_values().collect();
+    models.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    merged.by_model = models;
+    Some(merged)
 }
 
 async fn cleanup_orphaned_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
@@ -2873,6 +2996,47 @@ async fn list_a2a_agents(State(rt): State<Arc<AgentRuntime>>) -> impl IntoRespon
         })
         .collect();
     Json(cards)
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageSummaryQuery {
+    #[serde(default)]
+    range: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageQuotaQuery {
+    #[serde(default)]
+    refresh: Option<bool>,
+}
+
+async fn get_global_usage(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(query): Query<UsageSummaryQuery>,
+) -> impl IntoResponse {
+    let range = query.range.as_deref().unwrap_or("7d");
+    let agent_names: HashMap<String, String> = rt
+        .list_agent_summaries()
+        .into_iter()
+        .map(|a| (a.id, a.name))
+        .collect();
+    match rt.db.get_global_usage(range, &agent_names) {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_usage_quota(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(query): Query<UsageQuotaQuery>,
+) -> impl IntoResponse {
+    let force_refresh = query.refresh.unwrap_or(false);
+    let quota = rt.get_account_quota(force_refresh).await;
+    (StatusCode::OK, Json(json!(quota))).into_response()
 }
 
 async fn get_metrics(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {

@@ -1,11 +1,13 @@
 use crate::harness::{
-    AgentHarness, HarnessAuthStatus, HarnessEvent, HarnessToolExecution, HarnessTurnRequest,
-    HarnessTurnResult,
+    AgentHarness, HarnessAuthStatus, HarnessContextUsageEvent, HarnessEvent, HarnessToolExecution,
+    HarnessTurnRequest, HarnessTurnResult, HarnessUsageEvent,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jarvis_core::config::{CopilotByokConfig, CopilotSidecarConfig};
-use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+use jarvis_core::{
+    AccountQuotaResponse, AccountQuotaSnapshotRecord, HarnessCapabilities, HarnessToolSummary,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
@@ -660,6 +662,63 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
                 arguments,
             })
         }
+        "session.usage" => {
+            let model = opt_nonempty_str(params, "model").unwrap_or_else(|| "unknown".to_string());
+            let opt_f64 = |k: &str| -> Option<f64> {
+                params
+                    .get(k)
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+            };
+            let get_u64 = |k: &str| -> u64 { params.get(k).and_then(|v| v.as_u64()).unwrap_or(0) };
+            Some(HarnessEvent::Usage(HarnessUsageEvent {
+                subagent_id: opt_nonempty_str(params, "subagent_id"),
+                model,
+                is_byok: params
+                    .get("is_byok")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                interaction_type: opt_nonempty_str(params, "interaction_type"),
+                initiator: opt_nonempty_str(params, "initiator"),
+                input_tokens: get_u64("input_tokens"),
+                output_tokens: get_u64("output_tokens"),
+                cache_read_tokens: get_u64("cache_read_tokens"),
+                cache_write_tokens: get_u64("cache_write_tokens"),
+                reasoning_tokens: get_u64("reasoning_tokens"),
+                cost: opt_f64("cost"),
+                nano_aiu: opt_f64("nano_aiu"),
+                ai_credits_status: opt_nonempty_str(params, "ai_credits_status"),
+                duration_ms: params.get("duration_ms").and_then(|v| v.as_u64()),
+                api_call_id: opt_nonempty_str(params, "api_call_id"),
+            }))
+        }
+        "session.usage_info" => {
+            let current_tokens = params
+                .get("current_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let token_limit = params
+                .get("token_limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if current_tokens == 0 && token_limit == 0 {
+                return None;
+            }
+            Some(HarnessEvent::ContextUsage(HarnessContextUsageEvent {
+                subagent_id: opt_nonempty_str(params, "subagent_id"),
+                current_tokens,
+                token_limit,
+                messages_length: params
+                    .get("messages_length")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                system_tokens: params.get("system_tokens").and_then(|v| v.as_u64()),
+                conversation_tokens: params.get("conversation_tokens").and_then(|v| v.as_u64()),
+                tool_definitions_tokens: params
+                    .get("tool_definitions_tokens")
+                    .and_then(|v| v.as_u64()),
+            }))
+        }
         _ => None,
     }
 }
@@ -1174,5 +1233,103 @@ impl AgentHarness for CopilotSdkHarness {
             }
         }
         Ok(out)
+    }
+
+    async fn copilot_quota(&self) -> Result<AccountQuotaResponse> {
+        let cfg = self.current_cfg();
+        if !cfg.mock_mode && cfg.active_byok().is_some() {
+            return Ok(AccountQuotaResponse {
+                available: false,
+                mode: "byok".to_string(),
+                note: Some(
+                    "BYOK mode active — token usage is tracked locally in SQLite. Switch to Native GitHub Copilot in Settings → Models for live account quota."
+                        .to_string(),
+                ),
+                snapshots: Vec::new(),
+                fetched_at: chrono::Utc::now(),
+            });
+        }
+
+        let worker = self.get_or_spawn_worker().await?;
+        let res = self
+            .call_rpc(&worker, "copilot.quota", json!({}), Duration::from_secs(20))
+            .await?;
+
+        let available = res
+            .get("available")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mode = res
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("github")
+            .to_string();
+        let note = res
+            .get("note")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+
+        let snapshots: Vec<AccountQuotaSnapshotRecord> = res
+            .get("snapshots")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let key = item.get("key").and_then(|v| v.as_str())?.to_string();
+                        let label = item
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&key)
+                            .to_string();
+                        Some(AccountQuotaSnapshotRecord {
+                            key,
+                            label,
+                            is_unlimited: item
+                                .get("is_unlimited")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            entitlement_requests: item
+                                .get("entitlement_requests")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            used_requests: item
+                                .get("used_requests")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            remaining_percentage: item
+                                .get("remaining_percentage")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            overage: item
+                                .get("overage")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            overage_allowed: item
+                                .get("overage_allowed")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            usage_allowed_when_exhausted: item
+                                .get("usage_allowed_when_exhausted")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            reset_date: item
+                                .get("reset_date")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.to_string()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(AccountQuotaResponse {
+            available,
+            mode,
+            note,
+            snapshots,
+            fetched_at: chrono::Utc::now(),
+        })
     }
 }

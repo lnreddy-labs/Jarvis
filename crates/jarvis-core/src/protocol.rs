@@ -170,9 +170,167 @@ pub struct RunRecord {
     pub steps_taken: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageSummary>,
     pub error: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextUsageSnapshot {
+    pub current_tokens: u64,
+    pub token_limit: u64,
+    #[serde(default)]
+    pub messages_length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_definitions_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelUsageBreakdown {
+    pub model: String,
+    #[serde(default)]
+    pub is_byok: bool,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_requests: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub subagent_tokens: u64,
+    #[serde(default)]
+    pub subagent_calls: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_requests: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits_status: Option<String>,
+    #[serde(default)]
+    pub has_byok: bool,
+    #[serde(default)]
+    pub has_copilot: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_model: Vec<ModelUsageBreakdown>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadUsageResponse {
+    pub thread_id: String,
+    pub summary: UsageSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsageSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountQuotaSnapshotRecord {
+    pub key: String,
+    pub label: String,
+    pub is_unlimited: bool,
+    pub entitlement_requests: f64,
+    pub used_requests: f64,
+    pub remaining_percentage: f64,
+    pub overage: f64,
+    pub overage_allowed: bool,
+    pub usage_allowed_when_exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountQuotaResponse {
+    pub available: bool,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub snapshots: Vec<AccountQuotaSnapshotRecord>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentUsageBreakdown {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub runs: u64,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_requests: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DailyUsageBucket {
+    pub date: String,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_requests: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadUsageRankItem {
+    pub thread_id: String,
+    pub title: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_requests: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits: Option<f64>,
+    pub last_used_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalUsageResponse {
+    pub range: String,
+    pub summary: UsageSummary,
+    pub runs: u64,
+    pub active_threads: u64,
+    #[serde(default)]
+    pub by_agent: Vec<AgentUsageBreakdown>,
+    #[serde(default)]
+    pub by_day: Vec<DailyUsageBucket>,
+    #[serde(default)]
+    pub top_threads: Vec<ThreadUsageRankItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,6 +508,8 @@ pub struct SubagentRunRecord {
     pub total_tool_calls: usize,
     #[serde(default)]
     pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageSummary>,
     #[serde(default)]
     pub duration_ms: Option<u64>,
     pub started_at: DateTime<Utc>,

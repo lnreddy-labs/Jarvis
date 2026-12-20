@@ -2,7 +2,7 @@ pub mod copilot;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+use jarvis_core::{AccountQuotaResponse, HarnessCapabilities, HarnessToolSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -113,6 +113,38 @@ pub enum HarnessEvent {
         tool_name: String,
         arguments: Value,
     },
+    Usage(HarnessUsageEvent),
+    ContextUsage(HarnessContextUsageEvent),
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessUsageEvent {
+    pub subagent_id: Option<String>,
+    pub model: String,
+    pub is_byok: bool,
+    pub interaction_type: Option<String>,
+    pub initiator: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cost: Option<f64>,
+    pub nano_aiu: Option<f64>,
+    pub ai_credits_status: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub api_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessContextUsageEvent {
+    pub subagent_id: Option<String>,
+    pub current_tokens: u64,
+    pub token_limit: u64,
+    pub messages_length: u64,
+    pub system_tokens: Option<u64>,
+    pub conversation_tokens: Option<u64>,
+    pub tool_definitions_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,5 +245,15 @@ pub trait AgentHarness: Send + Sync {
 
     async fn list_native_models(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    async fn copilot_quota(&self) -> Result<AccountQuotaResponse> {
+        Ok(AccountQuotaResponse {
+            available: false,
+            mode: "unavailable".to_string(),
+            note: Some("Account quota is not supported by this harness".to_string()),
+            snapshots: Vec::new(),
+            fetched_at: chrono::Utc::now(),
+        })
     }
 }

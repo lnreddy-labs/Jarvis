@@ -692,12 +692,9 @@ impl KnowledgeBase {
         let index_excerpt: String = index_md.trim().chars().take(3000).collect();
 
         format!(
-            "\n\n## Personal Knowledge Base (LLM Wiki) & Memory Tools\n\
-             The user's persistent Markdown Knowledge Base lives at `{root_str}` and is paired with fast atomic SQLite memory.\n\
-             - **Prefer the dedicated tools**: `jarvis_memory_search` (unified memory + wiki recall), `jarvis_memory_save` / `jarvis_memory_delete` (atomic preferences/facts), `jarvis_kb_overview`, `jarvis_kb_read`, `jarvis_kb_write` (auto-rebuilds `index.md` & appends `log.md`), `jarvis_kb_ingest` (immutable `raw/` sources), and `jarvis_kb_lint`.\n\
-             - **Recall first**: Consult the index below or call `jarvis_memory_search` + `jarvis_kb_read` before asking the user to repeat known preferences, project details, or conventions.\n\
-             - **Learn proactively & cleanly**: Save durable user preferences/corrections via `jarvis_memory_save` (stable keys like `pref.*`, `user.*`, `stack.*`), and compile richer project/entity/concept/synthesis notes into `wiki/` via `jarvis_kb_write` with YAML frontmatter (`title`, `summary`, `tags`, `updated`) and `[[wikilinks]]`. Never modify `raw/` sources and never store secrets/tokens.\n\n\
-             ### Current Knowledge Index\n\
+            "\n\n## Personal Knowledge Base (`{root_str}`)\n\
+             Use `jarvis_memory_search`/`jarvis_memory_save`/`jarvis_memory_delete` for atomic facts/prefs (`user.*`, `pref.*`, `stack.*`), and `jarvis_kb_read`/`jarvis_kb_write`/`jarvis_kb_ingest`/`jarvis_kb_lint` for `wiki/` pages (YAML frontmatter + `[[wikilinks]]`; `raw/` is immutable; never store secrets).\n\n\
+             ### Knowledge Index\n\
              {index_excerpt}"
         )
     }

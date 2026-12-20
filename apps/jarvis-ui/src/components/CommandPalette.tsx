@@ -102,6 +102,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => onNavigate("traces"),
       },
       {
+        id: "nav-usage",
+        group: "Navigation",
+        label: "Open Usage & Quota",
+        hint: "Tokens, credits & Copilot quota",
+        run: () => onNavigate("usage"),
+      },
+      {
         id: "nav-studio",
         group: "Navigation",
         label: "Open AGENT.md Studio / Create New Agent",
