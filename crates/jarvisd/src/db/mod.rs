@@ -2572,6 +2572,44 @@ impl Database {
         Ok(Some(current))
     }
 
+    pub fn update_swarm_worker_model(
+        &self,
+        worker_id: &str,
+        model: &str,
+    ) -> Result<Option<SwarmWorkerRecord>> {
+        let Some(mut current) = self.get_swarm_worker(worker_id)? else {
+            return Ok(None);
+        };
+        let clean_model = model.trim().to_string();
+        current.model = Some(clean_model.clone());
+        current.updated_at = Utc::now();
+        let now_str = current.updated_at.to_rfc3339();
+        {
+            let mut conn = self.conn.lock().expect("db mutex poisoned");
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE swarm_workers
+                 SET model = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![clean_model, now_str, worker_id],
+            )?;
+            tx.execute(
+                "UPDATE threads
+                 SET model = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![clean_model, now_str, current.thread_id],
+            )?;
+            tx.execute(
+                "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
+                params![now_str, current.swarm_id],
+            )?;
+            tx.commit()?;
+        }
+        Ok(Some(current))
+    }
+
     pub fn post_swarm_message(
         &self,
         swarm_id: &str,
@@ -4220,6 +4258,58 @@ mod tests {
         db.update_run(&run.id, RunStatus::Completed, 2, None)
             .unwrap();
         assert!(!db.has_active_run_for_thread(&coord_thread.id).unwrap());
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn update_swarm_worker_model_updates_worker_and_thread_model() {
+        let path = temp_db_path("swarm-worker-model");
+        let db = Database::open(&path).expect("open db");
+        let worker_thread = db
+            .create_thread("jarvis", "[Swarm] Model Switch · @backend")
+            .expect("worker thread");
+        let swarm = db
+            .create_swarm("Model Switch", "Switch model live", None, None)
+            .expect("create swarm");
+        let worker = db
+            .add_swarm_worker(
+                &swarm.id,
+                "backend",
+                "jarvis",
+                "Backend",
+                Some("gpt-4.1"),
+                "inherit",
+                None,
+                &worker_thread.id,
+            )
+            .expect("add worker");
+
+        let updated = db
+            .update_swarm_worker_model(&worker.id, "claude-sonnet-4.5")
+            .expect("update worker model")
+            .expect("worker exists");
+        assert_eq!(updated.model.as_deref(), Some("claude-sonnet-4.5"));
+
+        let reloaded_worker = db
+            .get_swarm_worker(&worker.id)
+            .expect("get worker")
+            .expect("worker exists");
+        assert_eq!(reloaded_worker.model.as_deref(), Some("claude-sonnet-4.5"));
+
+        let reloaded_thread = db
+            .get_thread(&worker_thread.id)
+            .expect("get thread")
+            .expect("thread exists");
+        assert_eq!(reloaded_thread.model.as_deref(), Some("claude-sonnet-4.5"));
+
+        assert!(db
+            .update_swarm_worker_model("nonexistent-worker", "gpt-5")
+            .expect("update missing")
+            .is_none());
 
         drop(db);
         let _ = fs::remove_file(&path);

@@ -1,9 +1,11 @@
 use crate::db::{derive_thread_title_from_prompt, CreateThreadOptions};
 use crate::runtime::AgentRuntime;
 use anyhow::{anyhow, Result};
+use chrono::Utc;
 use jarvis_core::{
-    AddSwarmWorkerRequest, BusEvent, CorrelationContext, CreateSwarmRequest, EventKind, RunStatus,
-    SwarmDetailResponse, SwarmMessageRecord, SwarmRecord, SwarmWorkerRecord,
+    AddSwarmWorkerRequest, BusEvent, CorrelationContext, CreateSwarmRequest, EventKind,
+    MergeSwarmWorktreeRequest, MergeSwarmWorktreeResponse, RunStatus, SwarmDetailResponse,
+    SwarmMessageRecord, SwarmRecord, SwarmWorkerRecord, SwarmWorktreeDiffResponse,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -63,6 +65,17 @@ pub fn should_wake_coordinator(
         return false;
     }
     true
+}
+
+/// Returns `true` if any unread board message from another sender mentions `@all`
+/// or this worker's `roster_name` (case-insensitive).
+pub fn has_queued_worker_mentions(messages: &[SwarmMessageRecord], roster_name: &str) -> bool {
+    messages.iter().any(|m| {
+        !m.sender.eq_ignore_ascii_case(roster_name)
+            && m.mentions
+                .iter()
+                .any(|x| x == "all" || x.eq_ignore_ascii_case(roster_name))
+    })
 }
 
 /// Extracts deduplicated lowercase `@name` mentions from a swarm board message,
@@ -643,7 +656,7 @@ pub async fn post_board_message(
     content: &str,
     kind: &str,
 ) -> Result<SwarmMessageRecord> {
-    post_board_message_internal(rt, swarm_id, sender, content, kind, true).await
+    post_board_message_internal(rt, swarm_id, sender, content, kind, true, true).await
 }
 
 async fn post_board_message_internal(
@@ -652,6 +665,7 @@ async fn post_board_message_internal(
     sender: &str,
     content: &str,
     kind: &str,
+    trigger_worker_wakes: bool,
     trigger_coordinator_wakeup: bool,
 ) -> Result<SwarmMessageRecord> {
     let swarm = rt
@@ -698,7 +712,7 @@ async fn post_board_message_internal(
     ));
 
     // Wake mentioned workers (or all non-stopped workers on @all) when swarm is active
-    if swarm.status == "active" && !mentions.is_empty() {
+    if trigger_worker_wakes && swarm.status == "active" && !mentions.is_empty() {
         let wake_all = mentions.iter().any(|m| m == "all");
         let workers = rt.db.list_swarm_workers(swarm_id)?;
         for worker in workers {
@@ -1001,11 +1015,23 @@ async fn run_coordinator_wakeup(
     }
 }
 
+const MAX_QUEUED_CONTINUATIONS: u8 = 5;
+
 fn trigger_worker_turn<'a>(
     rt: &'a Arc<AgentRuntime>,
     swarm: &'a SwarmRecord,
     worker: &'a SwarmWorkerRecord,
     latest_seq: i64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    trigger_worker_turn_with_depth(rt, swarm, worker, latest_seq, 0)
+}
+
+fn trigger_worker_turn_with_depth<'a>(
+    rt: &'a Arc<AgentRuntime>,
+    swarm: &'a SwarmRecord,
+    worker: &'a SwarmWorkerRecord,
+    latest_seq: i64,
+    queued_depth: u8,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
     let unread = rt
@@ -1238,9 +1264,68 @@ fn trigger_worker_turn<'a>(
                 &roster_name,
                 &board_text,
                 auto_kind,
+                true,
                 false,
             )
             .await;
+        }
+
+        // Gap 1: Queued mid-flight steer — if another agent/coordinator/user mentioned this
+        // worker (or @all) while its turn was executing, immediately launch a follow-up turn
+        // and defer coordinator wakeup until the queued steer also finishes.
+        if next_status != "stopped"
+            && next_status != "error"
+            && queued_depth < MAX_QUEUED_CONTINUATIONS
+        {
+            if let Some(latest_swarm) = rt_watch.db.get_swarm(&swarm_id).ok().flatten() {
+                if latest_swarm.status == "active" {
+                    let queued_msgs = rt_watch
+                        .db
+                        .list_swarm_messages(&swarm_id, Some(seq_before_turn), 50)
+                        .unwrap_or_default();
+                    let latest_queued_seq = queued_msgs
+                        .last()
+                        .map(|m| m.seq)
+                        .unwrap_or(seq_before_turn);
+                    if latest_queued_seq > seq_before_turn
+                        && has_queued_worker_mentions(&queued_msgs, &roster_name)
+                    {
+                        if let Some(refreshed_worker) =
+                            rt_watch.db.get_swarm_worker(&worker_id).ok().flatten()
+                        {
+                            if refreshed_worker.status != "stopped" {
+                                info!(
+                                    swarm_id = %swarm_id,
+                                    worker = %roster_name,
+                                    seq_before_turn,
+                                    latest_queued_seq,
+                                    queued_depth = queued_depth + 1,
+                                    "Launching queued mid-flight steer turn for swarm worker"
+                                );
+                                match trigger_worker_turn_with_depth(
+                                    &rt_watch,
+                                    &latest_swarm,
+                                    &refreshed_worker,
+                                    latest_queued_seq,
+                                    queued_depth + 1,
+                                )
+                                .await
+                                {
+                                    Ok(()) => return,
+                                    Err(err) => {
+                                        warn!(
+                                            swarm_id = %swarm_id,
+                                            worker = %roster_name,
+                                            %err,
+                                            "Failed to trigger queued steer turn for swarm worker"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if next_status != "stopped" {
@@ -1386,6 +1471,799 @@ fn truncate_summary(raw: &str, max_chars: usize) -> String {
     }
     let head: String = compact.chars().take(max_chars).collect();
     format!("{head}…")
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Stall Watchdog (Gap 2)
+// ---------------------------------------------------------------------------
+
+const WORKER_STALL_THRESHOLD_SECS: i64 = 300;
+const MISSED_COORDINATOR_WAKE_THRESHOLD_SECS: i64 = 45;
+
+/// Spawns the background Swarm stall & orphan-recovery watchdog (ticks every 30s).
+/// Performs zero work when no swarms are `"active"`.
+pub fn spawn_swarm_watchdog(rt: Arc<AgentRuntime>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut alerted: HashSet<String> = HashSet::new();
+
+        loop {
+            interval.tick().await;
+            run_swarm_watchdog_tick(&rt, &mut alerted).await;
+        }
+    });
+}
+
+pub(crate) async fn run_swarm_watchdog_tick(
+    rt: &Arc<AgentRuntime>,
+    alerted: &mut HashSet<String>,
+) {
+    let swarms = match rt.db.list_swarms() {
+        Ok(list) => list,
+        Err(err) => {
+            warn!(%err, "Swarm watchdog failed to list swarms");
+            return;
+        }
+    };
+
+    let active_swarms: Vec<SwarmRecord> = swarms
+        .into_iter()
+        .filter(|s| s.status == "active")
+        .collect();
+
+    if active_swarms.is_empty() {
+        alerted.clear();
+        return;
+    }
+
+    let active_ids: HashSet<&str> = active_swarms.iter().map(|s| s.id.as_str()).collect();
+    alerted.retain(|key| {
+        key.split(':')
+            .nth(1)
+            .map(|sid| active_ids.contains(sid))
+            .unwrap_or(false)
+    });
+
+    let now = Utc::now();
+
+    for swarm in active_swarms {
+        let mut live_working_count = 0usize;
+
+        // 1. Orphaned / Stalled Worker check
+        for worker in &swarm.workers {
+            if worker.status != "working" {
+                continue;
+            }
+
+            let is_live = match worker.active_run_id.as_deref() {
+                Some(rid) => {
+                    let in_cancels = rt
+                        .active_cancels
+                        .read()
+                        .map(|g| g.contains_key(rid))
+                        .unwrap_or(false);
+                    if in_cancels {
+                        true
+                    } else {
+                        matches!(
+                            rt.db.get_run(rid).ok().flatten().map(|r| r.status),
+                            Some(
+                                RunStatus::Running
+                                    | RunStatus::WaitingApproval
+                                    | RunStatus::WaitingInput
+                                    | RunStatus::WaitingAuth
+                            )
+                        )
+                    }
+                }
+                None => false,
+            };
+
+            if !is_live {
+                warn!(
+                    swarm_id = %swarm.id,
+                    worker = %worker.roster_name,
+                    active_run_id = ?worker.active_run_id,
+                    "Watchdog recovering orphaned swarm worker run"
+                );
+                if let Ok(Some(updated)) = rt.db.update_swarm_worker_state(
+                    &worker.id,
+                    Some("error"),
+                    Some(None),
+                    None,
+                    Some(Some(
+                        "Worker run ended unexpectedly (recovered by watchdog).",
+                    )),
+                ) {
+                    let _ = rt.bus.publish(BusEvent::new(
+                        format!("swarm.{}.worker", swarm.id),
+                        EventKind::SwarmWorkerUpdated,
+                        Some(updated.agent_id.clone()),
+                        Some(updated.thread_id.clone()),
+                        None,
+                        CorrelationContext::root(),
+                        json!({ "swarm_id": swarm.id, "worker": updated }),
+                    ));
+                }
+                let msg = format!(
+                    "[watchdog] @coordinator Worker @{} run ended unexpectedly.",
+                    worker.roster_name
+                );
+                let _ = post_board_message_internal(
+                    rt, &swarm.id, "watchdog", &msg, "update", false, false,
+                )
+                .await;
+                schedule_coordinator_wakeup(Arc::clone(rt), swarm.id.clone(), true);
+                continue;
+            }
+
+            live_working_count += 1;
+
+            if (now - worker.updated_at).num_seconds() >= WORKER_STALL_THRESHOLD_SECS {
+                let run_key = worker.active_run_id.as_deref().unwrap_or("none");
+                let alert_key = format!("stall:{}:{}:{}", swarm.id, worker.id, run_key);
+                if alerted.insert(alert_key) {
+                    warn!(
+                        swarm_id = %swarm.id,
+                        worker = %worker.roster_name,
+                        run_id = %run_key,
+                        "Watchdog detected stalled swarm worker (>5m without update)"
+                    );
+                    let msg = format!(
+                        "[watchdog] @coordinator Worker @{} has been running for over 5 minutes without posting an update — check its thread via jarvis_swarm_read_worker or stop/redirect it.",
+                        worker.roster_name
+                    );
+                    let _ = post_board_message_internal(
+                        rt, &swarm.id, "watchdog", &msg, "update", false, false,
+                    )
+                    .await;
+                    schedule_coordinator_wakeup(Arc::clone(rt), swarm.id.clone(), true);
+                }
+            }
+        }
+
+        // 2. Missed Coordinator Wakeup safety net
+        if live_working_count == 0 && !swarm.workers.is_empty() {
+            if let Some(coord_tid) = swarm
+                .coordinator_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let latest_seq = rt.db.get_swarm_latest_seq(&swarm.id).unwrap_or(0);
+                let coord_seen = rt.db.get_swarm_coordinator_seen_seq(&swarm.id).unwrap_or(0);
+                if latest_seq > coord_seen
+                    && !rt.db.has_active_run_for_thread(coord_tid).unwrap_or(false)
+                {
+                    let unread = rt
+                        .db
+                        .list_swarm_messages(&swarm.id, Some(coord_seen), 200)
+                        .unwrap_or_default();
+                    if let Some(latest_msg) = unread.last() {
+                        if (now - latest_msg.created_at).num_seconds()
+                            >= MISSED_COORDINATOR_WAKE_THRESHOLD_SECS
+                        {
+                            let alert_key = format!("missed_coord:{}:{}", swarm.id, latest_seq);
+                            if alerted.insert(alert_key) {
+                                info!(
+                                    swarm_id = %swarm.id,
+                                    latest_seq,
+                                    coord_seen,
+                                    "Watchdog firing missed coordinator wakeup safety net"
+                                );
+                                schedule_coordinator_wakeup(
+                                    Arc::clone(rt),
+                                    swarm.id.clone(),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worktree Diff / Merge & Live Worker Model Switching (Gap 3)
+// ---------------------------------------------------------------------------
+
+const MAX_WORKTREE_DIFF_CHARS: usize = 48_000;
+
+fn normalize_worker_lookup(raw: &str) -> &str {
+    raw.trim().trim_start_matches('@').trim()
+}
+
+fn resolve_validated_worktree(
+    rt: &AgentRuntime,
+    swarm_id: &str,
+    worker_id_or_roster: &str,
+) -> Result<(SwarmRecord, SwarmWorkerRecord, PathBuf)> {
+    let swarm = rt
+        .db
+        .get_swarm(swarm_id)?
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
+    let worker_key = normalize_worker_lookup(worker_id_or_roster);
+    let worker = rt
+        .db
+        .find_swarm_worker(swarm_id, worker_key)?
+        .ok_or_else(|| {
+            anyhow!("worker `{worker_id_or_roster}` not found in swarm `{swarm_id}`")
+        })?;
+
+    if worker.workspace_mode != "worktree" {
+        return Err(anyhow!(
+            "worker `@{}` is running in `{}` mode (no isolated git worktree)",
+            worker.roster_name,
+            worker.workspace_mode
+        ));
+    }
+
+    let wt_str = worker
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!("worker `@{}` does not have a worktree path", worker.roster_name)
+        })?;
+
+    if !wt_str.contains(".jarvis-worktrees") {
+        return Err(anyhow!(
+            "refusing to operate on worktree path outside `.jarvis-worktrees`"
+        ));
+    }
+
+    let wt_path = PathBuf::from(wt_str);
+    if !wt_path.is_dir() {
+        return Err(anyhow!(
+            "worktree directory `{wt_str}` does not exist on disk"
+        ));
+    }
+
+    Ok((swarm, worker, wt_path))
+}
+
+fn parse_porcelain_changed_files(porcelain: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in porcelain.lines() {
+        let stripped = line.trim_end_matches('\r');
+        if stripped.len() < 3 {
+            continue;
+        }
+        let path_part = stripped[3..].trim();
+        if !path_part.is_empty() {
+            files.push(path_part.trim_matches('"').to_string());
+        }
+    }
+    files
+}
+
+fn truncate_diff_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let head: String = raw.chars().take(max_chars).collect();
+    format!("{head}\n\n... [diff truncated at {max_chars} characters]")
+}
+
+fn is_git_identity_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("author identity unknown")
+        || lower.contains("please tell me who you are")
+        || lower.contains("unable to auto-detect email address")
+        || lower.contains("user.name")
+        || lower.contains("user.email")
+}
+
+pub fn get_worker_worktree_diff(
+    rt: &AgentRuntime,
+    swarm_id: &str,
+    worker_id_or_roster: &str,
+) -> Result<SwarmWorktreeDiffResponse> {
+    let (swarm, worker, wt_path) = resolve_validated_worktree(rt, swarm_id, worker_id_or_roster)?;
+
+    let status_out = Command::new("git")
+        .arg("-C")
+        .arg(&wt_path)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| anyhow!("failed to run `git status --porcelain`: {e}"))?;
+    if !status_out.status.success() {
+        return Err(anyhow!(
+            "git status failed in worktree: {}",
+            String::from_utf8_lossy(&status_out.stderr).trim()
+        ));
+    }
+    let porcelain = String::from_utf8_lossy(&status_out.stdout).to_string();
+    let changed_files = parse_porcelain_changed_files(&porcelain);
+
+    let stat_out = Command::new("git")
+        .arg("-C")
+        .arg(&wt_path)
+        .args(["diff", "--stat", "HEAD"])
+        .output()
+        .map_err(|e| anyhow!("failed to run `git diff --stat HEAD`: {e}"))?;
+    let mut stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_string();
+
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(&wt_path)
+        .args(["diff", "HEAD"])
+        .output()
+        .map_err(|e| anyhow!("failed to run `git diff HEAD`: {e}"))?;
+    let uncommitted_diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
+
+    let mut has_commits_ahead = false;
+    let mut diff_sections: Vec<String> = Vec::new();
+
+    if let Some(repo_dir) = swarm
+        .working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(head_out) = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+        {
+            if head_out.status.success() {
+                let main_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+                if !main_head.is_empty() {
+                    let range = format!("{main_head}..HEAD");
+                    if let Ok(log_out) = Command::new("git")
+                        .arg("-C")
+                        .arg(&wt_path)
+                        .args(["log", "--oneline", &range])
+                        .output()
+                    {
+                        if log_out.status.success() {
+                            let log_txt =
+                                String::from_utf8_lossy(&log_out.stdout).trim().to_string();
+                            if !log_txt.is_empty() {
+                                has_commits_ahead = true;
+                                diff_sections
+                                    .push(format!("Commits ahead of main HEAD:\n{log_txt}"));
+
+                                if let Ok(commit_stat_out) = Command::new("git")
+                                    .arg("-C")
+                                    .arg(&wt_path)
+                                    .args(["diff", "--stat", &main_head])
+                                    .output()
+                                {
+                                    if commit_stat_out.status.success() {
+                                        let combined_stat =
+                                            String::from_utf8_lossy(&commit_stat_out.stdout)
+                                                .trim()
+                                                .to_string();
+                                        if !combined_stat.is_empty() {
+                                            stat = combined_stat;
+                                        }
+                                    }
+                                }
+
+                                if let Ok(commit_diff_out) = Command::new("git")
+                                    .arg("-C")
+                                    .arg(&wt_path)
+                                    .args(["diff", &main_head])
+                                    .output()
+                                {
+                                    if commit_diff_out.status.success() {
+                                        let combined =
+                                            String::from_utf8_lossy(&commit_diff_out.stdout)
+                                                .to_string();
+                                        if !combined.trim().is_empty() {
+                                            diff_sections.push(combined);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_commits_ahead && !uncommitted_diff.trim().is_empty() {
+        diff_sections.push(uncommitted_diff);
+    }
+
+    let untracked: Vec<String> = porcelain
+        .lines()
+        .filter_map(|line| {
+            let s = line.trim_end_matches('\r');
+            s.strip_prefix("?? ")
+                .map(|p| p.trim().trim_matches('"').to_string())
+        })
+        .collect();
+    if !untracked.is_empty() {
+        diff_sections.push(format!("Untracked files:\n{}", untracked.join("\n")));
+    }
+
+    let combined_diff = truncate_diff_chars(&diff_sections.join("\n\n"), MAX_WORKTREE_DIFF_CHARS);
+    let has_changes =
+        !changed_files.is_empty() || !combined_diff.trim().is_empty() || has_commits_ahead;
+
+    Ok(SwarmWorktreeDiffResponse {
+        swarm_id: swarm.id,
+        worker_id: worker.id,
+        roster_name: worker.roster_name,
+        worktree_path: wt_path.to_string_lossy().to_string(),
+        changed_files,
+        stat,
+        diff: combined_diff,
+        has_changes,
+    })
+}
+
+pub async fn merge_worker_worktree(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    worker_id_or_roster: &str,
+    req: MergeSwarmWorktreeRequest,
+) -> Result<MergeSwarmWorktreeResponse> {
+    let (swarm, worker, wt_path) = resolve_validated_worktree(rt, swarm_id, worker_id_or_roster)?;
+
+    let repo_dir_str = swarm
+        .working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` does not have a working directory"))?;
+    let repo_dir = PathBuf::from(repo_dir_str);
+
+    let git_check = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map_err(|e| anyhow!("failed to invoke git on main workspace: {e}"))?;
+    if !git_check.status.success()
+        || String::from_utf8_lossy(&git_check.stdout).trim() != "true"
+    {
+        return Err(anyhow!(
+            "swarm working directory `{repo_dir_str}` is not a git repository"
+        ));
+    }
+
+    let main_head_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| anyhow!("failed to resolve main HEAD: {e}"))?;
+    if !main_head_out.status.success() {
+        return Err(anyhow!(
+            "failed to resolve main repo HEAD: {}",
+            String::from_utf8_lossy(&main_head_out.stderr).trim()
+        ));
+    }
+    let main_head = String::from_utf8_lossy(&main_head_out.stdout)
+        .trim()
+        .to_string();
+
+    // Auto-stage and commit any uncommitted changes inside the worker's worktree
+    let wt_status = Command::new("git")
+        .arg("-C")
+        .arg(&wt_path)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| anyhow!("failed to check worktree status: {e}"))?;
+    if !wt_status.status.success() {
+        return Err(anyhow!(
+            "git status failed in worktree: {}",
+            String::from_utf8_lossy(&wt_status.stderr).trim()
+        ));
+    }
+    if !String::from_utf8_lossy(&wt_status.stdout).trim().is_empty() {
+        let add_out = Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["add", "-A"])
+            .output()
+            .map_err(|e| anyhow!("failed to stage worktree changes: {e}"))?;
+        if !add_out.status.success() {
+            return Err(anyhow!(
+                "git add -A failed in worktree: {}",
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            ));
+        }
+
+        let commit_msg = req
+            .commit_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Swarm @{}: {}", worker.roster_name, swarm.title));
+
+        let commit_out = Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["commit", "-m", &commit_msg])
+            .output()
+            .map_err(|e| anyhow!("failed to commit worktree changes: {e}"))?;
+
+        if !commit_out.status.success() {
+            let stderr = String::from_utf8_lossy(&commit_out.stderr).to_string();
+            if is_git_identity_error(&stderr) {
+                let fallback_out = Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_path)
+                    .args([
+                        "-c",
+                        "user.name=Jarvis",
+                        "-c",
+                        "user.email=jarvis@local",
+                        "commit",
+                        "-m",
+                        &commit_msg,
+                    ])
+                    .output()
+                    .map_err(|e| anyhow!("failed to commit worktree changes (fallback): {e}"))?;
+                if !fallback_out.status.success() {
+                    return Err(anyhow!(
+                        "git commit failed in worktree: {}",
+                        String::from_utf8_lossy(&fallback_out.stderr).trim()
+                    ));
+                }
+            } else {
+                return Err(anyhow!("git commit failed in worktree: {}", stderr.trim()));
+            }
+        }
+    }
+
+    // Collect commits to cherry-pick onto main workspace
+    let rev_range = format!("{main_head}..HEAD");
+    let rev_list_out = Command::new("git")
+        .arg("-C")
+        .arg(&wt_path)
+        .args(["rev-list", "--reverse", &rev_range])
+        .output()
+        .map_err(|e| anyhow!("failed to list worktree commits: {e}"))?;
+    if !rev_list_out.status.success() {
+        return Err(anyhow!(
+            "git rev-list failed in worktree: {}",
+            String::from_utf8_lossy(&rev_list_out.stderr).trim()
+        ));
+    }
+
+    let commits: Vec<String> = String::from_utf8_lossy(&rev_list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    if commits.is_empty() {
+        return Ok(MergeSwarmWorktreeResponse {
+            merged: false,
+            commit_sha: None,
+            summary: "No new changes or commits to merge from this worktree.".to_string(),
+            conflicts: Vec::new(),
+        });
+    }
+
+    let mut cp_cmd = Command::new("git");
+    cp_cmd.arg("-C").arg(&repo_dir).arg("cherry-pick");
+    for sha in &commits {
+        cp_cmd.arg(sha);
+    }
+    let mut cp_out = cp_cmd
+        .output()
+        .map_err(|e| anyhow!("failed to run git cherry-pick: {e}"))?;
+
+    if !cp_out.status.success() {
+        let stderr = String::from_utf8_lossy(&cp_out.stderr).to_string();
+        let conflict_out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["diff", "--name-only", "--diff-filter=U"])
+            .output();
+        let conflicts: Vec<String> = conflict_out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if conflicts.is_empty() && is_git_identity_error(&stderr) {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(["cherry-pick", "--abort"])
+                .output();
+            let mut retry_cmd = Command::new("git");
+            retry_cmd.arg("-C").arg(&repo_dir).args([
+                "-c",
+                "user.name=Jarvis",
+                "-c",
+                "user.email=jarvis@local",
+                "cherry-pick",
+            ]);
+            for sha in &commits {
+                retry_cmd.arg(sha);
+            }
+            cp_out = retry_cmd
+                .output()
+                .map_err(|e| anyhow!("failed to retry git cherry-pick: {e}"))?;
+        } else {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(["cherry-pick", "--abort"])
+                .output();
+            let summary = if conflicts.is_empty() {
+                format!("Merge aborted: {}", stderr.trim())
+            } else {
+                format!(
+                    "Merge aborted due to {} conflicting file(s): {}",
+                    conflicts.len(),
+                    conflicts.join(", ")
+                )
+            };
+            return Ok(MergeSwarmWorktreeResponse {
+                merged: false,
+                commit_sha: None,
+                summary,
+                conflicts,
+            });
+        }
+    }
+
+    if !cp_out.status.success() {
+        let stderr = String::from_utf8_lossy(&cp_out.stderr).to_string();
+        let conflicts: Vec<String> = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["diff", "--name-only", "--diff-filter=U"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["cherry-pick", "--abort"])
+            .output();
+        let summary = if conflicts.is_empty() {
+            format!("Merge aborted: {}", stderr.trim())
+        } else {
+            format!(
+                "Merge aborted due to {} conflicting file(s): {}",
+                conflicts.len(),
+                conflicts.join(", ")
+            )
+        };
+        return Ok(MergeSwarmWorktreeResponse {
+            merged: false,
+            commit_sha: None,
+            summary,
+            conflicts,
+        });
+    }
+
+    let new_head_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| anyhow!("failed to read new main HEAD: {e}"))?;
+    let new_sha = String::from_utf8_lossy(&new_head_out.stdout)
+        .trim()
+        .to_string();
+    let short_sha: String = new_sha.chars().take(7).collect();
+
+    if req.cleanup_worktree {
+        let wt_str = wt_path.to_string_lossy().to_string();
+        remove_git_worktree(swarm.working_directory.as_deref(), &wt_str, true);
+    }
+
+    let board_note = format!(
+        "[merge] Merged @{} worktree ({}) into main workspace.",
+        worker.roster_name, short_sha
+    );
+    let _ = post_board_message_internal(
+        rt,
+        swarm_id,
+        "coordinator",
+        &board_note,
+        "update",
+        false,
+        false,
+    )
+    .await;
+
+    Ok(MergeSwarmWorktreeResponse {
+        merged: true,
+        commit_sha: Some(new_sha),
+        summary: format!(
+            "Merged {} commit(s) from @{} ({}) into main workspace.",
+            commits.len(),
+            worker.roster_name,
+            short_sha
+        ),
+        conflicts: Vec::new(),
+    })
+}
+
+pub async fn set_worker_model(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    worker_id_or_roster: &str,
+    model: &str,
+    reason: Option<&str>,
+) -> Result<SwarmWorkerRecord> {
+    let clean_model = model.trim();
+    if clean_model.is_empty() {
+        return Err(anyhow!("`model` must not be empty"));
+    }
+
+    let _swarm = rt
+        .db
+        .get_swarm(swarm_id)?
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
+    let worker_key = normalize_worker_lookup(worker_id_or_roster);
+    let worker = rt
+        .db
+        .find_swarm_worker(swarm_id, worker_key)?
+        .ok_or_else(|| {
+            anyhow!("worker `{worker_id_or_roster}` not found in swarm `{swarm_id}`")
+        })?;
+
+    let updated = rt
+        .db
+        .update_swarm_worker_model(&worker.id, clean_model)?
+        .ok_or_else(|| anyhow!("worker `{}` disappeared", worker.id))?;
+
+    let _ = rt.bus.publish(BusEvent::new(
+        format!("swarm.{swarm_id}.worker"),
+        EventKind::SwarmWorkerUpdated,
+        Some(updated.agent_id.clone()),
+        Some(updated.thread_id.clone()),
+        None,
+        CorrelationContext::root(),
+        json!({ "swarm_id": swarm_id, "worker": updated }),
+    ));
+
+    let note = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!(
+            "Switched @{} model to `{}` ({})",
+            updated.roster_name, clean_model, r
+        ),
+        None => format!("Switched @{} model to `{}`", updated.roster_name, clean_model),
+    };
+    let _ = post_board_message_internal(
+        rt,
+        swarm_id,
+        "coordinator",
+        &note,
+        "update",
+        false,
+        false,
+    )
+    .await;
+
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -1689,6 +2567,296 @@ mod tests {
         assert!(db.get_thread(&coord_thread.id).unwrap().is_some());
         let recorded = deleted_sessions.lock().unwrap().clone();
         assert_eq!(recorded, vec!["sess-worker-1".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_worker_mentions_detects_peer_coordinator_and_all_but_ignores_self() {
+        let now = Utc::now();
+        let make_msg = |seq: i64, sender: &str, mentions: &[&str]| SwarmMessageRecord {
+            id: format!("m-{seq}"),
+            swarm_id: "sw-1".into(),
+            seq,
+            sender: sender.into(),
+            mentions: mentions.iter().map(|s| s.to_string()).collect(),
+            content: String::new(),
+            kind: "update".into(),
+            created_at: now,
+        };
+
+        // Worker's own post mentioning itself or @all must NOT re-trigger itself
+        assert!(!has_queued_worker_mentions(
+            &[
+                make_msg(2, "backend", &["backend"]),
+                make_msg(3, "BACKEND", &["all"]),
+            ],
+            "backend"
+        ));
+
+        // Unrelated peer mention must NOT trigger this worker
+        assert!(!has_queued_worker_mentions(
+            &[make_msg(2, "coordinator", &["frontend"])],
+            "backend"
+        ));
+
+        // Direct mention from coordinator or peer triggers queued steer
+        assert!(has_queued_worker_mentions(
+            &[make_msg(2, "coordinator", &["backend"])],
+            "backend"
+        ));
+        assert!(has_queued_worker_mentions(
+            &[make_msg(2, "verifier", &["BACKEND"])],
+            "backend"
+        ));
+
+        // @all broadcast from another sender triggers queued steer
+        assert!(has_queued_worker_mentions(
+            &[make_msg(2, "user", &["all"])],
+            "backend"
+        ));
+    }
+
+    #[tokio::test]
+    async fn worktree_diff_merge_and_live_model_switch_end_to_end() {
+        use crate::bus::EventBus;
+        use crate::db::Database;
+        use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+        use crate::mcp_store::McpStore;
+        use crate::wiki::KnowledgeBase;
+        use async_trait::async_trait;
+        use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+        use tokio::sync::mpsc;
+
+        struct NoopHarness;
+
+        #[async_trait]
+        impl AgentHarness for NoopHarness {
+            fn name(&self) -> &str {
+                "copilot"
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    filesystem: false,
+                    shell: false,
+                    mcp: false,
+                    subagents: false,
+                    streaming: false,
+                    approvals: false,
+                    clarifications: false,
+                    infinite_sessions: false,
+                }
+            }
+            async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+                Ok(Vec::new())
+            }
+            async fn send_turn(
+                &self,
+                req: HarnessTurnRequest,
+                _tx: mpsc::UnboundedSender<HarnessEvent>,
+            ) -> Result<HarnessTurnResult> {
+                Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "ok".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                })
+            }
+            async fn respond_permission(
+                &self,
+                _: &str,
+                _: bool,
+                _: &str,
+                _: Option<String>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn configure_session(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_user_input(
+                &self,
+                _: &str,
+                _: String,
+                _: bool,
+                _: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_tool_invocation(
+                &self,
+                _: &str,
+                _: bool,
+                _: String,
+                _: Option<String>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_session(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("jarvis-swarm-wt-{}", uuid::Uuid::new_v4()));
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let git_ok = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.name", "Test User"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-m", "Initial commit"]);
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+        let jarvis_dir = dir.join("agents").join("jarvis");
+        std::fs::create_dir_all(&jarvis_dir).unwrap();
+        std::fs::write(
+            jarvis_dir.join("AGENT.md"),
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+        let harness: Arc<dyn AgentHarness> = Arc::new(NoopHarness);
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db.clone(),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            agents,
+        ));
+
+        let detail = create_swarm(
+            &rt,
+            CreateSwarmRequest {
+                title: Some("Worktree Merge Test".to_string()),
+                goal: "Write a file in worktree and merge it".to_string(),
+                coordinator_thread_id: None,
+                working_directory: Some(repo_dir.to_string_lossy().to_string()),
+                workers: Vec::new(),
+                auto_start_coordinator: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let worker = add_worker(
+            &rt,
+            &detail.swarm.id,
+            AddSwarmWorkerRequest {
+                roster_name: "coder".to_string(),
+                agent_id: Some("jarvis".to_string()),
+                role: Some("Coder".to_string()),
+                model: Some("gpt-4.1".to_string()),
+                workspace_mode: Some("worktree".to_string()),
+                brief: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(worker.workspace_mode, "worktree");
+        let wt_path = PathBuf::from(worker.worktree_path.as_ref().expect("worktree created"));
+        assert!(wt_path.is_dir());
+
+        // Write a new file and modify README.md inside the isolated worktree
+        std::fs::write(wt_path.join("feature.txt"), "shipped by @coder\n").unwrap();
+        std::fs::write(wt_path.join("README.md"), "hello\nfrom worktree\n").unwrap();
+
+        // 1. Inspect diff before merge
+        let diff = get_worker_worktree_diff(&rt, &detail.swarm.id, "coder").unwrap();
+        assert!(diff.has_changes);
+        assert!(diff.changed_files.iter().any(|f| f == "feature.txt"));
+        assert!(diff.changed_files.iter().any(|f| f == "README.md"));
+        assert!(diff.diff.contains("from worktree"));
+
+        // Main repo should not have the worktree file yet
+        assert!(!repo_dir.join("feature.txt").exists());
+
+        // 2. Merge worktree into main repo and clean up worktree
+        let merged = merge_worker_worktree(
+            &rt,
+            &detail.swarm.id,
+            "@coder",
+            MergeSwarmWorktreeRequest {
+                commit_message: Some("Add feature from coder worktree".to_string()),
+                cleanup_worktree: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(merged.merged, "expected merge to succeed: {:?}", merged);
+        assert!(merged.commit_sha.is_some());
+        assert!(merged.conflicts.is_empty());
+
+        // File must now exist in main repo and README.md must have the new line
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("feature.txt"))
+                .unwrap()
+                .trim(),
+            "shipped by @coder"
+        );
+        assert!(std::fs::read_to_string(repo_dir.join("README.md"))
+            .unwrap()
+            .contains("from worktree"));
+        assert!(!wt_path.exists(), "worktree should be cleaned up");
+
+        // 3. Live mid-swarm worker model switch
+        let switched = set_worker_model(
+            &rt,
+            &detail.swarm.id,
+            "coder",
+            "claude-sonnet-4.5",
+            Some("quota fallback"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(switched.model.as_deref(), Some("claude-sonnet-4.5"));
+        let worker_thread = db.get_thread(&worker.thread_id).unwrap().unwrap();
+        assert_eq!(worker_thread.model.as_deref(), Some("claude-sonnet-4.5"));
+        // Switching model must NOT wake the worker
+        assert_eq!(switched.status, "waiting");
+
+        let board = db.list_swarm_messages(&detail.swarm.id, None, 50).unwrap();
+        assert!(board.iter().any(|m| m.content.contains("[merge] Merged @coder")));
+        assert!(board
+            .iter()
+            .any(|m| m.content.contains("Switched @coder model to `claude-sonnet-4.5` (quota fallback)")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

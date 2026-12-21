@@ -22,6 +22,8 @@ import type {
   McpConfigResponse,
   McpIntegration,
   MemoryRecord,
+  MergeSwarmWorktreeRequest,
+  MergeSwarmWorktreeResponse,
   MessageRecord,
   PostSwarmMessageRequest,
   ProvidersStatusResponse,
@@ -36,11 +38,13 @@ import type {
   SwarmMessageRecord,
   SwarmRecord,
   SwarmWorkerRecord,
+  SwarmWorktreeDiffResponse,
   ThreadRecord,
   ThreadUsageResponse,
   ThreadWorkspacePatch,
   UpdateSettingsRequest,
   UpdateSwarmStatusRequest,
+  UpdateSwarmWorkerModelRequest,
   UpsertAutomationRequest,
   UpsertMcpServerRequest,
   UpsertSecretRequest,
@@ -608,6 +612,43 @@ export class JarvisClient {
       `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}/stop`,
       {
         method: "POST",
+      }
+    );
+  }
+
+  getSwarmWorkerDiff(
+    swarmId: string,
+    workerId: string
+  ): Promise<SwarmWorktreeDiffResponse> {
+    return this.request(
+      `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}/diff`
+    );
+  }
+
+  mergeSwarmWorkerWorktree(
+    swarmId: string,
+    workerId: string,
+    payload?: MergeSwarmWorktreeRequest
+  ): Promise<MergeSwarmWorktreeResponse> {
+    return this.request(
+      `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  }
+
+  updateSwarmWorkerModel(
+    swarmId: string,
+    workerId: string,
+    payload: UpdateSwarmWorkerModelRequest
+  ): Promise<SwarmWorkerRecord> {
+    return this.request(
+      `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}/model`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
       }
     );
   }

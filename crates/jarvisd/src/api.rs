@@ -29,9 +29,10 @@ use jarvis_core::config::{
 use jarvis_core::{
     AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, AgentPermissions,
     ApprovalDecisionRequest, ApprovalStatus, BusEvent, CorrelationContext, CreateMessageRequest,
-    CreateSwarmRequest, EventKind, HealthResponse, InboxEventRequest, PostSwarmMessageRequest,
-    RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest, TriggerSpec,
-    UpdateSwarmStatusRequest, UpdateThreadRequest, UpsertAutomationRequest,
+    CreateSwarmRequest, EventKind, HealthResponse, InboxEventRequest, MergeSwarmWorktreeRequest,
+    PostSwarmMessageRequest, RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest,
+    TriggerSpec, UpdateSwarmStatusRequest, UpdateSwarmWorkerModelRequest, UpdateThreadRequest,
+    UpsertAutomationRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -372,6 +373,18 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route(
             "/api/swarms/:id/workers/:worker_id/stop",
             post(stop_swarm_worker),
+        )
+        .route(
+            "/api/swarms/:id/workers/:worker_id/diff",
+            get(get_swarm_worker_diff),
+        )
+        .route(
+            "/api/swarms/:id/workers/:worker_id/merge",
+            post(merge_swarm_worker_worktree),
+        )
+        .route(
+            "/api/swarms/:id/workers/:worker_id/model",
+            patch(update_swarm_worker_model),
         )
         .route("/api/swarms/:id/messages", post(post_swarm_message))
         .route("/api/workspace/tree", get(workspace_tree))
@@ -3787,6 +3800,71 @@ async fn stop_swarm_worker(
     Path((swarm_id, worker_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
     match crate::swarm::stop_worker(&rt, &swarm_id, &worker_id).await {
+        Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn get_swarm_worker_diff(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path((swarm_id, worker_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match crate::swarm::get_worker_worktree_diff(&rt, &swarm_id, &worker_id) {
+        Ok(diff) => (StatusCode::OK, Json(json!(diff))).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn merge_swarm_worker_worktree(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path((swarm_id, worker_id)): Path<(String, String)>,
+    req: Option<Json<MergeSwarmWorktreeRequest>>,
+) -> impl IntoResponse {
+    let payload = req.map(|Json(r)| r).unwrap_or_default();
+    match crate::swarm::merge_worker_worktree(&rt, &swarm_id, &worker_id, payload).await {
+        Ok(result) => (StatusCode::OK, Json(json!(result))).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn update_swarm_worker_model(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path((swarm_id, worker_id)): Path<(String, String)>,
+    Json(req): Json<UpdateSwarmWorkerModelRequest>,
+) -> impl IntoResponse {
+    match crate::swarm::set_worker_model(
+        &rt,
+        &swarm_id,
+        &worker_id,
+        &req.model,
+        req.reason.as_deref(),
+    )
+    .await
+    {
         Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
         Err(err) => {
             let msg = err.to_string();

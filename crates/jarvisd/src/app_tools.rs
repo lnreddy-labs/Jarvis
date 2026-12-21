@@ -7,8 +7,8 @@ use anyhow::{anyhow, Result};
 use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
     AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, ApprovalStatus, BusEvent,
-    CorrelationContext, CreateSwarmRequest, EventKind, RunRecord, RunStatus, TriggerSpec,
-    UpdateThreadRequest,
+    CorrelationContext, CreateSwarmRequest, EventKind, MergeSwarmWorktreeRequest, RunRecord,
+    RunStatus, TriggerSpec, UpdateThreadRequest,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -45,6 +45,7 @@ const READ_AND_MEMORY_TOOLS: &[&str] = &[
     "jarvis_kb_lint",
     "jarvis_swarm_read_board",
     "jarvis_swarm_read_worker",
+    "jarvis_swarm_worktree_diff",
     "jarvis_swarm_post",
 ];
 
@@ -1112,6 +1113,85 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
             true,
             false,
         ),
+        spec(
+            "jarvis_swarm_worktree_diff",
+            "Inspect Swarm Worktree Diff",
+            "Inspect changed files, diff stats, commits ahead, and unified diff for a swarm worker running in an isolated git worktree.",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "worker"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "worker": {
+                        "type": "string",
+                        "description": "Worker roster_name (with or without leading '@') or worker ID."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_swarm_merge_worktree",
+            "Merge Swarm Worktree",
+            "Commit any pending changes in a swarm worker's isolated git worktree and cherry-pick its commits into the main swarm workspace (approval-gated).",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "worker"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "worker": {
+                        "type": "string",
+                        "description": "Worker roster_name (with or without leading '@') or worker ID."
+                    },
+                    "commit_message": {
+                        "type": "string",
+                        "description": "Optional commit message if the worktree has uncommitted changes."
+                    },
+                    "cleanup_worktree": {
+                        "type": "boolean",
+                        "description": "If true, remove the isolated git worktree after a successful merge (default false)."
+                    }
+                }
+            }),
+            false,
+            false,
+        ),
+        spec(
+            "jarvis_swarm_set_worker_model",
+            "Switch Swarm Worker Model",
+            "Switch a swarm worker's model live mid-swarm (updates both the worker record and its underlying thread for subsequent turns without triggering an extra turn).",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "worker", "model"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "worker": {
+                        "type": "string",
+                        "description": "Worker roster_name (with or without leading '@') or worker ID."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "New model identifier to use for the worker."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional short reason noted on the swarm board (e.g. 'quota fallback')."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
     ]
 }
 
@@ -1158,6 +1238,9 @@ pub async fn execute_app_tool(
         "jarvis_swarm_read_worker" => tool_swarm_read_worker(rt, args),
         "jarvis_swarm_update_status" => tool_swarm_update_status(rt, args).await,
         "jarvis_swarm_stop_worker" => tool_swarm_stop_worker(rt, args).await,
+        "jarvis_swarm_worktree_diff" => tool_swarm_worktree_diff(rt, args),
+        "jarvis_swarm_merge_worktree" => tool_swarm_merge_worktree(rt, args).await,
+        "jarvis_swarm_set_worker_model" => tool_swarm_set_worker_model(rt, args).await,
         other => Err(anyhow!("unknown Jarvis app tool `{other}`")),
     }
 }
@@ -3469,6 +3552,73 @@ async fn tool_swarm_stop_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<
     }))
 }
 
+fn tool_swarm_worktree_diff(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let worker = opt_str(args, "worker")
+        .or_else(|| opt_str(args, "worker_id"))
+        .ok_or_else(|| anyhow!("`worker` is required"))?;
+
+    let diff = crate::swarm::get_worker_worktree_diff(rt, swarm_id, worker)?;
+
+    Ok(json!({
+        "diff": diff,
+        "summary": if diff.has_changes {
+            format!(
+                "Worktree for `@{}` has {} changed file(s)",
+                diff.roster_name,
+                diff.changed_files.len()
+            )
+        } else {
+            format!("Worktree for `@{}` has no changes", diff.roster_name)
+        },
+    }))
+}
+
+async fn tool_swarm_merge_worktree(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let worker = opt_str(args, "worker")
+        .or_else(|| opt_str(args, "worker_id"))
+        .ok_or_else(|| anyhow!("`worker` is required"))?;
+    let commit_message = opt_str(args, "commit_message").map(|s| s.to_string());
+    let cleanup_worktree = opt_bool(args, "cleanup_worktree").unwrap_or(false);
+
+    let result = crate::swarm::merge_worker_worktree(
+        rt,
+        swarm_id,
+        worker,
+        MergeSwarmWorktreeRequest {
+            commit_message,
+            cleanup_worktree,
+        },
+    )
+    .await?;
+
+    Ok(json!({
+        "result": result,
+        "summary": result.summary,
+    }))
+}
+
+async fn tool_swarm_set_worker_model(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let worker = opt_str(args, "worker")
+        .or_else(|| opt_str(args, "worker_id"))
+        .ok_or_else(|| anyhow!("`worker` is required"))?;
+    let model = opt_str(args, "model").ok_or_else(|| anyhow!("`model` is required"))?;
+    let reason = opt_str(args, "reason");
+
+    let updated =
+        crate::swarm::set_worker_model(rt, swarm_id, worker, model, reason).await?;
+
+    Ok(json!({
+        "worker": updated,
+        "summary": format!(
+            "Switched worker `@{}` model to `{}` in swarm `{}`",
+            updated.roster_name, model, swarm_id
+        ),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4304,14 +4454,36 @@ mod tests {
         .expect("jarvis_swarm_update_status");
         assert_eq!(updated["swarm"]["status"], "completed");
 
-        // Verify tool visibility: jarvis gets both; specialist workers get read_worker only
+        // Verify tool visibility: jarvis gets all swarm tools; specialist workers get read-only ones
         let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
-        let jarvis_tools: Vec<String> = harness_specs_for_agent(&jarvis_agent)
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let jarvis_specs = harness_specs_for_agent(&jarvis_agent);
+        let jarvis_tools: Vec<String> = jarvis_specs.iter().map(|s| s.name.clone()).collect();
         assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_read_worker"));
         assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
+        assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_worktree_diff"));
+        assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_merge_worktree"));
+        assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_set_worker_model"));
+        let merge_spec = jarvis_specs
+            .iter()
+            .find(|s| s.name == "jarvis_swarm_merge_worktree")
+            .expect("merge spec");
+        assert!(!merge_spec.skip_permission, "merge tool must require permission");
+
+        // Switch worker model via native tool
+        let switched = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_set_worker_model",
+            &json!({
+                "swarm_id": swarm_id,
+                "worker": "@analyst",
+                "model": "claude-sonnet-4.5",
+                "reason": "better code review"
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_set_worker_model");
+        assert_eq!(switched["worker"]["model"], "claude-sonnet-4.5");
 
         let mut worker_agent = jarvis_agent.clone();
         worker_agent.meta.id = "specialist-reviewer".to_string();
@@ -4321,6 +4493,9 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert!(worker_tools.iter().any(|t| t == "jarvis_swarm_read_worker"));
+        assert!(worker_tools.iter().any(|t| t == "jarvis_swarm_worktree_diff"));
         assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
+        assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_merge_worktree"));
+        assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_set_worker_model"));
     }
 }

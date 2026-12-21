@@ -4,12 +4,14 @@ import type {
   AddSwarmWorkerRequest,
   AgentSummary,
   CreateSwarmRequest,
+  MergeSwarmWorktreeResponse,
   MessageRecord,
   SwarmDetailResponse,
   SwarmMessageRecord,
   SwarmRecord,
   SwarmWorkerRecord,
   SwarmWorkspaceMode,
+  SwarmWorktreeDiffResponse,
 } from "../types/jarvis";
 import { MarkdownBody } from "./MarkdownBody";
 import { ToolStepCard } from "./ToolStepCard";
@@ -291,6 +293,25 @@ const FolderIcon: React.FC = () => (
   </svg>
 );
 
+const GitDiffIcon: React.FC = () => (
+  <svg
+    width="12"
+    height="12"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <circle cx="18" cy="18" r="3" />
+    <circle cx="6" cy="6" r="3" />
+    <path d="M13 6h3a2 2 0 0 1 2 2v7" />
+    <path d="M6 9v12" />
+  </svg>
+);
+
 export interface SwarmBoardProps {
   agents: AgentSummary[];
   availableModels?: string[];
@@ -429,6 +450,30 @@ function formatKindLabel(kind: string): string {
   return "update";
 }
 
+function getBoardEventTag(content: string): "watchdog" | "merge" | null {
+  const trimmed = content.trimStart();
+  if (/^\[watchdog\]/i.test(trimmed)) return "watchdog";
+  if (/^\[merge\]/i.test(trimmed)) return "merge";
+  return null;
+}
+
+function classifyDiffLine(line: string): "file" | "meta" | "hunk" | "add" | "del" | "ctx" {
+  if (line.startsWith("diff --git ")) return "file";
+  if (
+    line.startsWith("+++") ||
+    line.startsWith("---") ||
+    line.startsWith("index ") ||
+    line.startsWith("new file mode") ||
+    line.startsWith("deleted file mode")
+  ) {
+    return "meta";
+  }
+  if (line.startsWith("@@")) return "hunk";
+  if (line.startsWith("+")) return "add";
+  if (line.startsWith("-")) return "del";
+  return "ctx";
+}
+
 function createEmptyDraft(index: number): WorkerDraft {
   const suggestions = ["backend", "frontend", "verifier", "researcher", "docs"];
   return {
@@ -479,6 +524,21 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string | null>(null);
+
+  // Live worker model switcher + inline toast confirmation
+  const [switchingModelWorkerId, setSwitchingModelWorkerId] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  // Worktree Diff / Merge modal
+  const [diffModalWorker, setDiffModalWorker] = useState<SwarmWorkerRecord | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffData, setDiffData] = useState<SwarmWorktreeDiffResponse | null>(null);
+  const [mergeCommitMessage, setMergeCommitMessage] = useState("");
+  const [mergeCleanupWorktree, setMergeCleanupWorktree] = useState(false);
+  const [mergingWorktree, setMergingWorktree] = useState(false);
+  const [mergeResult, setMergeResult] = useState<MergeSwarmWorktreeResponse | null>(null);
 
   // Shared board composer
   const [composerText, setComposerText] = useState("");
@@ -768,17 +828,40 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     setShowJumpLatest(false);
   }, [selectedSwarmId, stageView.kind]);
 
-  // Close Launch or Add Worker modal on Escape
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3400);
+  }, []);
+
   useEffect(() => {
-    if (!launchOpen && !addWorkerOpen) return;
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Close Launch, Add Worker, or Diff/Merge modal on Escape
+  useEffect(() => {
+    if (!launchOpen && !addWorkerOpen && !diffModalWorker) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (diffModalWorker && !mergingWorktree) {
+        setDiffModalWorker(null);
+        return;
+      }
       if (launchOpen && !launching) setLaunchOpen(false);
       if (addWorkerOpen && !addingWorker) setAddWorkerOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [launchOpen, launching, addWorkerOpen, addingWorker]);
+  }, [launchOpen, launching, addWorkerOpen, addingWorker, diffModalWorker, mergingWorktree]);
 
   // Inline mission stats
   const kpis = useMemo(() => {
@@ -975,6 +1058,130 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       setStoppingWorkerId(null);
     }
   };
+
+  const handleSwitchWorkerModel = async (worker: SwarmWorkerRecord, nextModel: string) => {
+    if (!activeSwarm || switchingModelWorkerId) return;
+    const trimmed = nextModel.trim();
+    if (!trimmed || trimmed === (worker.model ?? "").trim()) return;
+    setSwitchingModelWorkerId(worker.id);
+    setError(null);
+    try {
+      const updated = await jarvisClient.updateSwarmWorkerModel(activeSwarm.id, worker.id, {
+        model: trimmed,
+      });
+      setDetail((prev) => {
+        if (!prev || prev.swarm.id !== activeSwarm.id) return prev;
+        return {
+          ...prev,
+          swarm: {
+            ...prev.swarm,
+            workers: prev.swarm.workers.map((w) => (w.id === updated.id ? updated : w)),
+          },
+        };
+      });
+      setSwarms((prev) => {
+        const next = prev.map((sw) =>
+          sw.id === activeSwarm.id
+            ? { ...sw, workers: sw.workers.map((w) => (w.id === updated.id ? updated : w)) }
+            : sw
+        );
+        onSwarmsLoaded?.(next);
+        return next;
+      });
+      showToast(`Switched @${worker.roster_name} to ${updated.model || trimmed}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to switch @${worker.roster_name} model`);
+    } finally {
+      setSwitchingModelWorkerId(null);
+    }
+  };
+
+  const fetchWorkerDiff = useCallback(async (swarmId: string, workerId: string) => {
+    setDiffLoading(true);
+    setDiffError(null);
+    try {
+      const resp = await jarvisClient.getSwarmWorkerDiff(swarmId, workerId);
+      setDiffData(resp);
+    } catch (err) {
+      setDiffError(err instanceof Error ? err.message : "Failed to load worktree diff");
+      setDiffData(null);
+    } finally {
+      setDiffLoading(false);
+    }
+  }, []);
+
+  const handleOpenDiffModal = (worker: SwarmWorkerRecord) => {
+    if (!activeSwarm) return;
+    setDiffModalWorker(worker);
+    setDiffData(null);
+    setDiffError(null);
+    setMergeCommitMessage("");
+    setMergeCleanupWorktree(false);
+    setMergeResult(null);
+    void fetchWorkerDiff(activeSwarm.id, worker.id);
+  };
+
+  const handleMergeWorktree = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSwarm || !diffModalWorker || mergingWorktree) return;
+    setMergingWorktree(true);
+    setDiffError(null);
+    setMergeResult(null);
+    try {
+      const res = await jarvisClient.mergeSwarmWorkerWorktree(
+        activeSwarm.id,
+        diffModalWorker.id,
+        {
+          commit_message: mergeCommitMessage.trim() || null,
+          cleanup_worktree: mergeCleanupWorktree,
+        }
+      );
+      setMergeResult(res);
+      void refreshActiveSwarm(activeSwarm.id, true);
+      if (res.merged) {
+        const shortSha = res.commit_sha ? res.commit_sha.slice(0, 8) : null;
+        showToast(
+          shortSha
+            ? `Merged @${diffModalWorker.roster_name} (${shortSha})`
+            : `Merged @${diffModalWorker.roster_name} into main workspace`
+        );
+        if (!mergeCleanupWorktree) {
+          void fetchWorkerDiff(activeSwarm.id, diffModalWorker.id);
+        } else {
+          setDiffData((prev) =>
+            prev ? { ...prev, has_changes: false, changed_files: [], stat: "", diff: "" } : prev
+          );
+        }
+      }
+    } catch (err) {
+      setDiffError(err instanceof Error ? err.message : "Failed to merge worktree");
+    } finally {
+      setMergingWorktree(false);
+    }
+  };
+
+  const activeWorkerModelOptions = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const current = activeStageThread?.worker?.model?.trim();
+    if (current) {
+      seen.add(current);
+      out.push(current);
+    }
+    for (const m of availableModels) {
+      const clean = m.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }, [availableModels, activeStageThread?.worker?.model]);
+
+  const diffLines = useMemo(() => {
+    if (!diffData?.diff) return [];
+    return diffData.diff.replace(/\r\n/g, "\n").split("\n");
+  }, [diffData?.diff]);
 
   const handleAddWorkerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1485,6 +1692,20 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
           {/* WIDE MAIN STAGE (~78% width): Mode A = Shared Board, Mode B = Coordinator / Worker Thread */}
           <section className="swarm-stage" aria-label="Swarm Main Stage">
+            {toastMessage && (
+              <div className="swarm-inline-toast" role="status" aria-live="polite">
+                <span className="swarm-inline-toast-dot" aria-hidden="true" />
+                <span>{toastMessage}</span>
+                <button
+                  type="button"
+                  className="swarm-inline-toast-close"
+                  onClick={() => setToastMessage(null)}
+                  aria-label="Dismiss notification"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
             {stageView.kind === "board" || !activeStageThread ? (
               <>
                 {/* Slim Shared Board Stage Header (38px) */}
@@ -1528,6 +1749,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                         const isCoord = senderLower === "coordinator";
                         const isUser = senderLower === "user";
                         const kindNorm = msg.kind.toLowerCase();
+                        const eventTag = getBoardEventTag(msg.content);
                         const mentions = extractMentions(msg);
 
                         return (
@@ -1535,7 +1757,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                             key={msg.id}
                             className={`swarm-msg-card sender-${
                               isUser ? "user" : isCoord ? "coordinator" : "worker"
-                            } kind-${kindNorm}`}
+                            } kind-${kindNorm}${eventTag ? ` event-${eventTag}` : ""}`}
                           >
                             <div className="swarm-msg-header">
                               <div className="swarm-msg-meta-left">
@@ -1543,12 +1765,16 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                                 <span
                                   className={`swarm-sender-pill ${
                                     isCoord ? "is-coordinator" : isUser ? "is-user" : ""
-                                  }`}
+                                  }${eventTag ? ` is-${eventTag}` : ""}`}
                                 >
                                   {isUser ? "user" : `@${msg.sender.replace(/^@/, "")}`}
                                 </span>
-                                <span className={`swarm-kind-pill kind-${kindNorm}`}>
-                                  {formatKindLabel(msg.kind)}
+                                <span
+                                  className={`swarm-kind-pill ${
+                                    eventTag ? `kind-${eventTag}` : `kind-${kindNorm}`
+                                  }`}
+                                >
+                                  {eventTag ?? formatKindLabel(msg.kind)}
                                 </span>
                               </div>
                               <span className="swarm-msg-time" title={msg.created_at}>
@@ -1703,13 +1929,41 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                               {activeStageThread.agentId}
                             </span>
                           )}
-                          {activeStageThread.model && (
-                            <span
-                              className="swarm-chip chip-model"
-                              title={`Model: ${activeStageThread.model}`}
-                            >
-                              {activeStageThread.model}
-                            </span>
+                          {activeStageThread.worker && (
+                            <div className="swarm-model-select-wrap">
+                              <select
+                                className="swarm-model-select"
+                                value={activeStageThread.worker.model?.trim() ?? ""}
+                                disabled={
+                                  switchingModelWorkerId === activeStageThread.worker.id ||
+                                  activeWorkerModelOptions.length === 0
+                                }
+                                onChange={(e) =>
+                                  void handleSwitchWorkerModel(
+                                    activeStageThread.worker!,
+                                    e.target.value
+                                  )
+                                }
+                                aria-label={`Switch model for @${activeStageThread.rosterName}`}
+                                title={
+                                  activeStageThread.worker.model
+                                    ? `Live model override: ${activeStageThread.worker.model}`
+                                    : "Switch worker model live"
+                                }
+                              >
+                                {!activeStageThread.worker.model?.trim() && (
+                                  <option value="">Inherit default</option>
+                                )}
+                                {activeWorkerModelOptions.map((m) => (
+                                  <option key={m} value={m}>
+                                    {m}
+                                  </option>
+                                ))}
+                              </select>
+                              <span className="swarm-model-select-caret" aria-hidden="true">
+                                ▾
+                              </span>
+                            </div>
                           )}
                           {activeStageThread.isWorktree && (
                             <span
@@ -1728,6 +1982,19 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                   </div>
 
                   <div className="swarm-stage-head-right">
+                    {activeStageThread.worker &&
+                      activeStageThread.worker.workspace_mode === "worktree" &&
+                      Boolean(activeStageThread.worker.worktree_path) && (
+                        <button
+                          type="button"
+                          className="swarm-mini-btn is-diff-merge"
+                          onClick={() => handleOpenDiffModal(activeStageThread.worker!)}
+                          title={`Inspect diff and merge @${activeStageThread.rosterName} worktree`}
+                        >
+                          <GitDiffIcon />
+                          <span>Diff / Merge</span>
+                        </button>
+                      )}
                     {activeStageThread.worker && activeStageThread.isWorking && (
                       <button
                         type="button"
@@ -1904,6 +2171,210 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
               </>
             )}
           </section>
+        </div>
+      )}
+
+      {/* Worktree Diff & Merge Modal */}
+      {diffModalWorker && activeSwarm && (
+        <div
+          className="swarm-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Worktree Diff and Merge for @${diffModalWorker.roster_name}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !mergingWorktree) {
+              setDiffModalWorker(null);
+            }
+          }}
+        >
+          <div className="swarm-modal swarm-modal-diff">
+            <div className="swarm-modal-head">
+              <div className="swarm-diff-modal-title-wrap">
+                <div className="swarm-diff-modal-title-row">
+                  <h3 className="swarm-modal-title">
+                    Worktree Diff &amp; Merge — <code>@{diffModalWorker.roster_name}</code>
+                  </h3>
+                  {diffData && (
+                    <span className="swarm-pane-count">
+                      {diffData.changed_files.length}{" "}
+                      {diffData.changed_files.length === 1 ? "file" : "files"}
+                    </span>
+                  )}
+                </div>
+                <p
+                  className="swarm-modal-sub swarm-diff-path truncate"
+                  title={diffData?.worktree_path || diffModalWorker.worktree_path || undefined}
+                >
+                  {diffData?.worktree_path || diffModalWorker.worktree_path}
+                </p>
+              </div>
+              <div className="swarm-diff-head-actions">
+                <button
+                  type="button"
+                  className="swarm-icon-btn"
+                  disabled={diffLoading || mergingWorktree}
+                  onClick={() => void fetchWorkerDiff(activeSwarm.id, diffModalWorker.id)}
+                  title="Refresh worktree diff"
+                  aria-label="Refresh worktree diff"
+                >
+                  <RefreshIcon spinning={diffLoading} />
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={mergingWorktree}
+                  onClick={() => setDiffModalWorker(null)}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="swarm-modal-body swarm-diff-modal-body">
+              {diffError && (
+                <div className="swarm-error-banner" role="alert">
+                  <span>{diffError}</span>
+                </div>
+              )}
+
+              {mergeResult && (
+                <div
+                  className={`swarm-merge-feedback ${
+                    mergeResult.merged ? "is-success" : "is-conflict"
+                  }`}
+                  role="status"
+                >
+                  <div className="swarm-merge-feedback-head">
+                    <strong>
+                      {mergeResult.merged
+                        ? mergeResult.commit_sha
+                          ? `Merged commit ${mergeResult.commit_sha.slice(0, 10)}`
+                          : "Merged into Main Workspace"
+                        : "Merge Blocked by Conflicts"}
+                    </strong>
+                  </div>
+                  {mergeResult.summary && (
+                    <p className="swarm-merge-feedback-summary">{mergeResult.summary}</p>
+                  )}
+                  {mergeResult.conflicts.length > 0 && (
+                    <ul className="swarm-conflict-list">
+                      {mergeResult.conflicts.map((file) => (
+                        <li key={file}>
+                          <code>{file}</code>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {diffLoading && !diffData ? (
+                <div className="swarm-diff-empty">Inspecting worktree changes…</div>
+              ) : diffData ? (
+                <>
+                  {diffData.changed_files.length > 0 && (
+                    <div className="swarm-diff-section">
+                      <div className="swarm-diff-section-label">
+                        Changed Files ({diffData.changed_files.length})
+                      </div>
+                      <div className="swarm-diff-files-row">
+                        {diffData.changed_files.map((file) => (
+                          <span key={file} className="swarm-diff-file-chip" title={file}>
+                            {file}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {diffData.stat.trim().length > 0 && (
+                    <div className="swarm-diff-section">
+                      <div className="swarm-diff-section-label">Summary</div>
+                      <pre className="swarm-diff-stat">{diffData.stat.trim()}</pre>
+                    </div>
+                  )}
+
+                  {diffData.has_changes || diffLines.length > 0 ? (
+                    <div className="swarm-diff-section swarm-diff-viewer-section">
+                      <div className="swarm-diff-section-label">Unified Diff</div>
+                      <div className="swarm-diff-viewer" role="region" aria-label="Unified diff">
+                        {diffLines.map((line, idx) => (
+                          <div
+                            key={idx}
+                            className={`swarm-diff-line is-${classifyDiffLine(line)}`}
+                          >
+                            {line || " "}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="swarm-diff-empty">
+                      No uncommitted or unmerged changes in this worktree.
+                    </div>
+                  )}
+
+                  {diffData.has_changes && (
+                    <form
+                      id="swarm-merge-worktree-form"
+                      className="swarm-merge-controls"
+                      onSubmit={(e) => void handleMergeWorktree(e)}
+                    >
+                      <div className="swarm-form-field">
+                        <label className="swarm-form-label" htmlFor="swarm-merge-commit-msg">
+                          <span>Commit message (optional)</span>
+                        </label>
+                        <input
+                          id="swarm-merge-commit-msg"
+                          type="text"
+                          className="swarm-input"
+                          value={mergeCommitMessage}
+                          onChange={(e) => setMergeCommitMessage(e.target.value)}
+                          placeholder={`Merge @${diffModalWorker.roster_name} worktree changes`}
+                          disabled={mergingWorktree}
+                        />
+                      </div>
+                      <label className="swarm-toggle-row swarm-merge-cleanup-row">
+                        <input
+                          type="checkbox"
+                          checked={mergeCleanupWorktree}
+                          onChange={(e) => setMergeCleanupWorktree(e.target.checked)}
+                          disabled={mergingWorktree}
+                        />
+                        <div>
+                          <div className="swarm-toggle-title">Remove worktree after merge</div>
+                          <div className="swarm-toggle-desc">
+                            Clean up the isolated git worktree directory once merged.
+                          </div>
+                        </div>
+                      </label>
+                    </form>
+                  )}
+                </>
+              ) : null}
+            </div>
+
+            <div className="swarm-modal-foot">
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={mergingWorktree}
+                onClick={() => setDiffModalWorker(null)}
+              >
+                Close
+              </button>
+              {diffData?.has_changes && (
+                <button
+                  type="submit"
+                  form="swarm-merge-worktree-form"
+                  className="btn-primary"
+                  disabled={mergingWorktree || diffLoading}
+                >
+                  {mergingWorktree ? "Merging…" : "Merge into Main Workspace"}
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

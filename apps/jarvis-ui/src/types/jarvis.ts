@@ -1191,3 +1191,31 @@ export interface PostSwarmMessageRequest {
 export interface UpdateSwarmStatusRequest {
   status: SwarmStatus | string;
 }
+
+export interface SwarmWorktreeDiffResponse {
+  swarm_id: string;
+  worker_id: string;
+  roster_name: string;
+  worktree_path: string;
+  changed_files: string[];
+  stat: string;
+  diff: string;
+  has_changes: boolean;
+}
+
+export interface MergeSwarmWorktreeRequest {
+  commit_message?: string | null;
+  cleanup_worktree?: boolean;
+}
+
+export interface MergeSwarmWorktreeResponse {
+  merged: boolean;
+  commit_sha?: string | null;
+  summary: string;
+  conflicts: string[];
+}
+
+export interface UpdateSwarmWorkerModelRequest {
+  model: string;
+  reason?: string | null;
+}

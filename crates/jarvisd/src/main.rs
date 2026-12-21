@@ -184,6 +184,8 @@ pub async fn run_daemon(
         .scheduler
         .start(Arc::clone(&runtime), shutdown_rx.clone());
 
+    swarm::spawn_swarm_watchdog(Arc::clone(&runtime));
+
     let app = api::build_router(runtime);
     let listener = TcpListener::bind(&cfg.daemon.bind_addr)
         .await

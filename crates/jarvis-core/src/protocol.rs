@@ -814,6 +814,44 @@ pub struct UpdateSwarmStatusRequest {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmWorktreeDiffResponse {
+    pub swarm_id: String,
+    pub worker_id: String,
+    pub roster_name: String,
+    pub worktree_path: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    pub stat: String,
+    pub diff: String,
+    pub has_changes: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MergeSwarmWorktreeRequest {
+    #[serde(default)]
+    pub commit_message: Option<String>,
+    #[serde(default)]
+    pub cleanup_worktree: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeSwarmWorktreeResponse {
+    pub merged: bool,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSwarmWorkerModelRequest {
+    pub model: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -932,5 +970,43 @@ mod tests {
             serde_json::to_value(EventKind::SwarmMessagePosted).unwrap(),
             json!("swarm_message_posted")
         );
+
+        let merge_req: MergeSwarmWorktreeRequest =
+            serde_json::from_value(json!({})).expect("deserialize empty MergeSwarmWorktreeRequest");
+        assert_eq!(merge_req.commit_message, None);
+        assert!(!merge_req.cleanup_worktree);
+
+        let diff_resp = SwarmWorktreeDiffResponse {
+            swarm_id: "sw-1".into(),
+            worker_id: "w-1".into(),
+            roster_name: "coder-1".into(),
+            worktree_path: "/repo/.jarvis-worktrees/sw-1-coder-1".into(),
+            changed_files: vec!["src/lib.rs".into()],
+            stat: " 1 file changed, 2 insertions(+)".into(),
+            diff: "+fn hi() {}".into(),
+            has_changes: true,
+        };
+        let diff_parsed: SwarmWorktreeDiffResponse =
+            serde_json::from_value(serde_json::to_value(&diff_resp).unwrap()).unwrap();
+        assert_eq!(diff_parsed.changed_files, vec!["src/lib.rs"]);
+        assert!(diff_parsed.has_changes);
+
+        let merge_resp = MergeSwarmWorktreeResponse {
+            merged: true,
+            commit_sha: Some("abc1234".into()),
+            summary: "Merged 1 commit".into(),
+            conflicts: vec![],
+        };
+        let merge_parsed: MergeSwarmWorktreeResponse =
+            serde_json::from_value(serde_json::to_value(&merge_resp).unwrap()).unwrap();
+        assert!(merge_parsed.merged);
+        assert_eq!(merge_parsed.commit_sha.as_deref(), Some("abc1234"));
+
+        let model_req: UpdateSwarmWorkerModelRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4.5"
+        }))
+        .expect("deserialize UpdateSwarmWorkerModelRequest");
+        assert_eq!(model_req.model, "claude-sonnet-4.5");
+        assert_eq!(model_req.reason, None);
     }
 }
