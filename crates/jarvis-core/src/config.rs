@@ -883,7 +883,7 @@ fn default_voice_stt_provider() -> String {
 }
 
 pub fn default_voice_azure_api_version() -> String {
-    "2024-06-01".to_string()
+    "2025-03-01-preview".to_string()
 }
 
 pub fn default_voice_azure_api_key_env() -> String {
@@ -1042,7 +1042,7 @@ mod tests {
         assert_eq!(default_cfg.voice.stt_provider, "auto");
         assert_eq!(default_cfg.voice.azure_endpoint, "");
         assert_eq!(default_cfg.voice.azure_deployment, "");
-        assert_eq!(default_cfg.voice.azure_api_version, "2024-06-01");
+        assert_eq!(default_cfg.voice.azure_api_version, "2025-03-01-preview");
         assert_eq!(
             default_cfg.voice.azure_api_key_env,
             "VOICE_AZURE_OPENAI_API_KEY"

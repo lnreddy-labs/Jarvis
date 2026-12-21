@@ -85,7 +85,7 @@ stt_provider = "auto"
 # Resource endpoint (e.g. "https://<resource>.openai.azure.com") and deployment name (e.g. "whisper" or "gpt-4o-mini-transcribe")
 azure_endpoint = ""
 azure_deployment = ""
-azure_api_version = "2024-06-01"
+azure_api_version = "2025-03-01-preview"
 # Secret/env var holding your Azure OpenAI Voice API key (sent via `api-key` header)
 azure_api_key_env = "VOICE_AZURE_OPENAI_API_KEY"
 

@@ -196,11 +196,163 @@ fn extract_azure_deployment_from_url(endpoint: &str) -> Option<String> {
     }
 }
 
-/// Builds a normalized Azure OpenAI audio transcription URL.
+const DEFAULT_AZURE_VOICE_API_VERSION: &str = "2025-03-01-preview";
+
+fn is_azure_v1_transcription_url(endpoint: &str) -> bool {
+    let base_part = endpoint
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(endpoint)
+        .trim()
+        .trim_end_matches('/');
+    base_part
+        .to_ascii_lowercase()
+        .ends_with("/openai/v1/audio/transcriptions")
+}
+
+fn query_has_api_version(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("api-version") && !v.trim().is_empty())
+    })
+}
+
+fn resolve_azure_api_version<'a>(api_version: &'a str, effective_deployment: &str) -> &'a str {
+    let trimmed = api_version.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_AZURE_VOICE_API_VERSION;
+    }
+    if effective_deployment
+        .to_ascii_lowercase()
+        .contains("transcribe")
+        && trimmed == "2024-06-01"
+    {
+        return DEFAULT_AZURE_VOICE_API_VERSION;
+    }
+    trimmed
+}
+
+fn find_path_start(url: &str) -> usize {
+    if let Some(scheme_end) = url.find("://") {
+        let after_scheme = scheme_end + 3;
+        match url[after_scheme..].find('/') {
+            Some(rel) => after_scheme + rel,
+            None => url.len(),
+        }
+    } else {
+        url.find('/').unwrap_or(url.len())
+    }
+}
+
+fn find_segment_prefix_in_path(lower_path: &str, prefix: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = lower_path[search_from..].find(prefix) {
+        let idx = search_from + rel;
+        let end = idx + prefix.len();
+        if end == lower_path.len() || lower_path.as_bytes()[end] == b'/' {
+            return Some(idx);
+        }
+        search_from = idx + 1;
+    }
+    None
+}
+
+fn normalize_azure_resource_root(base_part: &str) -> &str {
+    let path_start = find_path_start(base_part);
+    if path_start == base_part.len() {
+        return base_part.trim_end_matches('/');
+    }
+
+    let lower_path = base_part[path_start..].to_ascii_lowercase();
+    let earliest_cut = ["/api/projects", "/models", "/openai/deployments"]
+        .into_iter()
+        .filter_map(|prefix| find_segment_prefix_in_path(&lower_path, prefix))
+        .min();
+
+    let trimmed_prefix = match earliest_cut {
+        Some(idx) => base_part[..path_start + idx].trim_end_matches('/'),
+        None => base_part.trim_end_matches('/'),
+    };
+
+    let lower_rem = trimmed_prefix.to_ascii_lowercase();
+    if lower_rem.ends_with("/openai/v1") {
+        &trimmed_prefix[..trimmed_prefix.len() - "/openai/v1".len()]
+    } else if lower_rem.ends_with("/openai") {
+        &trimmed_prefix[..trimmed_prefix.len() - "/openai".len()]
+    } else {
+        trimmed_prefix
+    }
+    .trim_end_matches('/')
+}
+
+/// If `primary_url` targets an Azure AI Foundry `*.services.ai.azure.com` host, returns the
+/// equivalent `*.cognitiveservices.azure.com` URL (preserving scheme, subdomain, port, path,
+/// and query string). Returns `None` for any other host.
+pub fn azure_foundry_fallback_url(primary_url: &str) -> Option<String> {
+    const FOUNDRY_HOST_SUFFIX: &str = ".services.ai.azure.com";
+    let trimmed = primary_url.trim();
+    let scheme_end = trimmed.find("://")?;
+    let scheme_prefix = &trimmed[..scheme_end + 3];
+    let rest = &trimmed[scheme_end + 3..];
+
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let suffix = &rest[auth_end..];
+
+    let (userinfo_prefix, host_port) = match authority.rfind('@') {
+        Some(at) => (&authority[..at + 1], &authority[at + 1..]),
+        None => ("", authority),
+    };
+    if host_port.starts_with('[') {
+        return None;
+    }
+    let (host, port_suffix) = match host_port.split_once(':') {
+        Some((h, _)) => (h, &host_port[h.len()..]),
+        None => (host_port, ""),
+    };
+
+    let lower_host = host.to_ascii_lowercase();
+    if !lower_host.ends_with(FOUNDRY_HOST_SUFFIX) || host.len() <= FOUNDRY_HOST_SUFFIX.len() {
+        return None;
+    }
+    let subdomain = &host[..host.len() - FOUNDRY_HOST_SUFFIX.len()];
+    if subdomain.is_empty() || subdomain.ends_with('.') {
+        return None;
+    }
+
+    Some(format!(
+        "{scheme_prefix}{userinfo_prefix}{subdomain}.cognitiveservices.azure.com{port_suffix}{suffix}"
+    ))
+}
+
+fn format_azure_http_error(
+    status: reqwest::StatusCode,
+    attempted_url: &str,
+    raw_text: &str,
+) -> String {
+    let safe_url = sanitize_error_text(attempted_url);
+    let safe_body = sanitize_error_text(raw_text);
+    if status == reqwest::StatusCode::NOT_FOUND {
+        let hint = "check that Deployment Name matches Azure AI Foundry -> Models + endpoints, or paste the deployment's full Target URI";
+        if safe_body.is_empty() {
+            format!("Azure OpenAI STT API error ({status}) for {safe_url} — {hint}")
+        } else {
+            format!("Azure OpenAI STT API error ({status}) for {safe_url}: {safe_body} — {hint}")
+        }
+    } else if safe_body.is_empty() {
+        format!("Azure OpenAI STT API error ({status}) for {safe_url}")
+    } else {
+        format!("Azure OpenAI STT API error ({status}) for {safe_url}: {safe_body}")
+    }
+}
+
+/// Builds a normalized Azure OpenAI / Azure AI Foundry audio transcription URL.
 ///
-/// Accepts either:
-/// - Resource base URL (e.g. `https://<resource>.openai.azure.com` or `.../openai`) + deployment + api_version
-/// - A full or partial `/openai/deployments/<dep>...` URL pasted directly into `azure_endpoint`
+/// Accepts:
+/// - Resource or Foundry project base URL (e.g. `https://<resource>.openai.azure.com`,
+///   `https://<resource>.services.ai.azure.com/api/projects/<project>`, or `.../models`) + deployment + api_version
+/// - An explicit `/openai/v1/audio/transcriptions` URL (preserved verbatim)
+/// - A full or partial `/openai/deployments/<dep>...` Target URI pasted directly into `azure_endpoint`
 ///   (normalized without doubling `/openai/deployments/...` or `/audio/transcriptions`).
 pub fn build_azure_transcription_url(
     endpoint: &str,
@@ -214,26 +366,32 @@ pub fn build_azure_transcription_url(
         ));
     }
 
-    let version = non_empty_or(api_version, "2024-06-01");
-    let (base_part, query_part) = match raw_endpoint.split_once('?') {
+    let endpoint_no_frag = raw_endpoint.split('#').next().unwrap_or(raw_endpoint).trim();
+    let (base_part, query_part) = match endpoint_no_frag.split_once('?') {
         Some((b, q)) => (b.trim_end_matches('/'), Some(q.trim())),
-        None => (raw_endpoint.trim_end_matches('/'), None),
+        None => (endpoint_no_frag.trim_end_matches('/'), None),
     };
     let lower_base = base_part.to_ascii_lowercase();
+
+    // Explicit OpenAI v1 audio transcriptions endpoint: preserve directly without rewriting.
+    if lower_base.ends_with("/openai/v1/audio/transcriptions") {
+        return Ok(match query_part {
+            Some(q) if !q.is_empty() => format!("{base_part}?{q}"),
+            _ => base_part.to_string(),
+        });
+    }
 
     let marker = "/openai/deployments/";
     if let Some(idx) = lower_base.find(marker) {
         let after = &base_part[idx + marker.len()..];
         let path_dep = after.split('/').next().unwrap_or("").trim();
         if !path_dep.is_empty() {
-            let url_path = if lower_base.ends_with("/audio/transcriptions") {
-                base_part.to_string()
-            } else {
-                format!("{base_part}/audio/transcriptions")
-            };
+            let deployment_root = format!("{}{}", &base_part[..idx + marker.len()], path_dep);
+            let url_path = format!("{deployment_root}/audio/transcriptions");
+            let version = resolve_azure_api_version(api_version, path_dep);
             let url = match query_part {
                 Some(q) if !q.is_empty() => {
-                    if q.to_ascii_lowercase().contains("api-version=") {
+                    if query_has_api_version(q) {
                         format!("{url_path}?{q}")
                     } else {
                         format!("{url_path}?{q}&api-version={version}")
@@ -252,17 +410,8 @@ pub fn build_azure_transcription_url(
         ));
     }
 
-    // Normalize optional trailing `/openai/deployments`, `/openai/v1`, or `/openai`
-    let root = if let Some(idx) = lower_base.find("/openai/deployments") {
-        &base_part[..idx]
-    } else if lower_base.ends_with("/openai/v1") {
-        &base_part[..base_part.len() - "/openai/v1".len()]
-    } else if lower_base.ends_with("/openai") {
-        &base_part[..base_part.len() - "/openai".len()]
-    } else {
-        base_part
-    }
-    .trim_end_matches('/');
+    let version = resolve_azure_api_version(api_version, dep);
+    let root = normalize_azure_resource_root(base_part);
 
     Ok(format!(
         "{root}/openai/deployments/{dep}/audio/transcriptions?api-version={version}"
@@ -326,8 +475,12 @@ fn is_azure_openai_available(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
     if endpoint.is_empty() {
         return false;
     }
-    let has_deployment = !voice.azure_deployment.trim().is_empty()
-        || extract_azure_deployment_from_url(endpoint).is_some();
+    let has_deployment = if is_azure_v1_transcription_url(endpoint) {
+        !voice.azure_deployment.trim().is_empty()
+    } else {
+        !voice.azure_deployment.trim().is_empty()
+            || extract_azure_deployment_from_url(endpoint).is_some()
+    };
     has_deployment && is_azure_voice_key_configured(rt, voice)
 }
 
@@ -715,7 +868,7 @@ fn iso_language_primary(lang: &str) -> String {
 fn sanitize_error_text(raw: &str) -> String {
     let redacted = redact::redact_str(raw);
     let compact = redacted.trim();
-    const MAX_LEN: usize = 400;
+    const MAX_LEN: usize = 600;
     if compact.chars().count() > MAX_LEN {
         let prefix: String = compact.chars().take(MAX_LEN).collect();
         format!("{prefix}...")
@@ -1058,15 +1211,12 @@ async fn transcribe_with_azure_openai(
         )
     })?;
 
-    let deployment_model = {
-        let dep = voice_cfg.azure_deployment.trim();
-        if !dep.is_empty() {
-            dep.to_string()
-        } else {
-            extract_azure_deployment_from_url(&voice_cfg.azure_endpoint)
-                .unwrap_or_else(|| "whisper-1".to_string())
-        }
-    };
+    let deployment_model = extract_azure_deployment_from_url(&voice_cfg.azure_endpoint)
+        .or_else(|| {
+            let dep = voice_cfg.azure_deployment.trim();
+            (!dep.is_empty()).then(|| dep.to_string())
+        })
+        .unwrap_or_else(|| "whisper-1".to_string());
 
     let boundary = format!("----JarvisVoiceBoundary{}", Uuid::new_v4().simple());
     let body = build_openai_multipart_body(
@@ -1077,36 +1227,67 @@ async fn transcribe_with_azure_openai(
         &deployment_model,
         language,
     );
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let fallback_url = azure_foundry_fallback_url(&endpoint);
+    let retry_body = fallback_url.as_ref().map(|_| body.clone());
 
     let client = Client::builder()
         .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
         .build()
         .context("failed to build HTTP client for Azure OpenAI STT")?;
 
+    let mut attempted_url = endpoint.clone();
     let resp = client
-        .post(&endpoint)
+        .post(&attempted_url)
         .header("api-key", api_key.trim())
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
+        .header(reqwest::header::CONTENT_TYPE, &content_type)
         .body(body)
         .send()
         .await
         .map_err(|err| {
             anyhow!(
-                "Azure OpenAI STT request failed: {}",
+                "Azure OpenAI STT request failed ({}): {}",
+                sanitize_error_text(&attempted_url),
                 sanitize_error_text(&err.to_string())
             )
         })?;
 
-    let status = resp.status();
-    let raw_text = resp.text().await.unwrap_or_default();
+    let mut status = resp.status();
+    let mut raw_text = resp.text().await.unwrap_or_default();
+
+    if status == reqwest::StatusCode::NOT_FOUND {
+        if let (Some(fb_url), Some(fb_body)) = (fallback_url, retry_body) {
+            warn!(
+                primary_url = %sanitize_error_text(&attempted_url),
+                fallback_url = %sanitize_error_text(&fb_url),
+                "Azure AI Foundry endpoint returned 404; retrying via cognitiveservices.azure.com"
+            );
+            attempted_url = fb_url;
+            let fb_resp = client
+                .post(&attempted_url)
+                .header("api-key", api_key.trim())
+                .header(reqwest::header::CONTENT_TYPE, &content_type)
+                .body(fb_body)
+                .send()
+                .await
+                .map_err(|err| {
+                    anyhow!(
+                        "Azure OpenAI STT request failed ({}): {}",
+                        sanitize_error_text(&attempted_url),
+                        sanitize_error_text(&err.to_string())
+                    )
+                })?;
+            status = fb_resp.status();
+            raw_text = fb_resp.text().await.unwrap_or_default();
+        }
+    }
+
     if !status.is_success() {
-        return Err(anyhow!(
-            "Azure OpenAI STT API error ({status}): {}",
-            sanitize_error_text(&raw_text)
-        ));
+        return Err(anyhow!(format_azure_http_error(
+            status,
+            &attempted_url,
+            &raw_text
+        )));
     }
 
     if let Ok(parsed) = serde_json::from_str::<Value>(&raw_text) {
@@ -1564,6 +1745,152 @@ mod tests {
     }
 
     #[test]
+    fn azure_foundry_url_normalization_version_upgrade_and_fallback() {
+        // Foundry project endpoint + gpt-4o-mini-transcribe with empty or legacy 2024-06-01 version
+        let expected_foundry = "https://my-foundry.services.ai.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview";
+        assert_eq!(
+            build_azure_transcription_url(
+                "https://my-foundry.services.ai.azure.com/api/projects/my-proj",
+                "gpt-4o-mini-transcribe",
+                "",
+            )
+            .unwrap(),
+            expected_foundry
+        );
+        assert_eq!(
+            build_azure_transcription_url(
+                "https://my-foundry.services.ai.azure.com/api/projects/my-proj/",
+                "gpt-4o-mini-transcribe",
+                "2024-06-01",
+            )
+            .unwrap(),
+            expected_foundry
+        );
+
+        // Foundry `/models` and `/models/...` endpoints strip `/models`
+        assert_eq!(
+            build_azure_transcription_url(
+                "https://my-foundry.services.ai.azure.com/models",
+                "gpt-4o-mini-transcribe",
+                "2024-06-01",
+            )
+            .unwrap(),
+            expected_foundry
+        );
+        assert_eq!(
+            build_azure_transcription_url(
+                "https://my-foundry.services.ai.azure.com/models/chat/completions",
+                "gpt-4o-transcribe",
+                "2024-06-01",
+            )
+            .unwrap(),
+            "https://my-foundry.services.ai.azure.com/openai/deployments/gpt-4o-transcribe/audio/transcriptions?api-version=2025-03-01-preview"
+        );
+
+        // Full Foundry Target URI with explicit api-version is preserved verbatim
+        let full_foundry_uri = "https://my-foundry.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-04-01-preview";
+        assert_eq!(
+            build_azure_transcription_url(full_foundry_uri, "", "2024-06-01").unwrap(),
+            full_foundry_uri
+        );
+
+        // Foundry Target URI with a different operation suffix normalizes cleanly to /audio/transcriptions
+        assert_eq!(
+            build_azure_transcription_url(
+                "https://my-foundry.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/translations?api-version=2025-04-01-preview",
+                "",
+                "2024-06-01",
+            )
+            .unwrap(),
+            full_foundry_uri
+        );
+
+        // Target URI without query string upgrades legacy 2024-06-01 for transcribe deployments
+        assert_eq!(
+            build_azure_transcription_url(
+                "https://my-foundry.services.ai.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions",
+                "",
+                "2024-06-01",
+            )
+            .unwrap(),
+            expected_foundry
+        );
+
+        // Explicit OpenAI v1 audio transcriptions endpoint is preserved verbatim
+        let v1_url = "https://my-foundry.services.ai.azure.com/openai/v1/audio/transcriptions";
+        assert_eq!(
+            build_azure_transcription_url(v1_url, "gpt-4o-mini-transcribe", "2024-06-01").unwrap(),
+            v1_url
+        );
+        let v1_with_query =
+            "https://my-foundry.services.ai.azure.com/openai/v1/audio/transcriptions?api-version=preview";
+        assert_eq!(
+            build_azure_transcription_url(v1_with_query, "gpt-4o-mini-transcribe", "2024-06-01")
+                .unwrap(),
+            v1_with_query
+        );
+
+        // Classic whisper with explicit 2024-06-01 stays 2024-06-01; empty defaults to 2025-03-01-preview
+        assert_eq!(
+            build_azure_transcription_url("https://my-voice.openai.azure.com", "whisper", "2024-06-01")
+                .unwrap(),
+            "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01"
+        );
+        assert_eq!(
+            build_azure_transcription_url("https://my-voice.openai.azure.com", "whisper", "")
+                .unwrap(),
+            "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2025-03-01-preview"
+        );
+
+        // Fallback URL conversion: only *.services.ai.azure.com is rewritten to *.cognitiveservices.azure.com
+        assert_eq!(
+            azure_foundry_fallback_url(expected_foundry).as_deref(),
+            Some("https://my-foundry.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview")
+        );
+        assert_eq!(
+            azure_foundry_fallback_url("https://MY-FOUNDRY.SERVICES.AI.AZURE.COM/openai/v1/audio/transcriptions").as_deref(),
+            Some("https://MY-FOUNDRY.cognitiveservices.azure.com/openai/v1/audio/transcriptions")
+        );
+        assert_eq!(
+            azure_foundry_fallback_url("https://my-foundry.services.ai.azure.com:443/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview").as_deref(),
+            Some("https://my-foundry.cognitiveservices.azure.com:443/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview")
+        );
+        assert_eq!(
+            azure_foundry_fallback_url("https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01"),
+            None
+        );
+        assert_eq!(
+            azure_foundry_fallback_url(full_foundry_uri),
+            None
+        );
+        assert_eq!(
+            azure_foundry_fallback_url("https://api.custom-gateway.example.com/services.ai.azure.com/openai/deployments/whisper/audio/transcriptions"),
+            None
+        );
+        assert_eq!(
+            azure_foundry_fallback_url("https://my-apim.azure-api.net/openai/deployments/whisper/audio/transcriptions"),
+            None
+        );
+
+        // 404 error formatting includes sanitized URL and actionable Foundry hint
+        let err_404 = format_azure_http_error(
+            reqwest::StatusCode::NOT_FOUND,
+            expected_foundry,
+            r#"{"error":{"code":"404","message":"Resource not found"}}"#,
+        );
+        assert!(err_404.contains(expected_foundry));
+        assert!(err_404.contains("check that Deployment Name matches Azure AI Foundry -> Models + endpoints, or paste the deployment's full Target URI"));
+
+        let err_401 = format_azure_http_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            expected_foundry,
+            "Access denied",
+        );
+        assert!(err_401.contains(expected_foundry));
+        assert!(!err_401.contains("Models + endpoints"));
+    }
+
+    #[test]
     fn openai_transcription_url_builder_and_local_detection() {
         assert_eq!(
             build_openai_transcription_url("https://api.openai.com/v1").unwrap(),
@@ -1731,6 +2058,14 @@ mod tests {
             .set_secret(&voice_azure_env, "az-real-voice-key-12345678", "voice", "test")
             .unwrap();
         assert!(is_azure_voice_key_configured(&rt, &voice_cfg));
+        assert!(is_azure_openai_available(&rt, &voice_cfg));
+
+        // Explicit /openai/v1/audio/transcriptions endpoint requires azure_deployment to be set.
+        voice_cfg.azure_endpoint =
+            "https://my-foundry.services.ai.azure.com/openai/v1/audio/transcriptions".to_string();
+        voice_cfg.azure_deployment.clear();
+        assert!(!is_azure_openai_available(&rt, &voice_cfg));
+        voice_cfg.azure_deployment = "gpt-4o-mini-transcribe".to_string();
         assert!(is_azure_openai_available(&rt, &voice_cfg));
 
         crate::redact::set_runtime_secrets(Vec::new());

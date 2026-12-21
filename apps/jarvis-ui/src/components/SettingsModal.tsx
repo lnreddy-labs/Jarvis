@@ -294,7 +294,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [voiceProvider, setVoiceProvider] = useState<VoiceProviderTab>("azure_openai");
   const [voiceAzureEndpoint, setVoiceAzureEndpoint] = useState("");
   const [voiceAzureDeployment, setVoiceAzureDeployment] = useState("whisper");
-  const [voiceAzureApiVersion, setVoiceAzureApiVersion] = useState("2024-06-01");
+  const [voiceAzureApiVersion, setVoiceAzureApiVersion] = useState("2025-03-01-preview");
   const [voiceAzureApiKeyEnv, setVoiceAzureApiKeyEnv] = useState("VOICE_AZURE_OPENAI_API_KEY");
   const [voiceOpenaiBaseUrl, setVoiceOpenaiBaseUrl] = useState("https://api.openai.com/v1");
   const [voiceOpenaiSttModel, setVoiceOpenaiSttModel] = useState("whisper-1");
@@ -354,7 +354,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       );
       setVoiceAzureEndpoint(v.azure_endpoint ?? "");
       setVoiceAzureDeployment(v.azure_deployment ?? "whisper");
-      setVoiceAzureApiVersion(v.azure_api_version ?? "2024-06-01");
+      setVoiceAzureApiVersion(v.azure_api_version || "2025-03-01-preview");
       setVoiceAzureApiKeyEnv(v.azure_api_key_env || "VOICE_AZURE_OPENAI_API_KEY");
       setVoiceOpenaiBaseUrl(v.openai_base_url || "https://api.openai.com/v1");
       setVoiceOpenaiSttModel(v.openai_stt_model || "whisper-1");
@@ -760,7 +760,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           stt_provider: voiceProvider,
           azure_endpoint: voiceAzureEndpoint.trim(),
           azure_deployment: voiceAzureDeployment.trim(),
-          azure_api_version: voiceAzureApiVersion.trim() || "2024-06-01",
+          azure_api_version: voiceAzureApiVersion.trim() || "2025-03-01-preview",
           azure_api_key_env:
             (voiceAzureApiKeyEnv.trim() || "VOICE_AZURE_OPENAI_API_KEY").toUpperCase(),
           openai_base_url: voiceOpenaiBaseUrl.trim() || "https://api.openai.com/v1",
@@ -1680,10 +1680,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="text"
                             className="settings-input"
                             value={voiceAzureEndpoint}
-                            placeholder="https://<resource>.openai.azure.com"
+                            placeholder="https://<resource>.openai.azure.com or Foundry Target URI"
                             spellCheck={false}
                             onChange={(e) => setVoiceAzureEndpoint(e.target.value)}
                           />
+                          <span className="settings-copilot-footnote">
+                            Supports Azure OpenAI endpoint, Foundry project endpoint, or the deployment&apos;s full Target URI.
+                          </span>
                         </label>
 
                         <label className="settings-byok-field">
@@ -1692,7 +1695,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="text"
                             className="settings-input"
                             value={voiceAzureDeployment}
-                            placeholder="whisper or gpt-4o-mini-transcribe"
+                            placeholder="gpt-4o-mini-transcribe or whisper"
                             spellCheck={false}
                             onChange={(e) => setVoiceAzureDeployment(e.target.value)}
                           />
@@ -1704,12 +1707,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="text"
                             className="settings-input"
                             value={voiceAzureApiVersion}
-                            placeholder="2024-06-01"
+                            placeholder="2025-03-01-preview"
                             spellCheck={false}
                             onChange={(e) => setVoiceAzureApiVersion(e.target.value)}
                           />
                           <span className="settings-copilot-footnote">
-                            Use <code>2025-03-01-preview</code> for <code>gpt-4o-mini-transcribe</code>
+                            Default <code>2025-03-01-preview</code> works with{" "}
+                            <code>gpt-4o-mini-transcribe</code> and <code>whisper</code> (ignored if full Target URI includes{" "}
+                            <code>api-version</code>).
                           </span>
                         </label>
 
@@ -1745,7 +1750,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               placeholder={
                                 settings?.voice?.azure_api_key_configured
                                   ? "Saved in Vault — paste new key to replace…"
-                                  : "Paste Azure OpenAI API key…"
+                                  : "Paste Azure OpenAI / Foundry API key…"
                               }
                               spellCheck={false}
                               autoComplete="new-password"
