@@ -920,6 +920,17 @@ impl AgentHarness for CopilotSdkHarness {
         if !req.custom_tools.is_empty() {
             params["custom_tools"] = serde_json::to_value(&req.custom_tools)?;
         }
+        if !req.custom_agents.is_empty() {
+            params["custom_agents"] = serde_json::to_value(&req.custom_agents)?;
+        }
+        if let Some(sel) = req
+            .selected_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params["selected_agent"] = json!(sel);
+        }
         match byok_payload {
             Some(provider_cfg) => {
                 params["provider"] = provider_cfg;

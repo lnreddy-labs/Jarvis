@@ -1,6 +1,7 @@
 import type {
   A2ATaskRecord,
   AccountQuotaResponse,
+  AddSwarmWorkerRequest,
   AgentRawResponse,
   AgentSummary,
   ApprovalRecord,
@@ -12,6 +13,7 @@ import type {
   ClarificationRecord,
   CopilotAuthStatus,
   CorrelationTrace,
+  CreateSwarmRequest,
   EvaluatorMetrics,
   GlobalUsageResponse,
   HarnessStatusResponse,
@@ -21,6 +23,7 @@ import type {
   McpIntegration,
   MemoryRecord,
   MessageRecord,
+  PostSwarmMessageRequest,
   ProvidersStatusResponse,
   RunAuditBundle,
   RunRecord,
@@ -29,10 +32,15 @@ import type {
   SettingsResponse,
   StandingRule,
   SubagentRunRecord,
+  SwarmDetailResponse,
+  SwarmMessageRecord,
+  SwarmRecord,
+  SwarmWorkerRecord,
   ThreadRecord,
   ThreadUsageResponse,
   ThreadWorkspacePatch,
   UpdateSettingsRequest,
+  UpdateSwarmStatusRequest,
   UpsertAutomationRequest,
   UpsertMcpServerRequest,
   UpsertSecretRequest,
@@ -342,11 +350,18 @@ export class JarvisClient {
     threadId: string,
     content: string,
     dryRun = false,
-    attachments?: AttachmentRecord[]
+    attachments?: AttachmentRecord[],
+    targetAgentId?: string | null
   ): Promise<RunRecord> {
+    const trimmedTarget = targetAgentId?.trim() || undefined;
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, dry_run: dryRun, attachments }),
+      body: JSON.stringify({
+        content,
+        dry_run: dryRun,
+        attachments,
+        ...(trimmedTarget ? { target_agent_id: trimmedTarget } : {}),
+      }),
     });
   }
 
@@ -548,6 +563,70 @@ export class JarvisClient {
     if (threadId) params.set("thread_id", threadId);
     params.set("limit", String(limit));
     return this.request(`/api/subagents?${params.toString()}`);
+  }
+
+  listSwarms(): Promise<SwarmRecord[]> {
+    return this.request("/api/swarms");
+  }
+
+  getSwarm(swarmId: string): Promise<SwarmDetailResponse> {
+    return this.request(`/api/swarms/${encodeURIComponent(swarmId)}`);
+  }
+
+  createSwarm(payload: CreateSwarmRequest): Promise<SwarmDetailResponse> {
+    return this.request("/api/swarms", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  addSwarmWorker(
+    swarmId: string,
+    payload: AddSwarmWorkerRequest
+  ): Promise<SwarmWorkerRecord> {
+    return this.request(`/api/swarms/${encodeURIComponent(swarmId)}/workers`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  postSwarmMessage(
+    swarmId: string,
+    payload: PostSwarmMessageRequest
+  ): Promise<SwarmMessageRecord> {
+    return this.request(`/api/swarms/${encodeURIComponent(swarmId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  stopSwarmWorker(
+    swarmId: string,
+    workerId: string
+  ): Promise<SwarmWorkerRecord> {
+    return this.request(
+      `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}/stop`,
+      {
+        method: "POST",
+      }
+    );
+  }
+
+  updateSwarmStatus(
+    swarmId: string,
+    status: UpdateSwarmStatusRequest["status"]
+  ): Promise<SwarmRecord> {
+    const body: UpdateSwarmStatusRequest = { status };
+    return this.request(`/api/swarms/${encodeURIComponent(swarmId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  }
+
+  deleteSwarm(swarmId: string): Promise<{ deleted: boolean; id?: string }> {
+    return this.request(`/api/swarms/${encodeURIComponent(swarmId)}`, {
+      method: "DELETE",
+    });
   }
 
   pickWorkspaceFolder(

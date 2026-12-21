@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentStudio } from "./components/AgentStudio";
 import { ApprovalQueue } from "./components/ApprovalQueue";
 import { AutomationsView } from "./components/AutomationsView";
@@ -57,6 +57,7 @@ import type {
   RunRecord,
   StandingRule,
   SubagentRunRecord,
+  SwarmRecord,
   ThreadRecord,
   ThreadUsageResponse,
   ThreadWorkspacePatch,
@@ -88,7 +89,7 @@ function isActiveRunStatus(status: RunRecord["status"]): boolean {
 const TAB_LABELS: Record<WorkspaceTab, string> = {
   chat: "Sessions",
   automations: "Automations",
-  subagents: "Subagent Monitor",
+  subagents: "Swarm",
   approvals: "Approvals",
   studio: "Agent Studio",
   memory: "Knowledge Base",
@@ -292,6 +293,11 @@ export const App: React.FC = () => {
   );
   const [kbRevision, setKbRevision] = useState(0);
   const [voiceRevision, setVoiceRevision] = useState(0);
+  const [swarmRevision, setSwarmRevision] = useState(0);
+  const [swarms, setSwarms] = useState<SwarmRecord[]>([]);
+  const [subagentView, setSubagentView] = useState<"subagents" | "swarm">("swarm");
+  const [subagentViewNonce, setSubagentViewNonce] = useState(0);
+  const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(null);
   const [integrations, setIntegrations] = useState<McpIntegration[]>([]);
   const [metrics, setMetrics] = useState<EvaluatorMetrics | null>(null);
   const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
@@ -430,6 +436,7 @@ export const App: React.FC = () => {
       automationList,
       todayUsageData,
       quotaData,
+      swarmList,
     ] = await Promise.all([
       jarvisClient.listAgents().catch(() => null),
       jarvisClient.listThreads().catch(() => null),
@@ -449,6 +456,7 @@ export const App: React.FC = () => {
       jarvisClient.listAutomations().catch(() => null),
       jarvisClient.getGlobalUsage("today").catch(() => null),
       jarvisClient.getAccountQuota(false).catch(() => null),
+      jarvisClient.listSwarms().catch(() => null),
     ]);
 
     if (agentList) setAgents(agentList);
@@ -459,6 +467,7 @@ export const App: React.FC = () => {
     if (eventList) setEvents(eventList);
     if (runList) setRuns(runList);
     if (subagentList) setSubagents(subagentList);
+    if (swarmList) setSwarms(swarmList);
     setA2aTasks(a2aTaskList);
     setTraces(traceList);
     setMemories(memoryList);
@@ -473,16 +482,21 @@ export const App: React.FC = () => {
     }
     if (threadList) {
       setThreads(threadList);
+      const workerIds = new Set(
+        (swarmList ?? []).flatMap((s) => s.workers.map((w) => w.thread_id))
+      );
+      const primaryPool = threadList.filter((t) => !workerIds.has(t.id));
+      const candidates = primaryPool.length > 0 ? primaryPool : threadList;
       setSelectedThreadId((prev) => {
         if (prev && threadList.some((t) => t.id === prev)) return prev;
-        return threadList.find((t) => t.agent_id === "jarvis")?.id ?? threadList[0]?.id ?? null;
+        return candidates.find((t) => t.agent_id === "jarvis")?.id ?? candidates[0]?.id ?? null;
       });
       setSecondaryThreadId((prev) => {
         if (prev && threadList.some((t) => t.id === prev)) return prev;
         return (
-          threadList.find((t) => t.agent_id !== "jarvis")?.id ??
-          threadList[1]?.id ??
-          threadList[0]?.id ??
+          candidates.find((t) => t.agent_id !== "jarvis")?.id ??
+          candidates[1]?.id ??
+          candidates[0]?.id ??
           null
         );
       });
@@ -1169,6 +1183,22 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (
+          evt.kind === "swarm_created" ||
+          evt.kind === "swarm_updated" ||
+          evt.kind === "swarm_worker_updated" ||
+          evt.kind === "swarm_message_posted"
+        ) {
+          setSwarmRevision((n) => n + 1);
+          if (evt.kind === "swarm_created" || evt.kind === "swarm_worker_updated") {
+            void jarvisClient
+              .listThreads()
+              .then((list) => setThreads(list))
+              .catch(() => {});
+          }
+          return;
+        }
+
         if (evt.kind === "a2a_task_updated") {
           const payload = evt.payload as { task?: A2ATaskRecord } | null;
           if (payload?.task) {
@@ -1209,7 +1239,85 @@ export const App: React.FC = () => {
     }
   }, [splitMode, secondaryThreadId, refreshMessages]);
 
+  useEffect(() => {
+    if (swarmRevision === 0) return;
+    let cancelled = false;
+    void jarvisClient
+      .listSwarms()
+      .then((list) => {
+        if (!cancelled) setSwarms(list);
+      })
+      .catch(() => {
+        // Ignore transient swarm list errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [swarmRevision]);
+
+  const handleOpenSwarmBoard = useCallback(
+    (swarmId?: string) => {
+      setSelectedSwarmId(swarmId ?? null);
+      setSubagentView("swarm");
+      setSubagentViewNonce((n) => n + 1);
+      setActiveTab("subagents");
+      setRightPanelMaximized(false);
+      if (isMobile) {
+        setSidebarOpen(false);
+        setInspectorOpen(false);
+      }
+    },
+    [isMobile]
+  );
+
+  const handleOpenSubagentRuns = useCallback(() => {
+    setSubagentView("subagents");
+    setSubagentViewNonce((n) => n + 1);
+    setActiveTab("subagents");
+    setRightPanelMaximized(false);
+    if (isMobile) {
+      setSidebarOpen(false);
+      setInspectorOpen(false);
+    }
+  }, [isMobile]);
+
+  const findSwarmForThread = useCallback(
+    (threadId?: string | null): SwarmRecord | null => {
+      if (!threadId || swarms.length === 0) return null;
+      const matches = swarms.filter(
+        (s) =>
+          s.coordinator_thread_id === threadId ||
+          s.workers.some((w) => w.thread_id === threadId)
+      );
+      if (matches.length === 0) return null;
+      matches.sort((a, b) => {
+        const aActive = a.status.toLowerCase() === "active" ? 1 : 0;
+        const bActive = b.status.toLowerCase() === "active" ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        const aTs = Date.parse(a.updated_at || a.created_at) || 0;
+        const bTs = Date.parse(b.updated_at || b.created_at) || 0;
+        return bTs - aTs;
+      });
+      return matches[0] ?? null;
+    },
+    [swarms]
+  );
+
+  const swarmWorkerThreadIds = useMemo(
+    () => new Set(swarms.flatMap((s) => s.workers.map((w) => w.thread_id))),
+    [swarms]
+  );
+
+  const sidebarThreads = useMemo(
+    () => threads.filter((t) => !swarmWorkerThreadIds.has(t.id)),
+    [threads, swarmWorkerThreadIds]
+  );
+
   const handleSelectTab = (tab: WorkspaceTab) => {
+    if (tab === "subagents") {
+      setSubagentView("swarm");
+      setSubagentViewNonce((n) => n + 1);
+    }
     setActiveTab(tab);
     setRightPanelMaximized(false);
     if (isMobile) {
@@ -1237,10 +1345,11 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const handleNewChat = async (agentId: string, workingDirectory?: string) => {
+  const handleNewChat = async (agentId = "jarvis", workingDirectory?: string) => {
+    const resolvedAgentId = agentId.trim() || "jarvis";
     const currentThread = threads.find((t) => t.id === selectedThreadId);
-    const created = await jarvisClient.createThread(agentId, {
-      title: agentId === "jarvis" ? "New thread" : undefined,
+    const created = await jarvisClient.createThread(resolvedAgentId, {
+      title: resolvedAgentId === "jarvis" ? "New thread" : undefined,
       working_directory:
         workingDirectory ??
         harnessStatus?.default_working_directory ??
@@ -1258,13 +1367,14 @@ export const App: React.FC = () => {
     void refreshAll();
   };
 
-  const handleNewSession = (workingDirectory?: string) => {
-    const defaultAgentId =
-      agents.find((a) => a.id === "jarvis")?.id ??
-      selectedThread?.agent_id ??
-      agents[0]?.id ??
+  const handleNewSession = (workingDirectory?: string, agentId?: string) => {
+    const resolvedAgentId =
+      agentId?.trim() ||
+      agents.find((a) => a.id === "jarvis")?.id ||
+      selectedThread?.agent_id ||
+      agents[0]?.id ||
       "jarvis";
-    void handleNewChat(defaultAgentId, workingDirectory);
+    void handleNewChat(resolvedAgentId, workingDirectory);
   };
 
   const handleUpdateThread = async (threadId: string, patch: ThreadWorkspacePatch) => {
@@ -1289,14 +1399,18 @@ export const App: React.FC = () => {
       return next;
     });
     if (selectedThreadId === threadId) {
+      const visibleRemaining = remaining.filter((t) => !swarmWorkerThreadIds.has(t.id));
+      const pool = visibleRemaining.length > 0 ? visibleRemaining : remaining;
       const fallback =
-        remaining.find((t) => t.agent_id === "jarvis")?.id ?? remaining[0]?.id ?? null;
+        pool.find((t) => t.agent_id === "jarvis")?.id ?? pool[0]?.id ?? null;
       setSelectedThreadId(fallback);
       if (!fallback) setMessages([]);
     }
     if (secondaryThreadId === threadId) {
+      const visibleRemaining = remaining.filter((t) => !swarmWorkerThreadIds.has(t.id));
+      const pool = visibleRemaining.length > 0 ? visibleRemaining : remaining;
       const fallback =
-        remaining.find((t) => t.id !== selectedThreadId)?.id ?? remaining[0]?.id ?? null;
+        pool.find((t) => t.id !== selectedThreadId)?.id ?? pool[0]?.id ?? null;
       setSecondaryThreadId(fallback);
       if (!fallback) {
         setSecondaryMessages([]);
@@ -1325,11 +1439,18 @@ export const App: React.FC = () => {
     threadId: string,
     content: string,
     dryRun = false,
-    attachments?: AttachmentRecord[]
+    attachments?: AttachmentRecord[],
+    targetAgentId?: string | null
   ) => {
     setSendingThreadId(threadId);
     try {
-      const run = await jarvisClient.postMessage(threadId, content, dryRun, attachments);
+      const run = await jarvisClient.postMessage(
+        threadId,
+        content,
+        dryRun,
+        attachments,
+        targetAgentId
+      );
       setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
       if (threadId === selectedThreadId) {
         void refreshMessages(threadId, false);
@@ -1523,6 +1644,30 @@ export const App: React.FC = () => {
     void handleSendMessage(selectedThreadId, promptText, false);
   };
 
+  const availableModels = useMemo(() => {
+    if (!providersStatus) return [];
+    const active =
+      providersStatus.providers.find(
+        (p) => p.active || p.id === providersStatus.active_provider
+      ) ?? providersStatus.providers[0];
+    const models: string[] = [];
+    const seen = new Set<string>();
+    const add = (m?: string | null) => {
+      const trimmed = m?.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        models.push(trimmed);
+      }
+    };
+    for (const m of active?.available_models ?? []) {
+      add(m);
+    }
+    add(providersStatus.active_model);
+    add(active?.default_model);
+    return models;
+  }, [providersStatus]);
+  const defaultWorkingDirectory = harnessStatus?.default_working_directory ?? "";
+
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
   const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
@@ -1644,10 +1789,14 @@ export const App: React.FC = () => {
           runningSubagentCount={
             subagents.filter((s) => s.status.toLowerCase() === "running").length
           }
+          activeSwarmCount={
+            swarms.filter((s) => s.status.toLowerCase() === "active").length
+          }
+          swarmCount={swarms.length}
           subagents={subagents}
           inspectorOpen={inspectorOpen}
           agents={agents}
-          threads={threads}
+          threads={sidebarThreads}
           runs={runs}
           approvals={approvals}
           clarifications={clarifications}
@@ -1660,6 +1809,7 @@ export const App: React.FC = () => {
           onSelectTab={handleSelectTab}
           onSelectThread={handleSelectThread}
           onNewSession={handleNewSession}
+          onNewChat={handleNewChat}
           onDeleteThread={handleDeleteThread}
           onTriggerAgent={handleTriggerAgent}
           onOpenStudio={() => handleSelectTab("studio")}
@@ -1758,15 +1908,18 @@ export const App: React.FC = () => {
                 onInspectSubagent={(subId) => {
                   setSelectedSubagentId(subId);
                   if (isMobile) {
-                    setActiveTab("subagents");
+                    handleOpenSubagentRuns();
                   } else {
                     handleSelectRightPanelTab("tasks");
                     setInspectorOpen(true);
                   }
                 }}
-                onOpenSubagentMonitor={() => setActiveTab("subagents")}
+                onOpenSubagentMonitor={handleOpenSubagentRuns}
+                linkedSwarm={findSwarmForThread(selectedThread?.id)}
+                onOpenSwarmBoard={handleOpenSwarmBoard}
                 harnessStatus={harnessStatus}
                 integrations={integrations}
+                agents={agents}
                 cancelling={Boolean(
                   cancellingRunId &&
                     (cancellingRunId === primaryActiveRun?.id ||
@@ -1827,9 +1980,12 @@ export const App: React.FC = () => {
                     handleSelectRightPanelTab("tasks");
                     setInspectorOpen(true);
                   }}
-                  onOpenSubagentMonitor={() => setActiveTab("subagents")}
+                  onOpenSubagentMonitor={handleOpenSubagentRuns}
+                  linkedSwarm={findSwarmForThread(secondaryThread?.id)}
+                  onOpenSwarmBoard={handleOpenSwarmBoard}
                   harnessStatus={harnessStatus}
                   integrations={integrations}
+                  agents={agents}
                   cancelling={Boolean(secondaryActiveRun && cancellingRunId === secondaryActiveRun.id)}
                   onCancelRun={handleCancelRun}
                   onOpenThread={handleSelectThread}
@@ -1881,6 +2037,14 @@ export const App: React.FC = () => {
               selectedSubagentId={selectedSubagentId}
               streamingById={subagentStreamingById}
               reasoningById={subagentReasoningById}
+              agents={agents}
+              availableModels={availableModels}
+              defaultWorkingDirectory={defaultWorkingDirectory}
+              swarmRevision={swarmRevision}
+              initialView={subagentView}
+              viewNonce={subagentViewNonce}
+              selectedSwarmId={selectedSwarmId}
+              onSwarmsChange={setSwarms}
               onSelectSubagent={setSelectedSubagentId}
               onOpenThread={handleSelectThread}
             />
@@ -1912,8 +2076,14 @@ export const App: React.FC = () => {
               agents={agents}
               initialAgentId={studioSelectedAgentId}
               providersStatus={providersStatus}
+              integrations={integrations}
+              availableModels={availableModels}
               onSaved={handleStudioSaved}
               onOpenThread={handleSelectThread}
+              onChatWithAgent={async (agentId) => {
+                await handleNewChat(agentId);
+                setActiveTab("chat");
+              }}
             />
           )}
 
@@ -1967,7 +2137,7 @@ export const App: React.FC = () => {
           thread={selectedThread}
           threads={threads}
           messages={messages}
-          defaultWorkingDirectory={harnessStatus?.default_working_directory ?? ""}
+          defaultWorkingDirectory={defaultWorkingDirectory}
           approvals={approvals}
           rules={rules}
           runs={runs}
@@ -1979,6 +2149,8 @@ export const App: React.FC = () => {
           onSelectSubagent={setSelectedSubagentId}
           onExpandSubagentMonitor={(id) => {
             setSelectedSubagentId(id);
+            setSubagentView("subagents");
+            setSubagentViewNonce((n) => n + 1);
             setActiveTab("subagents");
             setInspectorOpen(false);
             setRightPanelMaximized(false);

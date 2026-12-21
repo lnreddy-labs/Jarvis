@@ -12,6 +12,7 @@ import type {
   CopilotClient,
   CopilotClientOptions,
   CopilotSession,
+  CustomAgentConfig,
   MCPHTTPServerConfig,
   MCPServerConfig,
   MCPStdioServerConfig,
@@ -99,6 +100,17 @@ interface IncomingMcpServerConfig {
   timeout?: number;
 }
 
+interface IncomingCustomAgentConfig {
+  name: string;
+  display_name?: string;
+  description?: string;
+  prompt: string;
+  tools?: string[] | null;
+  mcp_servers?: Record<string, IncomingMcpServerConfig>;
+  model?: string;
+  infer?: boolean;
+}
+
 type SessionPermissionMode = NativePermissionMode;
 type SessionAgentMode = NativeAgentMode;
 type ApprovalScope = "once" | "session";
@@ -136,6 +148,8 @@ interface SessionSendParams {
   agent_mode?: string;
   mcp_servers?: Record<string, IncomingMcpServerConfig>;
   custom_tools?: IncomingCustomToolSpec[];
+  custom_agents?: IncomingCustomAgentConfig[];
+  selected_agent?: string | null;
   provider?: IncomingByokProvider | null;
   timeout_ms?: number;
 }
@@ -235,6 +249,8 @@ interface ManagedSession {
   additionalDirectoriesHash: string;
   mcpHash: string;
   toolsHash: string;
+  customAgentsHash: string;
+  selectedAgent: string | null;
   providerHash: string;
   isByok: boolean;
   state: ManagedSessionState;
@@ -657,6 +673,65 @@ function normalizeMcpServers(
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeCustomAgents(
+  raw?: IncomingCustomAgentConfig[]
+): CustomAgentConfig[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return undefined;
+  }
+
+  const out: CustomAgentConfig[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+    if (!name || !prompt) continue;
+
+    const cfg: CustomAgentConfig = {
+      name,
+      prompt,
+    };
+
+    const displayName =
+      typeof item.display_name === "string" ? item.display_name.trim() : "";
+    if (displayName) {
+      cfg.displayName = displayName;
+    }
+
+    const description =
+      typeof item.description === "string" ? item.description.trim() : "";
+    if (description) {
+      cfg.description = description;
+    }
+
+    if (item.tools === null) {
+      cfg.tools = null;
+    } else if (Array.isArray(item.tools)) {
+      cfg.tools = item.tools
+        .map((t) => String(t).trim())
+        .filter((t) => t.length > 0);
+    }
+
+    const mcpServers = normalizeMcpServers(item.mcp_servers);
+    if (mcpServers) {
+      cfg.mcpServers = mcpServers;
+    }
+
+    const model = typeof item.model === "string" ? item.model.trim() : "";
+    if (model) {
+      cfg.model = model;
+    }
+
+    if (typeof item.infer === "boolean") {
+      cfg.infer = item.infer;
+    }
+
+    out.push(cfg);
+  }
+
+  return out.length > 0 ? out : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1303,6 +1378,8 @@ async function getOrCreateManagedSession(opts: {
   additionalDirectories: string[] | undefined;
   mcpServers: Record<string, MCPServerConfig> | undefined;
   customTools: IncomingCustomToolSpec[] | undefined;
+  customAgents: CustomAgentConfig[] | undefined;
+  selectedAgent: string | null;
   systemInstruction: string | undefined;
   permissionMode: SessionPermissionMode;
   agentMode: SessionAgentMode;
@@ -1316,6 +1393,8 @@ async function getOrCreateManagedSession(opts: {
     additionalDirectories,
     mcpServers,
     customTools,
+    customAgents,
+    selectedAgent,
     systemInstruction,
     permissionMode,
     agentMode,
@@ -1325,10 +1404,17 @@ async function getOrCreateManagedSession(opts: {
   const isByok = Boolean(byokProvider);
   const mcpHash = sha256(stableStringify(mcpServers ?? {}));
   const toolsHash = sha256(stableStringify(customTools ?? []));
+  const customAgentsHash = sha256(stableStringify(customAgents ?? []));
   const providerHash = sha256(stableStringify(byokProvider ?? null));
   const additionalDirectoriesHash = sha256(
     stableStringify(additionalDirectories ?? [])
   );
+
+  const rawSelectedAgent = selectedAgent?.trim() || null;
+  const effectiveSelectedAgent =
+    rawSelectedAgent && customAgents?.some((a) => a.name === rawSelectedAgent)
+      ? rawSelectedAgent
+      : null;
 
   const existing = activeSessions.get(sessionId);
   if (existing) {
@@ -1336,6 +1422,7 @@ async function getOrCreateManagedSession(opts: {
       existing.workingDirectory === workingDirectory &&
       existing.mcpHash === mcpHash &&
       existing.toolsHash === toolsHash &&
+      existing.customAgentsHash === customAgentsHash &&
       existing.isByok === isByok &&
       existing.providerHash === providerHash &&
       existing.additionalDirectoriesHash === additionalDirectoriesHash;
@@ -1347,16 +1434,33 @@ async function getOrCreateManagedSession(opts: {
         permissionMode,
         agentMode
       );
-      if (existing.model === model) {
-        return existing;
+
+      let agentSwitchOk = true;
+      if (existing.selectedAgent !== effectiveSelectedAgent) {
+        try {
+          if (effectiveSelectedAgent) {
+            await existing.session.rpc.agent.select({ name: effectiveSelectedAgent });
+          } else {
+            await existing.session.rpc.agent.deselect();
+          }
+          existing.selectedAgent = effectiveSelectedAgent;
+        } catch {
+          agentSwitchOk = false;
+        }
       }
-      // Attempt live model switch on the resident session first
-      try {
-        await existing.session.setModel(model);
-        existing.model = model;
-        return existing;
-      } catch {
-        // Fall through to disconnect and resume/recreate with the new model
+
+      if (agentSwitchOk) {
+        if (existing.model === model) {
+          return existing;
+        }
+        // Attempt live model switch on the resident session first
+        try {
+          await existing.session.setModel(model);
+          existing.model = model;
+          return existing;
+        } catch {
+          // Fall through to disconnect and resume/recreate with the new model
+        }
       }
     }
 
@@ -1419,11 +1523,19 @@ async function getOrCreateManagedSession(opts: {
   if (sdkCustomTools) {
     baseConfig.tools = sdkCustomTools;
   }
+  if (customAgents && customAgents.length > 0) {
+    baseConfig.customAgents = customAgents;
+  }
+  if (effectiveSelectedAgent) {
+    baseConfig.agent = effectiveSelectedAgent;
+  }
 
   let session: CopilotSession;
+  let resumed = false;
   try {
     const resumeConfig: ResumeSessionConfig = { ...baseConfig };
     session = await client.resumeSession(sessionId, resumeConfig);
+    resumed = true;
   } catch {
     const createConfig: SessionConfig = {
       ...baseConfig,
@@ -1431,6 +1543,15 @@ async function getOrCreateManagedSession(opts: {
       ...(workingDirectory ? { trustWorkingDirectory: "session" } : {}),
     };
     session = await client.createSession(createConfig);
+  }
+
+  // If resuming a session and switching back to default (no custom agent selected), clear selection safely
+  if (resumed && !effectiveSelectedAgent) {
+    try {
+      await session.rpc.agent.deselect();
+    } catch {
+      // ignore if no agent was selected or runtime declines deselect
+    }
   }
 
   // Apply native agent interaction mode ("interactive" | "plan" | "autopilot")
@@ -1450,6 +1571,8 @@ async function getOrCreateManagedSession(opts: {
     additionalDirectoriesHash,
     mcpHash,
     toolsHash,
+    customAgentsHash,
+    selectedAgent: effectiveSelectedAgent,
     providerHash,
     isByok,
     state,
@@ -1675,9 +1798,22 @@ async function handleMockSessionSend(
   const sleepMs = lowerPrompt.includes("slow_cancel_test") ? 180 : 16;
   const mcpCount = params.mcp_servers ? Object.keys(params.mcp_servers).length : 0;
   const customToolCount = Array.isArray(params.custom_tools) ? params.custom_tools.length : 0;
+  const mockCustomAgents = normalizeCustomAgents(params.custom_agents);
+  const customAgentCount = mockCustomAgents?.length ?? 0;
+  const rawSelectedAgent =
+    typeof params.selected_agent === "string" ? params.selected_agent.trim() : "";
+  const effectiveSelectedAgent =
+    rawSelectedAgent &&
+    (!mockCustomAgents || mockCustomAgents.some((a) => a.name === rawSelectedAgent))
+      ? rawSelectedAgent
+      : null;
+  const customAgentNote =
+    customAgentCount > 0 || effectiveSelectedAgent
+      ? `, ${customAgentCount} custom agent${customAgentCount === 1 ? "" : "s"}${effectiveSelectedAgent ? `, selected=${effectiveSelectedAgent}` : ""}`
+      : "";
   const chunks = [
     `[Copilot Harness Mock · ${model}] `,
-    `Session ${sessionId} (${permissionMode}, ${mcpCount} MCP server${mcpCount === 1 ? "" : "s"}, ${customToolCount} custom tool${customToolCount === 1 ? "" : "s"}). `,
+    `Session ${sessionId} (${permissionMode}, ${mcpCount} MCP server${mcpCount === 1 ? "" : "s"}, ${customToolCount} custom tool${customToolCount === 1 ? "" : "s"}${customAgentNote}). `,
     `Reply to: "${prompt.slice(0, 120)}"`,
     userAnswerNote,
     customToolNote,
@@ -1782,6 +1918,11 @@ async function handleSessionSend(
   const permissionMode = normalizePermissionMode(params.permission_mode);
   const agentMode = normalizeAgentMode(params.agent_mode);
   const mcpServers = normalizeMcpServers(params.mcp_servers);
+  const customAgents = normalizeCustomAgents(params.custom_agents);
+  const selectedAgent =
+    typeof params.selected_agent === "string" && params.selected_agent.trim()
+      ? params.selected_agent.trim()
+      : null;
   const systemInstruction = params.system_instruction?.trim() || undefined;
   const timeoutMs =
     typeof params.timeout_ms === "number" && params.timeout_ms > 0
@@ -1820,6 +1961,8 @@ async function handleSessionSend(
       additionalDirectories,
       mcpServers,
       customTools: params.custom_tools,
+      customAgents,
+      selectedAgent,
       systemInstruction,
       permissionMode,
       agentMode,

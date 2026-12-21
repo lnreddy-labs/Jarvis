@@ -41,6 +41,24 @@ pub struct HarnessCustomToolSpec {
     pub idempotent: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessCustomAgentConfig {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub mcp_servers: HashMap<String, HarnessMcpServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub infer: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessAttachment {
     /// "file" | "directory" | "image" | "pasted_text"
@@ -70,6 +88,8 @@ pub struct HarnessTurnRequest {
     pub agent_mode: String,
     pub mcp_servers: HashMap<String, HarnessMcpServer>,
     pub custom_tools: Vec<HarnessCustomToolSpec>,
+    pub custom_agents: Vec<HarnessCustomAgentConfig>,
+    pub selected_agent: Option<String>,
     pub timeout_ms: Option<u64>,
 }
 

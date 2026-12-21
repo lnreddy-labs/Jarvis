@@ -6,8 +6,9 @@ use crate::scheduler::validate_triggers;
 use anyhow::{anyhow, Result};
 use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
-    AgentDefinition, AgentFrontmatter, ApprovalStatus, BusEvent,
-    CorrelationContext, EventKind, RunRecord, RunStatus, TriggerSpec, UpdateThreadRequest,
+    AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, ApprovalStatus, BusEvent,
+    CorrelationContext, CreateSwarmRequest, EventKind, RunRecord, RunStatus, TriggerSpec,
+    UpdateThreadRequest,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -42,6 +43,8 @@ const READ_AND_MEMORY_TOOLS: &[&str] = &[
     "jarvis_kb_write",
     "jarvis_kb_ingest",
     "jarvis_kb_lint",
+    "jarvis_swarm_read_board",
+    "jarvis_swarm_post",
 ];
 
 /// Returns all Jarvis native control-plane & memory/KB tool specs available to the given agent.
@@ -917,6 +920,150 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
             true,
             false,
         ),
+        // ---- Multi-Agent Swarm Orchestration ----
+        spec(
+            "jarvis_swarm_create",
+            "Create Agent Swarm",
+            "Create a new multi-agent Jarvis Swarm with a shared message board so you can spawn and coordinate parallel specialist workers.",
+            json!({
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Optional short title for the swarm (auto-derived from goal if omitted)."
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Clear overall goal for the swarm."
+                    },
+                    "working_directory": {
+                        "type": "string",
+                        "description": "Optional workspace path (defaults to current thread's working directory)."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_swarm_add_worker",
+            "Add Swarm Worker",
+            "Spawn a worker inside an active Jarvis Swarm under a unique roster_name, backed by a dedicated thread (and optional isolated git worktree), and post its initial brief on the shared board.",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "roster_name", "brief"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "roster_name": {
+                        "type": "string",
+                        "description": "Short lowercase worker name (e.g. 'backend', 'frontend', 'verifier'; max 24 chars)."
+                    },
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Optional Jarvis Agent Studio agent ID (defaults to 'jarvis')."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional human-readable role label (e.g. 'Backend Engineer')."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional model override for this worker."
+                    },
+                    "workspace_mode": {
+                        "type": "string",
+                        "enum": ["inherit", "worktree"],
+                        "description": "'inherit' shares the swarm workspace (good for readers/verifiers); 'worktree' creates an isolated git worktree for parallel code editing."
+                    },
+                    "brief": {
+                        "type": "string",
+                        "description": "Self-contained assignment specifying what this worker owns, what not to touch, and what done looks like."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_swarm_post",
+            "Post to Swarm Board",
+            "Post a message to a swarm's shared message board. Mentioning `@<roster_name>` or `@all` automatically wakes those workers with unread board messages.",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "sender", "content"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "sender": {
+                        "type": "string",
+                        "description": "Sender identity (e.g. 'coordinator' or your own worker roster_name)."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Message body. Include `@<roster_name>` or `@all` to wake peers, and `[done]` when completing your task."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["brief", "update", "done", "review", "user_steer"],
+                        "description": "Message kind (default 'update')."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_swarm_read_board",
+            "Read Swarm Board",
+            "Read a swarm's current roster (worker statuses, summaries, worktrees) and shared message board history (optionally filtered with `since_seq`).",
+            json!({
+                "type": "object",
+                "required": ["swarm_id"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "since_seq": {
+                        "type": "integer",
+                        "description": "Only return messages with seq greater than this sequence number."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max messages to return (default 50, max 200)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_swarm_stop_worker",
+            "Stop Swarm Worker",
+            "Cancel any active run on a swarm worker and mark it stopped.",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "worker_id"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "worker_id": {
+                        "type": "string",
+                        "description": "Worker ID or roster_name to stop."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
     ]
 }
 
@@ -956,6 +1103,11 @@ pub async fn execute_app_tool(
         "jarvis_kb_lint" => tool_kb_lint(rt),
         "jarvis_kb_delete" => tool_kb_delete(rt, ctx, args),
         "jarvis_send_teams_notification" => tool_send_teams_notification(rt, ctx, args).await,
+        "jarvis_swarm_create" => tool_swarm_create(rt, ctx, args).await,
+        "jarvis_swarm_add_worker" => tool_swarm_add_worker(rt, args).await,
+        "jarvis_swarm_post" => tool_swarm_post(rt, args).await,
+        "jarvis_swarm_read_board" => tool_swarm_read_board(rt, args),
+        "jarvis_swarm_stop_worker" => tool_swarm_stop_worker(rt, args).await,
         other => Err(anyhow!("unknown Jarvis app tool `{other}`")),
     }
 }
@@ -3060,6 +3212,116 @@ async fn tool_send_teams_notification(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Group G: Multi-Agent Swarm Orchestration
+// ---------------------------------------------------------------------------
+
+async fn tool_swarm_create(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let goal = opt_str(args, "goal")
+        .ok_or_else(|| anyhow!("`goal` is required"))?
+        .to_string();
+    let title = opt_str(args, "title").map(|s| s.to_string());
+    let working_directory = opt_str(args, "working_directory").map(|s| s.to_string());
+
+    let detail = crate::swarm::create_swarm(
+        rt,
+        CreateSwarmRequest {
+            title,
+            goal,
+            working_directory,
+            coordinator_thread_id: Some(ctx.thread_id.clone()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await?;
+
+    Ok(json!({
+        "swarm": detail.swarm,
+        "messages": detail.messages,
+        "summary": format!("Created swarm `{}` ({})", detail.swarm.title, detail.swarm.id),
+    }))
+}
+
+async fn tool_swarm_add_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let roster_name = opt_str(args, "roster_name")
+        .ok_or_else(|| anyhow!("`roster_name` is required"))?
+        .to_string();
+    let brief = opt_str(args, "brief")
+        .ok_or_else(|| anyhow!("`brief` is required"))?
+        .to_string();
+
+    let worker = crate::swarm::add_worker(
+        rt,
+        swarm_id,
+        AddSwarmWorkerRequest {
+            roster_name,
+            agent_id: opt_str(args, "agent_id").map(|s| s.to_string()),
+            role: opt_str(args, "role").map(|s| s.to_string()),
+            model: opt_str(args, "model").map(|s| s.to_string()),
+            workspace_mode: opt_str(args, "workspace_mode").map(|s| s.to_string()),
+            brief: Some(brief),
+        },
+    )
+    .await?;
+
+    Ok(json!({
+        "worker": worker,
+        "summary": format!(
+            "Spawned worker `@{}` (agent `{}`, workspace `{}`) in swarm `{}`",
+            worker.roster_name, worker.agent_id, worker.workspace_mode, swarm_id
+        ),
+    }))
+}
+
+async fn tool_swarm_post(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let sender = opt_str(args, "sender").unwrap_or("coordinator");
+    let content = opt_str(args, "content").ok_or_else(|| anyhow!("`content` is required"))?;
+    let kind = opt_str(args, "kind").unwrap_or("update");
+
+    let msg = crate::swarm::post_board_message(rt, swarm_id, sender, content, kind).await?;
+
+    Ok(json!({
+        "message": msg,
+        "summary": format!("Posted message #{} as `{}` to swarm `{}`", msg.seq, msg.sender, swarm_id),
+    }))
+}
+
+fn tool_swarm_read_board(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
+    let limit = opt_usize(args, "limit").unwrap_or(50).clamp(1, 200);
+
+    let swarm = rt
+        .db
+        .get_swarm(swarm_id)?
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
+    let messages = rt.db.list_swarm_messages(swarm_id, since_seq, limit)?;
+
+    Ok(json!({
+        "swarm": swarm,
+        "messages": messages,
+    }))
+}
+
+async fn tool_swarm_stop_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let worker_id = opt_str(args, "worker_id").ok_or_else(|| anyhow!("`worker_id` is required"))?;
+
+    let worker = crate::swarm::stop_worker(rt, swarm_id, worker_id).await?;
+
+    Ok(json!({
+        "worker": worker,
+        "summary": format!("Stopped worker `@{}` in swarm `{}`", worker.roster_name, swarm_id),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3700,5 +3962,95 @@ mod tests {
             .contains(&ctx.thread_id));
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn swarm_app_tools_create_add_post_read_and_stop_lifecycle() {
+        let (_dir, rt, ctx) = make_test_runtime();
+
+        // 1. Create swarm via native tool
+        let created = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_create",
+            &json!({
+                "title": "Test Swarm",
+                "goal": "Ship parallel modules"
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_create");
+        let swarm_id = created["swarm"]["id"]
+            .as_str()
+            .expect("swarm id")
+            .to_string();
+        assert_eq!(created["swarm"]["title"], "Test Swarm");
+        assert_eq!(created["messages"].as_array().unwrap().len(), 1);
+
+        // 2. Add worker with brief (posts #2 mentioning @backend)
+        let added = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_add_worker",
+            &json!({
+                "swarm_id": swarm_id,
+                "roster_name": "Backend",
+                "role": "Backend Dev",
+                "workspace_mode": "inherit",
+                "brief": "Implement API routes"
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_add_worker");
+        let worker_id = added["worker"]["id"]
+            .as_str()
+            .expect("worker id")
+            .to_string();
+        assert_eq!(added["worker"]["roster_name"], "backend");
+
+        // 3. Post message to board
+        let posted = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_post",
+            &json!({
+                "swarm_id": swarm_id,
+                "sender": "coordinator",
+                "content": "@backend prioritize tests",
+                "kind": "update"
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_post");
+        assert!(posted["message"]["seq"].as_i64().unwrap() >= 3);
+
+        // 4. Read board
+        let board = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_read_board",
+            &json!({
+                "swarm_id": swarm_id,
+                "since_seq": 1
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_read_board");
+        assert!(board["messages"].as_array().unwrap().len() >= 2);
+        assert_eq!(board["swarm"]["workers"].as_array().unwrap().len(), 1);
+
+        // 5. Stop worker
+        let stopped = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_stop_worker",
+            &json!({
+                "swarm_id": swarm_id,
+                "worker_id": worker_id
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_stop_worker");
+        assert_eq!(stopped["worker"]["status"], "stopped");
     }
 }

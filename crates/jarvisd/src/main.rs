@@ -12,6 +12,7 @@ mod redact;
 mod runtime;
 mod scheduler;
 mod secrets;
+mod swarm;
 mod teams_webhook;
 mod voice;
 mod wiki;

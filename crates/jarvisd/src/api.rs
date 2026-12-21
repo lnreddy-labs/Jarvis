@@ -27,10 +27,11 @@ use jarvis_core::config::{
     NotificationsConfig, SchedulerConfig,
 };
 use jarvis_core::{
-    AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalStatus,
-    BusEvent, CorrelationContext, CreateMessageRequest, EventKind, HealthResponse,
-    InboxEventRequest, RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest,
-    TriggerSpec, UpdateThreadRequest, UpsertAutomationRequest,
+    AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, AgentPermissions,
+    ApprovalDecisionRequest, ApprovalStatus, BusEvent, CorrelationContext, CreateMessageRequest,
+    CreateSwarmRequest, EventKind, HealthResponse, InboxEventRequest, PostSwarmMessageRequest,
+    RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest, TriggerSpec,
+    UpdateSwarmStatusRequest, UpdateThreadRequest, UpsertAutomationRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -360,6 +361,19 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/external-threads", get(list_external_threads))
         .route("/api/subagents", get(list_subagents))
         .route("/api/subagents/:id", get(get_subagent))
+        .route("/api/swarms", get(list_swarms).post(create_swarm))
+        .route(
+            "/api/swarms/:id",
+            get(get_swarm)
+                .patch(update_swarm_status)
+                .delete(delete_swarm),
+        )
+        .route("/api/swarms/:id/workers", post(add_swarm_worker))
+        .route(
+            "/api/swarms/:id/workers/:worker_id/stop",
+            post(stop_swarm_worker),
+        )
+        .route("/api/swarms/:id/messages", post(post_swarm_message))
         .route("/api/workspace/tree", get(workspace_tree))
         .route("/api/workspace/file", get(workspace_file))
         .route("/api/workspace/diff", get(workspace_diff))
@@ -1398,13 +1412,6 @@ async fn get_agent_raw(
         )
             .into_response();
     }
-    if sanitized == "jarvis" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "`jarvis` is the primary assistant and cannot be deleted" })),
-        )
-            .into_response();
-    }
 
     let path = PathBuf::from(&rt.cfg.daemon.agents_dir)
         .join(&sanitized)
@@ -1579,6 +1586,7 @@ async fn generate_agent(
         r#"You are the Jarvis Agent Studio generator.
 Given a user's plain-English description, output ONLY a valid Jarvis AGENT.md file starting with YAML frontmatter delimited by `---` and followed by a concise, actionable Markdown runbook.
 Do NOT wrap the response in markdown code fences.
+Do NOT invoke any tools, shell commands, or file operations — reply directly with the raw AGENT.md text only.
 
 Jarvis executes agents through its full agent harness with native workspace tools (`view`, `create`, `edit`, `glob`, `grep`, `powershell`, `web_fetch`, `task`, `ask_user`), connected MCP servers ({mcp_hint}), and the user's Personal Knowledge Base (LLM Wiki at `{kb_dir}` with `index.md`, `wiki/`, `raw/`, `log.md`).
 
@@ -1636,6 +1644,13 @@ Required YAML frontmatter fields:
     };
 
     let raw_candidate = strip_code_fences(response.content.as_deref().unwrap_or_default());
+    if raw_candidate.trim().is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "provider returned an empty response while generating AGENT.md" })),
+        )
+            .into_response();
+    }
     let virtual_path = PathBuf::from("generated/AGENT.md");
 
     match AgentDefinition::from_markdown_str(&raw_candidate, virtual_path.clone()) {
@@ -2279,7 +2294,13 @@ async fn post_message(
     Json(req): Json<CreateMessageRequest>,
 ) -> impl IntoResponse {
     match rt
-        .handle_user_reply(&thread_id, &req.content, req.dry_run, req.attachments)
+        .handle_user_reply_with_target(
+            &thread_id,
+            &req.content,
+            req.dry_run,
+            req.attachments,
+            req.target_agent_id,
+        )
         .await
     {
         Ok(run) => (StatusCode::OK, Json(json!(run))).into_response(),
@@ -3613,15 +3634,191 @@ fn derive_agent_id(description: &str) -> String {
 
 fn strip_code_fences(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
         let after_lang = match rest.find('\n') {
             Some(idx) => &rest[idx + 1..],
             None => rest,
         };
         let without_end = after_lang.strip_suffix("```").unwrap_or(after_lang);
-        return without_end.trim().to_string();
+        without_end.trim()
+    } else if let Some(fence_start) = trimmed.find("```") {
+        let after_open = &trimmed[fence_start + 3..];
+        let body_start = match after_open.find('\n') {
+            Some(idx) => &after_open[idx + 1..],
+            None => after_open,
+        };
+        let body = match body_start.rfind("```") {
+            Some(end_idx) => &body_start[..end_idx],
+            None => body_start,
+        };
+        if body.trim_start().starts_with("---") {
+            body.trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    if unfenced.starts_with("---") {
+        return unfenced.to_string();
     }
-    trimmed.to_string()
+    if let Some(pos) = unfenced.find("\n---\n") {
+        return unfenced[pos + 1..].trim().to_string();
+    }
+    if let Some(pos) = unfenced.find("\r\n---\r\n") {
+        return unfenced[pos + 2..].trim().to_string();
+    }
+    unfenced.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Agent Swarm REST Endpoints
+// ---------------------------------------------------------------------------
+
+async fn list_swarms(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.db.list_swarms() {
+        Ok(swarms) => (StatusCode::OK, Json(json!(swarms))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_swarm(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<CreateSwarmRequest>,
+) -> impl IntoResponse {
+    match crate::swarm::create_swarm(&rt, req).await {
+        Ok(detail) => (StatusCode::OK, Json(json!(detail))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_swarm(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(swarm_id): Path<String>,
+) -> impl IntoResponse {
+    match crate::swarm::get_swarm_detail(&rt, &swarm_id) {
+        Ok(Some(detail)) => (StatusCode::OK, Json(json!(detail))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("swarm `{swarm_id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_swarm_status(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(swarm_id): Path<String>,
+    Json(req): Json<UpdateSwarmStatusRequest>,
+) -> impl IntoResponse {
+    match crate::swarm::update_swarm_status(&rt, &swarm_id, &req.status).await {
+        Ok(Some(swarm)) => (StatusCode::OK, Json(json!(swarm))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("swarm `{swarm_id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_swarm(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(swarm_id): Path<String>,
+) -> impl IntoResponse {
+    match crate::swarm::delete_swarm(&rt, &swarm_id).await {
+        Ok(Some(_)) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "id": swarm_id })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "deleted": false, "id": swarm_id, "error": format!("swarm `{swarm_id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn add_swarm_worker(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(swarm_id): Path<String>,
+    Json(req): Json<AddSwarmWorkerRequest>,
+) -> impl IntoResponse {
+    match crate::swarm::add_worker(&rt, &swarm_id, req).await {
+        Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn stop_swarm_worker(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path((swarm_id, worker_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match crate::swarm::stop_worker(&rt, &swarm_id, &worker_id).await {
+        Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn post_swarm_message(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(swarm_id): Path<String>,
+    Json(req): Json<PostSwarmMessageRequest>,
+) -> impl IntoResponse {
+    let sender = req.sender.as_deref().unwrap_or("user");
+    let kind = req.kind.as_deref().unwrap_or("user_steer");
+    match crate::swarm::post_board_message(&rt, &swarm_id, sender, &req.content, kind).await {
+        Ok(msg) => (StatusCode::OK, Json(json!(msg))).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
 }
 
 async fn list_subagents(

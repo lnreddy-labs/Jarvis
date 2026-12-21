@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
-import type { WorkspaceEntry } from "../types/jarvis";
+import type { AgentSummary, WorkspaceEntry } from "../types/jarvis";
 import "./Attachments.css";
 
 export interface AtMentionMatch {
@@ -9,16 +9,24 @@ export interface AtMentionMatch {
   end: number;
 }
 
-export interface WorkspaceMentionSelection {
-  kind: "file" | "directory";
-  path: string;
-  name: string;
-}
+export type WorkspaceMentionSelection =
+  | {
+      kind: "agent";
+      agentId: string;
+      name: string;
+      description?: string;
+    }
+  | {
+      kind: "file" | "directory";
+      path: string;
+      name: string;
+    };
 
 export interface WorkspaceMentionPopoverProps {
   open: boolean;
   query: string;
   workingDirectory?: string | null;
+  agents?: AgentSummary[];
   onSelect: (item: WorkspaceMentionSelection) => void;
   onClose: () => void;
   maxResults?: number;
@@ -257,6 +265,51 @@ interface ScoredItem {
   score: number;
 }
 
+interface ScoredAgent {
+  agent: AgentSummary;
+  score: number;
+}
+
+type UnifiedMentionOption =
+  | { kind: "agent"; agent: AgentSummary }
+  | { kind: "workspace"; item: IndexedWorkspaceItem };
+
+function scoreAgentSummary(agent: AgentSummary, rawQuery: string): number {
+  const q = rawQuery.trim().toLowerCase();
+  const isSpecialist = agent.id !== "jarvis";
+  const specialistBonus = isSpecialist ? 20 : 0;
+
+  if (!q) {
+    return 100 + specialistBonus;
+  }
+
+  const idLower = agent.id.toLowerCase();
+  const nameLower = agent.name.toLowerCase();
+  const descLower = (agent.description || "").toLowerCase();
+
+  if (idLower === q) return 1000 + specialistBonus;
+  if (nameLower === q) return 960 + specialistBonus;
+  if (idLower.startsWith(q)) return 860 + specialistBonus - idLower.length * 0.2;
+  if (nameLower.startsWith(q)) return 800 + specialistBonus - nameLower.length * 0.2;
+
+  const idContains = idLower.indexOf(q);
+  if (idContains >= 0) return 680 + specialistBonus - idContains * 2 - idLower.length * 0.1;
+
+  const nameContains = nameLower.indexOf(q);
+  if (nameContains >= 0) return 600 + specialistBonus - nameContains * 2 - nameLower.length * 0.1;
+
+  const descContains = descLower.indexOf(q);
+  if (descContains >= 0) return 460 + specialistBonus - Math.min(descContains, 120) * 0.5;
+
+  const idFuzzy = fuzzySubsequenceScore(idLower, q);
+  if (idFuzzy >= 0) return 380 + specialistBonus + idFuzzy;
+
+  const nameFuzzy = fuzzySubsequenceScore(nameLower, q);
+  if (nameFuzzy >= 0) return 320 + specialistBonus + nameFuzzy;
+
+  return -1;
+}
+
 function fuzzySubsequenceScore(haystack: string, needle: string): number {
   let hIdx = 0;
   let score = 0;
@@ -362,6 +415,7 @@ export const WorkspaceMentionPopover: React.FC<WorkspaceMentionPopoverProps> = (
   open,
   query,
   workingDirectory,
+  agents = [],
   onSelect,
   onClose,
   maxResults = 30,
@@ -439,6 +493,26 @@ export const WorkspaceMentionPopover: React.FC<WorkspaceMentionPopoverProps> = (
     };
   }, [open, normalizedDir, query]);
 
+  const filteredAgents = useMemo(() => {
+    if (!open || agents.length === 0) return [];
+    const scored: ScoredAgent[] = [];
+    for (const agent of agents) {
+      if (!agent.enabled) continue;
+      const score = scoreAgentSummary(agent, query);
+      if (score >= 0) {
+        scored.push({ agent, score });
+      }
+    }
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const aSpec = a.agent.id !== "jarvis" ? 0 : 1;
+      const bSpec = b.agent.id !== "jarvis" ? 0 : 1;
+      if (aSpec !== bSpec) return aSpec - bSpec;
+      return a.agent.id.localeCompare(b.agent.id);
+    });
+    return scored.slice(0, Math.min(maxResults, 16)).map((s) => s.agent);
+  }, [open, agents, query, maxResults]);
+
   const filteredItems = useMemo(() => {
     const scored: ScoredItem[] = [];
     for (const item of items) {
@@ -457,10 +531,21 @@ export const WorkspaceMentionPopover: React.FC<WorkspaceMentionPopoverProps> = (
     return scored.slice(0, maxResults).map((s) => s.item);
   }, [items, query, maxResults]);
 
+  const unifiedOptions = useMemo<UnifiedMentionOption[]>(() => {
+    const out: UnifiedMentionOption[] = [];
+    for (const agent of filteredAgents) {
+      out.push({ kind: "agent", agent });
+    }
+    for (const item of filteredItems) {
+      out.push({ kind: "workspace", item });
+    }
+    return out;
+  }, [filteredAgents, filteredItems]);
+
   // Reset highlighted index whenever query or result list changes
   useEffect(() => {
     setActiveIndex(0);
-  }, [query, filteredItems.length, open]);
+  }, [query, unifiedOptions.length, open]);
 
   // Keep active row scrolled into view
   useEffect(() => {
@@ -482,42 +567,63 @@ export const WorkspaceMentionPopover: React.FC<WorkspaceMentionPopoverProps> = (
         return;
       }
 
-      if (filteredItems.length === 0) return;
+      if (unifiedOptions.length === 0) return;
 
       if (e.key === "ArrowDown") {
         e.preventDefault();
         e.stopPropagation();
-        setActiveIndex((cur) => (cur + 1) % filteredItems.length);
+        setActiveIndex((cur) => (cur + 1) % unifiedOptions.length);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         e.stopPropagation();
         setActiveIndex(
-          (cur) => (cur - 1 + filteredItems.length) % filteredItems.length
+          (cur) => (cur - 1 + unifiedOptions.length) % unifiedOptions.length
         );
       } else if (e.key === "Enter" || e.key === "Tab") {
-        const chosen = filteredItems[activeIndex] ?? filteredItems[0];
+        const chosen = unifiedOptions[activeIndex] ?? unifiedOptions[0];
         if (!chosen) return;
         e.preventDefault();
         e.stopPropagation();
-        onSelect({
-          kind: chosen.kind,
-          path: chosen.fullPath,
-          name: chosen.name,
-        });
+        if (chosen.kind === "agent") {
+          onSelect({
+            kind: "agent",
+            agentId: chosen.agent.id,
+            name: chosen.agent.name,
+            description: chosen.agent.description,
+          });
+        } else {
+          onSelect({
+            kind: chosen.item.kind,
+            path: chosen.item.fullPath,
+            name: chosen.item.name,
+          });
+        }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [open, filteredItems, activeIndex, onSelect, onClose]);
+  }, [open, unifiedOptions, activeIndex, onSelect, onClose]);
 
   if (!open) return null;
+
+  const hasEnabledAgents = agents.some((a) => a.enabled);
+  const totalMatches = unifiedOptions.length;
+  const headerTitle =
+    hasEnabledAgents && normalizedDir
+      ? `Agents & ${getDirBasename(normalizedDir)}`
+      : hasEnabledAgents
+        ? "Mention an agent"
+        : `Attach from ${getDirBasename(normalizedDir)}`;
+
+  const showWorkspaceSection =
+    Boolean(normalizedDir) && (filteredItems.length > 0 || loading || Boolean(error));
 
   return (
     <div
       className="ws-mention-popover"
       role="listbox"
-      aria-label="Workspace files and folders"
+      aria-label="Mention agents and workspace files"
       onMouseDown={(e) => {
         // Keep focus inside composer textarea when clicking items
         e.preventDefault();
@@ -526,66 +632,53 @@ export const WorkspaceMentionPopover: React.FC<WorkspaceMentionPopoverProps> = (
       <div className="ws-mention-header">
         <span className="ws-mention-header-title">
           <span className="ws-mention-at">@</span>
-          <span>Attach from {getDirBasename(normalizedDir)}</span>
+          <span>{headerTitle}</span>
         </span>
         <span className="ws-mention-header-meta">
-          {loading
+          {loading && totalMatches === 0
             ? "Scanning…"
-            : filteredItems.length > 0
-              ? `${filteredItems.length} match${filteredItems.length === 1 ? "" : "es"}`
+            : totalMatches > 0
+              ? `${totalMatches} match${totalMatches === 1 ? "" : "es"}${loading ? " · scanning…" : ""}`
               : "0 matches"}
         </span>
       </div>
 
       <div className="ws-mention-list" ref={listRef}>
-        {!normalizedDir ? (
-          <div className="ws-mention-empty">
-            Set a working directory in the thread header to mention files.
-          </div>
-        ) : error ? (
-          <div className="ws-mention-empty is-error">{error}</div>
-        ) : loading && filteredItems.length === 0 ? (
-          <div className="ws-mention-empty">
-            <span className="att-spinner" />
-            <span>Loading workspace tree…</span>
-          </div>
-        ) : filteredItems.length === 0 ? (
-          <div className="ws-mention-empty">
-            No files or folders match &ldquo;{query}&rdquo;
-          </div>
-        ) : (
-          filteredItems.map((item, idx) => {
-            const isActive = idx === activeIndex;
-            const lastSlash = item.relPath.lastIndexOf("/");
-            const parentPath = lastSlash > 0 ? item.relPath.slice(0, lastSlash) : "";
+        {filteredAgents.length > 0 && (
+          <div className="ws-mention-section" role="group" aria-label="Agents">
+            <div className="ws-mention-section-label">
+              <span>Agents</span>
+              <span className="ws-mention-section-count">{filteredAgents.length}</span>
+            </div>
+            {filteredAgents.map((agent, agentIdx) => {
+              const isActive = agentIdx === activeIndex;
+              const isSpecialist = agent.id !== "jarvis";
+              const showSeparateName =
+                Boolean(agent.name) &&
+                agent.name.trim().toLowerCase() !== agent.id.trim().toLowerCase();
 
-            return (
-              <button
-                key={`${item.kind}:${item.relPath}`}
-                ref={isActive ? activeRowRef : undefined}
-                type="button"
-                role="option"
-                aria-selected={isActive}
-                className={`ws-mention-row ${isActive ? "is-active" : ""}`}
-                onMouseEnter={() => setActiveIndex(idx)}
-                onClick={() =>
-                  onSelect({
-                    kind: item.kind,
-                    path: item.fullPath,
-                    name: item.name,
-                  })
-                }
-              >
-                <span
-                  className={`ws-mention-icon ${
-                    item.kind === "directory" ? "is-dir" : "is-file"
-                  }`}
-                  aria-hidden="true"
+              return (
+                <button
+                  key={`agent:${agent.id}`}
+                  ref={isActive ? activeRowRef : undefined}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  className={`ws-mention-row ws-mention-row-agent ${isActive ? "is-active" : ""}`}
+                  onMouseEnter={() => setActiveIndex(agentIdx)}
+                  onClick={() =>
+                    onSelect({
+                      kind: "agent",
+                      agentId: agent.id,
+                      name: agent.name,
+                      description: agent.description,
+                    })
+                  }
                 >
-                  {item.kind === "directory" ? (
+                  <span className="ws-mention-icon is-agent" aria-hidden="true">
                     <svg
-                      width="14"
-                      height="14"
+                      width="13"
+                      height="13"
                       viewBox="0 0 24 24"
                       fill="none"
                       stroke="currentColor"
@@ -593,50 +686,161 @@ export const WorkspaceMentionPopover: React.FC<WorkspaceMentionPopoverProps> = (
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     >
-                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                      <path d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z" />
+                      <circle cx="12" cy="12" r="2.8" fill="currentColor" stroke="none" />
                     </svg>
-                  ) : (
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.9"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
-                      <polyline points="13 2 13 9 20 9" />
-                    </svg>
-                  )}
-                </span>
+                  </span>
 
-                <span className="ws-mention-text">
-                  <span className="ws-mention-name">
-                    {renderHighlightedText(item.name, query)}
-                    {item.kind === "directory" && (
-                      <span className="ws-mention-slash">/</span>
+                  <span className="ws-mention-text">
+                    <span className="ws-mention-agent-line">
+                      <span className="ws-mention-agent-handle">
+                        @{renderHighlightedText(agent.id, query)}
+                      </span>
+                      {showSeparateName && (
+                        <span className="ws-mention-agent-name">
+                          {renderHighlightedText(agent.name, query)}
+                        </span>
+                      )}
+                    </span>
+                    {agent.description && (
+                      <span className="ws-mention-agent-desc">
+                        {renderHighlightedText(agent.description, query)}
+                      </span>
                     )}
                   </span>
-                  {parentPath && (
-                    <span className="ws-mention-parent">
-                      {renderHighlightedText(parentPath, query)}
-                    </span>
-                  )}
-                </span>
 
-                <span className="ws-mention-trailing">
-                  {item.gitStatus && (
-                    <span className="ws-mention-git">{item.gitStatus}</span>
-                  )}
-                  <span className="ws-mention-kind">
-                    {item.kind === "directory" ? "folder" : "file"}
+                  <span className="ws-mention-trailing">
+                    <span className="ws-mention-kind is-agent">
+                      {isSpecialist ? "agent" : "default"}
+                    </span>
                   </span>
-                </span>
-              </button>
-            );
-          })
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {showWorkspaceSection && (
+          <div
+            className="ws-mention-section"
+            role="group"
+            aria-label="Workspace Files & Folders"
+          >
+            {(filteredAgents.length > 0 || hasEnabledAgents) && (
+              <div className="ws-mention-section-label">
+                <span>Workspace Files &amp; Folders</span>
+                {filteredItems.length > 0 && (
+                  <span className="ws-mention-section-count">{filteredItems.length}</span>
+                )}
+              </div>
+            )}
+
+            {error ? (
+              <div className="ws-mention-empty is-error">{error}</div>
+            ) : loading && filteredItems.length === 0 ? (
+              <div className="ws-mention-empty">
+                <span className="att-spinner" />
+                <span>Loading workspace tree…</span>
+              </div>
+            ) : (
+              filteredItems.map((item, fileIdx) => {
+                const optionIdx = filteredAgents.length + fileIdx;
+                const isActive = optionIdx === activeIndex;
+                const lastSlash = item.relPath.lastIndexOf("/");
+                const parentPath = lastSlash > 0 ? item.relPath.slice(0, lastSlash) : "";
+
+                return (
+                  <button
+                    key={`${item.kind}:${item.relPath}`}
+                    ref={isActive ? activeRowRef : undefined}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    className={`ws-mention-row ${isActive ? "is-active" : ""}`}
+                    onMouseEnter={() => setActiveIndex(optionIdx)}
+                    onClick={() =>
+                      onSelect({
+                        kind: item.kind,
+                        path: item.fullPath,
+                        name: item.name,
+                      })
+                    }
+                  >
+                    <span
+                      className={`ws-mention-icon ${
+                        item.kind === "directory" ? "is-dir" : "is-file"
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {item.kind === "directory" ? (
+                        <svg
+                          width="14"
+                          height="14"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.9"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                        </svg>
+                      ) : (
+                        <svg
+                          width="14"
+                          height="14"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.9"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+                          <polyline points="13 2 13 9 20 9" />
+                        </svg>
+                      )}
+                    </span>
+
+                    <span className="ws-mention-text">
+                      <span className="ws-mention-name">
+                        {renderHighlightedText(item.name, query)}
+                        {item.kind === "directory" && (
+                          <span className="ws-mention-slash">/</span>
+                        )}
+                      </span>
+                      {parentPath && (
+                        <span className="ws-mention-parent">
+                          {renderHighlightedText(parentPath, query)}
+                        </span>
+                      )}
+                    </span>
+
+                    <span className="ws-mention-trailing">
+                      {item.gitStatus && (
+                        <span className="ws-mention-git">{item.gitStatus}</span>
+                      )}
+                      <span className="ws-mention-kind">
+                        {item.kind === "directory" ? "folder" : "file"}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {totalMatches === 0 && !loading && !error && (
+          <div className="ws-mention-empty">
+            {!normalizedDir && !hasEnabledAgents
+              ? "Set a working directory in the thread header to mention files."
+              : query.trim()
+                ? `No ${hasEnabledAgents ? "agents, files, or folders" : "files or folders"} match "${query.trim()}"`
+                : !normalizedDir
+                  ? "Set a working directory in the thread header to also mention files."
+                  : "No files or folders found in this workspace."}
+          </div>
         )}
       </div>
 
@@ -646,7 +850,7 @@ export const WorkspaceMentionPopover: React.FC<WorkspaceMentionPopoverProps> = (
           <kbd>↓</kbd> navigate
         </span>
         <span>
-          <kbd>Enter</kbd> / <kbd>Tab</kbd> attach
+          <kbd>Enter</kbd> / <kbd>Tab</kbd> select
         </span>
         <span>
           <kbd>Esc</kbd> close

@@ -96,6 +96,8 @@ pub struct MessageRecord {
     pub role: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_text: Option<String>,
     pub tool_name: Option<String>,
     pub tool_args: Option<Value>,
@@ -406,6 +408,8 @@ pub struct CreateMessageRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub attachments: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -698,4 +702,235 @@ pub struct RunAuditBundle {
     pub clarifications: Vec<ClarificationRecord>,
     pub events: Vec<crate::events::BusEvent>,
     pub subagents: Vec<SubagentRunRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmWorkerRecord {
+    pub id: String,
+    pub swarm_id: String,
+    pub roster_name: String,
+    pub agent_id: String,
+    pub role: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// "inherit" | "worktree"
+    pub workspace_mode: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// "waiting" | "working" | "done" | "error" | "stopped"
+    pub status: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub last_seen_seq: i64,
+    #[serde(default)]
+    pub last_summary: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmMessageRecord {
+    pub id: String,
+    pub swarm_id: String,
+    pub seq: i64,
+    pub sender: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub content: String,
+    /// "brief" | "update" | "done" | "review" | "user_steer"
+    pub kind: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmRecord {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    /// "active" | "paused" | "completed" | "failed"
+    pub status: String,
+    #[serde(default)]
+    pub coordinator_thread_id: Option<String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub workers: Vec<SwarmWorkerRecord>,
+    #[serde(default)]
+    pub message_count: usize,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmDetailResponse {
+    pub swarm: SwarmRecord,
+    #[serde(default)]
+    pub messages: Vec<SwarmMessageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddSwarmWorkerRequest {
+    pub roster_name: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub workspace_mode: Option<String>,
+    #[serde(default)]
+    pub brief: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSwarmRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub goal: String,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub coordinator_thread_id: Option<String>,
+    #[serde(default)]
+    pub workers: Vec<AddSwarmWorkerRequest>,
+    #[serde(default)]
+    pub auto_start_coordinator: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostSwarmMessageRequest {
+    #[serde(default)]
+    pub sender: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSwarmStatusRequest {
+    pub status: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventKind;
+    use serde_json::json;
+
+    #[test]
+    fn message_record_and_create_request_are_backwards_compatible() {
+        let req: CreateMessageRequest =
+            serde_json::from_value(json!({ "content": "hello" })).expect("deserialize req");
+        assert_eq!(req.content, "hello");
+        assert!(!req.dry_run);
+        assert!(req.attachments.is_empty());
+        assert_eq!(req.target_agent_id, None);
+        let serialized_req = serde_json::to_value(&req).expect("serialize req");
+        assert!(serialized_req.get("target_agent_id").is_none());
+
+        let targeted_req: CreateMessageRequest = serde_json::from_value(json!({
+            "content": "@coder fix tests",
+            "target_agent_id": "coder"
+        }))
+        .expect("deserialize targeted req");
+        assert_eq!(targeted_req.target_agent_id.as_deref(), Some("coder"));
+
+        let legacy_msg: MessageRecord = serde_json::from_value(json!({
+            "id": "m1",
+            "thread_id": "t1",
+            "role": "assistant",
+            "content": "hi",
+            "tool_name": null,
+            "tool_args": null,
+            "created_at": "2026-01-01T00:00:00Z"
+        }))
+        .expect("deserialize legacy message");
+        assert_eq!(legacy_msg.agent_id, None);
+        let serialized_msg = serde_json::to_value(&legacy_msg).expect("serialize msg");
+        assert!(serialized_msg.get("agent_id").is_none());
+    }
+
+    #[test]
+    fn swarm_protocol_and_events_round_trip() {
+        let create_req: CreateSwarmRequest = serde_json::from_value(json!({
+            "goal": "Ship multi-agent swarm",
+            "workers": [
+                { "roster_name": "coder-1", "agent_id": "coder", "workspace_mode": "worktree" }
+            ]
+        }))
+        .expect("deserialize CreateSwarmRequest");
+        assert_eq!(create_req.title, None);
+        assert!(!create_req.auto_start_coordinator);
+        assert_eq!(create_req.workers.len(), 1);
+        assert_eq!(create_req.workers[0].roster_name, "coder-1");
+
+        let now = Utc::now();
+        let detail = SwarmDetailResponse {
+            swarm: SwarmRecord {
+                id: "sw-1".into(),
+                title: "Swarm".into(),
+                goal: "Goal".into(),
+                status: "active".into(),
+                coordinator_thread_id: Some("t-coord".into()),
+                working_directory: Some("/repo".into()),
+                workers: vec![SwarmWorkerRecord {
+                    id: "w-1".into(),
+                    swarm_id: "sw-1".into(),
+                    roster_name: "coder-1".into(),
+                    agent_id: "coder".into(),
+                    role: "implementer".into(),
+                    model: None,
+                    workspace_mode: "worktree".into(),
+                    worktree_path: Some("/repo/.worktrees/coder-1".into()),
+                    status: "waiting".into(),
+                    thread_id: "t-w1".into(),
+                    active_run_id: None,
+                    last_seen_seq: 0,
+                    last_summary: None,
+                    created_at: now,
+                    updated_at: now,
+                }],
+                message_count: 1,
+                created_at: now,
+                updated_at: now,
+            },
+            messages: vec![SwarmMessageRecord {
+                id: "sm-1".into(),
+                swarm_id: "sw-1".into(),
+                seq: 1,
+                sender: "coordinator".into(),
+                mentions: vec!["coder-1".into()],
+                content: "@coder-1 start".into(),
+                kind: "brief".into(),
+                created_at: now,
+            }],
+        };
+
+        let val = serde_json::to_value(&detail).expect("serialize SwarmDetailResponse");
+        let parsed: SwarmDetailResponse =
+            serde_json::from_value(val).expect("deserialize SwarmDetailResponse");
+        assert_eq!(parsed.swarm.id, "sw-1");
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].seq, 1);
+
+        assert_eq!(
+            serde_json::to_value(EventKind::SwarmCreated).unwrap(),
+            json!("swarm_created")
+        );
+        assert_eq!(
+            serde_json::to_value(EventKind::SwarmUpdated).unwrap(),
+            json!("swarm_updated")
+        );
+        assert_eq!(
+            serde_json::to_value(EventKind::SwarmWorkerUpdated).unwrap(),
+            json!("swarm_worker_updated")
+        );
+        assert_eq!(
+            serde_json::to_value(EventKind::SwarmMessagePosted).unwrap(),
+            json!("swarm_message_posted")
+        );
+    }
 }

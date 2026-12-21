@@ -137,6 +137,7 @@ export interface MessageRecord {
   thread_id: string;
   role: string;
   content: string;
+  agent_id?: string | null;
   reasoning_text?: string | null;
   tool_name?: string | null;
   tool_args?: unknown;
@@ -189,6 +190,10 @@ export type EventKind =
   | "clarification_requested"
   | "clarification_answered"
   | "subagent_event"
+  | "swarm_created"
+  | "swarm_updated"
+  | "swarm_worker_updated"
+  | "swarm_message_posted"
   | "usage_updated"
   | "context_updated"
   | "a2a_task_updated"
@@ -1105,4 +1110,84 @@ export interface VoiceStatusResponse {
   default_auto_send: boolean;
   default_auto_speak: boolean;
   silence_timeout_ms: number;
+}
+
+export type SwarmWorkspaceMode = "inherit" | "worktree";
+export type SwarmWorkerStatus = "waiting" | "working" | "done" | "error" | "stopped";
+export type SwarmMessageKind = "brief" | "update" | "done" | "review" | "user_steer";
+export type SwarmStatus = "active" | "paused" | "completed" | "failed";
+
+export interface SwarmWorkerRecord {
+  id: string;
+  swarm_id: string;
+  roster_name: string;
+  agent_id: string;
+  role: string;
+  model?: string | null;
+  workspace_mode: SwarmWorkspaceMode | string;
+  worktree_path?: string | null;
+  status: SwarmWorkerStatus | string;
+  thread_id: string;
+  active_run_id?: string | null;
+  last_seen_seq: number;
+  last_summary?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SwarmMessageRecord {
+  id: string;
+  swarm_id: string;
+  seq: number;
+  sender: string;
+  mentions: string[];
+  content: string;
+  kind: SwarmMessageKind | string;
+  created_at: string;
+}
+
+export interface SwarmRecord {
+  id: string;
+  title: string;
+  goal: string;
+  status: SwarmStatus | string;
+  coordinator_thread_id?: string | null;
+  working_directory?: string | null;
+  workers: SwarmWorkerRecord[];
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SwarmDetailResponse {
+  swarm: SwarmRecord;
+  messages: SwarmMessageRecord[];
+}
+
+export interface AddSwarmWorkerRequest {
+  roster_name: string;
+  agent_id?: string | null;
+  role?: string | null;
+  model?: string | null;
+  workspace_mode?: SwarmWorkspaceMode | string | null;
+  brief?: string | null;
+}
+
+export interface CreateSwarmRequest {
+  title?: string | null;
+  goal: string;
+  working_directory?: string | null;
+  coordinator_thread_id?: string | null;
+  workers?: AddSwarmWorkerRequest[];
+  auto_start_coordinator?: boolean;
+}
+
+export interface PostSwarmMessageRequest {
+  sender?: string | null;
+  content: string;
+  kind?: SwarmMessageKind | string | null;
+}
+
+export interface UpdateSwarmStatusRequest {
+  status: SwarmStatus | string;
 }

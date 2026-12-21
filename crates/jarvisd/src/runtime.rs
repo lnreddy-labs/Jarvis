@@ -5,8 +5,8 @@ use crate::db::{
     CreateThreadOptions, Database, UsageRecordInput,
 };
 use crate::harness::{
-    AgentHarness, HarnessAttachment, HarnessAuthStatus, HarnessEvent, HarnessMcpServer,
-    HarnessTurnRequest,
+    AgentHarness, HarnessAttachment, HarnessAuthStatus, HarnessCustomAgentConfig, HarnessEvent,
+    HarnessMcpServer, HarnessTurnRequest,
 };
 use crate::mcp_store::{resolve_map_with_secrets, resolve_template_with_secrets, McpStore};
 use crate::providers::{ChatMessage, ProviderRegistry};
@@ -23,9 +23,9 @@ use jarvis_core::config::{
 use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord,
     AutomationRunSummary, BusEvent, ClarificationRecord, ContextUsageSnapshot, CorrelationContext,
-    EventKind, HarnessStatusResponse, InboxEventRequest, InboxEventResponse, JarvisConfig,
-    RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord,
-    SubagentToolCallRecord, ThreadRecord,
+    CreateSwarmRequest, EventKind, HarnessStatusResponse, InboxEventRequest, InboxEventResponse,
+    JarvisConfig, RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord, SubagentToolCallRecord,
+    ThreadRecord,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -872,6 +872,7 @@ impl AgentRuntime {
         )
     }
 
+    #[allow(dead_code)]
     pub async fn handle_user_reply(
         self: &Arc<Self>,
         thread_id: &str,
@@ -879,11 +880,31 @@ impl AgentRuntime {
         dry_run: bool,
         attachments: Vec<Value>,
     ) -> Result<RunRecord> {
-        self.handle_user_reply_with_correlation(
+        self.handle_user_reply_with_options(
             thread_id,
             content,
             dry_run,
             attachments,
+            None,
+            CorrelationContext::root(),
+        )
+        .await
+    }
+
+    pub async fn handle_user_reply_with_target(
+        self: &Arc<Self>,
+        thread_id: &str,
+        content: &str,
+        dry_run: bool,
+        attachments: Vec<Value>,
+        target_agent_id: Option<String>,
+    ) -> Result<RunRecord> {
+        self.handle_user_reply_with_options(
+            thread_id,
+            content,
+            dry_run,
+            attachments,
+            target_agent_id,
             CorrelationContext::root(),
         )
         .await
@@ -897,11 +918,79 @@ impl AgentRuntime {
         attachments: Vec<Value>,
         correlation: CorrelationContext,
     ) -> Result<RunRecord> {
+        self.handle_user_reply_with_options(
+            thread_id,
+            content,
+            dry_run,
+            attachments,
+            None,
+            correlation,
+        )
+        .await
+    }
+
+    pub async fn handle_user_reply_with_options(
+        self: &Arc<Self>,
+        thread_id: &str,
+        content: &str,
+        dry_run: bool,
+        attachments: Vec<Value>,
+        target_agent_id: Option<String>,
+        correlation: CorrelationContext,
+    ) -> Result<RunRecord> {
         let mut thread = self
             .db
             .get_thread(thread_id)?
             .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
-        let agent = self.get_agent(&thread.agent_id)?;
+
+        let loaded_agent_ids: Vec<String> = {
+            let guard = self.agents.read().expect("agents rwlock poisoned");
+            guard.keys().cloned().collect()
+        };
+
+        // Check for `/swarm <goal>` chat shortcut before standard routing
+        let swarm_goal = parse_swarm_slash_command(content);
+
+        // Determine effective target agent for this turn:
+        // 1. Explicit `target_agent_id` (if non-empty and matches a loaded agent ID), OR
+        // 2. Leading `@<agent-id>` prefix matching a loaded agent ID (never mistaking `@file/path`), OR
+        // 3. Thread's default owner agent.
+        let (effective_agent_id, stripped_prompt): (String, Option<String>) = if swarm_goal.is_some()
+        {
+            ("jarvis".to_string(), None)
+        } else if let Some(explicit_id) = target_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|req_id| {
+                loaded_agent_ids
+                    .iter()
+                    .find(|id| id.eq_ignore_ascii_case(req_id))
+                    .cloned()
+            })
+        {
+            // If the user also typed a leading `@<same-agent>`, strip it cleanly for the prompt
+            let cleaned = parse_leading_agent_mention(content, &loaded_agent_ids)
+                .filter(|(mentioned_id, _)| mentioned_id.eq_ignore_ascii_case(&explicit_id))
+                .map(|(_, rest)| rest.to_string())
+                .filter(|s| !s.trim().is_empty());
+            (explicit_id, cleaned)
+        } else if let Some((mentioned_id, rest)) =
+            parse_leading_agent_mention(content, &loaded_agent_ids)
+        {
+            let cleaned = if rest.trim().is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            (mentioned_id, cleaned)
+        } else {
+            (thread.agent_id.clone(), None)
+        };
+
+        let agent = self
+            .get_agent(&effective_agent_id)
+            .or_else(|_| self.get_agent(&thread.agent_id))?;
 
         let (persisted_attachments, harness_attachments) =
             crate::attachments::normalize_and_persist_incoming_attachments(
@@ -914,13 +1003,17 @@ impl AgentRuntime {
         if is_generic_thread_title(&thread.title)
             || (thread.agent_id == "jarvis" && thread.title.eq_ignore_ascii_case(&agent.meta.name))
         {
-            let title_seed = if content.trim().is_empty() {
+            let title_seed = if let Some(ref goal) = swarm_goal {
+                format!("Swarm: {goal}")
+            } else if content.trim().is_empty() {
                 persisted_attachments
                     .first()
                     .map(|a| format!("Attachment: {}", a.name))
                     .unwrap_or_default()
             } else {
-                content.to_string()
+                stripped_prompt
+                    .clone()
+                    .unwrap_or_else(|| content.to_string())
             };
             let instant_title = derive_thread_title_from_prompt(&title_seed);
             if !is_generic_thread_title(&instant_title) {
@@ -1019,7 +1112,35 @@ impl AgentRuntime {
             json!({ "message": msg }),
         ));
 
-        let harness_prompt = if content.trim().is_empty() && !harness_attachments.is_empty() {
+        // Handle `/swarm <goal>`: create Swarm linked to this thread & launch coordinator run
+        if let Some(goal) = swarm_goal {
+            let detail = crate::swarm::create_swarm(
+                self,
+                CreateSwarmRequest {
+                    title: None,
+                    goal,
+                    working_directory: thread.working_directory.clone(),
+                    coordinator_thread_id: Some(thread.id.clone()),
+                    workers: Vec::new(),
+                    auto_start_coordinator: false,
+                },
+            )
+            .await?;
+            let coord_prompt = crate::swarm::build_coordinator_prompt(self, &detail.swarm);
+            return self.spawn_run(
+                agent,
+                thread,
+                coord_prompt,
+                harness_attachments,
+                dry_run,
+                "swarm_command".to_string(),
+                correlation,
+            );
+        }
+
+        let harness_prompt = if let Some(clean_rest) = stripped_prompt {
+            clean_rest
+        } else if content.trim().is_empty() && !harness_attachments.is_empty() {
             "Please inspect the attached file(s).".to_string()
         } else {
             content.to_string()
@@ -1888,12 +2009,22 @@ impl AgentRuntime {
             }
         };
 
-        let effective_model = thread
-            .model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| agent.meta.model.clone())
-            .or(resolved_model);
+        let effective_model = if agent.meta.id != thread.agent_id {
+            agent
+                .meta
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| thread.model.clone().filter(|m| !m.trim().is_empty()))
+                .or(resolved_model)
+        } else {
+            thread
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| agent.meta.model.clone())
+                .or(resolved_model)
+        };
 
         self.execute_harness_run(
             &agent,
@@ -1951,8 +2082,33 @@ impl AgentRuntime {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.current_default_working_directory());
 
-        let mcp_servers = self.build_thread_mcp_servers(thread).await;
+        let mcp_servers = if agent.meta.id != thread.agent_id && !agent.meta.mcp_servers.is_empty()
+        {
+            let mut merged = thread.enabled_mcp_servers.clone();
+            for name in &agent.meta.mcp_servers {
+                if !merged.iter().any(|existing| existing == name) {
+                    merged.push(name.clone());
+                }
+            }
+            self.build_mcp_servers_for_names(&merged).await
+        } else {
+            self.build_thread_mcp_servers(thread).await
+        };
         let custom_tools = crate::app_tools::harness_specs_for_agent(agent);
+        let custom_agents = self.build_custom_agents_for_session().await;
+        let selected_agent = if agent.meta.id != "jarvis"
+            && custom_agents.iter().any(|c| c.name == agent.meta.id)
+        {
+            Some(agent.meta.id.clone())
+        } else {
+            None
+        };
+        let assistant_speaker_agent_id =
+            if agent.meta.id != "jarvis" || agent.meta.id != thread.agent_id {
+                Some(agent.meta.id.clone())
+            } else {
+                None
+            };
 
         let mut additional_directories = vec![self.kb.root_dir_display()];
         if !attachments.is_empty() {
@@ -1986,6 +2142,8 @@ impl AgentRuntime {
             agent_mode: thread.agent_mode.clone(),
             mcp_servers,
             custom_tools,
+            custom_agents,
+            selected_agent,
             timeout_ms: Some(300_000),
         };
 
@@ -2001,6 +2159,7 @@ impl AgentRuntime {
         let consumer_steps = Arc::clone(&steps_counter);
         let c_agent_id = agent.meta.id.clone();
         let c_agent_name = agent.meta.name.clone();
+        let c_speaker_agent_id = assistant_speaker_agent_id.clone();
         let c_thread_id = thread.id.clone();
         let c_run_id = run.id.clone();
         let c_corr = correlation.clone();
@@ -2113,10 +2272,11 @@ impl AgentRuntime {
                                 }
                             }
                         } else {
-                            if let Ok(msg) = consumer_db.append_message_with_reasoning(
+                            if let Ok(msg) = consumer_db.append_message_with_agent(
                                 &c_thread_id,
                                 "assistant",
                                 &content,
+                                c_speaker_agent_id.clone(),
                                 combined_reasoning,
                                 None,
                                 None,
@@ -2901,7 +3061,15 @@ impl AgentRuntime {
                 let note = "Stopped by user.".to_string();
                 let msg = self
                     .db
-                    .append_message(&thread.id, "assistant", &note, None, None)
+                    .append_message_with_agent(
+                        &thread.id,
+                        "assistant",
+                        &note,
+                        assistant_speaker_agent_id.clone(),
+                        None,
+                        None,
+                        None,
+                    )
                     .ok();
                 let _ = self.db.update_run(
                     &run.id,
@@ -2981,10 +3149,11 @@ impl AgentRuntime {
                 };
 
                 if let Some(final_text) = text_to_append {
-                    if let Ok(msg) = self.db.append_message_with_reasoning(
+                    if let Ok(msg) = self.db.append_message_with_agent(
                         &thread.id,
                         "assistant",
                         &final_text,
+                        assistant_speaker_agent_id.clone(),
                         final_reasoning,
                         None,
                         None,
@@ -3041,10 +3210,12 @@ impl AgentRuntime {
 
                 error!(agent_id = %agent.meta.id, run_id = %run.id, %err, "Harness session turn failed");
                 let err_str = err.to_string();
-                if let Ok(msg) = self.db.append_message(
+                if let Ok(msg) = self.db.append_message_with_agent(
                     &thread.id,
                     "assistant",
                     &format!("Harness `{}` turn failed: {err_str}", self.harness.name()),
+                    assistant_speaker_agent_id.clone(),
+                    None,
                     None,
                     None,
                 ) {
@@ -3109,6 +3280,39 @@ impl AgentRuntime {
             Local::now().format("%Y-%m-%d %Z"),
         );
 
+        let delegation_block = if agent.meta.id == "jarvis" {
+            let mut specialists: Vec<String> = {
+                let guard = self.agents.read().expect("agents rwlock poisoned");
+                let mut list: Vec<&AgentDefinition> = guard
+                    .values()
+                    .filter(|a| a.meta.id != "jarvis" && a.meta.enabled)
+                    .collect();
+                list.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
+                list.into_iter()
+                    .map(|a| {
+                        let desc = a.meta.description.trim();
+                        if desc.is_empty() {
+                            format!("- `@{}` ({})", a.meta.id, a.meta.name)
+                        } else {
+                            format!("- `@{}` ({}): {}", a.meta.id, a.meta.name, desc)
+                        }
+                    })
+                    .collect()
+            };
+            if specialists.is_empty() {
+                specialists.push("- (No specialist agents enabled yet; users can create them in Agent Studio.)".to_string());
+            }
+            format!(
+                "\n\n## Specialist Agents & Multi-Agent Swarm\n\
+                 Available custom agents:\n{}\n\
+                 - You can delegate focused subtasks directly to these specialist custom agents as subagents when their expertise matches.\n\
+                 - For larger tasks that benefit from parallel coordinated workers with a shared message board (and optional isolated git worktrees), launch and orchestrate a Swarm using `jarvis_swarm_create`, `jarvis_swarm_add_worker`, `jarvis_swarm_post`, `jarvis_swarm_read_board`, and `jarvis_swarm_stop_worker`.",
+                specialists.join("\n")
+            )
+        } else {
+            String::new()
+        };
+
         let dry_run_note = if dry_run {
             "\n\n## Dry-Run Mode\nAnalyze and propose steps only; do not perform destructive writes, external mutations, or form submissions."
         } else {
@@ -3116,28 +3320,103 @@ impl AgentRuntime {
         };
 
         format!(
-            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}",
+            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}",
             agent.meta.name,
             agent.meta.id,
             agent.instructions,
             control_plane_block,
+            delegation_block,
             kb_block,
             memory_block,
             dry_run_note
         )
     }
 
+    pub async fn build_custom_agents_for_session(&self) -> Vec<HarnessCustomAgentConfig> {
+        let specialists: Vec<AgentDefinition> = {
+            let guard = self.agents.read().expect("agents rwlock poisoned");
+            let mut list: Vec<AgentDefinition> = guard
+                .values()
+                .filter(|a| a.meta.id != "jarvis" && a.meta.enabled)
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
+            list
+        };
+
+        let mut out = Vec::with_capacity(specialists.len());
+        for agent in specialists {
+            let mcp_servers = self
+                .build_mcp_servers_for_names(&agent.meta.mcp_servers)
+                .await;
+            let prompt = if agent.instructions.trim().is_empty() {
+                format!(
+                    "You are {} ({}). {}",
+                    agent.meta.name, agent.meta.id, agent.meta.description
+                )
+            } else {
+                agent.instructions.clone()
+            };
+            let display_name = {
+                let s = agent.meta.name.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            };
+            let description = {
+                let s = agent.meta.description.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            };
+            let model = agent
+                .meta
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            out.push(HarnessCustomAgentConfig {
+                name: agent.meta.id,
+                display_name,
+                description,
+                prompt,
+                tools: None,
+                mcp_servers,
+                model,
+                infer: true,
+            });
+        }
+        out
+    }
+
     async fn build_thread_mcp_servers(
         &self,
         thread: &ThreadRecord,
     ) -> HashMap<String, HarnessMcpServer> {
+        self.build_mcp_servers_for_names(&thread.enabled_mcp_servers)
+            .await
+    }
+
+    async fn build_mcp_servers_for_names(
+        &self,
+        enabled_names: &[String],
+    ) -> HashMap<String, HarnessMcpServer> {
+        if enabled_names.is_empty() {
+            return HashMap::new();
+        }
         let configured = self.mcp_servers_snapshot();
         let mut out = HashMap::new();
         for srv in configured {
             if !srv.enabled {
                 continue;
             }
-            if !thread.enabled_mcp_servers.iter().any(|name| name == &srv.name) {
+            if !enabled_names.iter().any(|name| name == &srv.name) {
                 continue;
             }
             let transport = srv.effective_transport();
@@ -3279,5 +3558,243 @@ fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Option<String
                 Some(format!("{a}\n\n{b}"))
             }
         }
+    }
+}
+
+/// Parses a leading `@<agent-id>` prefix against the loaded agent IDs (case-insensitive).
+/// Returns `(canonical_agent_id, remaining_prompt)` only when the token immediately after `@`
+/// exactly matches a loaded agent ID and is followed by whitespace, `:`, `,`, or end-of-string
+/// (never mistaking `@file/path` or `@Cargo.toml` for an agent).
+pub fn parse_leading_agent_mention<'a>(
+    content: &'a str,
+    loaded_agent_ids: &[String],
+) -> Option<(String, &'a str)> {
+    let trimmed = content.trim_start();
+    let after_at = trimmed.strip_prefix('@')?;
+    let mut end = 0;
+    for (idx, ch) in after_at.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let token = &after_at[..end];
+    let rest = &after_at[end..];
+    // Reject file/path references like `@crates/foo` or `@foo.rs`
+    if let Some(next_ch) = rest.chars().next() {
+        if !next_ch.is_whitespace() && next_ch != ':' && next_ch != ',' {
+            return None;
+        }
+    }
+    let matched = loaded_agent_ids
+        .iter()
+        .find(|id| id.eq_ignore_ascii_case(token))?
+        .clone();
+    let cleaned_rest = rest
+        .trim_start_matches(|c: char| c == ':' || c == ',')
+        .trim_start();
+    Some((matched, cleaned_rest))
+}
+
+/// Parses a leading `/swarm <goal>` chat command (case-insensitive).
+/// Returns `Some(goal)` when a non-empty goal is provided after `/swarm`.
+pub fn parse_swarm_slash_command(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.len() < 7 {
+        return None;
+    }
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("/swarm") {
+        return None;
+    }
+    let rest = &trimmed[6..];
+    let first = rest.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    let goal = rest.trim();
+    if goal.is_empty() {
+        None
+    } else {
+        Some(goal.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{AgentHarness, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{AgentFrontmatter, AgentPermissions, HarnessCapabilities, HarnessToolSummary};
+
+    struct DummyHarness;
+
+    #[async_trait]
+    impl AgentHarness for DummyHarness {
+        fn name(&self) -> &str {
+            "dummy"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: true,
+                subagents: true,
+                streaming: true,
+                approvals: true,
+                clarifications: true,
+                infinite_sessions: true,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_leading_agent_mention_matches_loaded_agents_and_ignores_paths() {
+        let agents = vec![
+            "jarvis".to_string(),
+            "github-reviewer".to_string(),
+            "vuln-triage".to_string(),
+        ];
+
+        assert_eq!(
+            parse_leading_agent_mention("@github-reviewer check PR #42", &agents),
+            Some(("github-reviewer".to_string(), "check PR #42"))
+        );
+        assert_eq!(
+            parse_leading_agent_mention("  @GITHUB-REVIEWER: inspect diff", &agents),
+            Some(("github-reviewer".to_string(), "inspect diff"))
+        );
+        assert_eq!(
+            parse_leading_agent_mention("@vuln-triage", &agents),
+            Some(("vuln-triage".to_string(), ""))
+        );
+        // Must NOT mistake file paths or unknown tokens for agents
+        assert_eq!(
+            parse_leading_agent_mention("@github-reviewer/README.md check this", &agents),
+            None
+        );
+        assert_eq!(
+            parse_leading_agent_mention("@jarvis.toml check config", &agents),
+            None
+        );
+        assert_eq!(
+            parse_leading_agent_mention("@unknown-agent hello", &agents),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_swarm_slash_command_parses_goal_cleanly() {
+        assert_eq!(
+            parse_swarm_slash_command("/swarm Build auth and tests"),
+            Some("Build auth and tests".to_string())
+        );
+        assert_eq!(
+            parse_swarm_slash_command("  /SWARM\nShip v2  "),
+            Some("Ship v2".to_string())
+        );
+        assert_eq!(parse_swarm_slash_command("/swarm"), None);
+        assert_eq!(parse_swarm_slash_command("/swarm   "), None);
+        assert_eq!(parse_swarm_slash_command("/swarming hello"), None);
+    }
+
+    #[tokio::test]
+    async fn build_custom_agents_for_session_maps_enabled_specialists() {
+        let dir = std::env::temp_dir().join(format!("jarvis-custom-agents-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 4));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+
+        let make_agent = |id: &str, name: &str, enabled: bool, model: Option<&str>| AgentDefinition {
+            meta: AgentFrontmatter {
+                id: id.to_string(),
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                description: format!("Desc for {id}"),
+                enabled,
+                provider: None,
+                model: model.map(|s| s.to_string()),
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: Some(true),
+                max_steps: 10,
+                triggers: Vec::new(),
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                permissions: AgentPermissions::default(),
+            },
+            instructions: format!("Instructions for {id}"),
+            source_path: dir.join(format!("{id}/AGENT.md")),
+        };
+
+        let rt = AgentRuntime::new(
+            JarvisConfig::default(),
+            db,
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            vec![
+                make_agent("jarvis", "Jarvis", true, None),
+                make_agent("github-reviewer", "PR Reviewer", true, Some("claude-sonnet-4.5")),
+                make_agent("disabled-bot", "Disabled Bot", false, None),
+                make_agent("alpha-helper", "Alpha Helper", true, None),
+            ],
+        );
+
+        let custom = rt.build_custom_agents_for_session().await;
+        assert_eq!(custom.len(), 2);
+        // Sorted deterministically by agent ID
+        assert_eq!(custom[0].name, "alpha-helper");
+        assert_eq!(custom[0].display_name.as_deref(), Some("Alpha Helper"));
+        assert!(custom[0].infer);
+        assert_eq!(custom[1].name, "github-reviewer");
+        assert_eq!(custom[1].model.as_deref(), Some("claude-sonnet-4.5"));
+        assert_eq!(custom[1].prompt, "Instructions for github-reviewer");
+        assert!(custom[1].infer);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

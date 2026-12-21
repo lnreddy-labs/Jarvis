@@ -23,6 +23,7 @@ import {
 import { fetchVoiceStatus, type VoiceStatusResponse } from "../lib/voice";
 import type {
   A2ATaskRecord,
+  AgentSummary,
   ApprovalRecord,
   AttachmentRecord,
   BusEvent,
@@ -33,6 +34,7 @@ import type {
   ProvidersStatusResponse,
   RunRecord,
   SubagentRunRecord,
+  SwarmRecord,
   ThreadAgentMode,
   ThreadPermissionMode,
   ThreadRecord,
@@ -78,8 +80,11 @@ interface ThreadChatProps {
   subagents?: SubagentRunRecord[];
   onInspectSubagent?: (subagentId: string) => void;
   onOpenSubagentMonitor?: () => void;
+  linkedSwarm?: SwarmRecord | null;
+  onOpenSwarmBoard?: (swarmId?: string) => void;
   harnessStatus?: HarnessStatusResponse | null;
   integrations?: McpIntegration[];
+  agents?: AgentSummary[];
   cancelling?: boolean;
   onCancelRun?: (runId: string, threadId?: string) => Promise<void>;
   onOpenThread?: (threadId: string) => void;
@@ -87,7 +92,8 @@ interface ThreadChatProps {
     threadId: string,
     content: string,
     dryRun?: boolean,
-    attachments?: AttachmentRecord[]
+    attachments?: AttachmentRecord[],
+    targetAgentId?: string | null
   ) => Promise<void>;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => Promise<void>;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
@@ -135,6 +141,15 @@ const DEFAULT_HARNESS_TOOLS = [
   "task",
   "skill",
 ];
+
+function formatAgentFallbackLabel(agentId: string): string {
+  if (agentId === "jarvis") return "Jarvis";
+  return agentId
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
 
 function formatHarnessLabel(harness?: string | null): string {
   if (!harness) return "Copilot SDK";
@@ -436,8 +451,11 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   subagents = [],
   onInspectSubagent,
   onOpenSubagentMonitor,
+  linkedSwarm = null,
+  onOpenSwarmBoard,
   harnessStatus = null,
   integrations = [],
+  agents = [],
   cancelling = false,
   onCancelRun,
   onOpenThread,
@@ -478,6 +496,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [lightboxImage, setLightboxImage] = useState<AttachmentRecord | null>(null);
   const [stopArmed, setStopArmed] = useState(false);
   const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
+  const [selectedTargetAgent, setSelectedTargetAgent] = useState<AgentSummary | null>(null);
+  const [swarmMode, setSwarmMode] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
   const [voiceModeActive, setVoiceModeActive] = useState(false);
 
@@ -513,6 +533,14 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     () => pendingAttachments.some((att) => att.uploading),
     [pendingAttachments]
   );
+
+  const agentById = useMemo(() => {
+    const map = new Map<string, AgentSummary>();
+    for (const agent of agents) {
+      map.set(agent.id, agent);
+    }
+    return map;
+  }, [agents]);
 
   // Fetch backend voice STT/TTS capability status on mount and whenever voice settings/secrets change
   useEffect(() => {
@@ -550,6 +578,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     setEditingTitle(false);
     setOpenPopover(null);
     setMentionMatch(null);
+    setSelectedTargetAgent(null);
+    setSwarmMode(false);
     setPendingAttachments([]);
     setAttachmentError(null);
     dragDepthRef.current = 0;
@@ -876,6 +906,25 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         });
       }
       setMentionMatch(null);
+
+      if (selection.kind === "agent") {
+        const resolved =
+          agentById.get(selection.agentId) ?? {
+            id: selection.agentId,
+            name: selection.name,
+            version: "",
+            description: selection.description ?? "",
+            enabled: true,
+            provider: "",
+            triggers: [],
+            tools: [],
+            mcp_servers: [],
+          };
+        setSelectedTargetAgent(resolved);
+        setSwarmMode(false);
+        return;
+      }
+
       setAttachmentError(null);
       setPendingAttachments((prev) => {
         if (prev.some((a) => a.path && a.path === selection.path)) {
@@ -888,7 +937,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         return [...prev, createWorkspaceAttachment(selection)];
       });
     },
-    [draft, mentionMatch]
+    [draft, mentionMatch, agentById]
   );
 
   const handleDictationTranscript = useCallback((spokenText: string) => {
@@ -907,9 +956,15 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       const text = spokenText.trim();
       if (!text) return;
       isNearBottomRef.current = true;
-      await onSendMessage(thread.id, text, dryRunMode);
+      const wasSwarmMode = swarmMode;
+      const targetId = wasSwarmMode ? null : selectedTargetAgent?.id ?? undefined;
+      setSelectedTargetAgent(null);
+      setSwarmMode(false);
+      const finalText =
+        wasSwarmMode && !/^\/swarm(?:\s|$)/i.test(text) ? `/swarm ${text}` : text;
+      await onSendMessage(thread.id, finalText, dryRunMode, undefined, targetId);
     },
-    [thread, isBusy, dryRunMode, onSendMessage]
+    [thread, isBusy, dryRunMode, onSendMessage, selectedTargetAgent, swarmMode]
   );
 
   const handleVoiceApprovalDecision = useCallback(
@@ -940,12 +995,36 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     const readyAttachments = pendingAttachments.filter((att) => !att.error);
     if (!text && readyAttachments.length === 0) return;
 
+    const wasSwarmMode = swarmMode;
+    let resolvedTargetAgentId: string | null = wasSwarmMode
+      ? null
+      : selectedTargetAgent?.id ?? null;
+    let outgoingText = text;
+    if (!wasSwarmMode && !resolvedTargetAgentId && text.startsWith("@") && agents.length > 0) {
+      const manualMatch = text.match(/^@([a-zA-Z0-9._-]+)(?:\s+([\s\S]*))?$/);
+      if (manualMatch) {
+        const typedId = manualMatch[1].toLowerCase();
+        const matchedAgent = agents.find(
+          (a) => a.enabled && a.id.toLowerCase() === typedId
+        );
+        if (matchedAgent) {
+          resolvedTargetAgentId = matchedAgent.id;
+          const remainder = (manualMatch[2] ?? "").trim();
+          if (remainder) {
+            outgoingText = remainder;
+          }
+        }
+      }
+    }
+
     isNearBottomRef.current = true;
     const outgoing: AttachmentRecord[] = readyAttachments.map(
       ({ uploading: _u, error: _e, ...rest }) => rest
     );
     setDraft("");
     setMentionMatch(null);
+    setSelectedTargetAgent(null);
+    setSwarmMode(false);
     setPendingAttachments([]);
     setAttachmentError(null);
 
@@ -956,11 +1035,17 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           : "Please inspect these images."
         : "Please inspect the attached files.";
 
+    let finalContent = outgoingText || fallbackPrompt;
+    if (wasSwarmMode && !/^\/swarm(?:\s|$)/i.test(finalContent.trim())) {
+      finalContent = `/swarm ${finalContent.trim()}`;
+    }
+
     await onSendMessage(
       thread.id,
-      text || fallbackPrompt,
+      finalContent,
       dryRunMode,
-      outgoing.length > 0 ? outgoing : undefined
+      outgoing.length > 0 ? outgoing : undefined,
+      wasSwarmMode ? null : resolvedTargetAgentId
     );
   };
 
@@ -972,6 +1057,18 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (mentionMatch && ["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) {
       return;
+    }
+    if (e.key === "Backspace" && !draft) {
+      if (selectedTargetAgent) {
+        e.preventDefault();
+        setSelectedTargetAgent(null);
+        return;
+      }
+      if (swarmMode) {
+        e.preventDefault();
+        setSwarmMode(false);
+        return;
+      }
     }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -1004,7 +1101,17 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     PERMISSION_MODE_OPTIONS.find((o) => o.value === permissionMode) ?? PERMISSION_MODE_OPTIONS[0];
 
   const isAutomationThread = Boolean(thread && thread.agent_id !== "jarvis");
-  const assistantDisplayName = isAutomationThread ? thread?.agent_id ?? "Agent" : "Jarvis";
+  const threadAgent = thread ? agentById.get(thread.agent_id) : undefined;
+  const assistantDisplayName = isAutomationThread
+    ? threadAgent?.name || thread?.agent_id || "Agent"
+    : "Jarvis";
+  const streamingAgentId = activeRun?.agent_id?.trim() || null;
+  const streamingAgent = streamingAgentId ? agentById.get(streamingAgentId) : undefined;
+  const streamingDisplayName = streamingAgentId
+    ? streamingAgentId === "jarvis"
+      ? "Jarvis"
+      : streamingAgent?.name || formatAgentFallbackLabel(streamingAgentId)
+    : assistantDisplayName;
 
   const startEditingTitle = () => {
     if (!onUpdateThread || !thread) return;
@@ -1166,6 +1273,45 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       await onSavePreferredName(next);
     }
   };
+
+  const linkedSwarmMeta = useMemo(() => {
+    if (!linkedSwarm || !thread) return null;
+    const rawStatus = linkedSwarm.status.toLowerCase();
+    const status: "active" | "paused" | "completed" | "failed" =
+      rawStatus === "paused"
+        ? "paused"
+        : rawStatus === "completed"
+          ? "completed"
+          : rawStatus === "failed"
+            ? "failed"
+            : "active";
+    const matchedWorker =
+      linkedSwarm.workers.find((w) => w.thread_id === thread.id) ?? null;
+    const totalWorkers = linkedSwarm.workers.length;
+    const workingCount = linkedSwarm.workers.filter(
+      (w) => w.status.toLowerCase() === "working"
+    ).length;
+    const postLabel = linkedSwarm.message_count === 1 ? "post" : "posts";
+    const statsLabel =
+      totalWorkers === 0
+        ? status === "completed"
+          ? `Completed · ${linkedSwarm.message_count} ${postLabel}`
+          : status === "failed"
+            ? `Failed · ${linkedSwarm.message_count} ${postLabel}`
+            : "Coordinator planning…"
+        : `${workingCount} working · ${totalWorkers} ${
+            totalWorkers === 1 ? "worker" : "workers"
+          } · ${linkedSwarm.message_count} ${postLabel}`;
+    const roleLabel = matchedWorker
+      ? `@${matchedWorker.roster_name} · Worker in "${linkedSwarm.title}"`
+      : `Swarm · ${linkedSwarm.title}`;
+    return {
+      swarm: linkedSwarm,
+      status,
+      roleLabel,
+      statsLabel,
+    };
+  }, [linkedSwarm, thread]);
 
   if (!thread) {
     return (
@@ -1347,8 +1493,18 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           )}
 
           {isAutomationThread && (
-            <span className="mc-auto-tag" title={`Automation: ${thread.agent_id}`}>
-              {thread.agent_id}
+            <span
+              className="mc-specialist-pill"
+              title={
+                threadAgent?.description
+                  ? `${threadAgent.name} (@${thread.agent_id}) — ${threadAgent.description}`
+                  : `Specialist agent: @${thread.agent_id}`
+              }
+            >
+              <span className="mc-specialist-pill-dot" aria-hidden="true" />
+              <span className="mc-specialist-pill-handle">@{thread.agent_id}</span>
+              <span className="mc-specialist-pill-sep" aria-hidden="true">·</span>
+              <span className="mc-specialist-pill-role">Specialist</span>
             </span>
           )}
 
@@ -1427,6 +1583,37 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           )}
         </div>
       </header>
+
+      {linkedSwarmMeta && (
+        <div
+          className={`mc-swarm-banner status-${linkedSwarmMeta.status}`}
+          role="region"
+          aria-label="Linked Swarm status"
+        >
+          <div className="mc-swarm-banner-left">
+            <span
+              className={`mc-swarm-banner-dot status-${linkedSwarmMeta.status}`}
+              aria-hidden="true"
+            />
+            <span
+              className="mc-swarm-banner-title truncate"
+              title={linkedSwarmMeta.swarm.goal || linkedSwarmMeta.swarm.title}
+            >
+              {linkedSwarmMeta.roleLabel}
+            </span>
+            <span className="mc-swarm-banner-stats">{linkedSwarmMeta.statsLabel}</span>
+          </div>
+          {onOpenSwarmBoard && (
+            <button
+              type="button"
+              className="mc-swarm-banner-cta"
+              onClick={() => onOpenSwarmBoard(linkedSwarmMeta.swarm.id)}
+            >
+              Open Swarm Board →
+            </button>
+          )}
+        </div>
+      )}
 
       <DragDropOverlay visible={isDragging} />
 
@@ -1593,6 +1780,15 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   );
                 }
 
+                const msgAgentId = m.agent_id?.trim() || null;
+                const msgAgent = msgAgentId ? agentById.get(msgAgentId) : undefined;
+                const showSpeakerBadge = Boolean(msgAgentId && msgAgentId !== "jarvis");
+                const speakerDisplayName = msgAgentId
+                  ? msgAgentId === "jarvis"
+                    ? "Jarvis"
+                    : msgAgent?.name || formatAgentFallbackLabel(msgAgentId)
+                  : assistantDisplayName;
+
                 return (
                   <article key={m.id} className="mc-assistant-turn">
                     <div className="mc-assistant-head">
@@ -1606,7 +1802,19 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                           <circle cx="12" cy="12" r="3" fill="currentColor" />
                         </svg>
                       </span>
-                      <span className="mc-assistant-name">{assistantDisplayName}</span>
+                      <span className="mc-assistant-name">{speakerDisplayName}</span>
+                      {showSpeakerBadge && msgAgentId && (
+                        <span
+                          className="mc-speaker-agent-badge"
+                          title={
+                            msgAgent?.description
+                              ? `${msgAgent.name} — ${msgAgent.description}`
+                              : `Replied as @${msgAgentId}`
+                          }
+                        >
+                          @{msgAgentId}
+                        </span>
+                      )}
                       <span className="mc-turn-time">
                         {new Date(m.created_at).toLocaleTimeString([], {
                           hour: "2-digit",
@@ -1695,7 +1903,19 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                         <circle cx="12" cy="12" r="3" fill="currentColor" />
                       </svg>
                     </span>
-                    <span className="mc-assistant-name">{assistantDisplayName}</span>
+                    <span className="mc-assistant-name">{streamingDisplayName}</span>
+                    {streamingAgentId && streamingAgentId !== "jarvis" && (
+                      <span
+                        className="mc-speaker-agent-badge"
+                        title={
+                          streamingAgent?.description
+                            ? `${streamingAgent.name} — ${streamingAgent.description}`
+                            : `Responding as @${streamingAgentId}`
+                        }
+                      >
+                        @{streamingAgentId}
+                      </span>
+                    )}
                     <span className="streaming-label">
                       {streamingText ? "Streaming" : "Thinking"}
                     </span>
@@ -1729,7 +1949,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               {activeRun && (
                 <LiveActivityCard
                   activeRun={activeRun}
-                  agentTitle={assistantDisplayName}
+                  agentTitle={streamingDisplayName}
                   tasks={liveTasks}
                   threadEvents={liveEvents}
                   reasoningText={reasoningText}
@@ -1793,9 +2013,66 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             open={Boolean(mentionMatch && !isBusy)}
             query={mentionMatch?.query ?? ""}
             workingDirectory={effectiveWorkingDir}
+            agents={agents}
             onSelect={handleSelectWorkspaceMention}
             onClose={() => setMentionMatch(null)}
           />
+
+          {(selectedTargetAgent || swarmMode) && (
+            <div className="mc-target-agent-bar">
+              {selectedTargetAgent && (
+                <span
+                  className="mc-target-agent-pill"
+                  title={selectedTargetAgent.description || `Next message routes to @${selectedTargetAgent.id}`}
+                >
+                  <span className="mc-target-agent-dot" aria-hidden="true" />
+                  <span className="mc-target-agent-label">Routing to</span>
+                  <span className="mc-target-agent-handle">@{selectedTargetAgent.id}</span>
+                  {selectedTargetAgent.name &&
+                    selectedTargetAgent.name.trim().toLowerCase() !==
+                      selectedTargetAgent.id.trim().toLowerCase() && (
+                      <span className="mc-target-agent-name">· {selectedTargetAgent.name}</span>
+                    )}
+                  <button
+                    type="button"
+                    className="mc-target-agent-clear"
+                    title={`Clear @${selectedTargetAgent.id} routing`}
+                    aria-label={`Remove routing to @${selectedTargetAgent.id}`}
+                    disabled={isBusy}
+                    onClick={() => {
+                      setSelectedTargetAgent(null);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {swarmMode && (
+                <span
+                  className="mc-swarm-mode-pill"
+                  title="Your next prompt will launch a coordinated multi-agent Swarm"
+                >
+                  <span className="mc-swarm-mode-dot" aria-hidden="true" />
+                  <span className="mc-swarm-mode-label">Swarm Mode</span>
+                  <span className="mc-swarm-mode-desc">· Splits work across parallel agents</span>
+                  <button
+                    type="button"
+                    className="mc-target-agent-clear"
+                    title="Turn off Swarm Mode"
+                    aria-label="Turn off Swarm Mode"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setSwarmMode(false);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
 
           <AttachmentChips
             attachments={pendingAttachments}
@@ -1817,8 +2094,12 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   : activeRun?.status === "waiting_input"
                     ? "Waiting for your answer above — or press Stop to cancel…"
                     : activeRun
-                      ? `${assistantDisplayName} is working — press Stop to cancel…`
-                      : `Ask ${assistantDisplayName} anything… (type @ to attach files)`
+                      ? `${streamingDisplayName} is working — press Stop to cancel…`
+                      : swarmMode
+                        ? "Describe a multi-part requirement to launch a Swarm…"
+                        : selectedTargetAgent
+                          ? `Message @${selectedTargetAgent.id}… type @ for agents & files`
+                          : `Message ${assistantDisplayName}… type @ for agents & files, or /swarm <goal>`
             }
             value={draft}
             onChange={(e) => {
@@ -2018,6 +2299,46 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 )}
               </div>
 
+              {/* 1-Click Swarm Mode Toggle */}
+              <button
+                type="button"
+                className={`mc-ctrl-pill mc-swarm-toggle ${swarmMode ? "is-active" : ""}`}
+                aria-pressed={swarmMode}
+                disabled={isBusy}
+                title="Launch a coordinated multi-agent Swarm for this prompt"
+                onClick={() => {
+                  setOpenPopover(null);
+                  setSwarmMode((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setSelectedTargetAgent(null);
+                    }
+                    return next;
+                  });
+                  textareaRef.current?.focus();
+                }}
+              >
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="5" r="2.5" />
+                  <circle cx="5" cy="18" r="2.5" />
+                  <circle cx="19" cy="18" r="2.5" />
+                  <line x1="10.8" y1="7.2" x2="6.2" y2="15.8" />
+                  <line x1="13.2" y1="7.2" x2="17.8" y2="15.8" />
+                  <line x1="7.5" y1="18" x2="16.5" y2="18" />
+                </svg>
+                <span>Swarm</span>
+              </button>
+
               {dryRunMode && (
                 <button
                   type="button"
@@ -2113,7 +2434,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 <button
                   key="composer-send-btn"
                   type="submit"
-                  className="composer-circle-btn composer-send-btn"
+                  className={`composer-circle-btn composer-send-btn ${swarmMode ? "is-swarm" : ""}`}
                   disabled={
                     isBusy ||
                     hasUploadingAttachments ||
@@ -2122,9 +2443,11 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   title={
                     hasUploadingAttachments
                       ? "Waiting for attachment upload to finish…"
-                      : "Send message (Enter)"
+                      : swarmMode
+                        ? "Launch Swarm"
+                        : "Send message (Enter)"
                   }
-                  aria-label="Send message"
+                  aria-label={swarmMode ? "Launch Swarm" : "Send message"}
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                     <line x1="12" y1="19" x2="12" y2="5" />

@@ -1,9 +1,13 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
+  AgentSummary,
+  MessageRecord,
   SubagentRunRecord,
   SubagentToolCallRecord,
+  SwarmRecord,
   ThreadRecord,
 } from "../types/jarvis";
+import { jarvisClient } from "../lib/client";
 import {
   formatCompactNumber,
   formatCredits,
@@ -13,6 +17,14 @@ import {
   getCreditBadgeText,
 } from "../lib/usage";
 import { MarkdownBody } from "./MarkdownBody";
+import {
+  AssistantHexBadge,
+  CollapsiblePromptBubble,
+  SwarmBoard,
+  ThreadThinkingBlock,
+} from "./SwarmBoard";
+import { ToolStepCard } from "./ToolStepCard";
+import "./SwarmBoard.css";
 
 function formatDurationMs(ms?: number | null): string {
   if (ms === undefined || ms === null || Number.isNaN(ms)) return "—";
@@ -103,63 +115,163 @@ const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
   );
 };
 
-const ToolCallRow: React.FC<{ call: SubagentToolCallRecord }> = ({ call }) => {
-  const [expanded, setExpanded] = useState(false);
-  const norm = call.status === "failed" ? "failed" : call.status === "running" ? "running" : "completed";
-  const argSummary = summarizeToolArgs(call.arguments);
-  const hasDetails =
-    Boolean(call.result_preview) ||
-    Boolean(call.error) ||
-    (call.arguments !== null &&
-      call.arguments !== undefined &&
-      typeof call.arguments === "object" &&
-      Object.keys(call.arguments as Record<string, unknown>).length > 0);
+function subagentToolToMessage(
+  call: SubagentToolCallRecord,
+  threadId: string
+): MessageRecord {
+  const content =
+    call.status === "failed"
+      ? JSON.stringify({
+          ok: false,
+          error: call.error || call.result_preview || "Tool call failed",
+          ...(call.result_preview && call.error ? { output: call.result_preview } : {}),
+        })
+      : call.result_preview || JSON.stringify({ ok: true, summary: "completed" });
 
-  let durationLabel: string | null = null;
-  if (call.finished_at) {
-    const s = Date.parse(call.started_at);
-    const e = Date.parse(call.finished_at);
-    if (!Number.isNaN(s) && !Number.isNaN(e)) {
-      durationLabel = formatDurationMs(Math.max(0, e - s));
+  return {
+    id: call.tool_call_id,
+    thread_id: threadId,
+    role: "tool",
+    tool_name: call.tool_name,
+    tool_args: call.arguments,
+    content,
+    created_at: call.finished_at || call.started_at,
+  };
+}
+
+const RunningToolStepCard: React.FC<{ call: SubagentToolCallRecord }> = ({ call }) => {
+  const [expanded, setExpanded] = useState(false);
+  const argSummary = summarizeToolArgs(call.arguments);
+  const formattedArgs = useMemo(() => {
+    if (call.arguments === undefined || call.arguments === null) return null;
+    try {
+      return JSON.stringify(call.arguments, null, 2);
+    } catch {
+      return String(call.arguments);
     }
-  }
+  }, [call.arguments]);
 
   return (
-    <div className={`subagent-tool-row status-${norm}`}>
+    <div className="tool-step tool-step-running tool-card">
       <button
         type="button"
-        className="subagent-tool-row-head"
-        disabled={!hasDetails}
-        onClick={() => hasDetails && setExpanded((prev) => !prev)}
+        className="tool-step-toggle tool-card-header"
+        onClick={() => formattedArgs && setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        disabled={!formattedArgs}
       >
-        <span className={`subagent-dot dot-${norm}`} />
-        <span className="subagent-tool-name">{call.tool_name}</span>
-        {argSummary && <span className="subagent-tool-summary truncate">{argSummary}</span>}
-        <span className="subagent-tool-meta">
-          {durationLabel && <span>{durationLabel}</span>}
-          {hasDetails && <span className="subagent-tool-caret">{expanded ? "▾" : "▸"}</span>}
+        <span className="tool-step-left">
+          <span className="subagent-dot dot-running" aria-hidden="true" />
+          <span className="tool-step-name">{call.tool_name}</span>
+          {argSummary && (
+            <>
+              <span className="tool-step-sep" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className="muted truncate"
+                style={{
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  fontSize: "11.5px",
+                  maxWidth: "220px",
+                }}
+                title={argSummary}
+              >
+                {argSummary}
+              </span>
+            </>
+          )}
+          <span className="tool-step-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="tool-step-summary tool-summary-running">running…</span>
         </span>
+        {formattedArgs && (
+          <span className="muted" style={{ fontSize: 11, marginLeft: 8 }}>
+            {expanded ? "▾" : "▸"}
+          </span>
+        )}
       </button>
+      {expanded && formattedArgs && (
+        <div className="tool-step-body tool-card-body">
+          <div className="tool-step-section">
+            <div className="tool-step-label">Input Arguments</div>
+            <pre className="json-preview">{formattedArgs}</pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
-      {expanded && (
-        <div className="subagent-tool-detail">
-          {call.arguments !== null && call.arguments !== undefined && (
-            <div className="subagent-code-block">
-              <div className="subagent-code-label">Arguments</div>
-              <pre>{JSON.stringify(call.arguments, null, 2)}</pre>
-            </div>
-          )}
-          {call.error && (
-            <div className="subagent-code-block is-error">
-              <div className="subagent-code-label">Error</div>
-              <pre>{call.error}</pre>
-            </div>
-          )}
-          {call.result_preview && (
-            <div className="subagent-code-block">
-              <div className="subagent-code-label">Result Preview</div>
-              <pre>{call.result_preview}</pre>
-            </div>
+const SubagentToolStepsBatch: React.FC<{
+  calls: SubagentToolCallRecord[];
+  threadId: string;
+  isSubagentRunning: boolean;
+}> = ({ calls, threadId, isSubagentRunning }) => {
+  const activeTool = useMemo(
+    () =>
+      calls
+        .slice()
+        .reverse()
+        .find((c) => c.status === "running") ?? null,
+    [calls]
+  );
+  const [open, setOpen] = useState(Boolean(activeTool));
+
+  useEffect(() => {
+    if (activeTool) setOpen(true);
+  }, [activeTool]);
+
+  const previewNames = useMemo(() => {
+    const names: string[] = [];
+    for (const c of calls) {
+      const clean = c.tool_name.replace(/^tool\./, "");
+      if (!names.includes(clean)) names.push(clean);
+    }
+    return names.length <= 3
+      ? names.join(", ")
+      : `${names.slice(0, 3).join(", ")} +${names.length - 3}`;
+  }, [calls]);
+
+  if (calls.length === 0) return null;
+
+  return (
+    <div
+      className={`mc-tool-batch ${open ? "is-open" : ""} ${
+        activeTool || isSubagentRunning ? "is-running" : ""
+      }`}
+    >
+      <button
+        type="button"
+        className="mc-tool-batch-head"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className={`mc-tool-batch-chevron ${open ? "open" : ""}`} aria-hidden="true">
+          ▸
+        </span>
+        {activeTool && <span className="mc-thinking-dot" aria-hidden="true" />}
+        <span className="mc-tool-batch-count">
+          {activeTool
+            ? `Running ${activeTool.tool_name}… (${calls.length} ${
+                calls.length === 1 ? "step" : "steps"
+              })`
+            : `Used ${calls.length} tool ${calls.length === 1 ? "step" : "steps"}`}
+        </span>
+        <span className="mc-tool-batch-names truncate">{previewNames}</span>
+      </button>
+      {open && (
+        <div className="mc-tool-batch-body">
+          {calls.map((tc) =>
+            tc.status === "running" ? (
+              <RunningToolStepCard key={tc.tool_call_id} call={tc} />
+            ) : (
+              <ToolStepCard
+                key={tc.tool_call_id}
+                message={subagentToolToMessage(tc, threadId)}
+              />
+            )
           )}
         </div>
       )}
@@ -190,8 +302,7 @@ const SubagentDetailView: React.FC<SubagentDetailViewProps> = ({
   onExpandFullMonitor,
   onCloseDrawer,
 }) => {
-  const [promptExpanded, setPromptExpanded] = useState(false);
-  const [reasoningExpanded, setReasoningExpanded] = useState(false);
+  const [copiedOutput, setCopiedOutput] = useState(false);
 
   const normStatus = normalizeStatus(record.status);
   const duration = effectiveDurationMs(record, nowMs);
@@ -207,6 +318,31 @@ const SubagentDetailView: React.FC<SubagentDetailViewProps> = ({
       : record.reasoning_text || liveReasoning || "";
 
   const toolCount = Math.max(record.total_tool_calls || 0, record.tool_calls.length);
+  const activeTool = useMemo(
+    () =>
+      record.tool_calls
+        .slice()
+        .reverse()
+        .find((tc) => tc.status === "running") ?? null,
+    [record.tool_calls]
+  );
+
+  const startedTimeLabel = useMemo(() => {
+    const ts = Date.parse(record.started_at);
+    if (Number.isNaN(ts)) return "";
+    return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }, [record.started_at]);
+
+  const handleCopyOutput = async () => {
+    if (!outputText) return;
+    try {
+      await navigator.clipboard?.writeText(outputText);
+      setCopiedOutput(true);
+      window.setTimeout(() => setCopiedOutput(false), 1400);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
 
   return (
     <div className={`subagent-detail ${compact ? "is-compact" : ""}`}>
@@ -229,9 +365,7 @@ const SubagentDetailView: React.FC<SubagentDetailViewProps> = ({
             {record.model && (
               <span className="subagent-meta-chip chip-model">{record.model}</span>
             )}
-            <span className="subagent-meta-chip">
-              {formatDurationMs(duration)}
-            </span>
+            <span className="subagent-meta-chip">{formatDurationMs(duration)}</span>
             <span className="subagent-meta-chip">
               {toolCount} {toolCount === 1 ? "tool" : "tools"}
             </span>
@@ -253,12 +387,6 @@ const SubagentDetailView: React.FC<SubagentDetailViewProps> = ({
                 }
               >
                 {formatTokens(record.usage?.total_tokens ?? record.total_tokens)}
-              </span>
-            )}
-            {record.usage && record.usage.input_tokens + record.usage.output_tokens > 0 && (
-              <span className="subagent-meta-chip">
-                {formatCompactNumber(record.usage.input_tokens)} in ·{" "}
-                {formatCompactNumber(record.usage.output_tokens)} out
               </span>
             )}
             {getCreditBadgeText(record.usage) && (
@@ -283,10 +411,10 @@ const SubagentDetailView: React.FC<SubagentDetailViewProps> = ({
             <button
               type="button"
               className="btn-ghost btn-xs"
-              title={threadTitle ? `Open session: ${threadTitle}` : "Open parent session"}
+              title={threadTitle ? `Open parent session: ${threadTitle}` : "Open parent session"}
               onClick={() => onOpenThread(record.thread_id)}
             >
-              Open Session
+              Open Parent Session
             </button>
           )}
           {compact && onCloseDrawer && (
@@ -301,96 +429,95 @@ const SubagentDetailView: React.FC<SubagentDetailViewProps> = ({
         </div>
       </div>
 
-      {record.error && (
-        <div className="subagent-error-banner">
-          <strong>Subagent Error:</strong> {record.error}
-        </div>
-      )}
+      {/* Thread-style Conversation Stream */}
+      <div className={`unified-thread-stream ${compact ? "is-narrow" : ""}`}>
+        {record.prompt && (
+          <CollapsiblePromptBubble
+            content={record.prompt}
+            timestamp={record.started_at}
+            collapseThreshold={320}
+          />
+        )}
 
-      {record.prompt && (
-        <div className="subagent-section">
-          <div className="subagent-section-head">
-            <span className="section-label" style={{ marginBottom: 0 }}>
-              ASSIGNED PROMPT
-            </span>
-            {record.prompt.length > 220 && (
+        <article
+          className={`mc-assistant-turn ${normStatus === "running" ? "msg-streaming" : ""}`}
+        >
+          <div className="mc-assistant-head">
+            <AssistantHexBadge streaming={normStatus === "running"} />
+            <span className="mc-assistant-name">{record.display_name || record.name}</span>
+            {record.model && (
+              <span className="thread-model-pill" title={record.model}>
+                {record.model}
+              </span>
+            )}
+            {startedTimeLabel && <span className="mc-turn-time">{startedTimeLabel}</span>}
+            {normStatus === "running" && (
+              <span className="streaming-label">
+                {outputText ? "Streaming" : reasoningText ? "Thinking" : "Running"}
+              </span>
+            )}
+            {outputText && (
               <button
                 type="button"
-                className="btn-ghost btn-xs"
-                onClick={() => setPromptExpanded((v) => !v)}
+                className="mc-copy-btn"
+                title="Copy response markdown"
+                onClick={() => void handleCopyOutput()}
               >
-                {promptExpanded ? "Collapse" : "Expand"}
+                {copiedOutput ? "Copied" : "Copy"}
               </button>
             )}
           </div>
-          <div className="subagent-prompt-box">
-            {promptExpanded || record.prompt.length <= 220
-              ? record.prompt
-              : `${record.prompt.slice(0, 220)}…`}
-          </div>
-        </div>
-      )}
 
-      <div className="subagent-section">
-        <div className="subagent-section-head">
-          <span className="section-label" style={{ marginBottom: 0 }}>
-            TOOL EXECUTION TIMELINE ({record.tool_calls.length})
-          </span>
-        </div>
-        {record.tool_calls.length > 0 ? (
-          <div className="subagent-tool-list">
-            {record.tool_calls.map((tc) => (
-              <ToolCallRow key={tc.tool_call_id} call={tc} />
-            ))}
-          </div>
-        ) : (
-          <div className="empty-hint">
-            {normStatus === "running"
-              ? "Waiting for subagent tool calls…"
-              : "No tool calls recorded for this subagent."}
-          </div>
-        )}
-      </div>
-
-      {reasoningText && (
-        <div className="subagent-section">
-          <button
-            type="button"
-            className="subagent-section-toggle"
-            onClick={() => setReasoningExpanded((v) => !v)}
-          >
-            <span className="section-label" style={{ marginBottom: 0 }}>
-              THINKING / REASONING {normStatus === "running" ? "· LIVE" : ""}
-            </span>
-            <span>{reasoningExpanded ? "▾" : "▸"}</span>
-          </button>
-          {reasoningExpanded && (
-            <pre className="subagent-reasoning-pre">{reasoningText}</pre>
+          {reasoningText.trim().length > 0 && (
+            <div className="mc-assistant-indent">
+              <ThreadThinkingBlock
+                content={reasoningText}
+                isStreaming={normStatus === "running" && !outputText}
+                hasResponseStarted={Boolean(outputText)}
+              />
+            </div>
           )}
-        </div>
-      )}
 
-      <div className="subagent-section grow">
-        <div className="subagent-section-head">
-          <span className="section-label" style={{ marginBottom: 0 }}>
-            OUTPUT {normStatus === "running" ? "· STREAMING" : ""}
-          </span>
-          <span className="muted" style={{ fontSize: 11 }}>
-            Started {new Date(record.started_at).toLocaleTimeString()}
-          </span>
-        </div>
-        {outputText ? (
-          <div className="subagent-output-card">
-            <MarkdownBody content={outputText} />
-            {normStatus === "running" && <span className="stream-cursor" aria-hidden="true" />}
+          {record.tool_calls.length > 0 && (
+            <div className="mc-assistant-indent">
+              <SubagentToolStepsBatch
+                calls={record.tool_calls}
+                threadId={record.thread_id}
+                isSubagentRunning={normStatus === "running"}
+              />
+            </div>
+          )}
+
+          {record.error && (
+            <div className="mc-assistant-indent">
+              <div className="subagent-error-banner">
+                <strong>Subagent Error:</strong> {record.error}
+              </div>
+            </div>
+          )}
+
+          <div className="mc-assistant-body">
+            {outputText ? (
+              <>
+                <MarkdownBody content={outputText} />
+                {normStatus === "running" && (
+                  <span className="stream-cursor" aria-hidden="true" />
+                )}
+              </>
+            ) : normStatus === "running" ? (
+              <div className="thread-working-row">
+                <span className="mc-thinking-dot" aria-hidden="true" />
+                <span>
+                  {activeTool
+                    ? `Running ${activeTool.tool_name}…`
+                    : "Working — response will stream here…"}
+                </span>
+              </div>
+            ) : !record.error ? (
+              <div className="empty-hint">No text output captured.</div>
+            ) : null}
           </div>
-        ) : (
-          <div className="empty-hint">
-            {normStatus === "running"
-              ? "Subagent is working — output will stream here as soon as it responds…"
-              : "No text output captured."}
-          </div>
-        )}
+        </article>
       </div>
     </div>
   );
@@ -407,6 +534,14 @@ export interface SubagentMonitorProps {
   onSelectSubagent: (id: string | null) => void;
   onOpenThread: (threadId: string) => void;
   onExpandFullMonitor?: (id: string) => void;
+  agents?: AgentSummary[];
+  availableModels?: string[];
+  defaultWorkingDirectory?: string;
+  swarmRevision?: number;
+  initialView?: "subagents" | "swarm";
+  viewNonce?: number;
+  selectedSwarmId?: string | null;
+  onSwarmsChange?: (swarms: SwarmRecord[]) => void;
 }
 
 export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
@@ -420,10 +555,58 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
   onSelectSubagent,
   onOpenThread,
   onExpandFullMonitor,
+  agents,
+  availableModels,
+  defaultWorkingDirectory,
+  swarmRevision,
+  initialView,
+  viewNonce,
+  selectedSwarmId,
+  onSwarmsChange,
 }) => {
+  const [activeView, setActiveView] = useState<"subagents" | "swarm">(
+    initialView ?? "swarm"
+  );
+  const [activeSwarmCount, setActiveSwarmCount] = useState(0);
+  const [totalSwarmCount, setTotalSwarmCount] = useState(0);
   const [scope, setScope] = useState<"all" | "session">("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "running" | "completed" | "failed">("all");
   const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    if (initialView) {
+      setActiveView(initialView);
+    } else if (selectedSwarmId) {
+      setActiveView("swarm");
+    }
+  }, [initialView, viewNonce, selectedSwarmId]);
+
+  const handleSwarmsLoaded = useCallback(
+    (list: SwarmRecord[]) => {
+      setTotalSwarmCount(list.length);
+      setActiveSwarmCount(
+        list.filter((s) => s.status.toLowerCase() === "active").length
+      );
+      onSwarmsChange?.(list);
+    },
+    [onSwarmsChange]
+  );
+
+  useEffect(() => {
+    if (mode !== "page") return;
+    let cancelled = false;
+    void jarvisClient
+      .listSwarms()
+      .then((list) => {
+        if (!cancelled) handleSwarmsLoaded(list);
+      })
+      .catch(() => {
+        // Ignore transient fetch errors for the tab indicator
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, swarmRevision, handleSwarmsLoaded]);
 
   const hasAnyRunning = useMemo(
     () => subagents.some((s) => normalizeStatus(s.status) === "running"),
@@ -536,7 +719,70 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
 
   return (
     <div className="subagent-monitor-page">
-      <div className="subagent-monitor-topbar">
+      <div className="subagent-space-header">
+        <div className="subagent-space-title-group">
+          <div
+            className="subagent-space-switcher"
+            role="tablist"
+            aria-label="Swarm and subagents view"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "swarm"}
+              className={`subagent-space-tab ${activeView === "swarm" ? "active" : ""}`}
+              onClick={() => setActiveView("swarm")}
+            >
+              {activeSwarmCount > 0 && (
+                <span
+                  className="subagent-space-live-dot"
+                  title={`${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
+                />
+              )}
+              <span>Swarm Board</span>
+              {totalSwarmCount > 0 && (
+                <span className="subagent-space-tab-count">{totalSwarmCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "subagents"}
+              className={`subagent-space-tab ${activeView === "subagents" ? "active" : ""}`}
+              onClick={() => setActiveView("subagents")}
+            >
+              {hasAnyRunning && (
+                <span
+                  className="subagent-space-live-dot"
+                  title="In-turn subagents currently running"
+                />
+              )}
+              <span>In-Turn Subagents</span>
+              <span className="subagent-space-tab-count">{subagents.length}</span>
+            </button>
+          </div>
+          <span className="subagent-space-hint">
+            {activeView === "swarm"
+              ? "Coordinated multi-agent missions with shared board & isolated worktrees"
+              : "Ephemeral single-turn Copilot helper tasks spawned inside threads"}
+          </span>
+        </div>
+      </div>
+
+      {activeView === "swarm" ? (
+        <SwarmBoard
+          agents={agents ?? []}
+          availableModels={availableModels}
+          defaultWorkingDirectory={defaultWorkingDirectory}
+          swarmRevision={swarmRevision}
+          initialSwarmId={selectedSwarmId}
+          selectionNonce={viewNonce}
+          onOpenThread={onOpenThread}
+          onSwarmsLoaded={handleSwarmsLoaded}
+        />
+      ) : (
+        <>
+          <div className="subagent-monitor-topbar">
         <div className="subagent-kpi-row">
           <div className={`subagent-kpi ${stats.running > 0 ? "is-running" : ""}`}>
             <span className="subagent-kpi-val">{stats.running}</span>
@@ -725,8 +971,10 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
               </p>
             </div>
           )}
-        </div>
-      </div>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };

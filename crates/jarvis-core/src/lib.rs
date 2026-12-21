@@ -10,13 +10,15 @@ pub use agent::{
 pub use config::{JarvisConfig, NotificationsConfig, SchedulerConfig, SecurityConfig};
 pub use events::{BusEvent, CorrelationContext, EventKind};
 pub use protocol::{
-    AccountQuotaResponse, AccountQuotaSnapshotRecord, AgentSummary, AgentUsageBreakdown,
-    ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus, AttachmentRecord, AutomationRecord,
-    AutomationRunSummary, ClarificationRecord, ContextUsageSnapshot, CreateMessageRequest,
-    DailyUsageBucket, ExternalThreadRecord, GlobalUsageResponse, HarnessCapabilities,
-    HarnessStatusResponse, HarnessToolSummary, HealthResponse, InboxEventRequest,
-    InboxEventResponse, MessageRecord, ModelUsageBreakdown, RunAuditBundle, RunRecord, RunStatus,
-    SubagentRunRecord, SubagentToolCallRecord, ThreadRecord, ThreadUsageRankItem,
-    ThreadUsageResponse, ToggleAutomationRequest, TriggerAgentRequest, UpdateThreadRequest,
+    AccountQuotaResponse, AccountQuotaSnapshotRecord, AddSwarmWorkerRequest, AgentSummary,
+    AgentUsageBreakdown, ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus,
+    AttachmentRecord, AutomationRecord, AutomationRunSummary, ClarificationRecord,
+    ContextUsageSnapshot, CreateMessageRequest, CreateSwarmRequest, DailyUsageBucket,
+    ExternalThreadRecord, GlobalUsageResponse, HarnessCapabilities, HarnessStatusResponse,
+    HarnessToolSummary, HealthResponse, InboxEventRequest, InboxEventResponse, MessageRecord,
+    ModelUsageBreakdown, PostSwarmMessageRequest, RunAuditBundle, RunRecord, RunStatus,
+    SubagentRunRecord, SubagentToolCallRecord, SwarmDetailResponse, SwarmMessageRecord,
+    SwarmRecord, SwarmWorkerRecord, ThreadRecord, ThreadUsageRankItem, ThreadUsageResponse,
+    ToggleAutomationRequest, TriggerAgentRequest, UpdateSwarmStatusRequest, UpdateThreadRequest,
     UpsertAutomationRequest, UsageSummary,
 };

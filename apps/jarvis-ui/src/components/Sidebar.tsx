@@ -12,6 +12,7 @@ import type {
   WorkspaceTab,
 } from "../types/jarvis";
 import { formatCompactNumber, getCreditBadgeText } from "../lib/usage";
+import "./Attachments.css";
 
 interface SidebarProps {
   activeTab: WorkspaceTab;
@@ -19,9 +20,11 @@ interface SidebarProps {
   activeAutomationCount?: number;
   runningAutomationCount?: number;
   runningSubagentCount?: number;
+  activeSwarmCount?: number;
+  swarmCount?: number;
   subagents?: SubagentRunRecord[];
   inspectorOpen: boolean;
-  agents: AgentSummary[];
+  agents?: AgentSummary[];
   threads: ThreadRecord[];
   runs: RunRecord[];
   approvals: ApprovalRecord[];
@@ -34,7 +37,8 @@ interface SidebarProps {
   accountQuota?: AccountQuotaResponse | null;
   onSelectTab: (tab: WorkspaceTab) => void;
   onSelectThread: (threadId: string) => void;
-  onNewSession: (workingDirectory?: string) => void;
+  onNewSession: (workingDirectory?: string, agentId?: string) => void;
+  onNewChat?: (agentId: string, workingDirectory?: string) => Promise<void> | void;
   onDeleteThread: (threadId: string) => Promise<void> | void;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => void;
   onOpenStudio: () => void;
@@ -109,8 +113,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeAutomationCount = 0,
   runningAutomationCount = 0,
   runningSubagentCount = 0,
+  activeSwarmCount = 0,
+  swarmCount = 0,
   subagents = [],
-  agents,
+  agents = [],
   threads,
   runs,
   approvals,
@@ -121,7 +127,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectTab,
   onSelectThread,
   onNewSession,
+  onNewChat,
   onDeleteThread,
+  onOpenStudio,
   onOpenPalette,
   onOpenSettings,
   onToggleSidebar,
@@ -149,8 +157,48 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadStringArray(PINNED_STORAGE_KEY));
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
+  const [agentPickerOpen, setAgentPickerOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const agentPickerRef = useRef<HTMLDivElement>(null);
+
+  const specialistAgents = useMemo(
+    () =>
+      agents
+        .filter((a) => a.enabled && a.id !== "jarvis")
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [agents]
+  );
+
+  useEffect(() => {
+    if (!agentPickerOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        agentPickerRef.current &&
+        !agentPickerRef.current.contains(e.target as Node)
+      ) {
+        setAgentPickerOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAgentPickerOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [agentPickerOpen]);
+
+  const handleStartAgentThread = (agentId: string) => {
+    setAgentPickerOpen(false);
+    if (onNewChat) {
+      void onNewChat(agentId);
+    } else {
+      onNewSession(undefined, agentId);
+    }
+  };
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -587,20 +635,107 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Primary Action + Core Workflow Nav (Clean Single-Column Hierarchy) */}
       <nav className="sb-primary-nav" aria-label="Primary navigation">
-        <button
-          type="button"
-          className="sb-new-thread-btn"
-          title="Start a fresh workspace thread"
-          onClick={() => onNewSession()}
-        >
-          <span className="sb-new-thread-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 5v14" />
-              <path d="M5 12h14" />
-            </svg>
-          </span>
-          <span>New thread</span>
-        </button>
+        <div className="sb-new-thread-wrap" ref={agentPickerRef}>
+          <div className={`sb-new-thread-split ${specialistAgents.length > 0 ? "has-picker" : ""}`}>
+            <button
+              type="button"
+              className="sb-new-thread-btn"
+              title="Start a fresh Jarvis thread"
+              onClick={() => {
+                setAgentPickerOpen(false);
+                onNewSession();
+              }}
+            >
+              <span className="sb-new-thread-icon" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
+                </svg>
+              </span>
+              <span>New thread</span>
+            </button>
+
+            {specialistAgents.length > 0 && (
+              <button
+                type="button"
+                className={`sb-new-thread-caret-btn ${agentPickerOpen ? "open" : ""}`}
+                title="Start a direct chat with a specialist agent"
+                aria-label="Choose agent for new thread"
+                aria-haspopup="menu"
+                aria-expanded={agentPickerOpen}
+                onClick={() => setAgentPickerOpen((prev) => !prev)}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+            )}
+          </div>
+
+          {agentPickerOpen && specialistAgents.length > 0 && (
+            <div
+              className="sb-agent-picker-menu"
+              role="menu"
+              aria-label="Start direct chat with specialist agent"
+            >
+              <div className="sb-agent-picker-head">
+                <span>Chat directly with an agent</span>
+                <span className="sb-agent-picker-count">{specialistAgents.length}</span>
+              </div>
+
+              <div className="sb-agent-picker-list">
+                {specialistAgents.map((agent) => {
+                  const showSeparateName =
+                    Boolean(agent.name) &&
+                    agent.name.trim().toLowerCase() !== agent.id.trim().toLowerCase();
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      role="menuitem"
+                      className="sb-agent-picker-item"
+                      onClick={() => handleStartAgentThread(agent.id)}
+                    >
+                      <span className="sb-agent-picker-icon" aria-hidden="true">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z" />
+                          <circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none" />
+                        </svg>
+                      </span>
+                      <span className="sb-agent-picker-body">
+                        <span className="sb-agent-picker-top">
+                          <span className="sb-agent-picker-handle">@{agent.id}</span>
+                          {showSeparateName && (
+                            <span className="sb-agent-picker-name truncate">{agent.name}</span>
+                          )}
+                        </span>
+                        {agent.description && (
+                          <span className="sb-agent-picker-desc truncate">
+                            {agent.description}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="sb-agent-picker-foot">
+                <button
+                  type="button"
+                  className="sb-agent-picker-studio-btn"
+                  onClick={() => {
+                    setAgentPickerOpen(false);
+                    onOpenStudio();
+                  }}
+                >
+                  <span>Manage agents in Studio</span>
+                  <span aria-hidden="true">→</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
@@ -637,6 +772,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className={`sb-nav-row ${activeTab === "subagents" ? "active" : ""}`}
+          title="Swarm Board & In-Turn Subagents"
           onClick={() => onSelectTab("subagents")}
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -645,11 +781,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <rect x="8" y="14" width="8" height="7" rx="1.5" />
             <path d="M6 10v2a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-2" />
           </svg>
-          <span>Subagents</span>
-          {runningSubagentCount > 0 ? (
-            <span className="sb-nav-pill sb-nav-pill-live">{runningSubagentCount}</span>
-          ) : subagents.length > 0 ? (
-            <span className="sb-nav-pill">{subagents.length}</span>
+          <span>Swarm</span>
+          {activeSwarmCount + runningSubagentCount > 0 ? (
+            <span className="sb-nav-pill sb-nav-pill-live">
+              {activeSwarmCount + runningSubagentCount}
+            </span>
+          ) : swarmCount + subagents.length > 0 ? (
+            <span className="sb-nav-pill">{swarmCount + subagents.length}</span>
           ) : null}
         </button>
       </nav>

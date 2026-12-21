@@ -1,4 +1,6 @@
-use crate::harness::{AgentHarness, HarnessAttachment, HarnessAuthStatus, HarnessTurnRequest};
+use crate::harness::{
+    AgentHarness, HarnessAttachment, HarnessAuthStatus, HarnessEvent, HarnessTurnRequest,
+};
 use crate::providers::{
     ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolSpec,
 };
@@ -456,7 +458,12 @@ impl ModelProvider for CopilotSidecarProvider {
         }
 
         let session_id = format!("jarvis-oneshot-{}", Uuid::new_v4());
-        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let req_model = if model.trim().is_empty() {
+            None
+        } else {
+            Some(model.clone())
+        };
         let res = self
             .harness
             .send_turn(
@@ -464,7 +471,7 @@ impl ModelProvider for CopilotSidecarProvider {
                     session_id: session_id.clone(),
                     thread_id: session_id.clone(),
                     run_id: Uuid::new_v4().to_string(),
-                    model: Some(model.clone()),
+                    model: req_model,
                     prompt: if prompt_parts.is_empty() {
                         "Follow your system instructions.".to_string()
                     } else {
@@ -482,24 +489,164 @@ impl ModelProvider for CopilotSidecarProvider {
                     agent_mode: "interactive".to_string(),
                     mcp_servers: HashMap::new(),
                     custom_tools: Vec::new(),
+                    custom_agents: Vec::new(),
+                    selected_agent: None,
                     timeout_ms: Some(120_000),
                 },
                 event_tx,
             )
             .await;
 
+        let mut committed_messages: Vec<String> = Vec::new();
+        let mut streamed_deltas = String::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                HarnessEvent::AssistantMessage { content, .. } => {
+                    if !content.trim().is_empty() {
+                        committed_messages.push(content);
+                    }
+                }
+                HarnessEvent::Delta {
+                    delta,
+                    subagent_id: None,
+                } => {
+                    streamed_deltas.push_str(&delta);
+                }
+                _ => {}
+            }
+        }
+
         let _ = self.harness.delete_session(&session_id).await;
         let turn = res?;
 
+        let content = if !turn.content.trim().is_empty() {
+            turn.content
+        } else if let Some(last) = committed_messages.into_iter().last() {
+            last
+        } else {
+            streamed_deltas
+        };
+
         Ok(ProviderResponse {
-            content: if turn.content.is_empty() {
+            content: if content.trim().is_empty() {
                 None
             } else {
-                Some(turn.content)
+                Some(content)
             },
             tool_calls: Vec::new(),
             provider_name: self.name().to_string(),
             model,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::harness::HarnessTurnResult;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+
+    struct CommittedEventHarness;
+
+    #[async_trait]
+    impl AgentHarness for CommittedEventHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: true,
+                subagents: true,
+                streaming: true,
+                approvals: true,
+                clarifications: true,
+                infinite_sessions: true,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            assert!(req.custom_agents.is_empty());
+            assert!(req.selected_agent.is_none());
+            // Mimic native Copilot SDK mode where assistant.message commits the text via event
+            // and send_turn returns content="" with already_committed=true.
+            let _ = event_tx.send(HarnessEvent::AssistantMessage {
+                content: "---\nid: test-bot\nname: Test Bot\n---\n\n# Runbook\nCheck status."
+                    .to_string(),
+                reasoning_text: None,
+            });
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: String::new(),
+                reasoning_text: None,
+                already_committed: true,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_recovers_assistant_message_when_already_committed() {
+        let dir = std::env::temp_dir().join(format!("jarvis-copilot-oneshot-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(db, true));
+        let mut cfg = CopilotSidecarConfig::default();
+        cfg.mode = Some("github".to_string());
+        cfg.byok = None;
+
+        let provider = CopilotSidecarProvider::new(
+            Arc::new(RwLock::new(cfg)),
+            Arc::new(CommittedEventHarness),
+            Arc::new(RwLock::new(None)),
+            secrets,
+        );
+
+        let resp = provider
+            .complete(
+                None,
+                &[ChatMessage {
+                    role: "user".to_string(),
+                    content: "Generate test bot".to_string(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                }],
+                &[],
+            )
+            .await
+            .expect("complete should succeed in native copilot mode without BYOK");
+
+        let body = resp.content.expect("content should be recovered from AssistantMessage event");
+        assert!(body.contains("id: test-bot"));
+        assert!(body.contains("# Runbook"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
