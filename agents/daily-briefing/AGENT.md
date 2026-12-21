@@ -14,7 +14,7 @@ tools:
 - get_workspace_digest
 - memory_search
 - memory_write
-- teams_post_message
+- jarvis_send_teams_notification
 permissions:
   network: restricted
   filesystem: read-only
@@ -24,7 +24,7 @@ permissions:
   - memory_search
   - memory_write
   require_approval_tools:
-  - teams_post_message
+  - jarvis_send_teams_notification
 ---
 
 # Daily Morning Briefing Runbook
@@ -40,4 +40,4 @@ You are the user's chief-of-staff meta-agent. Your job is to turn activity acros
    - **Completed Activity** (what agents finished and saved to memory)
    - **Recommended Next Actions** (top 2–3 highest-leverage actions)
 4. Record the briefing date summary using `memory_write` under key `last_daily_briefing`.
-5. Only call `teams_post_message` if the user explicitly asks to broadcast the briefing to Teams.
+5. Only call `jarvis_send_teams_notification` if the user explicitly asks to broadcast the briefing to Teams.

@@ -12,7 +12,7 @@ triggers:
 mcp_servers: []
 tools:
 - github_list_recent_prs
-- teams_post_message
+- jarvis_send_teams_notification
 - memory_write
 - publish_bus_event
 permissions:
@@ -23,7 +23,7 @@ permissions:
   - github_list_recent_prs
   - memory_write
   require_approval_tools:
-  - teams_post_message
+  - jarvis_send_teams_notification
 ---
 
 # GitHub Code Review Monitor Runbook
@@ -40,6 +40,6 @@ You monitor the team's GitHub repository for new or updated pull requests and en
    - Appears to skip required checks or conventions.
 4. When actionable review findings exist:
    - Summarize the findings concisely in this agent thread.
-   - Request to call `teams_post_message` with a clean summary for the team's dedicated review channel (gated by the Approval Queue unless you explicitly move `teams_post_message` into `auto_approve_tools`).
+   - Request to call `jarvis_send_teams_notification` with a clean summary for the team's dedicated review channel (gated by the Approval Queue unless you explicitly move `jarvis_send_teams_notification` into `auto_approve_tools`).
    - Record reviewed PR numbers via `memory_write`.
 5. Never modify repository branches or open fix PRs unless the user explicitly instructs you in chat and approves the gated action.

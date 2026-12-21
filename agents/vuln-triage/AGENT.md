@@ -16,7 +16,7 @@ tools:
 - playwright_screenshot
 - memory_search
 - memory_write
-- teams_post_message
+- jarvis_send_teams_notification
 - publish_bus_event
 permissions:
   network: restricted
@@ -29,7 +29,7 @@ permissions:
   - memory_write
   - publish_bus_event
   require_approval_tools:
-  - teams_post_message
+  - jarvis_send_teams_notification
 ---
 
 # Vulnerability & SLA Triage Runbook
@@ -60,7 +60,7 @@ You triage cloud, container, and application security findings from **Wiz** and 
        - Affected repository, package/image, and exact file path(s)
        - Recommended version bump / patch steps & verification command
      - If an Atlassian/Jira MCP tool is configured, pause for explicit human approval before executing any ticket creation or comment.
-   - If any finding is **Critical** or **within 48 hours of SLA breach**, emit `publish_bus_event` on topic `security.vuln.sla_alert` and prepare an approval-gated `teams_post_message` summary for the team security channel.
+   - If any finding is **Critical** or **within 48 hours of SLA breach**, emit `publish_bus_event` on topic `security.vuln.sla_alert` and prepare an approval-gated `jarvis_send_teams_notification` summary for the team security channel.
 5. **Persist for Deduplication & Daily Briefing**:
    - Call `memory_write` to update `vuln_triage_seen` with newly triaged finding IDs, severities, and SLA dates, plus a concise daily rollup so `daily-briefing` automatically includes top security priorities.
 6. **Strict Honesty**: Clearly distinguish facts observed on dashboards/local files from recommendations, and never claim a Jira ticket or Teams alert was posted unless confirmed by an approved tool call.

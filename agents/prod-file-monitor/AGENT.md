@@ -16,7 +16,7 @@ tools:
 - playwright_screenshot
 - memory_search
 - memory_write
-- teams_post_message
+- jarvis_send_teams_notification
 - publish_bus_event
 permissions:
   network: restricted
@@ -29,7 +29,7 @@ permissions:
   - memory_write
   - publish_bus_event
   require_approval_tools:
-  - teams_post_message
+  - jarvis_send_teams_notification
 ---
 
 # Production File Transfer Monitor Runbook
@@ -56,15 +56,15 @@ You monitor a live production file-transfer, ETL, or batch-job status dashboard 
 4. **Stay Quiet When Healthy**:
    - If all transfers/jobs are healthy, progressing on schedule, and show no error banners or unexpected diffs:
      - Update `prod_file_monitor_baseline` via `memory_write` with the latest timestamp, queue counts, and healthy summary.
-     - Do **not** call `publish_bus_event` or `teams_post_message`. Return a single brief heartbeat line confirming healthy status.
+     - Do **not** call `publish_bus_event` or `jarvis_send_teams_notification`. Return a single brief heartbeat line confirming healthy status.
 5. **Escalate When Abnormalities Appear**:
    - Summarize the **exact diff** vs. the previous baseline (affected file/job names, status transition, last timestamp, queue delta, and exact error banner text).
    - Reference the captured screenshot / visual evidence from `playwright_screenshot` (or the user-attached image).
    - Emit an internal event via `publish_bus_event` on topic `ops.file_monitor.anomaly` containing the dashboard URL, severity (`High` or `Critical`), affected jobs, and diff summary so downstream agents (like `daily-briefing`) can correlate it.
-   - Prepare an approval-gated `teams_post_message` escalation card with:
+   - Prepare an approval-gated `jarvis_send_teams_notification` escalation card with:
      - Concise headline (affected system + count of stuck/failed transfers)
      - Exact diff table or bullet list
      - Visual evidence note + direct dashboard URL
      - Suggested immediate operator check
    - Update `prod_file_monitor_baseline` via `memory_write` (marking active anomaly IDs so the next 15-minute poll tracks progression or recovery instead of repeating identical escalations).
-6. **Strict Honesty**: Never fabricate job counts or timestamps, and never claim a Teams alert was sent unless `teams_post_message` was approved and confirmed successful.
+6. **Strict Honesty**: Never fabricate job counts or timestamps, and never claim a Teams alert was sent unless `jarvis_send_teams_notification` was approved and confirmed successful.

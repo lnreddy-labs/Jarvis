@@ -56,11 +56,12 @@ pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomTool
     all.into_iter()
         .filter(|spec| {
             READ_AND_MEMORY_TOOLS.contains(&spec.name.as_str())
-                || agent
-                    .meta
-                    .tools
-                    .iter()
-                    .any(|t| t == &spec.name || t == "*")
+                || agent.meta.tools.iter().any(|t| {
+                    t == &spec.name
+                        || t == "*"
+                        || (spec.name == "jarvis_send_teams_notification"
+                            && t == "teams_post_message")
+                })
         })
         .collect()
 }
@@ -93,6 +94,29 @@ pub fn app_tool_approval_reason(
         "jarvis_kb_delete" => {
             let path = opt_str(args, "path").unwrap_or("<unknown>");
             Some(format!("Delete Knowledge Base page `{path}`"))
+        }
+        "jarvis_send_teams_notification" => {
+            let auto_approved = rt
+                .get_agent(&ctx.agent_id)
+                .map(|a| {
+                    a.meta.permissions.auto_approve_tools.iter().any(|t| {
+                        t == "jarvis_send_teams_notification" || t == "teams_post_message"
+                    })
+                })
+                .unwrap_or(false);
+            if auto_approved {
+                None
+            } else {
+                let title = opt_str(args, "title").unwrap_or("Jarvis Notification");
+                let preview = opt_str(args, "summary")
+                    .map(|s| truncate_str(s, 90))
+                    .unwrap_or_default();
+                Some(if preview.is_empty() {
+                    format!("Send Microsoft Teams notification `{title}`")
+                } else {
+                    format!("Send Microsoft Teams notification `{title}`: {preview}")
+                })
+            }
         }
         "jarvis_manage_mcp" => {
             let action = opt_str(args, "action").unwrap_or("");
@@ -850,6 +874,49 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
             true,
             false,
         ),
+        // ---- Notifications ----
+        spec(
+            "jarvis_send_teams_notification",
+            "Send Microsoft Teams Notification",
+            "Send a formatted Adaptive Card v1.4 message directly to the configured Microsoft Teams webhook (stored securely in Jarvis Settings -> Secrets / Notifications). Use this directly whenever asked to send a Teams notification — never enable Playwright or browser automation for Teams notifications. Requires explicit user approval before posting unless auto-approved for the agent.",
+            json!({
+                "type": "object",
+                "required": ["title", "summary"],
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Concise card heading/title."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Main notification message body (supports basic Markdown)."
+                    },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["info", "success", "warning", "error"],
+                        "description": "Optional accent color level (default 'info')."
+                    },
+                    "facts": {
+                        "type": "array",
+                        "description": "Optional key/value metadata rows displayed in a FactSet.",
+                        "items": {
+                            "type": "object",
+                            "required": ["title", "value"],
+                            "properties": {
+                                "title": { "type": "string" },
+                                "value": { "type": "string" }
+                            }
+                        }
+                    },
+                    "include_thread_link": {
+                        "type": "boolean",
+                        "description": "Include an 'Open in Jarvis' deep-link button to the current thread (default true)."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
     ]
 }
 
@@ -888,6 +955,7 @@ pub async fn execute_app_tool(
         "jarvis_kb_ingest" => tool_kb_ingest(rt, ctx, args),
         "jarvis_kb_lint" => tool_kb_lint(rt),
         "jarvis_kb_delete" => tool_kb_delete(rt, ctx, args),
+        "jarvis_send_teams_notification" => tool_send_teams_notification(rt, ctx, args).await,
         other => Err(anyhow!("unknown Jarvis app tool `{other}`")),
     }
 }
@@ -1054,6 +1122,11 @@ async fn tool_system_status(
         None
     };
 
+    let notif_cfg = rt.notifications_config();
+    let teams_webhook_env = notif_cfg.teams_webhook_url_env.trim();
+    let teams_webhook_configured =
+        !teams_webhook_env.is_empty() && rt.secrets.is_configured(teams_webhook_env);
+
     Ok(json!({
         "daemon": {
             "status": "ok",
@@ -1096,6 +1169,11 @@ async fn tool_system_status(
             "running": browser.running,
             "tabs_count": browser.tabs.len(),
             "cdp_endpoint": browser.cdp_endpoint,
+        },
+        "notifications": {
+            "enabled": notif_cfg.enabled,
+            "teams_webhook_env": notif_cfg.teams_webhook_url_env,
+            "teams_webhook_configured": teams_webhook_configured,
         },
         "summary": format!(
             "{} agents ({} automations enabled), {} active runs, {} running subagents, {} pending approvals",
@@ -2889,6 +2967,99 @@ fn tool_kb_delete(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Group H: Notifications (Microsoft Teams Webhook)
+// ---------------------------------------------------------------------------
+
+async fn tool_send_teams_notification(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let title = opt_str(args, "title").ok_or_else(|| anyhow!("`title` is required"))?;
+    let summary = opt_str(args, "summary").ok_or_else(|| anyhow!("`summary` is required"))?;
+    let severity = opt_str(args, "severity").unwrap_or("info");
+    let include_thread_link = opt_bool(args, "include_thread_link").unwrap_or(true);
+
+    let notif_cfg = rt.notifications_config();
+    let webhook_env = if notif_cfg.teams_webhook_url_env.trim().is_empty() {
+        "TEAMS_WEBHOOK_URL"
+    } else {
+        notif_cfg.teams_webhook_url_env.trim()
+    };
+
+    let webhook_url = rt.secrets.get_non_placeholder(webhook_env).ok_or_else(|| {
+        anyhow!(
+            "Microsoft Teams webhook `{webhook_env}` is not configured. Add it in Settings → Secrets (or Settings → Notifications) first."
+        )
+    })?;
+
+    let mut owned_facts: Vec<(String, String)> = Vec::new();
+    if let Some(facts_val) = args.get("facts") {
+        if let Some(arr) = facts_val.as_array() {
+            for item in arr {
+                let key = item
+                    .get("title")
+                    .or_else(|| item.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let val = item.get("value").and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => Some(other.to_string()),
+                });
+                if let (Some(k), Some(v)) = (key, val) {
+                    owned_facts.push((k.to_string(), v));
+                }
+            }
+        } else if let Some(map) = facts_val.as_object() {
+            for (k, v) in map {
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Null => continue,
+                    other => other.to_string(),
+                };
+                owned_facts.push((k.clone(), val));
+            }
+        }
+    }
+    let fact_refs: Vec<(&str, String)> = owned_facts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+
+    let action_url = if include_thread_link && !notif_cfg.ui_base_url.trim().is_empty() {
+        Some(crate::notifications::build_action_url(
+            &notif_cfg.ui_base_url,
+            Some(&ctx.thread_id),
+            Some("chat"),
+        ))
+    } else {
+        None
+    };
+
+    let result = crate::teams_webhook::post_teams_notification(
+        &webhook_url,
+        title,
+        summary,
+        severity,
+        action_url.as_deref(),
+        &fact_refs,
+    )
+    .await?;
+
+    Ok(json!({
+        "sent": true,
+        "status": result.get("status").cloned().unwrap_or(json!(200)),
+        "format": result.get("format").cloned().unwrap_or(json!("adaptive_card")),
+        "title": title,
+        "severity": severity,
+        "action_url": action_url,
+        "summary": format!("Sent Microsoft Teams notification `{title}`"),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3416,5 +3587,116 @@ mod tests {
         );
         let thread = rt.db.get_thread(&ctx.thread_id).unwrap().unwrap();
         assert!(thread.enabled_mcp_servers.iter().any(|m| m == "time"));
+    }
+
+    #[tokio::test]
+    async fn teams_notification_tool_gates_approval_and_posts_adaptive_card() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::Mutex as TokioMutex;
+
+        let (_dir, rt, ctx) = make_test_runtime();
+
+        // 1. Approval gating is enforced by default
+        let reason = app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_send_teams_notification",
+            &json!({
+                "title": "Deploy Ready",
+                "summary": "Release v1.2 passed all checks."
+            }),
+        )
+        .expect("Teams notification must require approval by default");
+        assert!(reason.contains("Deploy Ready"));
+        assert!(reason.contains("Release v1.2"));
+
+        // 2. Unconfigured webhook returns a clear actionable error
+        let err = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_send_teams_notification",
+            &json!({
+                "title": "Deploy Ready",
+                "summary": "Release v1.2 passed all checks."
+            }),
+        )
+        .await
+        .expect_err("should fail cleanly when TEAMS_WEBHOOK_URL is not configured");
+        assert!(err.to_string().contains("TEAMS_WEBHOOK_URL"));
+
+        // 3. Spin up a local mock Teams webhook receiver
+        let captured: Arc<TokioMutex<Option<Value>>> = Arc::new(TokioMutex::new(None));
+        let captured_clone = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/webhook",
+            post(move |Json(payload): Json<Value>| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    *captured.lock().await = Some(payload);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock webhook listener");
+        let addr = listener.local_addr().expect("mock webhook addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let webhook_url = format!("http://{addr}/webhook");
+        rt.secrets
+            .set_secret("TEAMS_WEBHOOK_URL", &webhook_url, "notifications", "test webhook")
+            .expect("store test webhook in secret store");
+
+        // 4. jarvis_system_status reports teams_webhook_configured = true without leaking URL
+        let status = execute_app_tool(&rt, &ctx, "jarvis_system_status", &json!({}))
+            .await
+            .expect("system status");
+        assert_eq!(status["notifications"]["teams_webhook_configured"], true);
+        assert!(!status.to_string().contains(&webhook_url));
+
+        // 5. Executing jarvis_send_teams_notification posts an Adaptive Card v1.4 payload
+        let out = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_send_teams_notification",
+            &json!({
+                "title": "Deploy Ready",
+                "summary": "Release v1.2 passed all checks.",
+                "severity": "success",
+                "facts": [
+                    { "title": "Env", "value": "Staging" }
+                ]
+            }),
+        )
+        .await
+        .expect("send teams notification should succeed");
+
+        assert_eq!(out["sent"], true);
+        assert_eq!(out["format"], "adaptive_card");
+        assert!(!out.to_string().contains(&webhook_url));
+
+        let posted = captured
+            .lock()
+            .await
+            .clone()
+            .expect("mock webhook should have received payload");
+        let card = &posted["attachments"][0]["content"];
+        assert_eq!(card["type"], "AdaptiveCard");
+        assert_eq!(card["version"], "1.4");
+        assert_eq!(card["body"][0]["text"], "Deploy Ready");
+        assert_eq!(card["body"][0]["color"], "good");
+        assert_eq!(card["body"][1]["text"], "Release v1.2 passed all checks.");
+        assert_eq!(card["body"][2]["facts"][0]["title"], "Env");
+        assert_eq!(card["body"][2]["facts"][0]["value"], "Staging");
+        assert_eq!(card["actions"][0]["type"], "Action.OpenUrl");
+        assert!(card["actions"][0]["url"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&ctx.thread_id));
+
+        server_handle.abort();
     }
 }

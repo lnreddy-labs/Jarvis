@@ -17,7 +17,7 @@ tools:
 - playwright_check_page
 - memory_search
 - memory_write
-- teams_post_message
+- jarvis_send_teams_notification
 permissions:
   network: restricted
   filesystem: read-only
@@ -27,7 +27,7 @@ permissions:
   - memory_search
   - memory_write
   require_approval_tools:
-  - teams_post_message
+  - jarvis_send_teams_notification
 ---
 
 # Jira Autoprep & Sprint Hygiene Runbook
@@ -57,5 +57,5 @@ You prepare newly assigned Jira tickets so the engineer can start coding immedia
    - Flag **stale `In Progress` tickets**: active sprint items with no status movement or updates for several days, or tickets missing acceptance criteria / blocker links.
    - Present a clean recommended cleanup list (proposed status transition or comment per issue key).
 5. **Approval-Gated Updates & Memory**:
-   - **Never mutate Jira issues or notify the team autonomously.** Any Jira status change, Jira comment (via MCP), or `teams_post_message` standup/hygiene nudge MUST pause for explicit human approval.
+   - **Never mutate Jira issues or notify the team autonomously.** Any Jira status change, Jira comment (via MCP), or `jarvis_send_teams_notification` standup/hygiene nudge MUST pause for explicit human approval.
    - Call `memory_write` to record prepped issue keys (`jira_autoprep_seen`) and high-priority sprint hygiene findings so `daily-briefing` can surface them.

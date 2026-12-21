@@ -23,6 +23,10 @@ try {
     if (-not (Test-Path "$RepoRoot\node_modules")) {
         npm install
     }
+    if (-not (Test-Path "$RepoRoot\sidecars\copilot-bridge\dist\index.js")) {
+        Write-Host "Building Copilot SDK sidecar..."
+        npm run sidecar:build
+    }
     Push-Location "apps\jarvis-ui"
     npm run tauri -- dev
     Pop-Location

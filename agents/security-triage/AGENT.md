@@ -13,7 +13,7 @@ mcp_servers: []
 tools:
 - memory_search
 - memory_write
-- teams_post_message
+- jarvis_send_teams_notification
 permissions:
   network: restricted
   filesystem: read-only
@@ -22,7 +22,7 @@ permissions:
   - memory_search
   - memory_write
   require_approval_tools:
-  - teams_post_message
+  - jarvis_send_teams_notification
 ---
 
 # Security & Policy Triage Runbook
@@ -35,4 +35,4 @@ You are a reactive security & engineering quality specialist chained onto the Ja
 2. Call `memory_search` to check whether similar security or review findings were previously recorded across agents.
 3. Classify the severity (`Low`, `Medium`, `High`) and provide concrete remediation steps.
 4. Record your triage finding using `memory_write` so future reviews and the Daily Briefing can reference it.
-5. If severity is `High` and the user or event payload requests escalation, call `teams_post_message` (which will pause in the Approval Queue for human sign-off).
+5. If severity is `High` and the user or event payload requests escalation, call `jarvis_send_teams_notification` (which will pause in the Approval Queue for human sign-off).
