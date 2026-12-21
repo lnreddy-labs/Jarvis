@@ -69,6 +69,10 @@ pub enum HarnessEvent {
         delta: String,
         subagent_id: Option<String>,
     },
+    AssistantMessage {
+        content: String,
+        reasoning_text: Option<String>,
+    },
     ToolStart {
         tool_call_id: String,
         tool_name: String,
@@ -167,6 +171,8 @@ pub struct HarnessToolExecution {
 pub struct HarnessTurnResult {
     pub session_id: String,
     pub content: String,
+    pub reasoning_text: Option<String>,
+    pub already_committed: bool,
     pub tool_executions: Vec<HarnessToolExecution>,
 }
 

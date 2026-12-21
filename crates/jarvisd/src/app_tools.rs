@@ -3102,6 +3102,8 @@ mod tests {
             Ok(HarnessTurnResult {
                 session_id: req.session_id,
                 content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
                 tool_executions: Vec::new(),
             })
         }

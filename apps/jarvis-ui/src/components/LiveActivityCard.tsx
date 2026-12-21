@@ -450,14 +450,6 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
                 ? ` · ${directToolSteps.length} tool step${directToolSteps.length === 1 ? "" : "s"}`
                 : ""}
             </span>
-            {reasoningText && reasoningText.trim() && (
-              <span
-                className="live-reasoning-preview truncate"
-                title={reasoningText.trim()}
-              >
-                {reasoningText.trim().split("\n").pop()?.slice(0, 120)}
-              </span>
-            )}
           </div>
         </div>
 

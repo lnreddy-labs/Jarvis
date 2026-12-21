@@ -383,6 +383,84 @@ const ToolBatchGroup: React.FC<{
   );
 };
 
+const ThinkingBlock: React.FC<{
+  content: string;
+  isStreaming?: boolean;
+  hasResponseStarted?: boolean;
+}> = ({ content, isStreaming = false, hasResponseStarted = false }) => {
+  const [userToggled, setUserToggled] = useState(false);
+  const [open, setOpen] = useState(isStreaming && !hasResponseStarted);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (userToggled) return;
+    if (isStreaming && !hasResponseStarted) {
+      setOpen(true);
+    } else if (hasResponseStarted) {
+      setOpen(false);
+    }
+  }, [isStreaming, hasResponseStarted, userToggled]);
+
+  useEffect(() => {
+    if (open && isStreaming && bodyRef.current) {
+      bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+    }
+  }, [content, open, isStreaming]);
+
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+
+  const lineCount = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+  const label = isStreaming
+    ? "Thinking..."
+    : lineCount > 1
+      ? `Thought (${lineCount} lines)`
+      : "Thought";
+
+  return (
+    <div className={`mc-thinking-block ${open ? "is-open" : ""} ${isStreaming ? "is-live" : ""}`}>
+      <button
+        type="button"
+        className="mc-thinking-toggle"
+        onClick={() => {
+          setUserToggled(true);
+          setOpen((prev) => !prev);
+        }}
+        aria-expanded={open}
+      >
+        <span className={`mc-tool-batch-chevron ${open ? "open" : ""}`} aria-hidden="true">
+          ▸
+        </span>
+        {isStreaming ? (
+          <span className="mc-thinking-dot" aria-hidden="true" />
+        ) : (
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            className="mc-thinking-icon"
+          >
+            <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z" />
+            <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z" />
+          </svg>
+        )}
+        <span className="mc-thinking-label">{label}</span>
+      </button>
+      {open && (
+        <div ref={bodyRef} className="mc-thinking-body">
+          <MarkdownBody content={trimmed} />
+        </div>
+      )}
+    </div>
+  );
+};
+
 type ComposerPopover = null | "mode" | "permissions" | "tools" | "usage";
 
 export const ThreadChat: React.FC<ThreadChatProps> = ({
@@ -1418,6 +1496,12 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                       </div>
                     )}
 
+                    {m.reasoning_text && m.reasoning_text.trim().length > 0 && (
+                      <div className="mc-assistant-indent">
+                        <ThinkingBlock content={m.reasoning_text} />
+                      </div>
+                    )}
+
                     <div className="mc-assistant-body">
                       <MarkdownBody content={m.content} />
                     </div>
@@ -1453,7 +1537,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 />
               ))}
 
-              {streamingText && (
+              {(streamingText || (reasoningText && reasoningText.trim().length > 0)) && (
                 <article className="mc-assistant-turn msg-streaming" aria-live="polite">
                   <div className="mc-assistant-head">
                     <span className="assistant-badge streaming" aria-hidden="true">
@@ -1467,12 +1551,25 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                       </svg>
                     </span>
                     <span className="mc-assistant-name">{assistantDisplayName}</span>
-                    <span className="streaming-label">Streaming</span>
+                    <span className="streaming-label">
+                      {streamingText ? "Streaming" : "Thinking"}
+                    </span>
                   </div>
-                  <div className="mc-assistant-body">
-                    <MarkdownBody content={streamingText} />
-                    <span className="stream-cursor" aria-hidden="true" />
-                  </div>
+                  {reasoningText && reasoningText.trim().length > 0 && (
+                    <div className="mc-assistant-indent">
+                      <ThinkingBlock
+                        content={reasoningText}
+                        isStreaming={Boolean(activeRun) && !streamingText}
+                        hasResponseStarted={Boolean(streamingText)}
+                      />
+                    </div>
+                  )}
+                  {streamingText && (
+                    <div className="mc-assistant-body">
+                      <MarkdownBody content={streamingText} />
+                      <span className="stream-cursor" aria-hidden="true" />
+                    </div>
+                  )}
                 </article>
               )}
 

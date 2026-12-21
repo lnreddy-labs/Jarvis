@@ -142,13 +142,50 @@ function buildUtcCronFromLocal(
 
 interface ParsedCronPreset {
   kind: ScheduleKind;
-  localTime: string;
+  localTimes: string[];
   localDays: number[];
   rawCron: string;
 }
 
+function normalizeLocalTimes(times: string[]): string[] {
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const raw of times) {
+    const trimmed = raw.trim();
+    const match = /^(\d{1,2}):(\d{2})$/.exec(trimmed);
+    if (!match) continue;
+    const h = Math.min(23, Math.max(0, Number(match[1])));
+    const m = Math.min(59, Math.max(0, Number(match[2])));
+    const normalized = `${pad2(h)}:${pad2(m)}`;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      valid.push(normalized);
+    }
+  }
+  valid.sort();
+  return valid.length > 0 ? valid : ["09:00"];
+}
+
+function suggestNextLocalTime(existing: string[]): string {
+  const taken = new Set(existing);
+  const last = existing[existing.length - 1] ?? "09:00";
+  const [hStr, mStr] = last.split(":");
+  const baseH = Number(hStr) || 9;
+  const baseM = Number(mStr) || 0;
+  for (const step of [3, 4, 2, 1, 6]) {
+    const cand = `${pad2((baseH + step) % 24)}:${pad2(baseM)}`;
+    if (!taken.has(cand)) return cand;
+  }
+  for (let h = 8; h < 24; h++) {
+    const cand = `${pad2(h)}:00`;
+    if (!taken.has(cand)) return cand;
+  }
+  return "17:00";
+}
+
 /**
  * Attempt to parse a 5- or 6-field UTC cron expression back into a visual local-time preset.
+ * Supports both single-hour (`0 30 8 * * *`) and comma-separated hour lists (`0 30 8,11,16 * * *`).
  */
 function parseUtcCronToLocalPreset(expression: string): ParsedCronPreset {
   const trimmed = expression.trim();
@@ -164,49 +201,72 @@ function parseUtcCronToLocalPreset(expression: string): ParsedCronPreset {
   } else if (parts.length === 5) {
     [minStr, hourStr, domStr, monStr, dowStr] = parts;
   } else {
-    return { kind: "custom_cron", localTime: "09:00", localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
+    return { kind: "custom_cron", localTimes: ["09:00"], localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
   }
 
   const utcMin = Number(minStr);
-  const utcHour = Number(hourStr);
-  const simpleTime =
-    /^\d{1,2}$/.test(minStr) &&
-    /^\d{1,2}$/.test(hourStr) &&
-    utcMin >= 0 &&
-    utcMin < 60 &&
-    utcHour >= 0 &&
-    utcHour < 24;
+  const simpleMin = /^\d{1,2}$/.test(minStr) && utcMin >= 0 && utcMin < 60;
+  const hourTokens = hourStr.split(",").map((s) => s.trim()).filter(Boolean);
+  const utcHours: number[] = [];
+  let hoursValid = hourTokens.length > 0;
+  for (const tok of hourTokens) {
+    if (!/^\d{1,2}$/.test(tok)) {
+      hoursValid = false;
+      break;
+    }
+    const h = Number(tok);
+    if (h < 0 || h >= 24) {
+      hoursValid = false;
+      break;
+    }
+    utcHours.push(h);
+  }
 
-  if (!simpleTime || domStr !== "*" || monStr !== "*") {
-    return { kind: "custom_cron", localTime: "09:00", localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
+  if (!simpleMin || !hoursValid || domStr !== "*" || monStr !== "*") {
+    return { kind: "custom_cron", localTimes: ["09:00"], localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
   }
 
   const offsetMins = new Date().getTimezoneOffset(); // UTC - local
-  const rawLocal = utcHour * 60 + utcMin - offsetMins;
-  let dayShift = 0;
-  let localMins = rawLocal;
-  if (localMins < 0) {
-    dayShift = -1;
-    localMins += 1440;
-  } else if (localMins >= 1440) {
-    dayShift = 1;
-    localMins -= 1440;
+  const dayShifts = new Set<number>();
+  const localTimesRaw: string[] = [];
+
+  for (const utcHour of utcHours) {
+    const rawLocal = utcHour * 60 + utcMin - offsetMins;
+    let dayShift = 0;
+    let localMins = rawLocal;
+    if (localMins < 0) {
+      dayShift = -1;
+      localMins += 1440;
+    } else if (localMins >= 1440) {
+      dayShift = 1;
+      localMins -= 1440;
+    }
+    dayShifts.add(dayShift);
+    const localHour = Math.floor(localMins / 60);
+    const localMin = localMins % 60;
+    localTimesRaw.push(`${pad2(localHour)}:${pad2(localMin)}`);
   }
-  const localHour = Math.floor(localMins / 60);
-  const localMin = localMins % 60;
-  const localTime = `${pad2(localHour)}:${pad2(localMin)}`;
+
+  const localTimes = normalizeLocalTimes(localTimesRaw);
 
   if (dowStr === "*" || dowStr === "?") {
-    return { kind: "daily", localTime, localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
+    return { kind: "daily", localTimes, localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
+  }
+
+  // If a single comma-separated cron crosses midnight for only some hours on a day-restricted schedule,
+  // keep it as custom_cron to avoid shifting weekdays inaccurately.
+  if (dayShifts.size > 1) {
+    return { kind: "custom_cron", localTimes, localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
   }
 
   const utcDays = parseCronDayToken(dowStr);
   if (!utcDays || utcDays.length === 0) {
-    return { kind: "custom_cron", localTime, localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
+    return { kind: "custom_cron", localTimes, localDays: [1, 2, 3, 4, 5], rawCron: trimmed };
   }
 
+  const [singleShift = 0] = Array.from(dayShifts);
   const localDays = Array.from(
-    new Set(utcDays.map((d) => (((d + dayShift) % 7) + 7) % 7))
+    new Set(utcDays.map((d) => (((d + singleShift) % 7) + 7) % 7))
   ).sort((a, b) => a - b);
 
   const isWeekdays =
@@ -218,12 +278,40 @@ function parseUtcCronToLocalPreset(expression: string): ParsedCronPreset {
     localDays[4] === 5;
 
   if (isWeekdays) {
-    return { kind: "weekdays", localTime, localDays, rawCron: trimmed };
+    return { kind: "weekdays", localTimes, localDays, rawCron: trimmed };
   }
   if (localDays.length === 7) {
-    return { kind: "daily", localTime, localDays, rawCron: trimmed };
+    return { kind: "daily", localTimes, localDays, rawCron: trimmed };
   }
-  return { kind: "weekly", localTime, localDays, rawCron: trimmed };
+  return { kind: "weekly", localTimes, localDays, rawCron: trimmed };
+}
+
+/**
+ * Attempt to combine one or more cron triggers that share the same day cadence
+ * (e.g. Daily at 2:00 PM + Daily at 5:00 PM + Daily at 10:00 PM) into one visual preset.
+ */
+function parseCronTriggersToPreset(cronTriggers: Array<{ type: "cron"; expression: string }>): ParsedCronPreset | null {
+  if (cronTriggers.length === 0) return null;
+  const parsed = cronTriggers.map((t) => parseUtcCronToLocalPreset(t.expression));
+  if (parsed.some((p) => p.kind === "custom_cron")) {
+    return parsed.length === 1 ? parsed[0] : null;
+  }
+  const first = parsed[0];
+  const sameSchedule = parsed.every(
+    (p) =>
+      p.kind === first.kind &&
+      (first.kind !== "weekly" || p.localDays.join(",") === first.localDays.join(","))
+  );
+  if (!sameSchedule) {
+    return null;
+  }
+  const mergedTimes = normalizeLocalTimes(parsed.flatMap((p) => p.localTimes));
+  return {
+    kind: first.kind,
+    localTimes: mergedTimes,
+    localDays: first.localDays,
+    rawCron: first.rawCron,
+  };
 }
 
 function format12Hour(hhmm: string): string {
@@ -240,15 +328,16 @@ function describeTrigger(trigger: TriggerSpec): string {
   switch (trigger.type) {
     case "cron": {
       const parsed = parseUtcCronToLocalPreset(trigger.expression);
+      const formattedTimes = parsed.localTimes.map(format12Hour).join(", ");
       if (parsed.kind === "daily") {
-        return `Daily at ${format12Hour(parsed.localTime)}`;
+        return `Daily at ${formattedTimes}`;
       }
       if (parsed.kind === "weekdays") {
-        return `Weekdays at ${format12Hour(parsed.localTime)}`;
+        return `Weekdays at ${formattedTimes}`;
       }
       if (parsed.kind === "weekly") {
         const days = parsed.localDays.map((d) => DAY_NAMES[d]).join(", ");
-        return `${days} at ${format12Hour(parsed.localTime)}`;
+        return `${days} at ${formattedTimes}`;
       }
       return `Cron (${trigger.expression})`;
     }
@@ -274,6 +363,21 @@ function describeTrigger(trigger: TriggerSpec): string {
 function primaryScheduleSummary(triggers: TriggerSpec[]): string {
   const nonManual = triggers.filter((t) => t.type !== "manual");
   if (nonManual.length === 0) return "Manual only";
+
+  const cronTriggers = nonManual.filter(
+    (t): t is { type: "cron"; expression: string } => t.type === "cron"
+  );
+  if (cronTriggers.length === nonManual.length && cronTriggers.length > 1) {
+    const merged = parseCronTriggersToPreset(cronTriggers);
+    if (merged && merged.kind !== "custom_cron") {
+      const formattedTimes = merged.localTimes.map(format12Hour).join(", ");
+      if (merged.kind === "daily") return `Daily at ${formattedTimes}`;
+      if (merged.kind === "weekdays") return `Weekdays at ${formattedTimes}`;
+      const days = merged.localDays.map((d) => DAY_NAMES[d]).join(", ");
+      return `${days} at ${formattedTimes}`;
+    }
+  }
+
   return nonManual.map(describeTrigger).join(" · ");
 }
 
@@ -367,7 +471,7 @@ interface EditorDraft {
   enabled: boolean;
   instructions: string;
   scheduleKind: ScheduleKind;
-  localTime: string;
+  localTimes: string[];
   localDays: number[];
   intervalValue: number;
   intervalUnit: "minutes" | "hours";
@@ -392,7 +496,7 @@ function createEmptyDraft(defaultWorkdir: string): EditorDraft {
     enabled: true,
     instructions: "",
     scheduleKind: "weekdays",
-    localTime: "09:00",
+    localTimes: ["09:00"],
     localDays: [1, 2, 3, 4, 5],
     intervalValue: 30,
     intervalUnit: "minutes",
@@ -409,20 +513,39 @@ function createEmptyDraft(defaultWorkdir: string): EditorDraft {
 }
 
 function draftFromAutomation(auto: AutomationRecord): EditorDraft {
-  const nonManual = auto.triggers.find((t) => t.type !== "manual");
+  const nonManualList = auto.triggers.filter((t) => t.type !== "manual");
+  const nonManual = nonManualList[0];
   let scheduleKind: ScheduleKind = "manual";
-  let localTime = "09:00";
+  let localTimes = ["09:00"];
   let localDays = [1, 2, 3, 4, 5];
   let intervalValue = 30;
   let intervalUnit: "minutes" | "hours" = "minutes";
   let eventTopic = "agent.completed";
   let customCron = "0 0 9 * * *";
 
-  if (nonManual) {
+  const cronTriggers = nonManualList.filter(
+    (t): t is { type: "cron"; expression: string } => t.type === "cron"
+  );
+
+  if (cronTriggers.length > 0 && cronTriggers.length === nonManualList.length) {
+    const merged = parseCronTriggersToPreset(cronTriggers);
+    if (merged) {
+      scheduleKind = merged.kind;
+      localTimes = merged.localTimes;
+      localDays = merged.localDays;
+      customCron = merged.rawCron;
+    } else {
+      const parsed = parseUtcCronToLocalPreset(cronTriggers[0].expression);
+      scheduleKind = "custom_cron";
+      localTimes = parsed.localTimes;
+      localDays = parsed.localDays;
+      customCron = cronTriggers[0].expression;
+    }
+  } else if (nonManual) {
     if (nonManual.type === "cron") {
       const parsed = parseUtcCronToLocalPreset(nonManual.expression);
       scheduleKind = parsed.kind;
-      localTime = parsed.localTime;
+      localTimes = parsed.localTimes;
       localDays = parsed.localDays;
       customCron = parsed.rawCron;
     } else if (nonManual.type === "interval") {
@@ -463,7 +586,7 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
     enabled: auto.enabled,
     instructions: auto.instructions,
     scheduleKind,
-    localTime,
+    localTimes,
     localDays,
     intervalValue,
     intervalUnit,
@@ -480,21 +603,23 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
 }
 
 function buildTriggersFromDraft(draft: EditorDraft): TriggerSpec[] {
-  const [hStr, mStr] = draft.localTime.split(":");
-  const hour = Math.min(23, Math.max(0, Number(hStr) || 0));
-  const min = Math.min(59, Math.max(0, Number(mStr) || 0));
+  const times = normalizeLocalTimes(draft.localTimes);
+  const buildCronTriggers = (days: number[] | null): TriggerSpec[] =>
+    times.map((hhmm) => {
+      const [hStr, mStr] = hhmm.split(":");
+      const hour = Math.min(23, Math.max(0, Number(hStr) || 0));
+      const min = Math.min(59, Math.max(0, Number(mStr) || 0));
+      return { type: "cron", expression: buildUtcCronFromLocal(hour, min, days) };
+    });
 
   switch (draft.scheduleKind) {
     case "daily":
-      return [{ type: "cron", expression: buildUtcCronFromLocal(hour, min, null) }, { type: "manual" }];
+      return [...buildCronTriggers(null), { type: "manual" }];
     case "weekdays":
-      return [
-        { type: "cron", expression: buildUtcCronFromLocal(hour, min, [1, 2, 3, 4, 5]) },
-        { type: "manual" },
-      ];
+      return [...buildCronTriggers([1, 2, 3, 4, 5]), { type: "manual" }];
     case "weekly": {
       const days = draft.localDays.length > 0 ? draft.localDays : [5];
-      return [{ type: "cron", expression: buildUtcCronFromLocal(hour, min, days) }, { type: "manual" }];
+      return [...buildCronTriggers(days), { type: "manual" }];
     }
     case "interval": {
       const multiplier = draft.intervalUnit === "hours" ? 3600 : 60;
@@ -858,7 +983,8 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     setEditorError(null);
     try {
       const generated = await jarvisClient.generateAgent(aiDraftPrompt.trim());
-      const nonManual = generated.meta.triggers?.find((t) => t.type !== "manual");
+      const nonManualList = (generated.meta.triggers ?? []).filter((t) => t.type !== "manual");
+      const nonManual = nonManualList[0];
       let patch: Partial<EditorDraft> = {
         name: generated.meta.name || editorDraft.name,
         description: generated.meta.description || editorDraft.description,
@@ -869,13 +995,27 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
       if (editorDraft.mode === "create" && generated.id) {
         patch.id = generated.id;
       }
-      if (nonManual) {
+      const generatedCrons = nonManualList.filter(
+        (t): t is { type: "cron"; expression: string } => t.type === "cron"
+      );
+      if (generatedCrons.length > 0 && generatedCrons.length === nonManualList.length) {
+        const parsed =
+          parseCronTriggersToPreset(generatedCrons) ??
+          parseUtcCronToLocalPreset(generatedCrons[0].expression);
+        patch = {
+          ...patch,
+          scheduleKind: parsed.kind,
+          localTimes: parsed.localTimes,
+          localDays: parsed.localDays,
+          customCron: parsed.rawCron,
+        };
+      } else if (nonManual) {
         if (nonManual.type === "cron") {
           const parsed = parseUtcCronToLocalPreset(nonManual.expression);
           patch = {
             ...patch,
             scheduleKind: parsed.kind,
-            localTime: parsed.localTime,
+            localTimes: parsed.localTimes,
             localDays: parsed.localDays,
             customCron: parsed.rawCron,
           };
@@ -1950,20 +2090,72 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                   editorDraft.scheduleKind === "weekdays" ||
                   editorDraft.scheduleKind === "weekly") && (
                   <div className="auto-schedule-controls">
-                    <div className="auto-field" style={{ maxWidth: "180px" }}>
-                      <label className="field-label" htmlFor="auto-time">
-                        Time (your local time)
-                      </label>
-                      <input
-                        id="auto-time"
-                        type="time"
-                        value={editorDraft.localTime}
-                        onChange={(e) =>
-                          setEditorDraft((prev) =>
-                            prev ? { ...prev, localTime: e.target.value } : prev
-                          )
-                        }
-                      />
+                    <div className="auto-field">
+                      <div className="auto-times-header">
+                        <label className="field-label" htmlFor="auto-time-0">
+                          Run time{editorDraft.localTimes.length > 1 ? "s" : ""} (your local time)
+                        </label>
+                        {editorDraft.localTimes.length < 12 && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs auto-add-time-btn"
+                            onClick={() =>
+                              setEditorDraft((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      localTimes: [
+                                        ...prev.localTimes,
+                                        suggestNextLocalTime(prev.localTimes),
+                                      ],
+                                    }
+                                  : prev
+                              )
+                            }
+                          >
+                            + Add time
+                          </button>
+                        )}
+                      </div>
+                      <div className="auto-times-list">
+                        {editorDraft.localTimes.map((timeVal, idx) => (
+                          <div key={`time-slot-${idx}`} className="auto-time-chip">
+                            <input
+                              id={idx === 0 ? "auto-time-0" : `auto-time-${idx}`}
+                              type="time"
+                              value={timeVal}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setEditorDraft((prev) => {
+                                  if (!prev) return prev;
+                                  const next = [...prev.localTimes];
+                                  next[idx] = nextVal;
+                                  return { ...prev, localTimes: next };
+                                });
+                              }}
+                            />
+                            {editorDraft.localTimes.length > 1 && (
+                              <button
+                                type="button"
+                                className="auto-time-remove"
+                                title="Remove run time"
+                                aria-label={`Remove ${format12Hour(timeVal)}`}
+                                onClick={() =>
+                                  setEditorDraft((prev) => {
+                                    if (!prev || prev.localTimes.length <= 1) return prev;
+                                    return {
+                                      ...prev,
+                                      localTimes: prev.localTimes.filter((_, i) => i !== idx),
+                                    };
+                                  })
+                                }
+                              >
+                                ×
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     </div>
 
                     {editorDraft.scheduleKind === "weekly" && (
@@ -2090,8 +2282,16 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                   <span>
                     <strong>Summary:</strong> {primaryScheduleSummary(draftPreviewTriggers)}
                   </span>
-                  {draftPreviewTriggers[0]?.type === "cron" && (
-                    <code className="auto-cron-code">{draftPreviewTriggers[0].expression} UTC</code>
+                  {draftPreviewTriggers.some((t) => t.type === "cron") && (
+                    <div className="auto-cron-preview-list">
+                      {draftPreviewTriggers
+                        .filter((t): t is { type: "cron"; expression: string } => t.type === "cron")
+                        .map((t, i) => (
+                          <code key={`${t.expression}-${i}`} className="auto-cron-code">
+                            {t.expression} UTC
+                          </code>
+                        ))}
+                    </div>
                   )}
                 </div>
               </div>

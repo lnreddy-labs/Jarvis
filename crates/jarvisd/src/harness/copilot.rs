@@ -527,6 +527,22 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
                 })
             }
         }
+        "session.assistant_message" => {
+            let content = params
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let reasoning_text = opt_nonempty_str(params, "reasoning_text");
+            if content.trim().is_empty() && reasoning_text.is_none() {
+                None
+            } else {
+                Some(HarnessEvent::AssistantMessage {
+                    content,
+                    reasoning_text,
+                })
+            }
+        }
         "session.tool_start" => Some(HarnessEvent::ToolStart {
             tool_call_id: params
                 .get("tool_call_id")
@@ -1034,6 +1050,12 @@ impl AgentHarness for CopilotSdkHarness {
             .unwrap_or_default()
             .to_string();
 
+        let reasoning_text = opt_nonempty_str(result, "reasoning_text");
+        let already_committed = result
+            .get("already_committed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let tool_executions: Vec<HarnessToolExecution> = result
             .get("tool_executions")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1042,6 +1064,8 @@ impl AgentHarness for CopilotSdkHarness {
         Ok(HarnessTurnResult {
             session_id,
             content,
+            reasoning_text,
+            already_committed,
             tool_executions,
         })
     }

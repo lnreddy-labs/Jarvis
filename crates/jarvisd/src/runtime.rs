@@ -1935,6 +1935,13 @@ impl AgentRuntime {
         let latest_task_complete: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
         let consumer_task_complete = Arc::clone(&latest_task_complete);
+        let root_reasoning_buf: Arc<std::sync::Mutex<String>> =
+            Arc::new(std::sync::Mutex::new(String::new()));
+        let consumer_reasoning_buf = Arc::clone(&root_reasoning_buf);
+        let committed_assistant_count = Arc::new(AtomicUsize::new(0));
+        let consumer_committed_count = Arc::clone(&committed_assistant_count);
+        let last_committed_len = Arc::new(AtomicUsize::new(0));
+        let consumer_last_committed_len = Arc::clone(&last_committed_len);
 
         let consumer_handle = tokio::spawn(async move {
             let mut subagent_states: HashMap<String, SubagentRunRecord> = HashMap::new();
@@ -1999,6 +2006,11 @@ impl AgentRuntime {
                                 }),
                             ));
                         } else {
+                            if let Ok(mut buf) = consumer_reasoning_buf.lock() {
+                                if buf.len() < 65_536 {
+                                    buf.push_str(&delta);
+                                }
+                            }
                             consumer_bus.publish_ephemeral(BusEvent::new(
                                 format!("thread.{c_thread_id}.reasoning"),
                                 EventKind::ReasoningDelta,
@@ -2007,6 +2019,66 @@ impl AgentRuntime {
                                 Some(c_run_id.clone()),
                                 c_corr.clone(),
                                 json!({ "delta": delta }),
+                            ));
+                        }
+                    }
+                    HarnessEvent::AssistantMessage {
+                        content,
+                        reasoning_text,
+                    } => {
+                        let buffered_reasoning = consumer_reasoning_buf
+                            .lock()
+                            .ok()
+                            .map(|mut g| std::mem::take(&mut *g))
+                            .unwrap_or_default();
+                        let combined_reasoning =
+                            merge_reasoning_text(&buffered_reasoning, reasoning_text.as_deref());
+
+                        if content.trim().is_empty() {
+                            if let Some(r) = combined_reasoning {
+                                if let Ok(mut buf) = consumer_reasoning_buf.lock() {
+                                    *buf = r;
+                                }
+                            }
+                        } else {
+                            if let Ok(msg) = consumer_db.append_message_with_reasoning(
+                                &c_thread_id,
+                                "assistant",
+                                &content,
+                                combined_reasoning,
+                                None,
+                                None,
+                            ) {
+                                consumer_committed_count.fetch_add(1, Ordering::AcqRel);
+                                consumer_last_committed_len
+                                    .store(content.trim().chars().count(), Ordering::Release);
+                                let _ = consumer_bus.publish(BusEvent::new(
+                                    format!("thread.{c_thread_id}.message"),
+                                    EventKind::MessagePosted,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({ "message": msg }),
+                                ));
+                            }
+                            consumer_bus.publish_ephemeral(BusEvent::new(
+                                format!("thread.{c_thread_id}.delta"),
+                                EventKind::MessageDelta,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({ "clear": true }),
+                            ));
+                            consumer_bus.publish_ephemeral(BusEvent::new(
+                                format!("thread.{c_thread_id}.reasoning"),
+                                EventKind::ReasoningDelta,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({ "clear": true }),
                             ));
                         }
                     }
@@ -2801,32 +2873,60 @@ impl AgentRuntime {
                     .and_then(|mut g| g.take())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let remaining_buffered_reasoning = root_reasoning_buf
+                    .lock()
+                    .ok()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                let final_reasoning = merge_reasoning_text(
+                    &remaining_buffered_reasoning,
+                    result.reasoning_text.as_deref(),
+                );
+                let committed_count = committed_assistant_count.load(Ordering::Acquire);
+                let prev_committed_len = last_committed_len.load(Ordering::Acquire);
                 let raw_content = result.content.trim();
-                let final_text = match (raw_content.is_empty(), task_complete_summary) {
-                    (true, Some(summary)) => summary,
-                    (true, None) => "(completed)".to_string(),
-                    (false, Some(summary))
-                        if summary.chars().count() > raw_content.chars().count() + 80 =>
-                    {
-                        // Autopilot runs often stream a brief opening preamble ("I'll open...")
-                        // and place the complete report in `task_complete`; emit only that single final report.
-                        summary
+
+                let text_to_append: Option<String> = if result.already_committed && committed_count > 0 {
+                    // The final assistant message was already persisted via `session.assistant_message`.
+                    // Only append `task_complete` if autopilot put a substantially fuller report there.
+                    task_complete_summary
+                        .filter(|summary| summary.chars().count() > prev_committed_len + 80)
+                } else {
+                    match (raw_content.is_empty(), task_complete_summary) {
+                        (true, Some(summary)) => Some(summary),
+                        (true, None) if committed_count > 0 => None,
+                        (true, None) => Some("(completed)".to_string()),
+                        (false, Some(summary))
+                            if raw_content.chars().count() <= 140
+                                && summary.chars().count() > raw_content.chars().count() + 80 =>
+                        {
+                            // Autopilot runs sometimes stream only a brief opening preamble
+                            // and place the complete report in `task_complete`.
+                            Some(summary)
+                        }
+                        (false, _) => Some(result.content),
                     }
-                    (false, _) => result.content,
                 };
-                if let Ok(msg) =
-                    self.db
-                        .append_message(&thread.id, "assistant", &final_text, None, None)
-                {
-                    let _ = self.bus.publish(BusEvent::new(
-                        format!("thread.{}.message", thread.id),
-                        EventKind::MessagePosted,
-                        Some(agent.meta.id.clone()),
-                        Some(thread.id.clone()),
-                        Some(run.id.clone()),
-                        correlation.clone(),
-                        json!({ "message": msg }),
-                    ));
+
+                if let Some(final_text) = text_to_append {
+                    if let Ok(msg) = self.db.append_message_with_reasoning(
+                        &thread.id,
+                        "assistant",
+                        &final_text,
+                        final_reasoning,
+                        None,
+                        None,
+                    ) {
+                        let _ = self.bus.publish(BusEvent::new(
+                            format!("thread.{}.message", thread.id),
+                            EventKind::MessagePosted,
+                            Some(agent.meta.id.clone()),
+                            Some(thread.id.clone()),
+                            Some(run.id.clone()),
+                            correlation.clone(),
+                            json!({ "message": msg }),
+                        ));
+                    }
                 }
                 let _ = self
                     .db
@@ -3106,5 +3206,24 @@ fn derive_memory_slug(question: &str) -> String {
         "answer".to_string()
     } else {
         trimmed
+    }
+}
+
+fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Option<String> {
+    let a = buffered.trim();
+    let b = explicit.map(str::trim).unwrap_or("");
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(a.to_string()),
+        (true, false) => Some(b.to_string()),
+        (false, false) => {
+            if a == b || a.ends_with(b) {
+                Some(a.to_string())
+            } else if b.contains(a) || b.len() >= a.len() {
+                Some(b.to_string())
+            } else {
+                Some(format!("{a}\n\n{b}"))
+            }
+        }
     }
 }

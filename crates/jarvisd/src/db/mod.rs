@@ -486,12 +486,28 @@ impl Database {
         tool_name: Option<String>,
         tool_args: Option<Value>,
     ) -> Result<MessageRecord> {
+        self.append_message_with_reasoning(thread_id, role, content, None, tool_name, tool_args)
+    }
+
+    pub fn append_message_with_reasoning(
+        &self,
+        thread_id: &str,
+        role: &str,
+        content: &str,
+        reasoning_text: Option<String>,
+        tool_name: Option<String>,
+        tool_args: Option<Value>,
+    ) -> Result<MessageRecord> {
         let now = Utc::now();
+        let cleaned_reasoning = reasoning_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let record = MessageRecord {
             id: Uuid::new_v4().to_string(),
             thread_id: thread_id.to_string(),
             role: role.to_string(),
             content: content.to_string(),
+            reasoning_text: cleaned_reasoning,
             tool_name,
             tool_args,
             created_at: now,
@@ -503,13 +519,14 @@ impl Database {
 
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO messages (id, thread_id, role, content, tool_name, tool_args_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO messages (id, thread_id, role, content, reasoning_text, tool_name, tool_args_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 record.id,
                 record.thread_id,
                 record.role,
                 record.content,
+                record.reasoning_text,
                 record.tool_name,
                 tool_args_json,
                 record.created_at.to_rfc3339(),
@@ -525,7 +542,7 @@ impl Database {
     pub fn list_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, role, content, tool_name, tool_args_json, created_at
+            "SELECT id, thread_id, role, content, tool_name, tool_args_json, created_at, reasoning_text
              FROM messages
              WHERE thread_id = ?1
              ORDER BY created_at ASC
@@ -534,11 +551,16 @@ impl Database {
         let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
             let tool_args_str: Option<String> = row.get(5)?;
             let tool_args = tool_args_str.and_then(|s| serde_json::from_str(&s).ok());
+            let reasoning_text: Option<String> = row
+                .get::<_, Option<String>>(7)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             Ok(MessageRecord {
                 id: row.get(0)?,
                 thread_id: row.get(1)?,
                 role: row.get(2)?,
                 content: row.get(3)?,
+                reasoning_text,
                 tool_name: row.get(4)?,
                 tool_args,
                 created_at: parse_dt(&row.get::<_, String>(6)?),
@@ -2159,6 +2181,18 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
         }
     }
 
+    let mut msg_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for r in rows {
+            msg_cols.insert(r?);
+        }
+    }
+    if !msg_cols.contains("reasoning_text") {
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN reasoning_text TEXT")?;
+    }
+
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS clarifications (
             id TEXT PRIMARY KEY,
@@ -3191,6 +3225,47 @@ mod tests {
         assert_eq!(global.top_threads.len(), 2);
         assert_eq!(global.top_threads[0].thread_id, thread.id);
         assert_eq!(global.by_day.len(), 7);
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn message_reasoning_persists_across_reload() {
+        let path = temp_db_path("msg-reasoning");
+        let db = Database::open(&path).expect("open db");
+        let thread = db.create_thread("jarvis", "Reasoning Test").expect("thread");
+
+        let saved = db
+            .append_message_with_reasoning(
+                &thread.id,
+                "assistant",
+                "Here is the complete answer.",
+                Some("Step 1: check config.\nStep 2: verify endpoints.".to_string()),
+                None,
+                None,
+            )
+            .expect("append assistant message with reasoning");
+        assert_eq!(
+            saved.reasoning_text.as_deref(),
+            Some("Step 1: check config.\nStep 2: verify endpoints.")
+        );
+
+        let plain = db
+            .append_message(&thread.id, "assistant", "Follow-up without reasoning.", None, None)
+            .expect("append plain message");
+        assert!(plain.reasoning_text.is_none());
+
+        let reloaded = db.list_messages(&thread.id, 20).expect("list messages");
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(
+            reloaded[0].reasoning_text.as_deref(),
+            Some("Step 1: check config.\nStep 2: verify endpoints.")
+        );
+        assert_eq!(reloaded[0].content, "Here is the complete answer.");
+        assert!(reloaded[1].reasoning_text.is_none());
 
         drop(db);
         let _ = fs::remove_file(&path);

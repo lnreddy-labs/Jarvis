@@ -68,6 +68,8 @@ pub struct MessageRecord {
     pub thread_id: String,
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_text: Option<String>,
     pub tool_name: Option<String>,
     pub tool_args: Option<Value>,
     pub created_at: DateTime<Utc>,

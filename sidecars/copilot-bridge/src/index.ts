@@ -7,6 +7,7 @@ import type {
   AssistantMessageDeltaEvent,
   AssistantMessageEvent,
   AssistantReasoningDeltaEvent,
+  AssistantReasoningEvent,
   AssistantUsageEvent,
   CopilotClient,
   CopilotClientOptions,
@@ -200,6 +201,8 @@ interface ToolExecutionRecord {
 interface SessionSendResult {
   session_id: string;
   content: string;
+  reasoning_text?: string | null;
+  already_committed?: boolean;
   tool_executions: ToolExecutionRecord[];
 }
 
@@ -1747,7 +1750,10 @@ async function handleSessionSend(
       throw new Error("Session turn canceled by Jarvis host.");
     }
 
-    let streamedText = "";
+    let currentStreamedText = "";
+    let currentReasoningText = "";
+    let pendingReasoningText = "";
+    const committedMessageIds = new Set<string>();
     const toolExecutions = new Map<string, ToolExecutionRecord>();
     const toolSubagentMap = new Map<string, string | null>();
     const subagentByTaskToolCallId = new Map<string, string>();
@@ -1756,6 +1762,55 @@ async function handleSessionSend(
       { prompt?: string; description?: string; agentType?: string; mode?: string }
     >();
     const unsubscribers: Array<() => void> = [];
+
+    const mergeReasoningBlocks = (existing: string, nextBlock: string): string => {
+      const a = existing.trim();
+      const b = nextBlock.trim();
+      if (!b) return a;
+      if (!a) return b;
+      if (a === b || a.endsWith(b)) return a;
+      if (b.startsWith(a)) return b;
+      return `${a}\n\n${b}`;
+    };
+
+    const flushRootAssistantMessage = (
+      content: string,
+      explicitReasoning: string | null | undefined,
+      messageId: string | null | undefined,
+      isIntermediate: boolean
+    ) => {
+      const trimmedContent = content.trim();
+      const stepReasoning =
+        (explicitReasoning?.trim().length ?? 0) >= currentReasoningText.trim().length
+          ? explicitReasoning?.trim() ?? ""
+          : currentReasoningText.trim();
+      const combinedReasoning = mergeReasoningBlocks(pendingReasoningText, stepReasoning);
+
+      if (messageId) {
+        committedMessageIds.add(messageId);
+      }
+      currentStreamedText = "";
+      currentReasoningText = "";
+
+      if (!trimmedContent) {
+        // Thinking-only step (e.g. model reasoned and invoked a tool with no text):
+        // retain accumulated reasoning so it attaches cleanly to the next assistant reply.
+        pendingReasoningText = combinedReasoning;
+        return;
+      }
+
+      pendingReasoningText = "";
+      sendNotification("session.assistant_message", {
+        request_id: requestId,
+        session_id: session.sessionId,
+        thread_id: threadId ?? null,
+        run_id: runId ?? null,
+        message_id: messageId ?? null,
+        content,
+        reasoning_text: combinedReasoning || null,
+        is_intermediate: isIntermediate,
+      });
+    };
 
     const resolveSubagentId = (
       agentId?: string | null,
@@ -1777,7 +1832,7 @@ async function handleSessionSend(
         if (typeof delta === "string" && delta.length > 0) {
           const subagentId = evt.agentId?.trim() || null;
           if (!subagentId) {
-            streamedText += delta;
+            currentStreamedText += delta;
           }
           sendNotification("session.delta", {
             request_id: requestId,
@@ -1796,14 +1851,40 @@ async function handleSessionSend(
         if (handle.aborted) return;
         const delta = evt.data?.deltaContent ?? "";
         if (typeof delta === "string" && delta.length > 0) {
+          const subagentId = evt.agentId?.trim() || null;
+          if (!subagentId) {
+            currentReasoningText += delta;
+          }
           sendNotification("session.reasoning_delta", {
             request_id: requestId,
             session_id: session.sessionId,
             thread_id: threadId ?? null,
             run_id: runId ?? null,
-            subagent_id: evt.agentId?.trim() || null,
+            subagent_id: subagentId,
             delta,
           });
+        }
+      })
+    );
+
+    unsubscribers.push(
+      session.on("assistant.reasoning", (evt: AssistantReasoningEvent) => {
+        if (handle.aborted) return;
+        const subagentId = evt.agentId?.trim() || null;
+        if (subagentId) return;
+        const fullReasoning = typeof evt.data?.content === "string" ? evt.data.content : "";
+        if (fullReasoning.trim().length > currentReasoningText.trim().length) {
+          if (!currentReasoningText.trim()) {
+            sendNotification("session.reasoning_delta", {
+              request_id: requestId,
+              session_id: session.sessionId,
+              thread_id: threadId ?? null,
+              run_id: runId ?? null,
+              subagent_id: null,
+              delta: fullReasoning,
+            });
+          }
+          currentReasoningText = fullReasoning;
         }
       })
     );
@@ -1812,18 +1893,42 @@ async function handleSessionSend(
       session.on("assistant.message", (evt: AssistantMessageEvent) => {
         if (handle.aborted) return;
         const subagentId = evt.agentId?.trim();
-        const content = evt.data?.content;
-        if (subagentId && typeof content === "string" && content.trim().length > 0) {
-          sendNotification("session.subagent", {
-            request_id: requestId,
-            session_id: session.sessionId,
-            thread_id: threadId ?? null,
-            run_id: runId ?? null,
-            event_type: "subagent.message",
-            agent_id: subagentId,
-            output_text: content,
-          });
+        const evtContent = typeof evt.data?.content === "string" ? evt.data.content : "";
+        if (subagentId) {
+          if (evtContent.trim().length > 0) {
+            sendNotification("session.subagent", {
+              request_id: requestId,
+              session_id: session.sessionId,
+              thread_id: threadId ?? null,
+              run_id: runId ?? null,
+              event_type: "subagent.message",
+              agent_id: subagentId,
+              output_text: evtContent,
+            });
+          }
+          return;
         }
+
+        const messageId = typeof evt.data?.messageId === "string" ? evt.data.messageId : null;
+        const resolvedContent =
+          currentStreamedText.trim().length > evtContent.trim().length
+            ? currentStreamedText
+            : evtContent;
+        const evtReasoning =
+          typeof evt.data?.reasoningText === "string" ? evt.data.reasoningText : "";
+        const hasToolCalls =
+          Array.isArray(evt.data?.toolRequests) && evt.data.toolRequests.length > 0;
+        const isNonFinalChunk =
+          typeof evt.data?.chunkIndex === "number" &&
+          typeof evt.data?.chunkCount === "number" &&
+          evt.data.chunkIndex < evt.data.chunkCount - 1;
+
+        flushRootAssistantMessage(
+          resolvedContent,
+          evtReasoning,
+          messageId,
+          hasToolCalls || isNonFinalChunk
+        );
       })
     );
 
@@ -1837,6 +1942,10 @@ async function handleSessionSend(
         const args = evt.data.arguments ?? {};
         const subagentId = resolveSubagentId(evt.agentId, evt.data.parentToolCallId);
         toolSubagentMap.set(toolCallId, subagentId);
+
+        if (!subagentId && currentStreamedText.trim().length > 0) {
+          flushRootAssistantMessage(currentStreamedText, currentReasoningText, null, true);
+        }
 
         if (toolName === "task" && args && typeof args === "object" && !Array.isArray(args)) {
           const obj = args as Record<string, unknown>;
@@ -2188,11 +2297,38 @@ async function handleSessionSend(
         throw new Error("Session turn canceled by Jarvis host.");
       }
 
+      const replyMsgId =
+        typeof reply?.data?.messageId === "string" ? reply.data.messageId : null;
       const replyContent =
         typeof reply?.data?.content === "string" ? reply.data.content : "";
-      const finalText = replyContent || streamedText || "";
+      const replyReasoning =
+        typeof reply?.data?.reasoningText === "string" ? reply.data.reasoningText : "";
 
-      if (!streamedText && finalText) {
+      const alreadyCommitted =
+        Boolean(replyMsgId && committedMessageIds.has(replyMsgId)) &&
+        currentStreamedText.trim().length === 0;
+
+      if (alreadyCommitted) {
+        return {
+          session_id: session.sessionId,
+          content: "",
+          reasoning_text: pendingReasoningText || null,
+          already_committed: true,
+          tool_executions: Array.from(toolExecutions.values()),
+        };
+      }
+
+      const finalText =
+        currentStreamedText.trim().length > replyContent.trim().length
+          ? currentStreamedText
+          : replyContent || currentStreamedText || "";
+      const stepReasoning =
+        replyReasoning.trim().length >= currentReasoningText.trim().length
+          ? replyReasoning.trim()
+          : currentReasoningText.trim();
+      const finalReasoning = mergeReasoningBlocks(pendingReasoningText, stepReasoning);
+
+      if (!currentStreamedText && finalText) {
         sendNotification("session.delta", {
           request_id: requestId,
           session_id: session.sessionId,
@@ -2205,6 +2341,8 @@ async function handleSessionSend(
       return {
         session_id: session.sessionId,
         content: finalText,
+        reasoning_text: finalReasoning || null,
+        already_committed: false,
         tool_executions: Array.from(toolExecutions.values()),
       };
     } catch (err) {

@@ -6513,6 +6513,79 @@ select:focus-visible {
   padding-left: 28px;
 }
 
+/* Collapsible Reasoning / Thinking Disclosure (Claude Code / Codex style) */
+.mc-thinking-block {
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card-subtle);
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+
+.mc-thinking-block.is-live {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+
+.mc-thinking-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.mc-thinking-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.mc-thinking-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.mc-thinking-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+  animation: pulse 1.3s ease-in-out infinite;
+}
+
+.mc-thinking-label {
+  letter-spacing: 0.01em;
+}
+
+.mc-thinking-body {
+  padding: 8px 13px 10px 13px;
+  border-top: 1px solid var(--border);
+  border-left: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  margin: 0 0 0 10px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.mc-thinking-body p:first-child {
+  margin-top: 0;
+}
+
+.mc-thinking-body p:last-child {
+  margin-bottom: 0;
+}
+
 /* Collapsible Consecutive Tool Steps Batch */
 .mc-tool-batch {
   margin-left: 28px;

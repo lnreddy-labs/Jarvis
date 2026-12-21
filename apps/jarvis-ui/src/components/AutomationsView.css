@@ -602,3 +602,74 @@
     max-width: 180px;
   }
 }
+
+/* Multi-time schedule chips in Automation Editor */
+.auto-times-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.auto-add-time-btn {
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.auto-times-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.auto-time-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card-subtle);
+}
+
+.auto-time-chip input[type="time"] {
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  min-width: 112px;
+  box-shadow: none;
+}
+
+.auto-time-chip input[type="time"]:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+.auto-time-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.auto-time-remove:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.auto-cron-preview-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

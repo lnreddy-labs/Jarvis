@@ -813,7 +813,7 @@ export const App: React.FC = () => {
           const msg = payload?.message;
           const role = msg?.role ?? payload?.role;
 
-          if (tid && role !== "user") {
+          if (tid && role === "assistant") {
             clearThreadStreams(tid);
           }
 

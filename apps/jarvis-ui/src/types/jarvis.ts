@@ -126,6 +126,7 @@ export interface MessageRecord {
   thread_id: string;
   role: string;
   content: string;
+  reasoning_text?: string | null;
   tool_name?: string | null;
   tool_args?: unknown;
   attachments?: ImageAttachment[];
