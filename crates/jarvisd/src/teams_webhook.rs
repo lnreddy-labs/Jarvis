@@ -166,7 +166,16 @@ async fn post_payload(webhook_url: &str, payload: &Value, use_legacy_card: bool)
         .json(payload)
         .send()
         .await
-        .context("failed to send Teams webhook request")?;
+        .map_err(|err| {
+            let sanitized = err.without_url();
+            let mut chain = vec![sanitized.to_string()];
+            let mut source = std::error::Error::source(&sanitized);
+            while let Some(s) = source {
+                chain.push(s.to_string());
+                source = s.source();
+            }
+            anyhow!("failed to send Teams webhook request: {}", chain.join(": "))
+        })?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();

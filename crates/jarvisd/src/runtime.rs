@@ -1265,7 +1265,7 @@ impl AgentRuntime {
                 (true, text, None)
             }
             Err(err) => {
-                let msg = err.to_string();
+                let msg = format!("{err:#}");
                 (false, format!("Error: {msg}"), Some(msg))
             }
         }
