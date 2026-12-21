@@ -1,6 +1,6 @@
 use crate::bus::EventBus;
 use crate::secrets::SecretStore;
-use crate::tools::teams_webhook;
+use crate::teams_webhook;
 use chrono::{Datelike, Local, Timelike, Weekday};
 use jarvis_core::{BusEvent, EventKind, NotificationsConfig};
 use serde_json::json;

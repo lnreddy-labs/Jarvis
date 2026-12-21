@@ -13,7 +13,6 @@ mcp_servers: []
 tools:
 - github_list_recent_prs
 - teams_post_message
-- docker_run_python
 - memory_write
 - publish_bus_event
 permissions:

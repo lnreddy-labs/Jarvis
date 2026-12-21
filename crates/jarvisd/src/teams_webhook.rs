@@ -9,6 +9,7 @@ const ADAPTIVE_CARD_VERSION: &str = "1.4";
 /// Returns `true` only when the caller explicitly opts into legacy Office 365
 /// Incoming Webhook MessageCards AND the webhook URL is a legacy
 /// `webhook.office.com/webhookb2` endpoint (not Power Platform / Workflows).
+#[cfg(test)]
 pub fn should_use_legacy_card(webhook_url: &str, legacy_card_flag: bool) -> bool {
     if !legacy_card_flag {
         return false;
@@ -196,92 +197,6 @@ pub async fn post_teams_notification(
     }
     let payload = build_teams_payload(title, summary, severity, action_url, facts, false);
     post_payload(trimmed_url, &payload, false).await
-}
-
-/// Posts an Adaptive Card v1.4 (or opt-in legacy MessageCard) summary to a
-/// Microsoft Teams Workflows / Incoming Webhook endpoint.
-pub async fn send_teams_card(args: &Value) -> Result<Value> {
-    let title = args
-        .get("title")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Jarvis Notification");
-    let summary = args
-        .get("summary")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("missing `summary` parameter"))?;
-    let severity = args
-        .get("severity")
-        .and_then(|v| v.as_str())
-        .unwrap_or("info");
-    let action_url = args
-        .get("action_url")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty());
-    let legacy_card_flag = args
-        .get("legacy_card")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let webhook_url = args
-        .get("webhook_url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            std::env::var("TEAMS_WEBHOOK_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .ok_or_else(|| anyhow!("missing `webhook_url` argument and TEAMS_WEBHOOK_URL env var"))?;
-
-    let mut owned_facts: Vec<(String, String)> = Vec::new();
-    if let Some(facts_val) = args.get("facts") {
-        if let Some(arr) = facts_val.as_array() {
-            for item in arr {
-                let key = item
-                    .get("title")
-                    .or_else(|| item.get("name"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let val = item.get("value").and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Null => None,
-                    other => Some(other.to_string()),
-                });
-                if let (Some(k), Some(v)) = (key, val) {
-                    owned_facts.push((k.to_string(), v));
-                }
-            }
-        } else if let Some(map) = facts_val.as_object() {
-            for (k, v) in map {
-                let val = match v {
-                    Value::String(s) => s.clone(),
-                    Value::Null => continue,
-                    other => other.to_string(),
-                };
-                owned_facts.push((k.clone(), val));
-            }
-        }
-    }
-    let fact_refs: Vec<(&str, String)> = owned_facts
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
-
-    let use_legacy = should_use_legacy_card(&webhook_url, legacy_card_flag);
-    let payload = build_teams_payload(
-        title,
-        summary,
-        severity,
-        action_url,
-        &fact_refs,
-        use_legacy,
-    );
-    post_payload(&webhook_url, &payload, use_legacy).await
 }
 
 #[cfg(test)]

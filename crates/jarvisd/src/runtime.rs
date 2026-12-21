@@ -8,10 +8,9 @@ use crate::harness::{
     AgentHarness, HarnessAuthStatus, HarnessEvent, HarnessMcpServer, HarnessTurnRequest,
 };
 use crate::mcp_store::{resolve_map_with_secrets, resolve_template_with_secrets, McpStore};
-use crate::providers::{ChatMessage, ModelProvider, ProviderRegistry};
+use crate::providers::{ChatMessage, ProviderRegistry};
 use crate::scheduler::SchedulerManager;
 use crate::secrets::SecretStore;
-use crate::tools::ToolRegistry;
 use crate::wiki::KnowledgeBase;
 use anyhow::{anyhow, Result};
 use chrono::{Local, Utc};
@@ -23,7 +22,7 @@ use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord,
     AutomationRunSummary, BusEvent, ClarificationRecord, ContextUsageSnapshot, CorrelationContext,
     EventKind, HarnessStatusResponse, InboxEventRequest, InboxEventResponse, JarvisConfig,
-    PolicyDecision, PolicyEvaluator, RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord,
+    RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord,
     SubagentToolCallRecord, ThreadRecord,
 };
 use serde_json::{json, Value};
@@ -107,7 +106,6 @@ pub struct AgentRuntime {
     pub bus: Arc<EventBus>,
     pub providers: Arc<ProviderRegistry>,
     pub harness: Arc<dyn AgentHarness>,
-    pub tools: Arc<ToolRegistry>,
     pub scheduler: Arc<SchedulerManager>,
     pub browser: Arc<BrowserManager>,
     pub agents: RwLock<HashMap<String, AgentDefinition>>,
@@ -175,7 +173,6 @@ impl AgentRuntime {
             Arc::clone(&harness),
             Arc::clone(&secrets),
         ));
-        let tools = Arc::new(ToolRegistry::new(cfg.clone(), db.clone(), bus.clone()));
         let mut map = HashMap::new();
         for a in agents_list {
             map.insert(a.meta.id.clone(), a);
@@ -213,7 +210,6 @@ impl AgentRuntime {
             bus,
             providers,
             harness,
-            tools,
             scheduler: Arc::new(SchedulerManager::new()),
             browser: Arc::new(BrowserManager::new(browser_profile_dir)),
             agents: RwLock::new(map),
@@ -1127,139 +1123,47 @@ impl AgentRuntime {
             return Ok(decided);
         }
 
-        // Durable restart-safe wakeup: if this approval belonged to a Copilot SDK harness thread
-        // whose live RPC handle was lost across a daemon restart, resume the persisted session
-        // by injecting the human's decision as a follow-up turn instead of failing in the legacy tool runner.
+        // Durable restart-safe wakeup: if this approval's live RPC handle was lost across a
+        // daemon restart, resume the persisted harness session by injecting the human's decision
+        // as a follow-up turn.
         if let Ok(Some(thread)) = self.db.get_thread(&decided.thread_id) {
-            if thread.harness.eq_ignore_ascii_case("copilot") || thread.harness_session_id.is_some() {
-                let agent = self.get_agent(&decided.agent_id)?;
-                let note_suffix = note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" Note from user: {s}"))
-                    .unwrap_or_default();
-                let resume_prompt = if approved {
-                    format!(
-                        "Durable approval wakeup (approval `{}`): The user APPROVED the previously paused action `{}` (scope: `{}`).{} Resume and proceed cleanly with this approved decision.",
-                        decided.id, decided.tool_name, scope, note_suffix
-                    )
-                } else {
-                    format!(
-                        "Durable approval wakeup (approval `{}`): The user REJECTED the previously paused action `{}`.{} Do NOT execute that action; acknowledge the rejection and summarize any next steps.",
-                        decided.id, decided.tool_name, note_suffix
-                    )
-                };
-                let _ = self
-                    .db
-                    .update_run(&decided.run_id, RunStatus::Completed, 0, None);
-                let _ = self.db.append_message(
-                    &decided.thread_id,
-                    "user",
-                    &resume_prompt,
-                    None,
-                    None,
-                );
-                let _ = self.spawn_run(
-                    agent,
-                    thread,
-                    resume_prompt,
-                    Vec::new(),
-                    false,
-                    "approval_resumed".to_string(),
-                    correlation,
-                );
-                return Ok(decided);
-            }
-        }
-
-        // Legacy non-harness provider path: execute tool in Rust and resume run
-        let agent = self.get_agent(&decided.agent_id)?;
-        if approved {
-            let exec_result = if crate::app_tools::is_app_tool(&decided.tool_name) {
-                let ctx = crate::app_tools::AppToolContext {
-                    agent_id: decided.agent_id.clone(),
-                    thread_id: decided.thread_id.clone(),
-                    run_id: decided.run_id.clone(),
-                    correlation: correlation.clone(),
-                };
-                crate::app_tools::execute_app_tool(self, &ctx, &decided.tool_name, &decided.tool_args)
-                    .await
+            let agent = self.get_agent(&decided.agent_id)?;
+            let note_suffix = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" Note from user: {s}"))
+                .unwrap_or_default();
+            let resume_prompt = if approved {
+                format!(
+                    "Durable approval wakeup (approval `{}`): The user APPROVED the previously paused action `{}` (scope: `{}`).{} Resume and proceed cleanly with this approved decision.",
+                    decided.id, decided.tool_name, scope, note_suffix
+                )
             } else {
-                self.tools
-                    .execute(
-                        &agent,
-                        &decided.thread_id,
-                        &decided.run_id,
-                        &correlation,
-                        &decided.tool_name,
-                        &decided.tool_args,
-                    )
-                    .await
+                format!(
+                    "Durable approval wakeup (approval `{}`): The user REJECTED the previously paused action `{}`.{} Do NOT execute that action; acknowledge the rejection and summarize any next steps.",
+                    decided.id, decided.tool_name, note_suffix
+                )
             };
-
-            let summary = match exec_result {
-                Ok(val) => format!(
-                    "Approved tool `{}` executed successfully:\n```json\n{}\n```",
-                    decided.tool_name,
-                    serde_json::to_string_pretty(&val).unwrap_or_default()
-                ),
-                Err(err) => format!("Approved tool `{}` failed: {}", decided.tool_name, err),
-            };
-
-            let tool_msg = self.db.append_message(
-                &decided.thread_id,
-                "tool",
-                &summary,
-                Some(decided.tool_name.clone()),
-                Some(decided.tool_args.clone()),
-            )?;
-
-            let _ = self.bus.publish(BusEvent::new(
-                format!("thread.{}.message", decided.thread_id),
-                EventKind::MessagePosted,
-                Some(decided.agent_id.clone()),
-                Some(decided.thread_id.clone()),
-                Some(decided.run_id.clone()),
-                correlation.clone(),
-                json!({ "message": tool_msg }),
-            ));
-
-            if let Ok(Some(thread)) = self.db.get_thread(&decided.thread_id) {
-                let _ = self.spawn_run(
-                    agent,
-                    thread,
-                    summary,
-                    Vec::new(),
-                    false,
-                    "approval_resumed".to_string(),
-                    correlation,
-                );
-            }
-        } else {
-            let reason_txt = note.unwrap_or_else(|| "Rejected by user".to_string());
-            let reject_msg = self.db.append_message(
-                &decided.thread_id,
-                "assistant",
-                &format!(
-                    "Action `{}` was rejected ({reason_txt}). I will not execute it.",
-                    decided.tool_name
-                ),
-                None,
-                None,
-            )?;
             let _ = self
                 .db
                 .update_run(&decided.run_id, RunStatus::Completed, 0, None);
-            let _ = self.bus.publish(BusEvent::new(
-                format!("thread.{}.message", decided.thread_id),
-                EventKind::MessagePosted,
-                Some(decided.agent_id.clone()),
-                Some(decided.thread_id.clone()),
-                Some(decided.run_id.clone()),
+            let _ = self.db.append_message(
+                &decided.thread_id,
+                "user",
+                &resume_prompt,
+                None,
+                None,
+            );
+            let _ = self.spawn_run(
+                agent,
+                thread,
+                resume_prompt,
+                Vec::new(),
+                false,
+                "approval_resumed".to_string(),
                 correlation,
-                json!({ "message": reject_msg }),
-            ));
+            );
         }
 
         Ok(decided)
@@ -1909,7 +1813,7 @@ impl AgentRuntime {
             json!({ "trigger_source": trigger_source }),
         ));
 
-        let (provider, resolved_model) = match self.providers.resolve(agent.meta.provider.as_deref())
+        let (_provider, resolved_model) = match self.providers.resolve(agent.meta.provider.as_deref())
         {
             Ok(resolved) => resolved,
             Err(err) => {
@@ -1937,31 +1841,18 @@ impl AgentRuntime {
             .or_else(|| agent.meta.model.clone())
             .or(resolved_model);
 
-        if provider.name() == self.harness.name() {
-            self.execute_harness_run(
-                &agent,
-                &thread,
-                &mut run,
-                user_prompt,
-                attachments,
-                dry_run,
-                effective_model,
-                correlation,
-                cancel_rx,
-            )
-            .await;
-        } else {
-            self.execute_legacy_provider_run(
-                &agent,
-                &thread.id,
-                &mut run,
-                provider,
-                effective_model.as_deref(),
-                correlation,
-                cancel_rx,
-            )
-            .await;
-        }
+        self.execute_harness_run(
+            &agent,
+            &thread,
+            &mut run,
+            user_prompt,
+            attachments,
+            dry_run,
+            effective_model,
+            correlation,
+            cancel_rx,
+        )
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3167,426 +3058,6 @@ impl AgentRuntime {
         }
         out
     }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_legacy_provider_run(
-        self: &Arc<Self>,
-        agent: &AgentDefinition,
-        thread_id: &str,
-        run: &mut RunRecord,
-        provider: Arc<dyn ModelProvider>,
-        effective_model: Option<&str>,
-        correlation: CorrelationContext,
-        mut cancel_rx: watch::Receiver<bool>,
-    ) {
-        let finalize_canceled = |run: &mut RunRecord, step: usize| {
-            let note = "Stopped by user.".to_string();
-            let msg = self
-                .db
-                .append_message(thread_id, "assistant", &note, None, None)
-                .ok();
-            let _ = self
-                .db
-                .update_run(&run.id, RunStatus::Canceled, step, Some(note.clone()));
-            if let Some(m) = msg {
-                let _ = self.bus.publish(BusEvent::new(
-                    format!("thread.{thread_id}.message"),
-                    EventKind::MessagePosted,
-                    Some(agent.meta.id.clone()),
-                    Some(thread_id.to_string()),
-                    Some(run.id.clone()),
-                    correlation.clone(),
-                    json!({ "message": m }),
-                ));
-            }
-            let _ = self.bus.publish(BusEvent::new(
-                format!("agent.{}.canceled", agent.meta.id),
-                EventKind::AgentRunCanceled,
-                Some(agent.meta.id.clone()),
-                Some(thread_id.to_string()),
-                Some(run.id.clone()),
-                correlation.clone(),
-                json!({ "steps": step, "reason": note }),
-            ));
-            run.status = RunStatus::Canceled;
-            run.error = Some(note);
-        };
-
-        let mut tool_specs = self.tools.specs_for_agent(agent);
-        let mut seen_names: std::collections::HashSet<String> =
-            tool_specs.iter().map(|s| s.name.clone()).collect();
-        for app_spec in crate::app_tools::provider_specs_for_agent(agent) {
-            if seen_names.insert(app_spec.name.clone()) {
-                tool_specs.push(app_spec);
-            }
-        }
-        let max_steps = agent
-            .meta
-            .max_steps
-            .min(self.guardrails_config().default_max_steps)
-            .max(1);
-
-        for step in 1..=max_steps {
-            if *cancel_rx.borrow() {
-                finalize_canceled(run, step.saturating_sub(1));
-                return;
-            }
-            run.steps_taken = step;
-            let history = match self.build_chat_messages(agent, thread_id) {
-                Ok(h) => h,
-                Err(err) => {
-                    let msg = err.to_string();
-                    let _ = self
-                        .db
-                        .update_run(&run.id, RunStatus::Failed, step, Some(msg));
-                    return;
-                }
-            };
-            let completion = tokio::select! {
-                biased;
-                _ = wait_canceled(&mut cancel_rx) => {
-                    finalize_canceled(run, step);
-                    return;
-                }
-                res = provider.complete(effective_model, &history, &tool_specs) => res,
-            };
-            let response = match completion {
-                Ok(r) => r,
-                Err(err) => {
-                    error!(agent_id = %agent.meta.id, run_id = %run.id, %err, "Provider completion failed");
-                    let err_str = err.to_string();
-                    if let Ok(msg) = self.db.append_message(
-                        thread_id,
-                        "assistant",
-                        &format!("Run failed calling provider `{}`: {err_str}", provider.name()),
-                        None,
-                        None,
-                    ) {
-                        let _ = self.bus.publish(BusEvent::new(
-                            format!("thread.{thread_id}.message"),
-                            EventKind::MessagePosted,
-                            Some(agent.meta.id.clone()),
-                            Some(thread_id.to_string()),
-                            Some(run.id.clone()),
-                            correlation.clone(),
-                            json!({ "message": msg }),
-                        ));
-                    }
-                    let _ = self.db.update_run(
-                        &run.id,
-                        RunStatus::Failed,
-                        step,
-                        Some(err_str.clone()),
-                    );
-                    let _ = self.bus.publish(BusEvent::new(
-                        format!("agent.{}.failed", agent.meta.id),
-                        EventKind::AgentRunFailed,
-                        Some(agent.meta.id.clone()),
-                        Some(thread_id.to_string()),
-                        Some(run.id.clone()),
-                        correlation.clone(),
-                        json!({ "error": err_str }),
-                    ));
-                    run.status = RunStatus::Failed;
-                    run.error = Some(err_str);
-                    return;
-                }
-            };
-
-            if response.tool_calls.is_empty() {
-                let final_text = response
-                    .content
-                    .unwrap_or_else(|| "(no response text)".to_string());
-                if let Ok(msg) =
-                    self.db
-                        .append_message(thread_id, "assistant", &final_text, None, None)
-                {
-                    let _ = self.bus.publish(BusEvent::new(
-                        format!("thread.{thread_id}.message"),
-                        EventKind::MessagePosted,
-                        Some(agent.meta.id.clone()),
-                        Some(thread_id.to_string()),
-                        Some(run.id.clone()),
-                        correlation.clone(),
-                        json!({ "message": msg }),
-                    ));
-                }
-                let _ = self.db.update_run(&run.id, RunStatus::Completed, step, None);
-                let _ = self.bus.publish(BusEvent::new(
-                    format!("agent.{}.completed", agent.meta.id),
-                    EventKind::AgentRunCompleted,
-                    Some(agent.meta.id.clone()),
-                    Some(thread_id.to_string()),
-                    Some(run.id.clone()),
-                    correlation,
-                    json!({ "steps": step }),
-                ));
-                run.status = RunStatus::Completed;
-                return;
-            }
-
-            // Evaluate and execute requested tool calls under tiered trust policy
-            for call in response.tool_calls {
-                if *cancel_rx.borrow() {
-                    finalize_canceled(run, step);
-                    return;
-                }
-                let decision = if crate::app_tools::is_app_tool(&call.name) {
-                    let ctx = crate::app_tools::AppToolContext {
-                        agent_id: agent.meta.id.clone(),
-                        thread_id: thread_id.to_string(),
-                        run_id: run.id.clone(),
-                        correlation: correlation.clone(),
-                    };
-                    if let Some(reason) = crate::app_tools::app_tool_approval_reason(
-                        self,
-                        &ctx,
-                        &call.name,
-                        &call.arguments,
-                    ) {
-                        PolicyDecision::RequireApproval { reason }
-                    } else {
-                        let declared_risk = self.tools.declared_risk(&call.name);
-                        PolicyEvaluator::evaluate(agent, &call.name, declared_risk)
-                    }
-                } else {
-                    let declared_risk = self.tools.declared_risk(&call.name);
-                    PolicyEvaluator::evaluate(agent, &call.name, declared_risk)
-                };
-                match decision {
-                    PolicyDecision::RequireApproval { reason } => {
-                        if let Ok(approval) = self.db.create_approval(
-                            &run.id,
-                            thread_id,
-                            &agent.meta.id,
-                            &call.name,
-                            call.arguments.clone(),
-                            &reason,
-                        ) {
-                            let pause_msg = self
-                                .db
-                                .append_message(
-                                    thread_id,
-                                    "assistant",
-                                    &format!(
-                                        "Approval required before running `{}`.\nReason: {reason}\nUse the Approval Queue to approve or reject.",
-                                        call.name
-                                    ),
-                                    Some(call.name.clone()),
-                                    Some(call.arguments.clone()),
-                                )
-                                .ok();
-                            let _ = self.db.update_run(
-                                &run.id,
-                                RunStatus::WaitingApproval,
-                                step,
-                                None,
-                            );
-                            let _ = self.bus.publish(BusEvent::new(
-                                format!("approval.requested.{}", agent.meta.id),
-                                EventKind::ApprovalRequested,
-                                Some(agent.meta.id.clone()),
-                                Some(thread_id.to_string()),
-                                Some(run.id.clone()),
-                                correlation.clone(),
-                                json!({ "approval": approval, "message": pause_msg }),
-                            ));
-                        }
-                        run.status = RunStatus::WaitingApproval;
-                        return;
-                    }
-                    PolicyDecision::Deny { reason } => {
-                        let _ = self.db.append_message(
-                            thread_id,
-                            "tool",
-                            &format!("Tool `{}` denied by policy: {reason}", call.name),
-                            Some(call.name.clone()),
-                            Some(call.arguments.clone()),
-                        );
-                    }
-                    PolicyDecision::Allow | PolicyDecision::AllowWithNotification => {
-                        let _ = self.bus.publish(BusEvent::new(
-                            format!("tool.{}.started", call.name),
-                            EventKind::ToolCallStarted,
-                            Some(agent.meta.id.clone()),
-                            Some(thread_id.to_string()),
-                            Some(run.id.clone()),
-                            correlation.clone(),
-                            json!({ "tool": call.name, "tool_name": call.name, "args": call.arguments }),
-                        ));
-
-                        let outcome = tokio::select! {
-                            biased;
-                            _ = wait_canceled(&mut cancel_rx) => {
-                                finalize_canceled(run, step);
-                                return;
-                            }
-                            res = async {
-                                if crate::app_tools::is_app_tool(&call.name) {
-                                    let ctx = crate::app_tools::AppToolContext {
-                                        agent_id: agent.meta.id.clone(),
-                                        thread_id: thread_id.to_string(),
-                                        run_id: run.id.clone(),
-                                        correlation: correlation.clone(),
-                                    };
-                                    crate::app_tools::execute_app_tool(
-                                        self,
-                                        &ctx,
-                                        &call.name,
-                                        &call.arguments,
-                                    )
-                                    .await
-                                } else {
-                                    self.tools
-                                        .execute(
-                                            agent,
-                                            thread_id,
-                                            &run.id,
-                                            &correlation,
-                                            &call.name,
-                                            &call.arguments,
-                                        )
-                                        .await
-                                }
-                            } => res,
-                        };
-
-                        match outcome {
-                            Ok(val) => {
-                                let waiting_auth = val
-                                    .get("waiting_for_auth")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-
-                                let content = serde_json::to_string_pretty(&val)
-                                    .unwrap_or_else(|_| val.to_string());
-                                let _ = self.db.append_message(
-                                    thread_id,
-                                    "tool",
-                                    &content,
-                                    Some(call.name.clone()),
-                                    Some(call.arguments.clone()),
-                                );
-
-                                let _ = self.bus.publish(BusEvent::new(
-                                    format!("tool.{}.completed", call.name),
-                                    EventKind::ToolCallCompleted,
-                                    Some(agent.meta.id.clone()),
-                                    Some(thread_id.to_string()),
-                                    Some(run.id.clone()),
-                                    correlation.clone(),
-                                    json!({ "tool": call.name, "tool_name": call.name, "waiting_for_auth": waiting_auth }),
-                                ));
-
-                                if waiting_auth {
-                                    let _ = self.db.append_message(
-                                        thread_id,
-                                        "assistant",
-                                        "Your browser session needs SSO/MFA sign-in. Please authenticate in the Playwright Chromium profile and reply `done` here so I can resume.",
-                                        None,
-                                        None,
-                                    );
-                                    let _ = self.db.update_run(
-                                        &run.id,
-                                        RunStatus::WaitingAuth,
-                                        step,
-                                        None,
-                                    );
-                                    let _ = self.bus.publish(BusEvent::new(
-                                        format!("agent.{}.waiting_auth", agent.meta.id),
-                                        EventKind::AgentWaitingForAuth,
-                                        Some(agent.meta.id.clone()),
-                                        Some(thread_id.to_string()),
-                                        Some(run.id.clone()),
-                                        correlation,
-                                        json!({ "tool": call.name }),
-                                    ));
-                                    run.status = RunStatus::WaitingAuth;
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                warn!(tool = %call.name, %err, "Tool execution returned error");
-                                let _ = self.db.append_message(
-                                    thread_id,
-                                    "tool",
-                                    &format!("Tool `{}` error: {err}", call.name),
-                                    Some(call.name.clone()),
-                                    Some(call.arguments.clone()),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let err_msg = format!(
-            "Run stopped after reaching max_steps guardrail ({max_steps})."
-        );
-        info!(agent_id = %agent.meta.id, run_id = %run.id, "{err_msg}");
-        let _ = self
-            .db
-            .append_message(thread_id, "assistant", &err_msg, None, None);
-        let _ = self
-            .db
-            .update_run(&run.id, RunStatus::Failed, max_steps, Some(err_msg.clone()));
-        run.status = RunStatus::Failed;
-        run.error = Some(err_msg);
-    }
-
-    fn build_chat_messages(
-        &self,
-        agent: &AgentDefinition,
-        thread_id: &str,
-    ) -> Result<Vec<ChatMessage>> {
-        let memories = self.db.list_memories(&agent.meta.id)?;
-        let memory_block = if memories.is_empty() {
-            String::new()
-        } else {
-            let lines: Vec<String> = memories
-                .into_iter()
-                .map(|(k, v)| format!("- {k}: {v}"))
-                .collect();
-            format!("\n\n## Persistent Memory\n{}", lines.join("\n"))
-        };
-
-        let kb_block = self.kb.prompt_context();
-        let system_prompt = format!(
-            "You are `{}` ({}), an autonomous agent running inside the Jarvis personal harness.\nYou support multimodal Vision: whenever a screenshot is attached or captured via `playwright_screenshot`, inspect all visible fields, warnings, and blank inputs, ask targeted clarifying questions before acting, and never claim a form was submitted unless the tool explicitly reports success.\n\n## Runbook\n{}{}{}",
-            agent.meta.name, agent.meta.id, agent.instructions, kb_block, memory_block
-        );
-
-        let mut msgs = vec![ChatMessage {
-            role: "system".to_string(),
-            content: system_prompt,
-            images: Vec::new(),
-            tool_call_id: None,
-            name: None,
-        }];
-
-        for record in self.db.list_messages(thread_id, 40)? {
-            let role = match record.role.as_str() {
-                "user" | "assistant" | "system" => record.role,
-                _ => "user".to_string(),
-            };
-            let (cleaned_content, images) = extract_embedded_images(&record.content);
-            let content = if let Some(t) = record.tool_name {
-                format!("[Tool output: {t}]\n{cleaned_content}")
-            } else {
-                cleaned_content
-            };
-            msgs.push(ChatMessage {
-                role,
-                content,
-                images,
-                tool_call_id: None,
-                name: None,
-            });
-        }
-
-        Ok(msgs)
-    }
 }
 
 fn extract_attachment_data_urls(attachments: &[Value]) -> Vec<String> {
@@ -3636,28 +3107,4 @@ fn derive_memory_slug(question: &str) -> String {
     } else {
         trimmed
     }
-}
-
-/// Extract `data:image/...;base64,...` strings from persisted message or JSON tool payloads
-/// so multimodal vision models receive them as native `image_url` parts without bloating text tokens.
-fn extract_embedded_images(raw: &str) -> (String, Vec<String>) {
-    let mut images = Vec::new();
-    if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
-        if let Some(url) = parsed
-            .get("screenshot_data_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| s.starts_with("data:image/"))
-        {
-            images.push(url.to_string());
-            if let Some(obj) = parsed.as_object_mut() {
-                obj.insert(
-                    "screenshot_data_url".to_string(),
-                    json!("[attached as multimodal image]"),
-                );
-            }
-            let cleaned = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| raw.to_string());
-            return (cleaned, images);
-        }
-    }
-    (raw.to_string(), images)
 }

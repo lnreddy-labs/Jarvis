@@ -141,13 +141,6 @@ api_key_env = "GEMINI_API_KEY"
 # api_key_env = "OPENROUTER_API_KEY"
 # available_models = ["anthropic/claude-3.7-sonnet", "openai/gpt-4.1", "google/gemini-2.5-pro"]
 
-[docker]
-enabled = true
-python_image = "jarvis-python-sandbox:latest"
-memory_limit = "512m"
-cpu_limit = "1.0"
-timeout_secs = 60
-
 # MCP servers are stored in standard mcp.json (`./data/mcp.json`, compatible with Claude Desktop, Cursor & VS Code).
 # Any [[mcp_servers]] entries here are automatically migrated into ./data/mcp.json on first launch.
 [[mcp_servers]]

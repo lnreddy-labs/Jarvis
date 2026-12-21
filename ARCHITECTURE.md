@@ -20,7 +20,6 @@
 - `sidecars/copilot-bridge`: Persistent Node/TypeScript JSON-RPC 2.0 stdio worker wrapping `@github/copilot-sdk` with resumable sessions, BYOK providers, native MCP pass-through, streaming events, and interactive permission/user-input RPC callbacks.
 - `apps/jarvis-ui`: Tauri v2 + React + TypeScript thread-first multi-session desktop/web control plane with per-session workspace controls, live streaming output, inline approval/clarification cards, Agent Studio, Memory, Integrations, and Traces.
 - `agents/`: Declarative per-agent directories containing `AGENT.md` runbooks.
-- `docker/`: Pre-built isolated execution environments (`python-sandbox`) and Playwright MCP persistent profile notes.
 - `scripts/`: Windows PowerShell scripts for development and Windows Service installation.
 
 ## API Surface (`jarvisd` on `127.0.0.1:4789`)

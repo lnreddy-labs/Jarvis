@@ -11,7 +11,7 @@ mod redact;
 mod runtime;
 mod scheduler;
 mod secrets;
-mod tools;
+mod teams_webhook;
 mod wiki;
 mod windows_service;
 

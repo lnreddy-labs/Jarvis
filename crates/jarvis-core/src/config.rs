@@ -21,8 +21,6 @@ pub struct JarvisConfig {
     #[serde(default)]
     pub providers: ProvidersConfig,
     #[serde(default)]
-    pub docker: DockerConfig,
-    #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
@@ -36,7 +34,6 @@ impl Default for JarvisConfig {
             secrets: SecretsConfig::default(),
             scheduler: SchedulerConfig::default(),
             providers: ProvidersConfig::default(),
-            docker: DockerConfig::default(),
             mcp_servers: Vec::new(),
         }
     }
@@ -524,50 +521,8 @@ fn default_copilot_model() -> String {
     "gemini-4-hydrogen".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DockerConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_python_image")]
-    pub python_image: String,
-    #[serde(default = "default_memory_limit")]
-    pub memory_limit: String,
-    #[serde(default = "default_cpu_limit")]
-    pub cpu_limit: String,
-    #[serde(default = "default_docker_timeout")]
-    pub timeout_secs: u64,
-}
-
-impl Default for DockerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            python_image: default_python_image(),
-            memory_limit: default_memory_limit(),
-            cpu_limit: default_cpu_limit(),
-            timeout_secs: default_docker_timeout(),
-        }
-    }
-}
-
 fn default_true() -> bool {
     true
-}
-
-fn default_python_image() -> String {
-    "jarvis-python-sandbox:latest".to_string()
-}
-
-fn default_memory_limit() -> String {
-    "512m".to_string()
-}
-
-fn default_cpu_limit() -> String {
-    "1.0".to_string()
-}
-
-fn default_docker_timeout() -> u64 {
-    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

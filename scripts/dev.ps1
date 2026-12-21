@@ -8,7 +8,7 @@ Set-Location $RepoRoot
 
 if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
-    Write-Host "Created .env from .env.example — remember to add your API keys."
+    Write-Host "Created .env from .env.example - remember to add your API keys."
 }
 if (-not (Test-Path "jarvis.toml")) {
     Copy-Item "jarvis.toml.example" "jarvis.toml"
@@ -20,11 +20,11 @@ $daemon = Start-Process -FilePath "cargo" -ArgumentList "run -p jarvisd -- run -
 try {
     Start-Sleep -Seconds 2
     Write-Host "Launching jarvis-ui (Tauri v2 + React)..."
-    Push-Location "apps\jarvis-ui"
-    if (-not (Test-Path "node_modules")) {
+    if (-not (Test-Path "$RepoRoot\node_modules")) {
         npm install
     }
-    npm run tauri dev
+    Push-Location "apps\jarvis-ui"
+    npm run tauri -- dev
     Pop-Location
 } finally {
     if ($daemon -and -not $daemon.HasExited) {

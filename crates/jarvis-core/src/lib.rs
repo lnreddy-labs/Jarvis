@@ -1,16 +1,14 @@
 pub mod agent;
 pub mod config;
 pub mod events;
-pub mod policy;
 pub mod protocol;
 
 pub use agent::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ExecutionMode, FilesystemScope,
-    NetworkScope, TriggerSpec, TrustTier,
+    NetworkScope, TriggerSpec,
 };
 pub use config::{JarvisConfig, NotificationsConfig, SchedulerConfig, SecurityConfig};
 pub use events::{BusEvent, CorrelationContext, EventKind};
-pub use policy::{PolicyDecision, PolicyEvaluator};
 pub use protocol::{
     AccountQuotaResponse, AccountQuotaSnapshotRecord, AgentSummary, AgentUsageBreakdown,
     ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus, AutomationRecord,

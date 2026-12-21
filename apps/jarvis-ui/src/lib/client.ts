@@ -1,5 +1,4 @@
 import type {
-  A2AAgentCard,
   A2ATaskRecord,
   AccountQuotaResponse,
   AgentRawResponse,
@@ -13,7 +12,6 @@ import type {
   CopilotAuthStatus,
   CorrelationTrace,
   EvaluatorMetrics,
-  ExternalThreadRecord,
   GlobalUsageResponse,
   HarnessStatusResponse,
   HealthResponse,
@@ -22,7 +20,6 @@ import type {
   McpConfigResponse,
   McpIntegration,
   MemoryRecord,
-  MemorySearchMatch,
   MessageRecord,
   ProvidersStatusResponse,
   RunAuditBundle,
@@ -202,10 +199,6 @@ export class JarvisClient {
     return this.request("/api/automations");
   }
 
-  getAutomation(automationId: string): Promise<AutomationRecord> {
-    return this.request(`/api/automations/${encodeURIComponent(automationId)}`);
-  }
-
   createAutomation(payload: UpsertAutomationRequest): Promise<AutomationRecord> {
     return this.request("/api/automations", {
       method: "POST",
@@ -296,10 +289,6 @@ export class JarvisClient {
   listA2ATasks(correlationId?: string): Promise<A2ATaskRecord[]> {
     const qs = correlationId ? `?correlation_id=${encodeURIComponent(correlationId)}` : "";
     return this.request(`/api/a2a/tasks${qs}`);
-  }
-
-  listA2AAgents(): Promise<A2AAgentCard[]> {
-    return this.request("/api/a2a/agents");
   }
 
   listThreads(): Promise<ThreadRecord[]> {
@@ -484,17 +473,6 @@ export class JarvisClient {
     });
   }
 
-  searchMemory(
-    query: string,
-    scope?: string,
-    limit = 8
-  ): Promise<{ query: string; model: string; results: MemorySearchMatch[] }> {
-    return this.request("/api/memory/search", {
-      method: "POST",
-      body: JSON.stringify({ query, scope, limit }),
-    });
-  }
-
   deleteMemory(id: string): Promise<{ deleted: boolean; id: string }> {
     return this.request(`/api/memory/${encodeURIComponent(id)}`, {
       method: "DELETE",
@@ -565,19 +543,11 @@ export class JarvisClient {
     return this.request(`/api/runs/${encodeURIComponent(runId)}/audit-bundle`);
   }
 
-  listExternalThreads(limit = 50): Promise<ExternalThreadRecord[]> {
-    return this.request(`/api/external-threads?limit=${encodeURIComponent(String(limit))}`);
-  }
-
   listSubagents(threadId?: string, limit = 120): Promise<SubagentRunRecord[]> {
     const params = new URLSearchParams();
     if (threadId) params.set("thread_id", threadId);
     params.set("limit", String(limit));
     return this.request(`/api/subagents?${params.toString()}`);
-  }
-
-  getSubagent(id: string): Promise<SubagentRunRecord> {
-    return this.request(`/api/subagents/${encodeURIComponent(id)}`);
   }
 
   pickWorkspaceFolder(

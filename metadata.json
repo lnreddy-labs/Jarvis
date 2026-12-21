@@ -1,8 +1,0 @@
-{
-  "name": "Jarvis — Personal AI Control Plane",
-  "description": "Personal AI agent harness and control plane with AGENT.md definitions, tiered approval queue, and live event bus.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}

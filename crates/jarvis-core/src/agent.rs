@@ -44,20 +44,6 @@ impl Default for ExecutionMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum TrustTier {
-    AutoRun,
-    Notify,
-    RequireApproval,
-}
-
-impl Default for TrustTier {
-    fn default() -> Self {
-        Self::RequireApproval
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentPermissions {
     #[serde(default)]

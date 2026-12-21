@@ -1,7 +1,6 @@
 use crate::db::CreateThreadOptions;
 use crate::harness::HarnessCustomToolSpec;
 use crate::mcp_store::probe_mcp_server;
-use crate::providers::ToolSpec;
 use crate::runtime::AgentRuntime;
 use crate::scheduler::validate_triggers;
 use anyhow::{anyhow, Result};
@@ -64,32 +63,6 @@ pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomTool
                     .any(|t| t == &spec.name || t == "*")
         })
         .collect()
-}
-
-/// Convert Jarvis app tool specs to legacy direct-provider `ToolSpec` definitions.
-pub fn provider_specs_for_agent(agent: &AgentDefinition) -> Vec<ToolSpec> {
-    harness_specs_for_agent(agent)
-        .into_iter()
-        .map(|s| ToolSpec {
-            name: s.name,
-            description: s.description,
-            parameters: s.parameters,
-        })
-        .collect()
-}
-
-pub fn is_app_tool(tool_name: &str) -> bool {
-    tool_name.starts_with("jarvis_")
-}
-
-pub fn is_destructive_app_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "jarvis_delete_automation"
-            | "jarvis_delete_mcp"
-            | "jarvis_delete_thread"
-            | "jarvis_kb_delete"
-    )
 }
 
 /// Evaluates whether a Jarvis control-plane app tool call requires explicit human approval

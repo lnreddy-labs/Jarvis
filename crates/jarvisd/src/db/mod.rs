@@ -654,19 +654,6 @@ impl Database {
         Ok(out)
     }
 
-    pub fn create_approval(
-        &self,
-        run_id: &str,
-        thread_id: &str,
-        agent_id: &str,
-        tool_name: &str,
-        tool_args: Value,
-        reason: &str,
-    ) -> Result<ApprovalRecord> {
-        let id = Uuid::new_v4().to_string();
-        self.create_approval_with_id(&id, run_id, thread_id, agent_id, tool_name, tool_args, reason)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn create_approval_with_id(
         &self,
@@ -865,18 +852,6 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
-    }
-
-    pub fn upsert_memory(&self, scope: &str, key: &str, value: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO memories (id, scope, key, value, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![Uuid::new_v4().to_string(), scope, key, value, now],
-        )?;
-        Ok(())
     }
 
     pub fn list_memories(&self, scope: &str) -> Result<Vec<(String, String)>> {

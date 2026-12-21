@@ -19,6 +19,7 @@ data/
 *.db-wal
 logs/
 .chromium-profile/
+.playwright-mcp/
 
 # OS & Editors
 .DS_Store
