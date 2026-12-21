@@ -86,6 +86,10 @@ function isActiveRunStatus(status: RunRecord["status"]): boolean {
   return ACTIVE_RUN_STATUSES.has(status);
 }
 
+function isLegacyOrphanedSwarmWorkerThread(thread: ThreadRecord): boolean {
+  return thread.title.startsWith("[Swarm] ") && thread.title.includes(" · @");
+}
+
 const TAB_LABELS: Record<WorkspaceTab, string> = {
   chat: "Sessions",
   automations: "Automations",
@@ -307,6 +311,8 @@ export const App: React.FC = () => {
   const selectedThreadIdRef = useRef<string | null>(initialDeepLink.threadId);
   const secondaryThreadIdRef = useRef<string | null>(null);
   const splitModeRef = useRef<boolean>(false);
+  const threadsRef = useRef<ThreadRecord[]>([]);
+  const swarmsRef = useRef<SwarmRecord[]>([]);
 
   useEffect(() => {
     selectedThreadIdRef.current = selectedThreadId;
@@ -319,6 +325,42 @@ export const App: React.FC = () => {
   useEffect(() => {
     splitModeRef.current = splitMode;
   }, [splitMode]);
+
+  useEffect(() => {
+    threadsRef.current = threads;
+  }, [threads]);
+
+  useEffect(() => {
+    swarmsRef.current = swarms;
+  }, [swarms]);
+
+  const syncThreadsWithSelectionFallback = useCallback(
+    (nextThreads: ThreadRecord[], activeSwarms?: SwarmRecord[]) => {
+      threadsRef.current = nextThreads;
+      setThreads(nextThreads);
+      const swarmList = activeSwarms ?? swarmsRef.current;
+      const workerIds = new Set(
+        swarmList.flatMap((s) => s.workers.map((w) => w.thread_id))
+      );
+      const remainingSidebarThreads = nextThreads.filter(
+        (t) => !workerIds.has(t.id) && !isLegacyOrphanedSwarmWorkerThread(t)
+      );
+      const fallbackThreadId = remainingSidebarThreads[0]?.id ?? null;
+
+      setSelectedThreadId((prev) => {
+        if (!prev || nextThreads.some((t) => t.id === prev)) return prev;
+        return fallbackThreadId;
+      });
+      setSecondaryThreadId((prev) => {
+        if (!prev || nextThreads.some((t) => t.id === prev)) return prev;
+        return (
+          remainingSidebarThreads.find((t) => t.id !== selectedThreadIdRef.current)?.id ??
+          fallbackThreadId
+        );
+      });
+    },
+    []
+  );
 
   useEffect(() => {
     const syncTheme = () => {
@@ -485,7 +527,9 @@ export const App: React.FC = () => {
       const workerIds = new Set(
         (swarmList ?? []).flatMap((s) => s.workers.map((w) => w.thread_id))
       );
-      const primaryPool = threadList.filter((t) => !workerIds.has(t.id));
+      const primaryPool = threadList.filter(
+        (t) => !workerIds.has(t.id) && !isLegacyOrphanedSwarmWorkerThread(t)
+      );
       const candidates = primaryPool.length > 0 ? primaryPool : threadList;
       setSelectedThreadId((prev) => {
         if (prev && threadList.some((t) => t.id === prev)) return prev;
@@ -1190,10 +1234,14 @@ export const App: React.FC = () => {
           evt.kind === "swarm_message_posted"
         ) {
           setSwarmRevision((n) => n + 1);
-          if (evt.kind === "swarm_created" || evt.kind === "swarm_worker_updated") {
+          if (
+            evt.kind === "swarm_created" ||
+            evt.kind === "swarm_updated" ||
+            evt.kind === "swarm_worker_updated"
+          ) {
             void jarvisClient
               .listThreads()
-              .then((list) => setThreads(list))
+              .then((list) => syncThreadsWithSelectionFallback(list))
               .catch(() => {});
           }
           return;
@@ -1227,7 +1275,7 @@ export const App: React.FC = () => {
       if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
       disconnect();
     };
-  }, [refreshAll, refreshMessages]);
+  }, [refreshAll, refreshMessages, syncThreadsWithSelectionFallback]);
 
   useEffect(() => {
     void refreshMessages(selectedThreadId, false);
@@ -1303,13 +1351,47 @@ export const App: React.FC = () => {
     [swarms]
   );
 
+  const handleSwarmsChange = useCallback(
+    (nextSwarms: SwarmRecord[]) => {
+      const prevSwarms = swarmsRef.current;
+      const nextIds = new Set(nextSwarms.map((s) => s.id));
+      const removedSwarms = prevSwarms.filter((s) => !nextIds.has(s.id));
+      swarmsRef.current = nextSwarms;
+      setSwarms(nextSwarms);
+
+      if (removedSwarms.length > 0) {
+        setSelectedSwarmId((prev) => (prev && !nextIds.has(prev) ? null : prev));
+        const deletedWorkerIds = new Set<string>();
+        for (const s of removedSwarms) {
+          for (const w of s.workers) {
+            if (w.thread_id !== s.coordinator_thread_id) {
+              deletedWorkerIds.add(w.thread_id);
+            }
+          }
+        }
+        if (deletedWorkerIds.size > 0) {
+          const remaining = threadsRef.current.filter((t) => !deletedWorkerIds.has(t.id));
+          syncThreadsWithSelectionFallback(remaining, nextSwarms);
+        }
+        void jarvisClient
+          .listThreads()
+          .then((list) => syncThreadsWithSelectionFallback(list, nextSwarms))
+          .catch(() => {});
+      }
+    },
+    [syncThreadsWithSelectionFallback]
+  );
+
   const swarmWorkerThreadIds = useMemo(
     () => new Set(swarms.flatMap((s) => s.workers.map((w) => w.thread_id))),
     [swarms]
   );
 
   const sidebarThreads = useMemo(
-    () => threads.filter((t) => !swarmWorkerThreadIds.has(t.id)),
+    () =>
+      threads.filter(
+        (t) => !swarmWorkerThreadIds.has(t.id) && !isLegacyOrphanedSwarmWorkerThread(t)
+      ),
     [threads, swarmWorkerThreadIds]
   );
 
@@ -1399,7 +1481,9 @@ export const App: React.FC = () => {
       return next;
     });
     if (selectedThreadId === threadId) {
-      const visibleRemaining = remaining.filter((t) => !swarmWorkerThreadIds.has(t.id));
+      const visibleRemaining = remaining.filter(
+        (t) => !swarmWorkerThreadIds.has(t.id) && !isLegacyOrphanedSwarmWorkerThread(t)
+      );
       const pool = visibleRemaining.length > 0 ? visibleRemaining : remaining;
       const fallback =
         pool.find((t) => t.agent_id === "jarvis")?.id ?? pool[0]?.id ?? null;
@@ -1407,7 +1491,9 @@ export const App: React.FC = () => {
       if (!fallback) setMessages([]);
     }
     if (secondaryThreadId === threadId) {
-      const visibleRemaining = remaining.filter((t) => !swarmWorkerThreadIds.has(t.id));
+      const visibleRemaining = remaining.filter(
+        (t) => !swarmWorkerThreadIds.has(t.id) && !isLegacyOrphanedSwarmWorkerThread(t)
+      );
       const pool = visibleRemaining.length > 0 ? visibleRemaining : remaining;
       const fallback =
         pool.find((t) => t.id !== selectedThreadId)?.id ?? pool[0]?.id ?? null;
@@ -2044,7 +2130,7 @@ export const App: React.FC = () => {
               initialView={subagentView}
               viewNonce={subagentViewNonce}
               selectedSwarmId={selectedSwarmId}
-              onSwarmsChange={setSwarms}
+              onSwarmsChange={handleSwarmsChange}
               onSelectSubagent={setSelectedSubagentId}
               onOpenThread={handleSelectThread}
             />

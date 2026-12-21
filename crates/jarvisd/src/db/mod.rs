@@ -2338,6 +2338,71 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_swarm_coordinator_seen_seq(&self, swarm_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let seq: Option<i64> = conn
+            .query_row(
+                "SELECT coordinator_last_seen_seq FROM swarms WHERE id = ?1",
+                params![swarm_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(seq.unwrap_or(0))
+    }
+
+    pub fn set_swarm_coordinator_seen_seq(&self, swarm_id: &str, seq: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE swarms SET coordinator_last_seen_seq = ?1 WHERE id = ?2",
+            params![seq, swarm_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_swarm_latest_seq(&self, swarm_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM swarm_messages WHERE swarm_id = ?1",
+            params![swarm_id],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    pub fn list_swarms_for_coordinator_thread(&self, thread_id: &str) -> Result<Vec<SwarmRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at
+             FROM swarms
+             WHERE coordinator_thread_id = ?1
+             ORDER BY updated_at DESC
+             LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![thread_id], row_to_swarm)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        drop(stmt);
+        for swarm in &mut out {
+            swarm.workers = query_swarm_workers(&conn, &swarm.id)?;
+            swarm.message_count = query_swarm_message_count(&conn, &swarm.id)?;
+        }
+        Ok(out)
+    }
+
+    pub fn has_active_run_for_thread(&self, thread_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM runs
+             WHERE thread_id = ?1
+               AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input', 'waiting_auth')",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn delete_swarm(&self, swarm_id: &str) -> Result<Option<SwarmRecord>> {
         let existing = self.get_swarm(swarm_id)?;
         if existing.is_none() {
@@ -2835,9 +2900,32 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
             FOREIGN KEY (swarm_id) REFERENCES swarms(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_swarm_messages_swarm_seq
-            ON swarm_messages (swarm_id, seq ASC);",
+            ON swarm_messages (swarm_id, seq ASC);
+        CREATE INDEX IF NOT EXISTS idx_swarms_coordinator_thread
+            ON swarms (coordinator_thread_id, updated_at DESC);",
     )?;
 
+    ensure_column(
+        conn,
+        "swarms",
+        "coordinator_last_seen_seq",
+        "ALTER TABLE swarms ADD COLUMN coordinator_last_seen_seq INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, col_name: &str, ddl: &str) -> Result<()> {
+    let mut cols = HashSet::new();
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for r in rows {
+        cols.insert(r?);
+    }
+    if !cols.contains(col_name) {
+        conn.execute_batch(ddl)?;
+    }
     Ok(())
 }
 
@@ -4071,6 +4159,67 @@ mod tests {
         assert!(db.get_swarm(&swarm.id).expect("get deleted").is_none());
         assert!(db.list_swarm_workers(&swarm.id).expect("list workers").is_empty());
         assert!(db.list_swarm_messages(&swarm.id, None, 50).expect("list msgs").is_empty());
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn swarm_coordinator_seen_seq_thread_lookup_and_active_run_checks() {
+        let path = temp_db_path("swarm-coord-helpers");
+        let db = Database::open(&path).expect("open db");
+        let coord_thread = db.create_thread("jarvis", "Main Thread").expect("coord thread");
+        let other_thread = db.create_thread("jarvis", "Other Thread").expect("other thread");
+
+        let s1 = db
+            .create_swarm("Swarm 1", "Goal 1", Some(&coord_thread.id), None)
+            .expect("create s1");
+        let s2 = db
+            .create_swarm("Swarm 2", "Goal 2", Some(&coord_thread.id), None)
+            .expect("create s2");
+        let _s_other = db
+            .create_swarm("Other Swarm", "Other Goal", Some(&other_thread.id), None)
+            .expect("create s_other");
+
+        // Default seen seq is 0 and persists across updates
+        assert_eq!(db.get_swarm_coordinator_seen_seq(&s1.id).unwrap(), 0);
+        db.set_swarm_coordinator_seen_seq(&s1.id, 4).unwrap();
+        assert_eq!(db.get_swarm_coordinator_seen_seq(&s1.id).unwrap(), 4);
+
+        // Posting a message advances latest seq and bumps s1.updated_at above s2
+        let m1 = db
+            .post_swarm_message(&s1.id, "user", &[], "Goal 1", "brief")
+            .unwrap();
+        assert_eq!(db.get_swarm_latest_seq(&s1.id).unwrap(), m1.seq);
+        assert_eq!(db.get_swarm_latest_seq(&s2.id).unwrap(), 0);
+
+        // list_swarms_for_coordinator_thread returns only swarms linked to coord_thread ordered by updated_at DESC
+        let linked = db
+            .list_swarms_for_coordinator_thread(&coord_thread.id)
+            .expect("list linked swarms");
+        assert_eq!(linked.len(), 2);
+        assert_eq!(linked[0].id, s1.id);
+        assert_eq!(linked[1].id, s2.id);
+
+        let other_linked = db
+            .list_swarms_for_coordinator_thread(&other_thread.id)
+            .expect("list other linked");
+        assert_eq!(other_linked.len(), 1);
+
+        // has_active_run_for_thread reflects active vs terminal run statuses
+        assert!(!db.has_active_run_for_thread(&coord_thread.id).unwrap());
+        let run = db
+            .create_run("jarvis", &coord_thread.id, "corr-1", "user_reply")
+            .expect("create run");
+        assert!(db.has_active_run_for_thread(&coord_thread.id).unwrap());
+        db.update_run(&run.id, RunStatus::WaitingApproval, 1, None)
+            .unwrap();
+        assert!(db.has_active_run_for_thread(&coord_thread.id).unwrap());
+        db.update_run(&run.id, RunStatus::Completed, 2, None)
+            .unwrap();
+        assert!(!db.has_active_run_for_thread(&coord_thread.id).unwrap());
 
         drop(db);
         let _ = fs::remove_file(&path);

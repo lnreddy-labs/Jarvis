@@ -44,6 +44,7 @@ const READ_AND_MEMORY_TOOLS: &[&str] = &[
     "jarvis_kb_ingest",
     "jarvis_kb_lint",
     "jarvis_swarm_read_board",
+    "jarvis_swarm_read_worker",
     "jarvis_swarm_post",
 ];
 
@@ -1044,6 +1045,53 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
             true,
         ),
         spec(
+            "jarvis_swarm_read_worker",
+            "Read Swarm Worker Transcript",
+            "Read a specific swarm worker's full conversation, reasoning, and tool calls from its dedicated thread (useful for synthesizing detailed results or peer review).",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "worker"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "worker": {
+                        "type": "string",
+                        "description": "Worker roster_name (with or without leading '@') or worker ID."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max most-recent messages to return (default 40, max 100)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_swarm_update_status",
+            "Update Swarm Status",
+            "Transition a Jarvis Swarm's lifecycle status (e.g. mark it 'completed' once all worker outputs are verified, or 'paused'/'active'/'failed').",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "status"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "paused", "completed", "failed"],
+                        "description": "New swarm status."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
             "jarvis_swarm_stop_worker",
             "Stop Swarm Worker",
             "Cancel any active run on a swarm worker and mark it stopped.",
@@ -1107,6 +1155,8 @@ pub async fn execute_app_tool(
         "jarvis_swarm_add_worker" => tool_swarm_add_worker(rt, args).await,
         "jarvis_swarm_post" => tool_swarm_post(rt, args).await,
         "jarvis_swarm_read_board" => tool_swarm_read_board(rt, args),
+        "jarvis_swarm_read_worker" => tool_swarm_read_worker(rt, args),
+        "jarvis_swarm_update_status" => tool_swarm_update_status(rt, args).await,
         "jarvis_swarm_stop_worker" => tool_swarm_stop_worker(rt, args).await,
         other => Err(anyhow!("unknown Jarvis app tool `{other}`")),
     }
@@ -3310,6 +3360,103 @@ fn tool_swarm_read_board(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> 
     }))
 }
 
+fn tool_swarm_read_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let worker_raw = opt_str(args, "worker").ok_or_else(|| anyhow!("`worker` is required"))?;
+    let worker_key = worker_raw.trim().trim_start_matches('@').trim();
+    if worker_key.is_empty() {
+        return Err(anyhow!("`worker` must not be empty"));
+    }
+    let limit = opt_usize(args, "limit").unwrap_or(40).clamp(1, 100);
+
+    let worker = rt
+        .db
+        .find_swarm_worker(swarm_id, worker_key)?
+        .ok_or_else(|| anyhow!("worker `{worker_raw}` not found in swarm `{swarm_id}`"))?;
+
+    let all_msgs = rt.db.list_messages(&worker.thread_id, 500)?;
+    let total = all_msgs.len();
+    let skip = total.saturating_sub(limit);
+    let redact = rt.redact_secrets_enabled();
+
+    let messages: Vec<Value> = all_msgs
+        .into_iter()
+        .skip(skip)
+        .map(|m| {
+            let content = if redact {
+                crate::redact::redact_str(&m.content)
+            } else {
+                m.content
+            };
+            let reasoning_text = m.reasoning_text.map(|r| {
+                let cleaned = if redact {
+                    crate::redact::redact_str(&r)
+                } else {
+                    r
+                };
+                truncate_str(&cleaned, 2000)
+            });
+            let tool_calls = if let Some(tool_name) = m.tool_name {
+                json!([{
+                    "tool_name": tool_name,
+                    "tool_args": m.tool_args,
+                }])
+            } else {
+                json!([])
+            };
+            json!({
+                "id": m.id,
+                "role": m.role,
+                "agent_id": m.agent_id,
+                "content": truncate_str(&content, 4000),
+                "reasoning_text": reasoning_text,
+                "tool_calls": tool_calls,
+                "created_at": m.created_at,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "worker": {
+            "id": worker.id,
+            "roster_name": worker.roster_name,
+            "agent_id": worker.agent_id,
+            "role": worker.role,
+            "status": worker.status,
+            "thread_id": worker.thread_id,
+            "workspace_mode": worker.workspace_mode,
+            "worktree_path": worker.worktree_path,
+            "last_summary": worker.last_summary,
+        },
+        "total_messages": total,
+        "messages": messages,
+        "summary": format!(
+            "Read {} of {} messages for worker `@{}` ({})",
+            messages.len(),
+            total,
+            worker.roster_name,
+            worker.status
+        ),
+    }))
+}
+
+async fn tool_swarm_update_status(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let status = opt_str(args, "status").ok_or_else(|| anyhow!("`status` is required"))?;
+
+    let swarm = crate::swarm::update_swarm_status(rt, swarm_id, status)
+        .await?
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
+
+    Ok(json!({
+        "swarm": swarm,
+        "summary": format!(
+            "Updated swarm `{}` ({}) status to `{}`",
+            swarm.title, swarm.id, swarm.status
+        ),
+    }))
+}
+
 async fn tool_swarm_stop_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
     let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
     let worker_id = opt_str(args, "worker_id").ok_or_else(|| anyhow!("`worker_id` is required"))?;
@@ -4052,5 +4199,128 @@ mod tests {
         .await
         .expect("jarvis_swarm_stop_worker");
         assert_eq!(stopped["worker"]["status"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn swarm_read_worker_and_update_status_tools() {
+        let (_dir, rt, ctx) = make_test_runtime();
+
+        // Create swarm and add a worker without a brief (avoids spawning dummy harness run)
+        let created = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_create",
+            &json!({
+                "title": "Deep Inspection Swarm",
+                "goal": "Verify worker transcript reading and completion"
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_create");
+        let swarm_id = created["swarm"]["id"]
+            .as_str()
+            .expect("swarm id")
+            .to_string();
+
+        let worker_thread = rt
+            .db
+            .create_thread("jarvis", "[Swarm] Deep Inspection · @analyst")
+            .expect("worker thread");
+        let worker = rt
+            .db
+            .add_swarm_worker(
+                &swarm_id,
+                "analyst",
+                "jarvis",
+                "Code Analyst",
+                None,
+                "inherit",
+                None,
+                &worker_thread.id,
+            )
+            .expect("add worker");
+
+        // Populate worker thread with tool call + reasoned assistant reply
+        rt.db
+            .append_message(
+                &worker.thread_id,
+                "tool",
+                "read 120 lines",
+                Some("read_file".to_string()),
+                Some(json!({ "path": "crates/jarvisd/src/swarm.rs", "success": true })),
+            )
+            .expect("append tool msg");
+        rt.db
+            .append_message_with_agent(
+                &worker.thread_id,
+                "assistant",
+                "[done] Verified all swarm invariants.",
+                Some("jarvis".to_string()),
+                Some("Checked DB schema and wakeup flow.".to_string()),
+                None,
+                None,
+            )
+            .expect("append assistant msg");
+
+        // Read worker using leading '@' roster name
+        let inspected = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_read_worker",
+            &json!({
+                "swarm_id": swarm_id,
+                "worker": "@analyst",
+                "limit": 20
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_read_worker");
+
+        assert_eq!(inspected["worker"]["roster_name"], "analyst");
+        assert_eq!(inspected["worker"]["role"], "Code Analyst");
+        assert_eq!(inspected["worker"]["thread_id"], worker.thread_id);
+        let msgs = inspected["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "tool");
+        assert_eq!(msgs[0]["tool_calls"][0]["tool_name"], "read_file");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "[done] Verified all swarm invariants.");
+        assert_eq!(
+            msgs[1]["reasoning_text"],
+            "Checked DB schema and wakeup flow."
+        );
+
+        // Transition swarm status to completed
+        let updated = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_swarm_update_status",
+            &json!({
+                "swarm_id": swarm_id,
+                "status": "completed"
+            }),
+        )
+        .await
+        .expect("jarvis_swarm_update_status");
+        assert_eq!(updated["swarm"]["status"], "completed");
+
+        // Verify tool visibility: jarvis gets both; specialist workers get read_worker only
+        let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
+        let jarvis_tools: Vec<String> = harness_specs_for_agent(&jarvis_agent)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_read_worker"));
+        assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
+
+        let mut worker_agent = jarvis_agent.clone();
+        worker_agent.meta.id = "specialist-reviewer".to_string();
+        worker_agent.meta.tools.clear();
+        let worker_tools: Vec<String> = harness_specs_for_agent(&worker_agent)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(worker_tools.iter().any(|t| t == "jarvis_swarm_read_worker"));
+        assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
     }
 }

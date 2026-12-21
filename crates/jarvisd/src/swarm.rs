@@ -9,9 +9,61 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing::{info, warn};
+
+static COORDINATOR_WAKE_LOCKS: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
+
+fn coordinator_wake_locks() -> &'static tokio::sync::Mutex<HashSet<String>> {
+    COORDINATOR_WAKE_LOCKS.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()))
+}
+
+/// Evaluates whether a newly posted board message should trigger a coordinator wakeup,
+/// returning `Some(force_immediate)` when a wakeup should be scheduled, or `None` otherwise.
+pub fn board_post_coordinator_wake_mode(
+    sender: &str,
+    mentions: &[String],
+    content: &str,
+    kind: &str,
+) -> Option<bool> {
+    let clean_sender = sender.trim();
+    if clean_sender.eq_ignore_ascii_case("coordinator") {
+        return None;
+    }
+    let mentions_coordinator = mentions
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case("coordinator") || m.eq_ignore_ascii_case("all"));
+    if !mentions_coordinator {
+        return None;
+    }
+    if clean_sender.eq_ignore_ascii_case("user") {
+        return Some(true);
+    }
+    let is_done_post = kind.eq_ignore_ascii_case("done")
+        || content.to_ascii_lowercase().contains("[done]");
+    Some(!is_done_post)
+}
+
+/// Pure coalescing gate evaluated before waking the swarm coordinator.
+pub fn should_wake_coordinator(
+    swarm_status: &str,
+    working_count: usize,
+    latest_seq: i64,
+    coordinator_seen_seq: i64,
+    force_immediate: bool,
+) -> bool {
+    if swarm_status != "active" {
+        return false;
+    }
+    if !force_immediate && working_count > 0 {
+        return false;
+    }
+    if !force_immediate && latest_seq <= coordinator_seen_seq {
+        return false;
+    }
+    true
+}
 
 /// Extracts deduplicated lowercase `@name` mentions from a swarm board message,
 /// ignoring email addresses (e.g. `dev@example.com`) and file paths (e.g. `@src/main.rs`, `@Cargo.toml`).
@@ -282,8 +334,9 @@ pub fn build_coordinator_prompt(rt: &AgentRuntime, swarm: &SwarmRecord) -> Strin
          ## Orchestration Instructions\n\
          1. Decompose the goal into clear, non-overlapping slices for parallel workers.\n\
          2. Spawn workers with `jarvis_swarm_add_worker` (passing `swarm_id: \"{}\"`), choosing descriptive `roster_name`s (e.g. `backend`, `frontend`, `verifier`), matching `agent_id` (or `jarvis`), `workspace_mode` (`\"inherit\"` for readers/verifiers or `\"worktree\"` for parallel editors), and a self-contained `brief`.\n\
-         3. Use `jarvis_swarm_read_board` and `jarvis_swarm_post` (with `sender: \"coordinator\"` and `@<roster_name>` mentions) to steer workers, review outputs, and coordinate handoffs.\n\
-         4. Summarize the swarm plan and spawned workers clearly for the user.",
+         3. After spawning workers via `jarvis_swarm_add_worker`, briefly tell the user what workers were launched and end your turn — Jarvis will automatically wake you in this main thread once workers finish or need your input (do NOT poll or sleep in a loop!).\n\
+         4. Use `jarvis_swarm_read_board`, `jarvis_swarm_read_worker` (to inspect any worker's full transcript, reasoning, and tool calls), and `jarvis_swarm_post` (with `sender: \"coordinator\"` and `@<roster_name>` mentions) to steer workers, review outputs, and coordinate handoffs.\n\
+         5. Once all work is verified and complete, call `jarvis_swarm_update_status` (with `status: \"completed\"`) and deliver a clear synthesized answer directly to the user.",
         swarm.title,
         swarm.id,
         workdir,
@@ -367,6 +420,7 @@ pub async fn create_swarm(
     let init_msg = rt
         .db
         .post_swarm_message(&swarm.id, "user", &[], goal, "brief")?;
+    let _ = rt.db.set_swarm_coordinator_seen_seq(&swarm.id, init_msg.seq);
     let _ = rt.bus.publish(BusEvent::new(
         format!("swarm.{}.message", swarm.id),
         EventKind::SwarmMessagePosted,
@@ -589,6 +643,17 @@ pub async fn post_board_message(
     content: &str,
     kind: &str,
 ) -> Result<SwarmMessageRecord> {
+    post_board_message_internal(rt, swarm_id, sender, content, kind, true).await
+}
+
+async fn post_board_message_internal(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    sender: &str,
+    content: &str,
+    kind: &str,
+    trigger_coordinator_wakeup: bool,
+) -> Result<SwarmMessageRecord> {
     let swarm = rt
         .db
         .get_swarm(swarm_id)?
@@ -613,6 +678,14 @@ pub async fn post_board_message(
     let msg = rt
         .db
         .post_swarm_message(swarm_id, &clean_sender, &mentions, clean_content, clean_kind)?;
+
+    // Keep coordinator's seen cursor ahead of its own posts/briefs so it never wakes itself.
+    if clean_sender.eq_ignore_ascii_case("coordinator") {
+        let prev_seen = rt.db.get_swarm_coordinator_seen_seq(swarm_id).unwrap_or(0);
+        if msg.seq > prev_seen {
+            let _ = rt.db.set_swarm_coordinator_seen_seq(swarm_id, msg.seq);
+        }
+    }
 
     let _ = rt.bus.publish(BusEvent::new(
         format!("swarm.{swarm_id}.message"),
@@ -667,7 +740,265 @@ pub async fn post_board_message(
         }
     }
 
+    // Reactive coordinator wakeup when a user or worker mentions @coordinator or @all
+    if trigger_coordinator_wakeup && swarm.status == "active" {
+        if let Some(force_immediate) =
+            board_post_coordinator_wake_mode(&clean_sender, &mentions, clean_content, clean_kind)
+        {
+            schedule_coordinator_wakeup(Arc::clone(rt), swarm_id.to_string(), force_immediate);
+        }
+    }
+
     Ok(msg)
+}
+
+/// Schedules a non-blocking, single-flight reactive wakeup of the swarm coordinator on its
+/// linked main thread. Coalesces concurrent worker completions into one clean synthesis reply.
+pub fn schedule_coordinator_wakeup(
+    rt: Arc<AgentRuntime>,
+    swarm_id: String,
+    force_immediate: bool,
+) {
+    tokio::spawn(async move {
+        {
+            let mut locks = coordinator_wake_locks().lock().await;
+            if !locks.insert(swarm_id.clone()) {
+                return;
+            }
+        }
+
+        run_coordinator_wakeup(&rt, &swarm_id, force_immediate).await;
+
+        let mut locks = coordinator_wake_locks().lock().await;
+        locks.remove(&swarm_id);
+    });
+}
+
+async fn run_coordinator_wakeup(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    force_immediate: bool,
+) {
+    let Some(mut swarm) = rt.db.get_swarm(swarm_id).ok().flatten() else {
+        return;
+    };
+    if swarm.status != "active" {
+        return;
+    }
+    let Some(coord_tid) = swarm
+        .coordinator_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+    else {
+        return;
+    };
+
+    let mut working_count = swarm
+        .workers
+        .iter()
+        .filter(|w| w.status == "working")
+        .count();
+    let mut latest_seq = rt.db.get_swarm_latest_seq(swarm_id).unwrap_or(0);
+    let mut coord_seen = rt.db.get_swarm_coordinator_seen_seq(swarm_id).unwrap_or(0);
+
+    if !should_wake_coordinator(
+        &swarm.status,
+        working_count,
+        latest_seq,
+        coord_seen,
+        force_immediate,
+    ) {
+        return;
+    }
+
+    // If the coordinator thread currently has an active run (e.g. still finishing its initial
+    // planning turn while a fast worker completed), wait cleanly for it to reach a terminal
+    // status before waking so no wakeup is dropped and no overlapping runs are spawned.
+    let mut bus_rx = rt.bus.subscribe();
+    if rt.db.has_active_run_for_thread(&coord_tid).unwrap_or(false) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            if !rt.db.has_active_run_for_thread(&coord_tid).unwrap_or(false) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                warn!(
+                    swarm_id = %swarm_id,
+                    coordinator_thread_id = %coord_tid,
+                    "Timed out waiting for active coordinator run to finish before swarm wakeup"
+                );
+                return;
+            }
+            tokio::select! {
+                ev = bus_rx.recv() => {
+                    if let Ok(event) = ev {
+                        if event.thread_id.as_deref() == Some(coord_tid.as_str())
+                            && matches!(
+                                event.kind,
+                                EventKind::AgentRunCompleted
+                                    | EventKind::AgentRunFailed
+                                    | EventKind::AgentRunCanceled
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                }
+                _ = interval.tick() => {}
+            }
+        }
+
+        // Re-load fresh swarm state & re-check coalescing conditions after waiting
+        let Some(refreshed) = rt.db.get_swarm(swarm_id).ok().flatten() else {
+            return;
+        };
+        swarm = refreshed;
+        working_count = swarm
+            .workers
+            .iter()
+            .filter(|w| w.status == "working")
+            .count();
+        latest_seq = rt.db.get_swarm_latest_seq(swarm_id).unwrap_or(0);
+        coord_seen = rt.db.get_swarm_coordinator_seen_seq(swarm_id).unwrap_or(0);
+
+        if swarm.status != "active"
+            || (!force_immediate && working_count > 0)
+            || latest_seq <= coord_seen
+        {
+            return;
+        }
+    }
+
+    let total_workers = swarm.workers.len();
+    let unread = rt
+        .db
+        .list_swarm_messages(swarm_id, Some(coord_seen), 100)
+        .unwrap_or_default();
+
+    let new_seen = latest_seq.max(coord_seen);
+    if new_seen > coord_seen {
+        let _ = rt.db.set_swarm_coordinator_seen_seq(swarm_id, new_seen);
+    }
+
+    let unread_block = if unread.is_empty() {
+        "(No new board messages)".to_string()
+    } else {
+        unread
+            .iter()
+            .map(|m| format!("#{} [{}] ({}): {}", m.seq, m.sender, m.kind, m.content))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let roster_block = if swarm.workers.is_empty() {
+        "- (No workers)".to_string()
+    } else {
+        swarm
+            .workers
+            .iter()
+            .map(|w| {
+                let summary = w
+                    .last_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(no summary yet)");
+                format!(
+                    "- `@{}` | status: `{}` | role: {} | summary: {}",
+                    w.roster_name, w.status, w.role, summary
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut worker_outputs = Vec::new();
+    for w in &swarm.workers {
+        if w.status == "working" {
+            continue;
+        }
+        let latest_reply = rt
+            .db
+            .list_messages(&w.thread_id, 200)
+            .ok()
+            .and_then(|msgs| {
+                msgs.into_iter()
+                    .rev()
+                    .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
+                    .map(|m| m.content)
+            });
+        if let Some(reply) = latest_reply {
+            worker_outputs.push(format!(
+                "### @{} ({}, status: {})\n{}",
+                w.roster_name,
+                w.role,
+                w.status,
+                truncate_summary(&reply, 2000)
+            ));
+        }
+    }
+    let outputs_block = if worker_outputs.is_empty() {
+        "(No completed worker outputs yet)".to_string()
+    } else {
+        worker_outputs.join("\n\n")
+    };
+
+    let wakeup_prompt = format!(
+        "[Internal Swarm Coordinator Wakeup — Swarm `{}` (id: `{}`)]\n\
+         Swarm Goal: {}\n\
+         Active working workers: {} / {}\n\n\
+         ## Current Roster Status\n\
+         {}\n\n\
+         ## Unread Swarm Board Messages\n\
+         {}\n\n\
+         ## Worker Latest Responses\n\
+         {}\n\n\
+         ## Coordinator Next Steps\n\
+         - Synthesize all workers' outputs clearly and report the complete answer directly to the user in this main thread.\n\
+         - Call `jarvis_swarm_read_worker` first if any worker summary is truncated or needs deeper inspection.\n\
+         - If all work is verified and complete, call `jarvis_swarm_update_status` with `swarm_id: \"{}\"` and `status: \"completed\"`, and post a brief `[done]` summary to the board (without `@` mentions).\n\
+         - If any worker errored or needs follow-up, steer it via `jarvis_swarm_post` or explain the blocker clearly to the user.",
+        swarm.title,
+        swarm.id,
+        swarm.goal,
+        working_count,
+        total_workers,
+        roster_block,
+        unread_block,
+        outputs_block,
+        swarm.id,
+    );
+
+    info!(
+        swarm_id = %swarm.id,
+        coordinator_thread_id = %coord_tid,
+        working_count,
+        total_workers,
+        latest_seq,
+        force_immediate,
+        "Waking swarm coordinator on main thread"
+    );
+
+    if let Err(err) = rt
+        .trigger_internal_continuation(
+            "jarvis",
+            &coord_tid,
+            wakeup_prompt,
+            "swarm_wakeup",
+            CorrelationContext::root(),
+        )
+        .await
+    {
+        warn!(
+            swarm_id = %swarm.id,
+            coordinator_thread_id = %coord_tid,
+            %err,
+            "Failed to trigger swarm coordinator wakeup"
+        );
+    }
 }
 
 fn trigger_worker_turn<'a>(
@@ -887,9 +1218,10 @@ fn trigger_worker_turn<'a>(
             ));
         }
 
-        // If the worker did not explicitly post via `jarvis_swarm_post`, post a concise update
-        // mentioning `@coordinator` so the shared board stays alive and readable.
-        if !already_posted && next_status != "stopped" {
+        // If the worker did not explicitly post via `jarvis_swarm_post` (or hit an error),
+        // post a concise update mentioning `@coordinator` so the shared board stays alive
+        // and readable, then schedule reactive coordinator wakeup.
+        if (!already_posted || next_status == "error") && next_status != "stopped" {
             let board_text = if next_status == "error" {
                 format!("@coordinator [error] {summary_text}")
             } else if summary_text.to_ascii_lowercase().contains("@coordinator") {
@@ -900,14 +1232,23 @@ fn trigger_worker_turn<'a>(
             } else {
                 format!("@coordinator {summary_text}")
             };
-            let _ = post_board_message(
+            let _ = post_board_message_internal(
                 &rt_watch,
                 &swarm_id,
                 &roster_name,
                 &board_text,
                 auto_kind,
+                false,
             )
             .await;
+        }
+
+        if next_status != "stopped" {
+            schedule_coordinator_wakeup(
+                Arc::clone(&rt_watch),
+                swarm_id.clone(),
+                next_status == "error",
+            );
         }
     });
 
@@ -1002,6 +1343,29 @@ pub async fn delete_swarm(
 
     let deleted = rt.db.delete_swarm(swarm_id)?;
     if deleted.is_some() {
+        for worker in &existing.workers {
+            if existing.coordinator_thread_id.as_deref() == Some(worker.thread_id.as_str()) {
+                continue;
+            }
+            if let Ok(Some(thread)) = rt.db.get_thread(&worker.thread_id) {
+                if let Some(ref sid) = thread.harness_session_id {
+                    if let Err(err) = rt.harness.delete_session(sid).await {
+                        warn!(
+                            swarm_id = %swarm_id,
+                            thread_id = %worker.thread_id,
+                            session_id = %sid,
+                            %err,
+                            "Failed to delete harness session for deleted swarm worker thread"
+                        );
+                    }
+                }
+            }
+            let _ = rt.db.delete_thread(&worker.thread_id);
+            crate::attachments::delete_thread_attachments(
+                &rt.cfg.daemon.db_path,
+                &worker.thread_id,
+            );
+        }
         let _ = rt.bus.publish(BusEvent::new(
             format!("swarm.{swarm_id}.updated"),
             EventKind::SwarmUpdated,
@@ -1059,5 +1423,273 @@ mod tests {
         let long = sanitize_roster_name("super-long-worker-roster-name-exceeding-limit");
         assert!(long.len() <= 24);
         assert!(long.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn coordinator_wakeup_coalescing_and_post_rules() {
+        // 1 of 2 workers done -> do not wake yet (coalesce)
+        assert!(!should_wake_coordinator("active", 1, 4, 2, false));
+
+        // 2 of 2 workers done -> wake coordinator
+        assert!(should_wake_coordinator("active", 0, 5, 2, false));
+
+        // Nothing new since last coordinator wakeup -> do not re-wake
+        assert!(!should_wake_coordinator("active", 0, 5, 5, false));
+
+        // Worker error while sibling is still working -> wake immediately
+        assert!(should_wake_coordinator("active", 1, 5, 2, true));
+
+        // Non-active swarm never wakes
+        assert!(!should_wake_coordinator("completed", 0, 6, 2, true));
+        assert!(!should_wake_coordinator("paused", 0, 6, 2, false));
+
+        // User mentioning @coordinator -> wake immediately (even if workers are active)
+        let user_mentions = parse_swarm_mentions("@coordinator give me an update");
+        assert_eq!(
+            board_post_coordinator_wake_mode("user", &user_mentions, "@coordinator give me an update", "user_steer"),
+            Some(true)
+        );
+        assert!(should_wake_coordinator("active", 2, 6, 2, true));
+
+        // Coordinator's own post -> never wakes itself
+        let coord_mentions = parse_swarm_mentions("@coordinator note to self and @all");
+        assert_eq!(
+            board_post_coordinator_wake_mode("coordinator", &coord_mentions, "@coordinator note to self and @all", "update"),
+            None
+        );
+
+        // Worker posting [done] -> coalesced (force_immediate = false)
+        let done_mentions = parse_swarm_mentions("@coordinator [done] API landed");
+        assert_eq!(
+            board_post_coordinator_wake_mode("backend", &done_mentions, "@coordinator [done] API landed", "done"),
+            Some(false)
+        );
+
+        // Worker asking @coordinator a mid-turn question (not done) -> wake immediately
+        let question_mentions = parse_swarm_mentions("@coordinator should we use Postgres or SQLite?");
+        assert_eq!(
+            board_post_coordinator_wake_mode("backend", &question_mentions, "@coordinator should we use Postgres or SQLite?", "update"),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_swarm_cleans_up_worker_threads_and_preserves_coordinator_thread() {
+        use crate::bus::EventBus;
+        use crate::db::Database;
+        use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+        use crate::mcp_store::McpStore;
+        use crate::wiki::KnowledgeBase;
+        use async_trait::async_trait;
+        use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+
+        struct RecordingHarness {
+            deleted_sessions: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl AgentHarness for RecordingHarness {
+            fn name(&self) -> &str {
+                "copilot"
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    filesystem: false,
+                    shell: false,
+                    mcp: false,
+                    subagents: false,
+                    streaming: false,
+                    approvals: false,
+                    clarifications: false,
+                    infinite_sessions: false,
+                }
+            }
+            async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+                Ok(Vec::new())
+            }
+            async fn send_turn(
+                &self,
+                req: HarnessTurnRequest,
+                _tx: mpsc::UnboundedSender<HarnessEvent>,
+            ) -> Result<HarnessTurnResult> {
+                Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "ok".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                })
+            }
+            async fn respond_permission(
+                &self,
+                _: &str,
+                _: bool,
+                _: &str,
+                _: Option<String>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn configure_session(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_user_input(
+                &self,
+                _: &str,
+                _: String,
+                _: bool,
+                _: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_tool_invocation(
+                &self,
+                _: &str,
+                _: bool,
+                _: String,
+                _: Option<String>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_session(&self, session_id: &str) -> Result<()> {
+                self.deleted_sessions
+                    .lock()
+                    .unwrap()
+                    .push(session_id.to_string());
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("jarvis-swarm-del-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+        let jarvis_dir = dir.join("agents").join("jarvis");
+        std::fs::create_dir_all(&jarvis_dir).unwrap();
+        std::fs::write(
+            jarvis_dir.join("AGENT.md"),
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+        let deleted_sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let harness: Arc<dyn AgentHarness> = Arc::new(RecordingHarness {
+            deleted_sessions: Arc::clone(&deleted_sessions),
+        });
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db.clone(),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            agents,
+        ));
+
+        let coord_thread = db.create_thread("jarvis", "Main Coordinator Chat").unwrap();
+        db.set_thread_harness_session_id(&coord_thread.id, Some("sess-coordinator"))
+            .unwrap();
+
+        let detail = create_swarm(
+            &rt,
+            CreateSwarmRequest {
+                title: Some("Cleanup Test Swarm".to_string()),
+                goal: "Test deleting worker threads".to_string(),
+                coordinator_thread_id: Some(coord_thread.id.clone()),
+                working_directory: Some(dir.to_string_lossy().to_string()),
+                workers: Vec::new(),
+                auto_start_coordinator: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let w1 = add_worker(
+            &rt,
+            &detail.swarm.id,
+            AddSwarmWorkerRequest {
+                roster_name: "backend".to_string(),
+                agent_id: Some("jarvis".to_string()),
+                role: Some("Backend".to_string()),
+                model: None,
+                workspace_mode: Some("inherit".to_string()),
+                brief: None,
+            },
+        )
+        .await
+        .unwrap();
+        let w2 = add_worker(
+            &rt,
+            &detail.swarm.id,
+            AddSwarmWorkerRequest {
+                roster_name: "frontend".to_string(),
+                agent_id: Some("jarvis".to_string()),
+                role: Some("Frontend".to_string()),
+                model: None,
+                workspace_mode: Some("inherit".to_string()),
+                brief: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Also add a worker row pointing at coordinator_thread_id to verify the preservation guard.
+        let _coord_worker = db
+            .add_swarm_worker(
+                &detail.swarm.id,
+                "coord-guard",
+                "jarvis",
+                "Coordinator",
+                None,
+                "inherit",
+                None,
+                &coord_thread.id,
+            )
+            .unwrap();
+
+        db.set_thread_harness_session_id(&w1.thread_id, Some("sess-worker-1"))
+            .unwrap();
+        let w1_attachments_dir = dir.join("attachments").join(&w1.thread_id);
+        std::fs::create_dir_all(&w1_attachments_dir).unwrap();
+        std::fs::write(w1_attachments_dir.join("note.txt"), b"temp").unwrap();
+
+        assert!(db.get_thread(&w1.thread_id).unwrap().is_some());
+        assert!(db.get_thread(&w2.thread_id).unwrap().is_some());
+        assert!(db.get_thread(&coord_thread.id).unwrap().is_some());
+
+        let deleted = delete_swarm(&rt, &detail.swarm.id).await.unwrap();
+        assert!(deleted.is_some());
+        assert!(db.get_swarm(&detail.swarm.id).unwrap().is_none());
+
+        // Worker threads must be deleted along with their harness sessions & attachments
+        assert!(db.get_thread(&w1.thread_id).unwrap().is_none());
+        assert!(db.get_thread(&w2.thread_id).unwrap().is_none());
+        assert!(!w1_attachments_dir.exists());
+
+        // Coordinator thread and its harness session must be preserved
+        assert!(db.get_thread(&coord_thread.id).unwrap().is_some());
+        let recorded = deleted_sessions.lock().unwrap().clone();
+        assert_eq!(recorded, vec!["sess-worker-1".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -239,6 +239,58 @@ const WorkerToolBatch: React.FC<{ tools: MessageRecord[] }> = ({ tools }) => {
   );
 };
 
+const RefreshIcon: React.FC<{ spinning?: boolean }> = ({ spinning = false }) => (
+  <svg
+    width="13"
+    height="13"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={spinning ? "swarm-spin" : undefined}
+    aria-hidden="true"
+  >
+    <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+    <path d="M21 3v5h-5" />
+  </svg>
+);
+
+const TrashIcon: React.FC = () => (
+  <svg
+    width="13"
+    height="13"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M3 6h18" />
+    <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+  </svg>
+);
+
+const FolderIcon: React.FC = () => (
+  <svg
+    width="11"
+    height="11"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+  </svg>
+);
+
 export interface SwarmBoardProps {
   agents: AgentSummary[];
   availableModels?: string[];
@@ -249,6 +301,11 @@ export interface SwarmBoardProps {
   onOpenThread: (threadId: string) => void;
   onSwarmsLoaded?: (swarms: SwarmRecord[]) => void;
 }
+
+type StageView =
+  | { kind: "board" }
+  | { kind: "coordinator" }
+  | { kind: "worker"; workerId: string };
 
 interface WorkerDraft {
   key: string;
@@ -288,6 +345,13 @@ function sanitizeRosterName(raw: string): string {
     .slice(0, 24);
 }
 
+function getPathBasename(rawPath: string): string {
+  const cleaned = rawPath.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
 function formatClockTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
@@ -315,6 +379,23 @@ function normalizeWorkerStatus(
   if (s === "error") return "error";
   if (s === "stopped") return "stopped";
   return "waiting";
+}
+
+function formatWorkerCompactStatus(
+  status: "working" | "waiting" | "done" | "error" | "stopped"
+): string {
+  switch (status) {
+    case "working":
+      return "Working";
+    case "done":
+      return "Done";
+    case "error":
+      return "Err";
+    case "stopped":
+      return "Stop";
+    default:
+      return "Wait";
+  }
 }
 
 function extractMentions(msg: SwarmMessageRecord): string[] {
@@ -380,15 +461,18 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Worker inspector state
-  const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
-  const [inspectorMessages, setInspectorMessages] = useState<MessageRecord[]>([]);
-  const [inspectorLoading, setInspectorLoading] = useState(false);
-  const [workerSteerText, setWorkerSteerText] = useState("");
-  const [sendingWorkerSteer, setSendingWorkerSteer] = useState(false);
-  const [copiedInspectorMsgId, setCopiedInspectorMsgId] = useState<string | null>(null);
-  const inspectorFeedRef = useRef<HTMLDivElement | null>(null);
-  const prevInspectorCountRef = useRef(0);
+  // 2-pane Main Stage view state
+  const [stageView, setStageView] = useState<StageView>({ kind: "board" });
+  const [goalExpanded, setGoalExpanded] = useState(false);
+
+  // Active thread view state (shared by Coordinator & Worker stage views)
+  const [threadMessages, setThreadMessages] = useState<MessageRecord[]>([]);
+  const [threadLoading, setThreadLoading] = useState(false);
+  const [threadSteerText, setThreadSteerText] = useState("");
+  const [sendingThreadSteer, setSendingThreadSteer] = useState(false);
+  const [copiedThreadMsgId, setCopiedThreadMsgId] = useState<string | null>(null);
+  const threadFeedRef = useRef<HTMLDivElement | null>(null);
+  const prevThreadCountRef = useRef(0);
 
   // Topbar actions
   const [updatingStatus, setUpdatingStatus] = useState(false);
@@ -404,7 +488,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const prevMsgCountRef = useRef(0);
 
-  // Inline "+ Add Worker" form in Roster
+  // Add Worker modal
   const [addWorkerOpen, setAddWorkerOpen] = useState(false);
   const [newWorkerName, setNewWorkerName] = useState("");
   const [newWorkerAgentId, setNewWorkerAgentId] = useState("jarvis");
@@ -454,17 +538,60 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   );
 
   const selectedWorker = useMemo<SwarmWorkerRecord | null>(() => {
-    if (!selectedWorkerId || !activeSwarm) return null;
-    return activeSwarm.workers.find((w) => w.id === selectedWorkerId) ?? null;
-  }, [selectedWorkerId, activeSwarm]);
+    if (stageView.kind !== "worker" || !activeSwarm) return null;
+    return activeSwarm.workers.find((w) => w.id === stageView.workerId) ?? null;
+  }, [stageView, activeSwarm]);
 
-  // Clear selected worker if it no longer exists in the active swarm
-  useEffect(() => {
-    if (selectedWorkerId && activeSwarm && !activeSwarm.workers.some((w) => w.id === selectedWorkerId)) {
-      setSelectedWorkerId(null);
-      setInspectorMessages([]);
+  // Active thread metadata when Main Stage is in Coordinator or Worker view
+  const activeStageThread = useMemo(() => {
+    if (!activeSwarm) return null;
+    if (stageView.kind === "coordinator") {
+      return {
+        kind: "coordinator" as const,
+        key: `coord:${activeSwarm.id}`,
+        threadId: activeSwarm.coordinator_thread_id ?? null,
+        rosterName: "coordinator",
+        role: "Mission Coordinator",
+        agentId: null as string | null,
+        model: null as string | null,
+        worktreePath: null as string | null,
+        isWorktree: false,
+        status: normalizeSwarmStatus(activeSwarm.status),
+        isWorking: false,
+        worker: null as SwarmWorkerRecord | null,
+      };
     }
-  }, [selectedWorkerId, activeSwarm]);
+    if (stageView.kind === "worker" && selectedWorker) {
+      const wStatus = normalizeWorkerStatus(selectedWorker.status);
+      return {
+        kind: "worker" as const,
+        key: `worker:${selectedWorker.id}`,
+        threadId: selectedWorker.thread_id,
+        rosterName: selectedWorker.roster_name,
+        role: selectedWorker.role,
+        agentId: selectedWorker.agent_id,
+        model: selectedWorker.model ?? null,
+        worktreePath: selectedWorker.worktree_path ?? null,
+        isWorktree: selectedWorker.workspace_mode === "worktree" || Boolean(selectedWorker.worktree_path),
+        status: wStatus,
+        isWorking: wStatus === "working",
+        worker: selectedWorker,
+      };
+    }
+    return null;
+  }, [activeSwarm, stageView, selectedWorker]);
+
+  // Fall back to board if selected worker no longer exists in the active swarm
+  useEffect(() => {
+    if (
+      stageView.kind === "worker" &&
+      activeSwarm &&
+      !activeSwarm.workers.some((w) => w.id === stageView.workerId)
+    ) {
+      setStageView({ kind: "board" });
+      setThreadMessages([]);
+    }
+  }, [stageView, activeSwarm]);
 
   const refreshSwarmsList = useCallback(
     async (silent = false) => {
@@ -517,15 +644,15 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     [onSwarmsLoaded]
   );
 
-  const refreshInspector = useCallback(async (threadId: string, silent = false) => {
-    if (!silent) setInspectorLoading(true);
+  const refreshThreadMessages = useCallback(async (threadId: string, silent = false) => {
+    if (!silent) setThreadLoading(true);
     try {
       const msgs = await jarvisClient.listMessages(threadId);
-      setInspectorMessages(msgs);
+      setThreadMessages(msgs);
     } catch {
       // Keep previous messages on transient error
     } finally {
-      if (!silent) setInspectorLoading(false);
+      if (!silent) setThreadLoading(false);
     }
   }, []);
 
@@ -533,7 +660,8 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   useEffect(() => {
     if (!initialSwarmId) return;
     setSelectedSwarmId(initialSwarmId);
-    setSelectedWorkerId(null);
+    setStageView({ kind: "board" });
+    setGoalExpanded(false);
     setConfirmDelete(false);
   }, [initialSwarmId, selectionNonce]);
 
@@ -546,8 +674,8 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   useEffect(() => {
     if (!selectedSwarmId) {
       setDetail(null);
-      setSelectedWorkerId(null);
-      setInspectorMessages([]);
+      setStageView({ kind: "board" });
+      setThreadMessages([]);
       return;
     }
     setConfirmDelete(false);
@@ -555,92 +683,104 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSwarmId, selectionNonce, swarmRevision, refreshActiveSwarm]);
 
-  // Load inspector messages when selected worker changes or swarmRevision ticks
+  // Reset thread view state when switching between coordinator/workers
+  const activeStageKey = activeStageThread?.key ?? null;
+  const activeStageThreadId = activeStageThread?.threadId ?? null;
+
   useEffect(() => {
-    if (!selectedWorker?.thread_id) {
-      setInspectorMessages([]);
+    setThreadSteerText("");
+    setThreadMessages([]);
+    prevThreadCountRef.current = 0;
+  }, [activeStageKey]);
+
+  // Load thread messages when viewing Coordinator or Worker thread, or when swarmRevision ticks
+  useEffect(() => {
+    if (!activeStageThreadId) {
+      setThreadMessages([]);
       return;
     }
-    void refreshInspector(selectedWorker.thread_id, inspectorMessages.length > 0);
+    void refreshThreadMessages(activeStageThreadId, threadMessages.length > 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedWorker?.thread_id, swarmRevision, refreshInspector]);
+  }, [activeStageThreadId, swarmRevision, refreshThreadMessages]);
 
-  // Reset Quick Steer draft and scroll tracking when switching worker
+  // Auto-scroll thread stream when new messages arrive
   useEffect(() => {
-    setWorkerSteerText("");
-    prevInspectorCountRef.current = 0;
-  }, [selectedWorkerId]);
-
-  // Auto-scroll worker inspector thread stream when new messages arrive
-  useEffect(() => {
-    const el = inspectorFeedRef.current;
+    const el = threadFeedRef.current;
     if (!el) return;
-    const prevCount = prevInspectorCountRef.current;
-    prevInspectorCountRef.current = inspectorMessages.length;
-    if (inspectorMessages.length > prevCount) {
+    const prevCount = prevThreadCountRef.current;
+    prevThreadCountRef.current = threadMessages.length;
+    if (threadMessages.length > prevCount) {
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (prevCount === 0 || dist < 120) {
+      if (prevCount === 0 || dist < 140) {
         el.scrollTo({ top: el.scrollHeight, behavior: prevCount === 0 ? "auto" : "smooth" });
       }
     }
-  }, [inspectorMessages.length, selectedWorkerId]);
+  }, [threadMessages.length, activeStageKey]);
 
-  const inspectorSegments = useMemo(
-    () => groupWorkerMessages(inspectorMessages.slice(-40)),
-    [inspectorMessages]
+  const threadSegments = useMemo(
+    () => groupWorkerMessages(threadMessages.slice(-80)),
+    [threadMessages]
   );
 
-  // Gentle 2.5s polling ONLY while active swarm has at least one worker in "working" status
+  // Gentle 2.5s polling while active swarm has a working worker or coordinator auto-planning
   const hasWorkingWorker = useMemo(
     () => Boolean(activeSwarm?.workers.some((w) => normalizeWorkerStatus(w.status) === "working")),
     [activeSwarm]
   );
+  const activeSwarmNormStatus = activeSwarm ? normalizeSwarmStatus(activeSwarm.status) : "active";
+  const shouldPoll =
+    Boolean(selectedSwarmId) &&
+    (hasWorkingWorker ||
+      (stageView.kind === "coordinator" && activeSwarmNormStatus === "active"));
 
   useEffect(() => {
-    if (!selectedSwarmId || !hasWorkingWorker) return;
+    if (!selectedSwarmId || !shouldPoll) return;
     const id = window.setInterval(() => {
       void refreshActiveSwarm(selectedSwarmId, true);
-      if (selectedWorker?.thread_id) {
-        void refreshInspector(selectedWorker.thread_id, true);
+      if (activeStageThreadId) {
+        void refreshThreadMessages(activeStageThreadId, true);
       }
     }, 2500);
     return () => window.clearInterval(id);
-  }, [selectedSwarmId, hasWorkingWorker, selectedWorker?.thread_id, refreshActiveSwarm, refreshInspector]);
+  }, [selectedSwarmId, shouldPoll, activeStageThreadId, refreshActiveSwarm, refreshThreadMessages]);
 
-  // Auto-scroll message feed when new messages arrive if near bottom
+  // Auto-scroll shared board feed when new messages arrive if near bottom
   useEffect(() => {
+    if (stageView.kind !== "board") return;
     const el = feedRef.current;
     if (!el) return;
     const prevCount = prevMsgCountRef.current;
     prevMsgCountRef.current = messages.length;
     if (messages.length > prevCount) {
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (prevCount === 0 || distanceFromBottom < 120) {
+      if (prevCount === 0 || distanceFromBottom < 140) {
         el.scrollTo({ top: el.scrollHeight, behavior: prevCount === 0 ? "auto" : "smooth" });
         setShowJumpLatest(false);
       } else {
         setShowJumpLatest(true);
       }
     }
-  }, [messages.length, selectedSwarmId]);
+  }, [messages.length, selectedSwarmId, stageView.kind]);
 
-  // Reset scroll tracking when switching swarms
+  // Reset board scroll tracking when switching swarms or returning to board
   useEffect(() => {
     prevMsgCountRef.current = 0;
     setShowJumpLatest(false);
-  }, [selectedSwarmId]);
+  }, [selectedSwarmId, stageView.kind]);
 
-  // Close Launch modal on Escape
+  // Close Launch or Add Worker modal on Escape
   useEffect(() => {
-    if (!launchOpen) return;
+    if (!launchOpen && !addWorkerOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !launching) setLaunchOpen(false);
+      if (e.key !== "Escape") return;
+      if (launchOpen && !launching) setLaunchOpen(false);
+      if (addWorkerOpen && !addingWorker) setAddWorkerOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [launchOpen, launching]);
+  }, [launchOpen, launching, addWorkerOpen, addingWorker]);
 
-  // KPI metrics for active swarm
+  // Inline mission stats
   const kpis = useMemo(() => {
     const workers = activeSwarm?.workers ?? [];
     let working = 0;
@@ -665,6 +805,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
   const insertMentionIntoComposer = useCallback((target: string) => {
     const tag = `@${target.replace(/^@/, "")} `;
+    setStageView({ kind: "board" });
     setComposerText((prev) => {
       if (!prev.trim()) return tag;
       if (prev.endsWith(" ") || prev.endsWith("\n")) return `${prev}${tag}`;
@@ -706,7 +847,6 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     setLaunchWorkers((prev) => {
       const next = [...prev, createEmptyDraft(prev.length)];
       if (prev.length === 0) {
-        // When user starts manually pre-configuring workers, let them opt into auto-plan explicitly
         setLaunchAutoPlan(false);
       }
       return next;
@@ -758,8 +898,9 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       const created = await jarvisClient.createSwarm(payload);
       setDetail(created);
       setSelectedSwarmId(created.swarm.id);
-      setSelectedWorkerId(null);
-      setInspectorMessages([]);
+      setStageView({ kind: "board" });
+      setGoalExpanded(false);
+      setThreadMessages([]);
       setSwarms((prev) => {
         const next = [created.swarm, ...prev.filter((s) => s.id !== created.swarm.id)];
         onSwarmsLoaded?.(next);
@@ -804,8 +945,8 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       const removedId = activeSwarm.id;
       await jarvisClient.deleteSwarm(removedId);
       setConfirmDelete(false);
-      setSelectedWorkerId(null);
-      setInspectorMessages([]);
+      setStageView({ kind: "board" });
+      setThreadMessages([]);
       setSwarms((prev) => {
         const next = prev.filter((s) => s.id !== removedId);
         onSwarmsLoaded?.(next);
@@ -861,7 +1002,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       setNewWorkerBrief("");
       setAddWorkerOpen(false);
       await refreshActiveSwarm(activeSwarm.id, true);
-      setSelectedWorkerId(created.id);
+      setStageView({ kind: "worker", workerId: created.id });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add worker");
     } finally {
@@ -888,11 +1029,13 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         const already = prev.messages.some((m) => m.id === posted.id);
         const nextMsgs = already ? prev.messages : [...prev.messages, posted];
         return {
-          swarm: { ...prev.swarm, message_count: Math.max(prev.swarm.message_count + 1, nextMsgs.length) },
+          swarm: {
+            ...prev.swarm,
+            message_count: Math.max(prev.swarm.message_count + 1, nextMsgs.length),
+          },
           messages: nextMsgs,
         };
       });
-      // Refresh shortly to pick up woken worker status transitions
       void refreshActiveSwarm(activeSwarm.id, true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to post message");
@@ -908,18 +1051,18 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     }
   };
 
-  const handleQuickSteerWorker = async (e?: React.FormEvent) => {
+  const handleQuickSteerActiveTarget = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!activeSwarm || !selectedWorker || sendingWorkerSteer) return;
-    const raw = workerSteerText.trim();
+    if (!activeSwarm || !activeStageThread || sendingThreadSteer) return;
+    const raw = threadSteerText.trim();
     if (!raw) return;
-    const mentionTag = `@${selectedWorker.roster_name}`;
+    const mentionTag = `@${activeStageThread.rosterName}`;
     const alreadyMentions =
       raw.toLowerCase().startsWith(mentionTag.toLowerCase()) ||
       raw.toLowerCase().startsWith("@all");
     const content = alreadyMentions ? raw : `${mentionTag} ${raw}`;
 
-    setSendingWorkerSteer(true);
+    setSendingThreadSteer(true);
     setError(null);
     try {
       const posted = await jarvisClient.postSwarmMessage(activeSwarm.id, {
@@ -927,7 +1070,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         content,
         kind: "user_steer",
       });
-      setWorkerSteerText("");
+      setThreadSteerText("");
       setDetail((prev) => {
         if (!prev || prev.swarm.id !== activeSwarm.id) return prev;
         const already = prev.messages.some((m) => m.id === posted.id);
@@ -941,22 +1084,25 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         };
       });
       void refreshActiveSwarm(activeSwarm.id, true);
-      window.setTimeout(() => {
-        void refreshInspector(selectedWorker.thread_id, true);
-      }, 350);
+      if (activeStageThread.threadId) {
+        const targetTid = activeStageThread.threadId;
+        window.setTimeout(() => {
+          void refreshThreadMessages(targetTid, true);
+        }, 350);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to message worker");
+      setError(err instanceof Error ? err.message : `Failed to message ${mentionTag}`);
     } finally {
-      setSendingWorkerSteer(false);
+      setSendingThreadSteer(false);
     }
   };
 
-  const handleCopyInspectorMsg = async (msgId: string, text: string) => {
+  const handleCopyThreadMsg = async (msgId: string, text: string) => {
     try {
       await navigator.clipboard?.writeText(text);
-      setCopiedInspectorMsgId(msgId);
+      setCopiedThreadMsgId(msgId);
       window.setTimeout(() => {
-        setCopiedInspectorMsgId((prev) => (prev === msgId ? null : prev));
+        setCopiedThreadMsgId((prev) => (prev === msgId ? null : prev));
       }, 1400);
     } catch {
       // Clipboard unavailable
@@ -965,21 +1111,27 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
   const handleMentionClick = (mention: string) => {
     const clean = mention.replace(/^@/, "").toLowerCase();
+    if (clean === "coordinator") {
+      setStageView({ kind: "coordinator" });
+      return;
+    }
     const matched = activeSwarm?.workers.find((w) => w.roster_name.toLowerCase() === clean);
     if (matched) {
-      setSelectedWorkerId(matched.id);
+      setStageView({ kind: "worker", workerId: matched.id });
     } else {
       insertMentionIntoComposer(mention);
     }
   };
 
-  const activeSwarmNormStatus = activeSwarm ? normalizeSwarmStatus(activeSwarm.status) : "active";
+  const folderBasename = activeSwarm?.working_directory
+    ? getPathBasename(activeSwarm.working_directory)
+    : "";
 
   return (
     <div className="swarm-board">
-      {/* Top Bar: Swarm selector + New Swarm + Status Controls */}
-      <div className="swarm-topbar">
-        <div className="swarm-selector-group">
+      {/* Compact Single-Row Mission Toolbar (~44px) */}
+      <div className="swarm-toolbar">
+        <div className="swarm-toolbar-left">
           {swarms.length > 0 && (
             <div className="swarm-select-wrap">
               <span
@@ -991,14 +1143,15 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                 value={selectedSwarmId ?? ""}
                 onChange={(e) => {
                   setSelectedSwarmId(e.target.value || null);
-                  setSelectedWorkerId(null);
+                  setStageView({ kind: "board" });
+                  setGoalExpanded(false);
                   setConfirmDelete(false);
                 }}
                 aria-label="Select swarm"
               >
                 {swarms.map((sw) => (
                   <option key={sw.id} value={sw.id}>
-                    {sw.title} ({sw.workers.length}w · {normalizeSwarmStatus(sw.status)})
+                    {sw.title}
                   </option>
                 ))}
               </select>
@@ -1010,19 +1163,53 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
           <button
             type="button"
-            className="btn-primary btn-xs-pad"
+            className="btn-primary swarm-new-btn"
             onClick={() => handleOpenLaunchModal()}
+            title="Launch a new multi-agent swarm"
           >
-            + New Swarm
+            + New
           </button>
         </div>
 
         {activeSwarm && (
-          <div className="swarm-actions-group">
+          <div className="swarm-inline-stats" aria-label="Swarm mission metrics">
+            <span className={kpis.working > 0 ? "is-working" : ""}>
+              {kpis.working} working
+            </span>
+            <span className="swarm-stat-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className={kpis.done > 0 ? "is-done" : ""}>
+              {kpis.done} done
+            </span>
+            <span className="swarm-stat-sep" aria-hidden="true">
+              ·
+            </span>
+            <span>
+              {kpis.messages} {kpis.messages === 1 ? "post" : "posts"}
+            </span>
+            {kpis.worktrees > 0 && (
+              <>
+                <span className="swarm-stat-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className="is-worktree"
+                  title={`${kpis.worktrees} isolated git worktree${kpis.worktrees === 1 ? "" : "s"}`}
+                >
+                  {kpis.worktrees} wt
+                </span>
+              </>
+            )}
+          </div>
+        )}
+
+        {activeSwarm && (
+          <div className="swarm-toolbar-actions">
             {activeSwarmNormStatus === "active" && (
               <button
                 type="button"
-                className="btn-secondary-sm"
+                className="swarm-tb-btn"
                 disabled={updatingStatus}
                 onClick={() => void handleUpdateSwarmStatus("paused")}
               >
@@ -1032,7 +1219,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
             {(activeSwarmNormStatus === "paused" || activeSwarmNormStatus === "completed") && (
               <button
                 type="button"
-                className="btn-secondary-sm"
+                className="swarm-tb-btn"
                 disabled={updatingStatus}
                 onClick={() => void handleUpdateSwarmStatus("active")}
               >
@@ -1042,7 +1229,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
             {activeSwarmNormStatus !== "completed" && (
               <button
                 type="button"
-                className="btn-secondary-sm"
+                className="swarm-tb-btn"
                 disabled={updatingStatus}
                 onClick={() => void handleUpdateSwarmStatus("completed")}
               >
@@ -1050,14 +1237,14 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
               </button>
             )}
             {confirmDelete ? (
-              <>
+              <div className="swarm-delete-confirm">
                 <button
                   type="button"
                   className="btn-stop btn-xs"
                   disabled={deleting}
                   onClick={() => void handleDeleteSwarm()}
                 >
-                  {deleting ? "Deleting…" : "Confirm Delete"}
+                  {deleting ? "Deleting…" : "Confirm"}
                 </button>
                 <button
                   type="button"
@@ -1067,45 +1254,21 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                 >
                   Cancel
                 </button>
-              </>
+              </div>
             ) : (
               <button
                 type="button"
-                className="btn-danger-ghost btn-xs"
+                className="swarm-icon-btn is-danger"
                 onClick={() => setConfirmDelete(true)}
+                title="Delete swarm"
+                aria-label="Delete swarm"
               >
-                Delete
+                <TrashIcon />
               </button>
             )}
           </div>
         )}
       </div>
-
-      {/* KPI Strip */}
-      {activeSwarm && (
-        <div className="swarm-kpi-strip">
-          <div className={`swarm-kpi ${kpis.working > 0 ? "is-working" : ""}`}>
-            <span className="swarm-kpi-val">{kpis.working}</span>
-            <span className="swarm-kpi-label">Active Workers</span>
-          </div>
-          <div className="swarm-kpi">
-            <span className="swarm-kpi-val">{kpis.waiting}</span>
-            <span className="swarm-kpi-label">Waiting</span>
-          </div>
-          <div className={`swarm-kpi ${kpis.done > 0 ? "is-done" : ""}`}>
-            <span className="swarm-kpi-val">{kpis.done}</span>
-            <span className="swarm-kpi-label">Done</span>
-          </div>
-          <div className="swarm-kpi">
-            <span className="swarm-kpi-val">{kpis.messages}</span>
-            <span className="swarm-kpi-label">Messages</span>
-          </div>
-          <div className={`swarm-kpi ${kpis.worktrees > 0 ? "is-worktree" : ""}`}>
-            <span className="swarm-kpi-val">{kpis.worktrees}</span>
-            <span className="swarm-kpi-label">Worktrees</span>
-          </div>
-        </div>
-      )}
 
       {error && (
         <div className="swarm-error-banner" role="alert">
@@ -1120,7 +1283,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         </div>
       )}
 
-      {/* Main Content */}
+      {/* Main Content: Empty Hero or Spacious 2-Pane Mission Control */}
       {loadingList && swarms.length === 0 ? (
         <div className="swarm-empty-hero">
           <p className="muted">Loading swarms…</p>
@@ -1162,648 +1325,742 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
           </div>
         </div>
       ) : (
-        <div className={`swarm-grid ${selectedWorker ? "has-inspector" : ""}`}>
-          {/* LEFT PANE: Roster */}
-          <section className="swarm-pane swarm-roster-pane" aria-label="Swarm Roster">
-            <div className="swarm-pane-head">
-              <span className="swarm-pane-title">
-                Roster
-                <span className="swarm-pane-count">{activeSwarm.workers.length + 1}</span>
-              </span>
-              <span className={`swarm-status-pill status-${activeSwarmNormStatus}`}>
-                <span className={`swarm-dot status-${activeSwarmNormStatus}`} />
-                {activeSwarmNormStatus}
-              </span>
+        <div className="swarm-layout">
+          {/* LEFT RAIL (240px): Goal Card + Primary Board Nav + Slim Roster + Add Worker */}
+          <aside className="swarm-rail" aria-label="Swarm Navigation and Roster">
+            {/* Collapsible Goal Summary Card */}
+            <button
+              type="button"
+              className={`swarm-rail-goal ${goalExpanded ? "is-expanded" : ""}`}
+              onClick={() => setGoalExpanded((prev) => !prev)}
+              aria-expanded={goalExpanded}
+              title={goalExpanded ? "Click to collapse goal" : "Click to expand full goal"}
+            >
+              <div className="swarm-rail-goal-meta">
+                <span className={`swarm-status-pill status-${activeSwarmNormStatus}`}>
+                  <span className={`swarm-dot status-${activeSwarmNormStatus}`} />
+                  {activeSwarmNormStatus}
+                </span>
+                {folderBasename && (
+                  <span
+                    className="swarm-rail-cwd"
+                    title={activeSwarm.working_directory ?? undefined}
+                  >
+                    <FolderIcon />
+                    <span className="truncate">{folderBasename}</span>
+                  </span>
+                )}
+              </div>
+              <p className={`swarm-rail-goal-text ${goalExpanded ? "is-expanded" : ""}`}>
+                {activeSwarm.goal}
+              </p>
+            </button>
+
+            {/* Primary Nav Row: # Shared Board */}
+            <div className="swarm-rail-nav">
+              <button
+                type="button"
+                className={`swarm-nav-item ${stageView.kind === "board" ? "is-active" : ""}`}
+                onClick={() => setStageView({ kind: "board" })}
+              >
+                <span className="swarm-nav-hash" aria-hidden="true">
+                  #
+                </span>
+                <span className="swarm-nav-label">Shared Board</span>
+                <span className="swarm-nav-pill">{kpis.messages}</span>
+              </button>
             </div>
 
-            <div className="swarm-roster-scroll">
-              {/* Coordinator Card */}
-              <div className="swarm-coordinator-card">
-                <div className="swarm-worker-top">
-                  <div className="swarm-worker-name-row">
+            {/* Slim Roster List */}
+            <div className="swarm-rail-section-head">
+              <span>Roster</span>
+              <span className="swarm-pane-count">{activeSwarm.workers.length + 1}</span>
+            </div>
+
+            <div className="swarm-rail-roster">
+              {/* @coordinator slim row */}
+              <div
+                role="button"
+                tabIndex={0}
+                className={`swarm-roster-row is-coordinator ${
+                  stageView.kind === "coordinator" ? "is-active" : ""
+                }`}
+                onClick={() => setStageView({ kind: "coordinator" })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setStageView({ kind: "coordinator" });
+                  }
+                }}
+              >
+                <div className="swarm-roster-row-top">
+                  <div className="swarm-roster-row-name">
                     <span className={`swarm-dot status-${activeSwarmNormStatus}`} />
                     <span className="swarm-roster-badge is-coordinator">@coordinator</span>
                   </div>
-                  <span className="swarm-chip chip-agent">lead</span>
-                </div>
-                <div className="swarm-worker-role">
-                  Plans slices, delegates briefs, and synthesizes results across the roster.
-                </div>
-                <div className="swarm-worker-actions">
-                  <button
-                    type="button"
-                    className="swarm-mini-btn is-ping"
-                    onClick={() => insertMentionIntoComposer("coordinator")}
-                  >
-                    Ping @coordinator
-                  </button>
-                  {activeSwarm.coordinator_thread_id && (
-                    <button
-                      type="button"
-                      className="swarm-mini-btn"
-                      onClick={() => onOpenThread(activeSwarm.coordinator_thread_id!)}
-                    >
-                      Open Thread
-                    </button>
-                  )}
+                  <div className="swarm-roster-row-right">
+                    <span className="swarm-lead-tag">lead</span>
+                    {activeSwarm.coordinator_thread_id && (
+                      <button
+                        type="button"
+                        className="swarm-row-ext-btn"
+                        title="Open Coordinator in Chat"
+                        aria-label="Open Coordinator in Chat"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenThread(activeSwarm.coordinator_thread_id!);
+                        }}
+                      >
+                        ↗
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 
-              {/* Worker Cards */}
+              {/* Worker slim 2-line rows */}
               {activeSwarm.workers.map((worker) => {
                 const wStatus = normalizeWorkerStatus(worker.status);
-                const isSelected = selectedWorker?.id === worker.id;
+                const isSelected =
+                  stageView.kind === "worker" && stageView.workerId === worker.id;
                 const isWorktree = worker.workspace_mode === "worktree";
+                const subtitle = worker.role?.trim() || worker.agent_id;
 
                 return (
-                  <div
+                  <button
                     key={worker.id}
-                    role="button"
-                    tabIndex={0}
-                    className={`swarm-worker-card status-${wStatus} ${isSelected ? "selected" : ""}`}
-                    onClick={() =>
-                      setSelectedWorkerId((prev) => (prev === worker.id ? null : worker.id))
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setSelectedWorkerId((prev) => (prev === worker.id ? null : worker.id));
-                      }
-                    }}
+                    type="button"
+                    className={`swarm-roster-row is-worker status-${wStatus} ${
+                      isSelected ? "is-active" : ""
+                    }`}
+                    onClick={() => setStageView({ kind: "worker", workerId: worker.id })}
                   >
-                    <div className="swarm-worker-top">
-                      <div className="swarm-worker-name-row">
+                    <div className="swarm-roster-row-top">
+                      <div className="swarm-roster-row-name">
                         <span className={`swarm-dot status-${wStatus}`} />
                         <span className="swarm-roster-badge">@{worker.roster_name}</span>
                       </div>
-                      <span className={`swarm-worker-status-text status-${wStatus}`}>
-                        {wStatus}
+                      <span className={`swarm-compact-badge status-${wStatus}`}>
+                        {formatWorkerCompactStatus(wStatus)}
                       </span>
                     </div>
-
-                    {worker.role && <div className="swarm-worker-role">{worker.role}</div>}
-
-                    <div className="swarm-worker-chips">
-                      <span className="swarm-chip chip-agent" title={`Agent: ${worker.agent_id}`}>
-                        {worker.agent_id}
+                    <div className="swarm-roster-row-sub">
+                      <span className="swarm-roster-role truncate" title={subtitle}>
+                        {subtitle}
                       </span>
-                      {worker.model && (
-                        <span className="swarm-chip chip-model" title={`Model: ${worker.model}`}>
-                          {worker.model}
-                        </span>
-                      )}
                       {isWorktree && (
                         <span
-                          className="swarm-chip chip-worktree"
+                          className="swarm-wt-badge"
                           title={worker.worktree_path || "Isolated git worktree"}
                         >
-                          worktree
+                          wt
                         </span>
                       )}
                     </div>
-
-                    {worker.last_summary && (
-                      <div className="swarm-worker-summary" title={worker.last_summary}>
-                        {worker.last_summary}
-                      </div>
-                    )}
-
-                    <div className="swarm-worker-actions" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="swarm-mini-btn is-ping"
-                        onClick={() => insertMentionIntoComposer(worker.roster_name)}
-                      >
-                        Ping @{worker.roster_name}
-                      </button>
-                      <button
-                        type="button"
-                        className="swarm-mini-btn"
-                        onClick={() => onOpenThread(worker.thread_id)}
-                      >
-                        Thread
-                      </button>
-                      {wStatus === "working" && (
-                        <button
-                          type="button"
-                          className="swarm-mini-btn is-stop"
-                          disabled={stoppingWorkerId === worker.id}
-                          onClick={() => void handleStopWorker(worker)}
-                        >
-                          {stoppingWorkerId === worker.id ? "Stopping…" : "Stop"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  </button>
                 );
               })}
 
               {activeSwarm.workers.length === 0 && (
-                <div className="empty-hint" style={{ padding: "8px 4px" }}>
-                  No specialist workers recruited yet. Coordinator can spawn them automatically, or
-                  add one below.
+                <div className="swarm-rail-empty">
+                  No workers recruited yet. Coordinator can auto-plan or add one below.
                 </div>
               )}
             </div>
 
-            {/* Bottom "+ Add Worker" inline recruitment form */}
-            <div className="swarm-roster-footer">
-              {!addWorkerOpen ? (
-                <button
-                  type="button"
-                  className="swarm-add-worker-trigger"
-                  onClick={() => setAddWorkerOpen(true)}
-                >
-                  + Add Worker
-                </button>
-              ) : (
-                <form className="swarm-inline-form" onSubmit={(e) => void handleAddWorkerSubmit(e)}>
-                  <div className="swarm-inline-form-head">
-                    <span>Recruit Worker</span>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      onClick={() => setAddWorkerOpen(false)}
-                    >
-                      ✕
-                    </button>
-                  </div>
-
-                  <div className="swarm-field-grid-2">
-                    <input
-                      type="text"
-                      className="swarm-input"
-                      value={newWorkerName}
-                      onChange={(e) => setNewWorkerName(e.target.value)}
-                      placeholder="roster name (e.g. verifier)"
-                      required
-                    />
-                    <select
-                      className="swarm-select-input"
-                      value={newWorkerAgentId}
-                      onChange={(e) => setNewWorkerAgentId(e.target.value)}
-                      aria-label="Worker agent"
-                    >
-                      {agentOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="swarm-field-grid-2">
-                    <input
-                      type="text"
-                      className="swarm-input"
-                      value={newWorkerRole}
-                      onChange={(e) => setNewWorkerRole(e.target.value)}
-                      placeholder="Role (e.g. Security Triage)"
-                    />
-                    <select
-                      className="swarm-select-input"
-                      value={newWorkerWorkspaceMode}
-                      onChange={(e) =>
-                        setNewWorkerWorkspaceMode(e.target.value as SwarmWorkspaceMode)
-                      }
-                      aria-label="Workspace mode"
-                    >
-                      <option value="inherit">Shared workspace</option>
-                      <option value="worktree">Isolated worktree</option>
-                    </select>
-                  </div>
-
-                  {availableModels.length > 0 && (
-                    <select
-                      className="swarm-select-input"
-                      value={newWorkerModel}
-                      onChange={(e) => setNewWorkerModel(e.target.value)}
-                      aria-label="Worker model"
-                    >
-                      <option value="">Default model</option>
-                      {availableModels.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  <textarea
-                    className="swarm-textarea"
-                    value={newWorkerBrief}
-                    onChange={(e) => setNewWorkerBrief(e.target.value)}
-                    placeholder="Initial brief (optional — wakes worker immediately)"
-                    rows={2}
-                  />
-
-                  <div className="swarm-inline-form-actions">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      onClick={() => setAddWorkerOpen(false)}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      className="btn-primary btn-xs"
-                      disabled={addingWorker || !sanitizeRosterName(newWorkerName)}
-                    >
-                      {addingWorker ? "Recruiting…" : "Add Worker"}
-                    </button>
-                  </div>
-                </form>
-              )}
-            </div>
-          </section>
-
-          {/* CENTER PANE: Shared Message Board */}
-          <section className="swarm-pane swarm-board-pane" aria-label="Shared Message Board">
-            <div className="swarm-goal-banner">
-              <div className="swarm-goal-head">
-                <span className="swarm-goal-label">Swarm Goal</span>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {activeSwarm.working_directory && (
-                    <span
-                      className="swarm-goal-cwd"
-                      title={activeSwarm.working_directory}
-                    >
-                      {activeSwarm.working_directory}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={loadingDetail}
-                    onClick={() => void refreshActiveSwarm(activeSwarm.id, false)}
-                    title="Refresh swarm state"
-                  >
-                    {loadingDetail ? "Syncing…" : "Refresh"}
-                  </button>
-                </div>
-              </div>
-              <p className="swarm-goal-text">{activeSwarm.goal}</p>
-            </div>
-
-            <div className="swarm-feed-wrap">
-              <div
-                ref={feedRef}
-                className="swarm-feed"
-                onScroll={() => {
-                  const el = feedRef.current;
-                  if (!el) return;
-                  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-                  setShowJumpLatest(dist > 140);
+            {/* Pinned Bottom "+ Add Worker" button */}
+            <div className="swarm-rail-footer">
+              <button
+                type="button"
+                className="swarm-add-worker-trigger"
+                onClick={() => {
+                  setError(null);
+                  setAddWorkerOpen(true);
                 }}
               >
-                {messages.map((msg) => {
-                  const senderLower = msg.sender.toLowerCase();
-                  const isCoord = senderLower === "coordinator";
-                  const isUser = senderLower === "user";
-                  const kindNorm = msg.kind.toLowerCase();
-                  const mentions = extractMentions(msg);
+                + Add Worker
+              </button>
+            </div>
+          </aside>
 
-                  return (
-                    <article
-                      key={msg.id}
-                      className={`swarm-msg-card sender-${
-                        isUser ? "user" : isCoord ? "coordinator" : "worker"
-                      } kind-${kindNorm}`}
+          {/* WIDE MAIN STAGE (~78% width): Mode A = Shared Board, Mode B = Coordinator / Worker Thread */}
+          <section className="swarm-stage" aria-label="Swarm Main Stage">
+            {stageView.kind === "board" || !activeStageThread ? (
+              <>
+                {/* Slim Shared Board Stage Header (38px) */}
+                <div className="swarm-stage-head">
+                  <div className="swarm-stage-head-left">
+                    <span className="swarm-stage-hash" aria-hidden="true">
+                      #
+                    </span>
+                    <h2 className="swarm-stage-title">Shared Board</h2>
+                    <span className="swarm-pane-count">{messages.length}</span>
+                  </div>
+                  <div className="swarm-stage-head-right">
+                    <button
+                      type="button"
+                      className="swarm-icon-btn"
+                      disabled={loadingDetail}
+                      onClick={() => void refreshActiveSwarm(activeSwarm.id, false)}
+                      title="Refresh swarm board"
+                      aria-label="Refresh swarm board"
                     >
-                      <div className="swarm-msg-header">
-                        <div className="swarm-msg-meta-left">
-                          <span className="swarm-seq-pill">#{msg.seq}</span>
-                          <span
-                            className={`swarm-sender-pill ${
-                              isCoord ? "is-coordinator" : isUser ? "is-user" : ""
-                            }`}
-                          >
-                            {isUser ? "user" : `@${msg.sender.replace(/^@/, "")}`}
-                          </span>
-                          <span className={`swarm-kind-pill kind-${kindNorm}`}>
-                            {formatKindLabel(msg.kind)}
-                          </span>
-                        </div>
-                        <span className="swarm-msg-time" title={msg.created_at}>
-                          {formatClockTime(msg.created_at)}
-                        </span>
-                      </div>
+                      <RefreshIcon spinning={loadingDetail} />
+                    </button>
+                  </div>
+                </div>
 
-                      {mentions.length > 0 && (
-                        <div className="swarm-mentions-row">
-                          {mentions.map((m) => (
-                            <button
-                              key={m}
-                              type="button"
-                              className="swarm-mention-pill"
-                              onClick={() => handleMentionClick(m)}
-                              title={`Inspect or ping @${m}`}
-                            >
-                              @{m}
-                            </button>
-                          ))}
+                {/* Spacious #seq-ordered Message Feed */}
+                <div className="swarm-feed-wrap">
+                  <div
+                    ref={feedRef}
+                    className="swarm-feed"
+                    onScroll={() => {
+                      const el = feedRef.current;
+                      if (!el) return;
+                      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+                      setShowJumpLatest(dist > 140);
+                    }}
+                  >
+                    <div className="swarm-feed-inner">
+                      {messages.map((msg) => {
+                        const senderLower = msg.sender.toLowerCase();
+                        const isCoord = senderLower === "coordinator";
+                        const isUser = senderLower === "user";
+                        const kindNorm = msg.kind.toLowerCase();
+                        const mentions = extractMentions(msg);
+
+                        return (
+                          <article
+                            key={msg.id}
+                            className={`swarm-msg-card sender-${
+                              isUser ? "user" : isCoord ? "coordinator" : "worker"
+                            } kind-${kindNorm}`}
+                          >
+                            <div className="swarm-msg-header">
+                              <div className="swarm-msg-meta-left">
+                                <span className="swarm-seq-pill">#{msg.seq}</span>
+                                <span
+                                  className={`swarm-sender-pill ${
+                                    isCoord ? "is-coordinator" : isUser ? "is-user" : ""
+                                  }`}
+                                >
+                                  {isUser ? "user" : `@${msg.sender.replace(/^@/, "")}`}
+                                </span>
+                                <span className={`swarm-kind-pill kind-${kindNorm}`}>
+                                  {formatKindLabel(msg.kind)}
+                                </span>
+                              </div>
+                              <span className="swarm-msg-time" title={msg.created_at}>
+                                {formatClockTime(msg.created_at)}
+                              </span>
+                            </div>
+
+                            {mentions.length > 0 && (
+                              <div className="swarm-mentions-row">
+                                {mentions.map((m) => (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    className="swarm-mention-pill"
+                                    onClick={() => handleMentionClick(m)}
+                                    title={`Open or ping @${m}`}
+                                  >
+                                    @{m}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="swarm-msg-body">
+                              <MarkdownBody content={msg.content} />
+                            </div>
+                          </article>
+                        );
+                      })}
+
+                      {messages.length === 0 && (
+                        <div className="swarm-stage-empty">
+                          The shared board is ready. Post a message below with{" "}
+                          <code>@all</code>, <code>@coordinator</code>, or <code>@worker</code> to
+                          wake agents and steer execution.
                         </div>
                       )}
-
-                      <div className="swarm-msg-body">
-                        <MarkdownBody content={msg.content} />
-                      </div>
-                    </article>
-                  );
-                })}
-
-                {messages.length === 0 && (
-                  <div className="empty-hint" style={{ padding: "24px 8px", textAlign: "center" }}>
-                    The shared board is ready. Post a message below with{" "}
-                    <code>@all</code> or <code>@worker</code> to wake agents and steer execution.
+                    </div>
                   </div>
-                )}
-              </div>
 
-              {showJumpLatest && (
-                <button
-                  type="button"
-                  className="swarm-jump-latest"
-                  onClick={() => {
-                    const el = feedRef.current;
-                    if (el) {
-                      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-                    }
-                    setShowJumpLatest(false);
-                  }}
-                >
-                  ↓ Jump to latest
-                </button>
-              )}
-            </div>
-
-            {/* Bottom Direct-Steer Composer */}
-            <form
-              className="swarm-composer"
-              onSubmit={(e) => void handlePostSteerMessage(e)}
-            >
-              <div className="swarm-quick-mentions">
-                <span className="swarm-quick-mention-label">Wake:</span>
-                <button
-                  type="button"
-                  className="swarm-mention-chip"
-                  onClick={() => insertMentionIntoComposer("all")}
-                >
-                  @all
-                </button>
-                <button
-                  type="button"
-                  className="swarm-mention-chip"
-                  onClick={() => insertMentionIntoComposer("coordinator")}
-                >
-                  @coordinator
-                </button>
-                {activeSwarm.workers.map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    className="swarm-mention-chip"
-                    onClick={() => insertMentionIntoComposer(w.roster_name)}
-                  >
-                    @{w.roster_name}
-                  </button>
-                ))}
-              </div>
-
-              <div className="swarm-composer-row">
-                <textarea
-                  ref={composerRef}
-                  className="swarm-composer-input"
-                  value={composerText}
-                  onChange={(e) => setComposerText(e.target.value)}
-                  onKeyDown={handleComposerKeyDown}
-                  placeholder="Steer the swarm… e.g. @verifier also run integration tests"
-                  rows={2}
-                />
-                <button
-                  type="submit"
-                  className="swarm-send-btn"
-                  disabled={sendingMsg || !composerText.trim()}
-                >
-                  {sendingMsg ? "Sending…" : "Steer"}
-                </button>
-              </div>
-            </form>
-          </section>
-
-          {/* RIGHT PANE: Collapsible Worker Inspector */}
-          {selectedWorker && (
-            <aside className="swarm-pane swarm-inspector-pane" aria-label="Worker Inspector">
-              <div className="swarm-pane-head">
-                <span className="swarm-pane-title">Worker Inspector</span>
-                <div className="swarm-inspector-head-actions">
-                  <button
-                    type="button"
-                    className="swarm-mini-btn"
-                    disabled={inspectorLoading}
-                    onClick={() => void refreshInspector(selectedWorker.thread_id, false)}
-                    title="Refresh worker thread"
-                  >
-                    {inspectorLoading ? "Syncing…" : "Refresh"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    onClick={() => setSelectedWorkerId(null)}
-                    title="Close inspector"
-                  >
-                    ✕
-                  </button>
-                </div>
-              </div>
-
-              <div className="swarm-inspector-meta">
-                <div className="swarm-inspector-title-row">
-                  <div className="swarm-worker-name-row">
-                    <span
-                      className={`swarm-dot status-${normalizeWorkerStatus(selectedWorker.status)}`}
-                    />
-                    <span className="swarm-roster-badge">@{selectedWorker.roster_name}</span>
-                  </div>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span
-                      className={`swarm-status-pill status-${normalizeWorkerStatus(
-                        selectedWorker.status
-                      )}`}
+                  {showJumpLatest && (
+                    <button
+                      type="button"
+                      className="swarm-jump-latest"
+                      onClick={() => {
+                        const el = feedRef.current;
+                        if (el) {
+                          el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+                        }
+                        setShowJumpLatest(false);
+                      }}
                     >
-                      {normalizeWorkerStatus(selectedWorker.status)}
+                      ↓ Jump to latest
+                    </button>
+                  )}
+                </div>
+
+                {/* Clean Full-Width Bottom Steer Bar */}
+                <form
+                  className="swarm-composer"
+                  onSubmit={(e) => void handlePostSteerMessage(e)}
+                >
+                  <div className="swarm-composer-inner">
+                    <div className="swarm-quick-mentions">
+                      <span className="swarm-quick-mention-label">Wake:</span>
+                      <button
+                        type="button"
+                        className="swarm-mention-chip"
+                        onClick={() => insertMentionIntoComposer("all")}
+                      >
+                        @all
+                      </button>
+                      <button
+                        type="button"
+                        className="swarm-mention-chip"
+                        onClick={() => insertMentionIntoComposer("coordinator")}
+                      >
+                        @coordinator
+                      </button>
+                      {activeSwarm.workers.map((w) => (
+                        <button
+                          key={w.id}
+                          type="button"
+                          className="swarm-mention-chip"
+                          onClick={() => insertMentionIntoComposer(w.roster_name)}
+                        >
+                          @{w.roster_name}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="swarm-composer-row">
+                      <textarea
+                        ref={composerRef}
+                        className="swarm-composer-input"
+                        value={composerText}
+                        onChange={(e) => setComposerText(e.target.value)}
+                        onKeyDown={handleComposerKeyDown}
+                        placeholder="Steer the swarm… e.g. @verifier also run integration tests (Enter to send, Shift+Enter for newline)"
+                        rows={1}
+                      />
+                      <button
+                        type="submit"
+                        className="swarm-send-btn"
+                        disabled={sendingMsg || !composerText.trim()}
+                      >
+                        {sendingMsg ? "Sending…" : "Steer"}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <>
+                {/* Mode B: Worker or Coordinator Full-Width Thread View Header (42px) */}
+                <div className="swarm-stage-head is-thread">
+                  <div className="swarm-stage-head-left">
+                    <button
+                      type="button"
+                      className="swarm-back-btn"
+                      onClick={() => setStageView({ kind: "board" })}
+                    >
+                      ← Board
+                    </button>
+                    <span className="swarm-head-divider" aria-hidden="true" />
+                    <span className={`swarm-dot status-${activeStageThread.status}`} />
+                    <span
+                      className={`swarm-roster-badge ${
+                        activeStageThread.kind === "coordinator" ? "is-coordinator" : ""
+                      }`}
+                    >
+                      @{activeStageThread.rosterName}
                     </span>
-                    {normalizeWorkerStatus(selectedWorker.status) === "working" && (
+                    {activeStageThread.role && (
+                      <span
+                        className="swarm-stage-role truncate"
+                        title={activeStageThread.role}
+                      >
+                        {activeStageThread.role}
+                      </span>
+                    )}
+                    <div className="swarm-stage-pills">
+                      {activeStageThread.kind === "coordinator" ? (
+                        <span className="swarm-chip chip-agent">lead</span>
+                      ) : (
+                        <>
+                          {activeStageThread.agentId && (
+                            <span
+                              className="swarm-chip chip-agent"
+                              title={`Agent: ${activeStageThread.agentId}`}
+                            >
+                              {activeStageThread.agentId}
+                            </span>
+                          )}
+                          {activeStageThread.model && (
+                            <span
+                              className="swarm-chip chip-model"
+                              title={`Model: ${activeStageThread.model}`}
+                            >
+                              {activeStageThread.model}
+                            </span>
+                          )}
+                          {activeStageThread.isWorktree && (
+                            <span
+                              className="swarm-chip chip-worktree"
+                              title={activeStageThread.worktreePath || "Isolated git worktree"}
+                            >
+                              wt
+                            </span>
+                          )}
+                        </>
+                      )}
+                      <span className={`swarm-status-pill status-${activeStageThread.status}`}>
+                        {activeStageThread.status}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="swarm-stage-head-right">
+                    {activeStageThread.worker && activeStageThread.isWorking && (
                       <button
                         type="button"
                         className="swarm-mini-btn is-stop"
-                        disabled={stoppingWorkerId === selectedWorker.id}
-                        onClick={() => void handleStopWorker(selectedWorker)}
+                        disabled={stoppingWorkerId === activeStageThread.worker.id}
+                        onClick={() => void handleStopWorker(activeStageThread.worker!)}
                       >
-                        {stoppingWorkerId === selectedWorker.id ? "…" : "Stop"}
+                        {stoppingWorkerId === activeStageThread.worker.id ? "Stopping…" : "Stop"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="swarm-icon-btn"
+                      disabled={threadLoading}
+                      onClick={() => {
+                        void refreshActiveSwarm(activeSwarm.id, true);
+                        if (activeStageThread.threadId) {
+                          void refreshThreadMessages(activeStageThread.threadId, false);
+                        }
+                      }}
+                      title={`Refresh @${activeStageThread.rosterName} thread`}
+                      aria-label={`Refresh @${activeStageThread.rosterName} thread`}
+                    >
+                      <RefreshIcon spinning={threadLoading} />
+                    </button>
+                    {activeStageThread.threadId && (
+                      <button
+                        type="button"
+                        className="swarm-open-chat-btn"
+                        onClick={() => onOpenThread(activeStageThread.threadId!)}
+                        title={`Open @${activeStageThread.rosterName} in full Chat view`}
+                      >
+                        Open in Chat ↗
                       </button>
                     )}
                   </div>
                 </div>
 
-                {selectedWorker.role && (
-                  <div className="swarm-worker-role">{selectedWorker.role}</div>
-                )}
+                {/* Full-Width Thread Conversation Stream */}
+                <div ref={threadFeedRef} className="swarm-thread-scroll">
+                  <div className="swarm-thread-inner">
+                    {!activeStageThread.threadId ? (
+                      <div className="swarm-stage-empty">
+                        No thread started for <code>@{activeStageThread.rosterName}</code> yet.
+                        Send a quick steer message below to wake them immediately.
+                      </div>
+                    ) : threadLoading && threadMessages.length === 0 ? (
+                      <div className="swarm-stage-empty">
+                        Loading <code>@{activeStageThread.rosterName}</code> thread…
+                      </div>
+                    ) : threadSegments.length === 0 && !activeStageThread.isWorking ? (
+                      <div className="swarm-stage-empty">
+                        No messages in <code>@{activeStageThread.rosterName}</code>&apos;s thread
+                        yet. Send a quick steer message below to wake them immediately.
+                      </div>
+                    ) : (
+                      <div className="unified-thread-stream">
+                        {threadSegments.map((seg) => {
+                          if (seg.kind === "tool-group") {
+                            return <WorkerToolBatch key={seg.id} tools={seg.tools} />;
+                          }
 
-                <div className="swarm-worker-chips">
-                  <span className="swarm-chip chip-agent">{selectedWorker.agent_id}</span>
-                  {selectedWorker.model && (
-                    <span className="swarm-chip chip-model">{selectedWorker.model}</span>
-                  )}
-                  <span className="swarm-chip">seen #{selectedWorker.last_seen_seq}</span>
-                </div>
+                          const m = seg.message;
+                          if (m.role === "tool") {
+                            return <ToolStepCard key={m.id} message={m} />;
+                          }
 
-                {selectedWorker.worktree_path && (
-                  <div
-                    className="swarm-inspector-worktree"
-                    title={selectedWorker.worktree_path}
-                  >
-                    worktree: {selectedWorker.worktree_path}
-                  </div>
-                )}
-              </div>
+                          if (m.role === "user") {
+                            return (
+                              <CollapsiblePromptBubble
+                                key={m.id}
+                                content={m.content || "(empty)"}
+                                timestamp={m.created_at}
+                                collapseThreshold={420}
+                              />
+                            );
+                          }
 
-              <div ref={inspectorFeedRef} className="swarm-inspector-messages">
-                {inspectorLoading && inspectorMessages.length === 0 ? (
-                  <div className="empty-hint">Loading worker thread…</div>
-                ) : inspectorSegments.length === 0 ? (
-                  <div className="empty-hint">
-                    No messages in this worker&apos;s thread yet. Send a quick steer message below
-                    to wake <code>@{selectedWorker.roster_name}</code> immediately.
-                  </div>
-                ) : (
-                  <div className="unified-thread-stream is-narrow">
-                    {inspectorSegments.map((seg) => {
-                      if (seg.kind === "tool-group") {
-                        return <WorkerToolBatch key={seg.id} tools={seg.tools} />;
-                      }
+                          const timeLabel = formatClockTime(m.created_at);
+                          return (
+                            <article key={m.id} className="mc-assistant-turn">
+                              <div className="mc-assistant-head">
+                                <AssistantHexBadge />
+                                <span className="thread-speaker-pill">
+                                  @{activeStageThread.rosterName}
+                                </span>
+                                {activeStageThread.model && (
+                                  <span
+                                    className="thread-model-pill"
+                                    title={activeStageThread.model}
+                                  >
+                                    {activeStageThread.model}
+                                  </span>
+                                )}
+                                {timeLabel && <span className="mc-turn-time">{timeLabel}</span>}
+                                {m.content && (
+                                  <button
+                                    type="button"
+                                    className="mc-copy-btn"
+                                    title="Copy response markdown"
+                                    onClick={() => void handleCopyThreadMsg(m.id, m.content)}
+                                  >
+                                    {copiedThreadMsgId === m.id ? "Copied" : "Copy"}
+                                  </button>
+                                )}
+                              </div>
 
-                      const m = seg.message;
-                      if (m.role === "tool") {
-                        return <ToolStepCard key={m.id} message={m} />;
-                      }
+                              {m.reasoning_text && m.reasoning_text.trim().length > 0 && (
+                                <div className="mc-assistant-indent">
+                                  <ThreadThinkingBlock content={m.reasoning_text} />
+                                </div>
+                              )}
 
-                      if (m.role === "user") {
-                        return (
-                          <CollapsiblePromptBubble
-                            key={m.id}
-                            content={m.content || "(empty)"}
-                            timestamp={m.created_at}
-                            collapseThreshold={320}
-                          />
-                        );
-                      }
+                              <div className="mc-assistant-body">
+                                <MarkdownBody content={m.content || "(empty)"} />
+                              </div>
+                            </article>
+                          );
+                        })}
 
-                      const timeLabel = formatClockTime(m.created_at);
-                      return (
-                        <article key={m.id} className="mc-assistant-turn">
-                          <div className="mc-assistant-head">
-                            <AssistantHexBadge />
-                            <span className="thread-speaker-pill">
-                              @{selectedWorker.roster_name}
-                            </span>
-                            {selectedWorker.model && (
-                              <span className="thread-model-pill" title={selectedWorker.model}>
-                                {selectedWorker.model}
+                        {activeStageThread.isWorking && (
+                          <article className="mc-assistant-turn msg-streaming" aria-live="polite">
+                            <div className="mc-assistant-head">
+                              <AssistantHexBadge streaming />
+                              <span className="thread-speaker-pill">
+                                @{activeStageThread.rosterName}
                               </span>
-                            )}
-                            {timeLabel && <span className="mc-turn-time">{timeLabel}</span>}
-                            {m.content && (
-                              <button
-                                type="button"
-                                className="mc-copy-btn"
-                                title="Copy response markdown"
-                                onClick={() => void handleCopyInspectorMsg(m.id, m.content)}
-                              >
-                                {copiedInspectorMsgId === m.id ? "Copied" : "Copy"}
-                              </button>
-                            )}
-                          </div>
-
-                          {m.reasoning_text && m.reasoning_text.trim().length > 0 && (
-                            <div className="mc-assistant-indent">
-                              <ThreadThinkingBlock content={m.reasoning_text} />
+                              <span className="streaming-label">Working</span>
                             </div>
-                          )}
-
-                          <div className="mc-assistant-body">
-                            <MarkdownBody content={m.content || "(empty)"} />
-                          </div>
-                        </article>
-                      );
-                    })}
-
-                    {normalizeWorkerStatus(selectedWorker.status) === "working" && (
-                      <article className="mc-assistant-turn msg-streaming" aria-live="polite">
-                        <div className="mc-assistant-head">
-                          <AssistantHexBadge streaming />
-                          <span className="thread-speaker-pill">
-                            @{selectedWorker.roster_name}
-                          </span>
-                          <span className="streaming-label">Working</span>
-                        </div>
-                        <div className="mc-assistant-body">
-                          <div className="thread-working-row">
-                            <span className="mc-thinking-dot" aria-hidden="true" />
-                            <span>Executing task on thread…</span>
-                          </div>
-                        </div>
-                      </article>
+                            <div className="mc-assistant-body">
+                              <div className="thread-working-row">
+                                <span className="mc-thinking-dot" aria-hidden="true" />
+                                <span>Executing task on thread…</span>
+                              </div>
+                            </div>
+                          </article>
+                        )}
+                      </div>
                     )}
                   </div>
-                )}
+                </div>
+
+                {/* Clean Full-Width Bottom Quick Steer Bar */}
+                <form
+                  className="swarm-composer"
+                  onSubmit={(e) => void handleQuickSteerActiveTarget(e)}
+                >
+                  <div className="swarm-composer-inner">
+                    <div className="swarm-composer-row">
+                      <textarea
+                        className="swarm-composer-input"
+                        value={threadSteerText}
+                        onChange={(e) => setThreadSteerText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleQuickSteerActiveTarget();
+                          }
+                        }}
+                        placeholder={`Quick steer @${activeStageThread.rosterName}… (Enter to send, Shift+Enter for newline)`}
+                        rows={1}
+                        aria-label={`Quick steer @${activeStageThread.rosterName}`}
+                      />
+                      <button
+                        type="submit"
+                        className="swarm-send-btn"
+                        disabled={sendingThreadSteer || !threadSteerText.trim()}
+                      >
+                        {sendingThreadSteer ? "Sending…" : "Steer"}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Compact Recruit Worker Modal */}
+      {addWorkerOpen && activeSwarm && (
+        <div
+          className="swarm-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add Worker to Swarm"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !addingWorker) setAddWorkerOpen(false);
+          }}
+        >
+          <form
+            className="swarm-modal swarm-modal-compact"
+            onSubmit={(e) => void handleAddWorkerSubmit(e)}
+          >
+            <div className="swarm-modal-head">
+              <div>
+                <h3 className="swarm-modal-title">Add Worker</h3>
+                <p className="swarm-modal-sub">
+                  Recruit a specialist into <strong>{activeSwarm.title}</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={addingWorker}
+                onClick={() => setAddWorkerOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="swarm-modal-body">
+              <div className="swarm-field-grid-2">
+                <div className="swarm-form-field">
+                  <label className="swarm-form-label" htmlFor="add-worker-name">
+                    <span>Roster Name *</span>
+                  </label>
+                  <input
+                    id="add-worker-name"
+                    type="text"
+                    className="swarm-input"
+                    value={newWorkerName}
+                    onChange={(e) => setNewWorkerName(e.target.value)}
+                    placeholder="e.g. verifier"
+                    required
+                    autoFocus
+                  />
+                </div>
+                <div className="swarm-form-field">
+                  <label className="swarm-form-label" htmlFor="add-worker-agent">
+                    <span>Agent</span>
+                  </label>
+                  <select
+                    id="add-worker-agent"
+                    className="swarm-select-input"
+                    value={newWorkerAgentId}
+                    onChange={(e) => setNewWorkerAgentId(e.target.value)}
+                  >
+                    {agentOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
-              {/* Compact Quick Steer Worker + Open Full Thread Footer */}
-              <form
-                className="swarm-inspector-steer"
-                onSubmit={(e) => void handleQuickSteerWorker(e)}
-              >
-                <div className="swarm-inspector-steer-top">
-                  <span className="swarm-inspector-steer-label truncate">
-                    Quick Steer <code>@{selectedWorker.roster_name}</code>
-                  </span>
-                  <button
-                    type="button"
-                    className="swarm-mini-btn is-ping"
-                    onClick={() => onOpenThread(selectedWorker.thread_id)}
-                    title="Open this worker's full Jarvis Thread"
-                  >
-                    Open Full Thread ↗
-                  </button>
-                </div>
-                <div className="swarm-inspector-steer-row">
-                  <textarea
-                    className="swarm-inspector-steer-input"
-                    value={workerSteerText}
-                    onChange={(e) => setWorkerSteerText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleQuickSteerWorker();
-                      }
-                    }}
-                    placeholder={`Message @${selectedWorker.roster_name}…`}
-                    rows={1}
-                    aria-label={`Message @${selectedWorker.roster_name}`}
+              <div className="swarm-field-grid-2">
+                <div className="swarm-form-field">
+                  <label className="swarm-form-label" htmlFor="add-worker-role">
+                    <span>Role</span>
+                  </label>
+                  <input
+                    id="add-worker-role"
+                    type="text"
+                    className="swarm-input"
+                    value={newWorkerRole}
+                    onChange={(e) => setNewWorkerRole(e.target.value)}
+                    placeholder="e.g. Security Triage"
                   />
-                  <button
-                    type="submit"
-                    className="swarm-inspector-steer-send"
-                    disabled={sendingWorkerSteer || !workerSteerText.trim()}
-                  >
-                    {sendingWorkerSteer ? "…" : "Send"}
-                  </button>
                 </div>
-              </form>
-            </aside>
-          )}
+                <div className="swarm-form-field">
+                  <label className="swarm-form-label" htmlFor="add-worker-ws">
+                    <span>Workspace</span>
+                  </label>
+                  <select
+                    id="add-worker-ws"
+                    className="swarm-select-input"
+                    value={newWorkerWorkspaceMode}
+                    onChange={(e) =>
+                      setNewWorkerWorkspaceMode(e.target.value as SwarmWorkspaceMode)
+                    }
+                  >
+                    <option value="inherit">Shared workspace</option>
+                    <option value="worktree">Isolated worktree</option>
+                  </select>
+                </div>
+              </div>
+
+              {availableModels.length > 0 && (
+                <div className="swarm-form-field">
+                  <label className="swarm-form-label" htmlFor="add-worker-model">
+                    <span>Model Override</span>
+                  </label>
+                  <select
+                    id="add-worker-model"
+                    className="swarm-select-input"
+                    value={newWorkerModel}
+                    onChange={(e) => setNewWorkerModel(e.target.value)}
+                  >
+                    <option value="">Default model</option>
+                    {availableModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="swarm-form-field">
+                <label className="swarm-form-label" htmlFor="add-worker-brief">
+                  <span>Initial Brief (optional)</span>
+                </label>
+                <textarea
+                  id="add-worker-brief"
+                  className="swarm-textarea"
+                  value={newWorkerBrief}
+                  onChange={(e) => setNewWorkerBrief(e.target.value)}
+                  placeholder="Optional task assignment — wakes worker immediately"
+                  rows={3}
+                />
+              </div>
+            </div>
+
+            <div className="swarm-modal-foot">
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={addingWorker}
+                onClick={() => setAddWorkerOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={addingWorker || !sanitizeRosterName(newWorkerName)}
+              >
+                {addingWorker ? "Recruiting…" : "Add Worker"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

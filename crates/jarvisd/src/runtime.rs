@@ -872,6 +872,33 @@ impl AgentRuntime {
         )
     }
 
+    /// Triggers an internal continuation run on an existing thread WITHOUT appending
+    /// a visible `role: "user"` message to `messages` (e.g. reactive Swarm coordinator
+    /// wakeups so the main chat only displays the clean assistant response).
+    pub async fn trigger_internal_continuation(
+        self: &Arc<Self>,
+        agent_id: &str,
+        thread_id: &str,
+        prompt: String,
+        trigger_source: &str,
+        correlation: CorrelationContext,
+    ) -> Result<RunRecord> {
+        let agent = self.get_agent(agent_id)?;
+        let thread = self
+            .db
+            .get_thread(thread_id)?
+            .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
+        self.spawn_run(
+            agent,
+            thread,
+            prompt,
+            Vec::new(),
+            false,
+            trigger_source.to_string(),
+            correlation,
+        )
+    }
+
     #[allow(dead_code)]
     pub async fn handle_user_reply(
         self: &Arc<Self>,
@@ -3306,9 +3333,53 @@ impl AgentRuntime {
                 "\n\n## Specialist Agents & Multi-Agent Swarm\n\
                  Available custom agents:\n{}\n\
                  - You can delegate focused subtasks directly to these specialist custom agents as subagents when their expertise matches.\n\
-                 - For larger tasks that benefit from parallel coordinated workers with a shared message board (and optional isolated git worktrees), launch and orchestrate a Swarm using `jarvis_swarm_create`, `jarvis_swarm_add_worker`, `jarvis_swarm_post`, `jarvis_swarm_read_board`, and `jarvis_swarm_stop_worker`.",
+                 - For larger tasks that benefit from parallel coordinated workers with a shared message board (and optional isolated git worktrees), launch and orchestrate a Swarm using `jarvis_swarm_create`, `jarvis_swarm_add_worker`, `jarvis_swarm_post`, `jarvis_swarm_read_board`, `jarvis_swarm_read_worker`, `jarvis_swarm_update_status`, and `jarvis_swarm_stop_worker`.",
                 specialists.join("\n")
             )
+        } else {
+            String::new()
+        };
+
+        let linked_swarms_block = if agent.meta.id == "jarvis" {
+            let linked = self
+                .db
+                .list_swarms_for_coordinator_thread(&thread.id)
+                .unwrap_or_default();
+            if linked.is_empty() {
+                String::new()
+            } else {
+                let mut entries = Vec::new();
+                for swarm in linked.into_iter().take(3) {
+                    let goal_preview = truncate_preview(&swarm.goal, 220);
+                    let mut lines = vec![format!(
+                        "- Swarm `{}` (id: `{}`, status: `{}`) — Goal: {}",
+                        swarm.title, swarm.id, swarm.status, goal_preview
+                    )];
+                    if swarm.workers.is_empty() {
+                        lines.push("  - (No workers spawned yet)".to_string());
+                    } else {
+                        for w in &swarm.workers {
+                            let summary_suffix = w
+                                .last_summary
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!(" — {}", truncate_preview(s, 180)))
+                                .unwrap_or_default();
+                            lines.push(format!(
+                                "  - `@{}` [{}] ({}){}",
+                                w.roster_name, w.status, w.role, summary_suffix
+                            ));
+                        }
+                    }
+                    entries.push(lines.join("\n"));
+                }
+                format!(
+                    "\n\n## Linked Swarms for This Thread\n{}\n\
+                     You have full access to inspect any swarm board (`jarvis_swarm_read_board`), read any worker's full conversation & tool calls (`jarvis_swarm_read_worker`), steer workers (`jarvis_swarm_post`), or update swarm status (`jarvis_swarm_update_status`).",
+                    entries.join("\n")
+                )
+            }
         } else {
             String::new()
         };
@@ -3320,12 +3391,13 @@ impl AgentRuntime {
         };
 
         format!(
-            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}",
+            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}",
             agent.meta.name,
             agent.meta.id,
             agent.instructions,
             control_plane_block,
             delegation_block,
+            linked_swarms_block,
             kb_block,
             memory_block,
             dry_run_note

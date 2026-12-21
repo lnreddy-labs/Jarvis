@@ -718,54 +718,47 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
   }, [selectedSubagentId, filtered, subagents]);
 
   return (
-    <div className="subagent-monitor-page">
+    <div className={`subagent-monitor-page ${activeView === "swarm" ? "is-swarm-mode" : ""}`}>
       <div className="subagent-space-header">
-        <div className="subagent-space-title-group">
-          <div
-            className="subagent-space-switcher"
-            role="tablist"
-            aria-label="Swarm and subagents view"
+        <div
+          className="subagent-space-switcher"
+          role="tablist"
+          aria-label="Swarm and subagents view"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "swarm"}
+            className={`subagent-space-tab ${activeView === "swarm" ? "active" : ""}`}
+            onClick={() => setActiveView("swarm")}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === "swarm"}
-              className={`subagent-space-tab ${activeView === "swarm" ? "active" : ""}`}
-              onClick={() => setActiveView("swarm")}
-            >
-              {activeSwarmCount > 0 && (
-                <span
-                  className="subagent-space-live-dot"
-                  title={`${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
-                />
-              )}
-              <span>Swarm Board</span>
-              {totalSwarmCount > 0 && (
-                <span className="subagent-space-tab-count">{totalSwarmCount}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === "subagents"}
-              className={`subagent-space-tab ${activeView === "subagents" ? "active" : ""}`}
-              onClick={() => setActiveView("subagents")}
-            >
-              {hasAnyRunning && (
-                <span
-                  className="subagent-space-live-dot"
-                  title="In-turn subagents currently running"
-                />
-              )}
-              <span>In-Turn Subagents</span>
-              <span className="subagent-space-tab-count">{subagents.length}</span>
-            </button>
-          </div>
-          <span className="subagent-space-hint">
-            {activeView === "swarm"
-              ? "Coordinated multi-agent missions with shared board & isolated worktrees"
-              : "Ephemeral single-turn Copilot helper tasks spawned inside threads"}
-          </span>
+            {activeSwarmCount > 0 && (
+              <span
+                className="subagent-space-live-dot"
+                title={`${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
+              />
+            )}
+            <span>Swarm Board</span>
+            {totalSwarmCount > 0 && (
+              <span className="subagent-space-tab-count">{totalSwarmCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "subagents"}
+            className={`subagent-space-tab ${activeView === "subagents" ? "active" : ""}`}
+            onClick={() => setActiveView("subagents")}
+          >
+            {hasAnyRunning && (
+              <span
+                className="subagent-space-live-dot"
+                title="In-turn subagents currently running"
+              />
+            )}
+            <span>In-Turn Subagents</span>
+            <span className="subagent-space-tab-count">{subagents.length}</span>
+          </button>
         </div>
       </div>
 
