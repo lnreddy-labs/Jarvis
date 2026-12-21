@@ -291,6 +291,7 @@ export const App: React.FC = () => {
     readStoredPreferredName()
   );
   const [kbRevision, setKbRevision] = useState(0);
+  const [voiceRevision, setVoiceRevision] = useState(0);
   const [integrations, setIntegrations] = useState<McpIntegration[]>([]);
   const [metrics, setMetrics] = useState<EvaluatorMetrics | null>(null);
   const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
@@ -777,6 +778,9 @@ export const App: React.FC = () => {
             evt.topic === "control_plane.memory_updated"
           ) {
             setKbRevision((rev) => rev + 1);
+          }
+          if (evt.topic === "control_plane.voice_updated") {
+            setVoiceRevision((rev) => rev + 1);
           }
         }
 
@@ -1796,6 +1800,7 @@ export const App: React.FC = () => {
                 onRefreshProviders={handleRefreshProviders}
                 preferredName={preferredName}
                 onSavePreferredName={handleSavePreferredName}
+                voiceRevision={voiceRevision}
               />
               {splitMode && !isMobile && (
                 <ThreadChat
@@ -1846,6 +1851,7 @@ export const App: React.FC = () => {
                   onRefreshProviders={handleRefreshProviders}
                   preferredName={preferredName}
                   onSavePreferredName={handleSavePreferredName}
+                  voiceRevision={voiceRevision}
                 />
               )}
             </div>
@@ -2018,7 +2024,10 @@ export const App: React.FC = () => {
         providersStatus={providersStatus}
         onSelectProvider={handleSelectProvider}
         onRefreshProviders={handleRefreshProviders}
-        onSettingsMutated={() => void refreshAll()}
+        onSettingsMutated={() => {
+          setVoiceRevision((rev) => rev + 1);
+          void refreshAll();
+        }}
       />
     </div>
   );

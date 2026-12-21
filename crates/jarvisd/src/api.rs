@@ -18,7 +18,13 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use jarvis_core::config::{
-    CopilotByokConfig, GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
+    default_voice_azure_api_key_env, default_voice_azure_api_version,
+    default_voice_custom_api_key_env, default_voice_custom_label,
+    default_voice_custom_stt_model, default_voice_gemini_api_key_env,
+    default_voice_gemini_base_url, default_voice_gemini_stt_model,
+    default_voice_openai_api_key_env, default_voice_openai_base_url,
+    default_voice_openai_stt_model, CopilotByokConfig, GuardrailsConfig, McpServerConfig,
+    NotificationsConfig, SchedulerConfig,
 };
 use jarvis_core::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalStatus,
@@ -483,11 +489,43 @@ struct CopilotSettingsInfo {
 }
 
 #[derive(Debug, Serialize)]
+struct VoiceSettingsInfo {
+    stt_provider: String,
+    azure_endpoint: String,
+    azure_deployment: String,
+    azure_api_version: String,
+    azure_api_key_env: String,
+    azure_api_key_configured: bool,
+    openai_base_url: String,
+    openai_stt_model: String,
+    openai_api_key_env: String,
+    openai_api_key_configured: bool,
+    gemini_base_url: String,
+    gemini_stt_model: String,
+    gemini_api_key_env: String,
+    gemini_api_key_configured: bool,
+    custom_label: String,
+    custom_base_url: String,
+    custom_stt_model: String,
+    custom_api_key_env: String,
+    custom_api_key_configured: bool,
+    whisper_cli_path: Option<String>,
+    whisper_model_path: Option<String>,
+    local_whisper_available: bool,
+    auto_send_after_dictation: bool,
+    auto_speak_responses: bool,
+    silence_timeout_ms: u64,
+    active_provider: String,
+    stt_available: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct SettingsResponse {
     config_path: String,
     daemon: SettingsDaemonInfo,
     default_working_directory: String,
     copilot: CopilotSettingsInfo,
+    voice: VoiceSettingsInfo,
     notifications: NotificationsConfig,
     scheduler: SchedulerConfig,
     guardrails: GuardrailsConfig,
@@ -576,6 +614,59 @@ struct CopilotPatch {
     byok: Option<CopilotByokPatch>,
 }
 
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VoicePatch {
+    #[serde(default)]
+    stt_provider: Option<String>,
+    #[serde(default)]
+    azure_endpoint: Option<String>,
+    #[serde(default)]
+    azure_deployment: Option<String>,
+    #[serde(default)]
+    azure_api_version: Option<String>,
+    #[serde(default)]
+    azure_api_key_env: Option<String>,
+    #[serde(default)]
+    openai_base_url: Option<String>,
+    #[serde(default)]
+    openai_stt_model: Option<String>,
+    #[serde(default)]
+    openai_api_key_env: Option<String>,
+    #[serde(default)]
+    gemini_base_url: Option<String>,
+    #[serde(default)]
+    gemini_stt_model: Option<String>,
+    #[serde(default)]
+    gemini_api_key_env: Option<String>,
+    #[serde(default)]
+    custom_label: Option<String>,
+    #[serde(default)]
+    custom_base_url: Option<String>,
+    #[serde(default)]
+    custom_stt_model: Option<String>,
+    #[serde(default)]
+    custom_api_key_env: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    whisper_cli_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    whisper_model_path: Option<Option<String>>,
+    #[serde(default)]
+    auto_send_after_dictation: Option<bool>,
+    #[serde(default)]
+    auto_speak_responses: Option<bool>,
+    #[serde(default)]
+    silence_timeout_ms: Option<u64>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct UpdateSettingsRequest {
     #[serde(default)]
@@ -584,6 +675,8 @@ struct UpdateSettingsRequest {
     redact_secrets_in_logs: Option<bool>,
     #[serde(default)]
     copilot: Option<CopilotPatch>,
+    #[serde(default)]
+    voice: Option<VoicePatch>,
     #[serde(default)]
     notifications: Option<NotificationsPatch>,
     #[serde(default)]
@@ -711,6 +804,38 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
         }),
     };
 
+    let voice_cfg = rt.voice_config();
+    let voice_status = crate::voice::compute_voice_status(rt);
+    let voice_settings = VoiceSettingsInfo {
+        stt_provider: voice_cfg.stt_provider.clone(),
+        azure_endpoint: voice_cfg.azure_endpoint.clone(),
+        azure_deployment: voice_cfg.azure_deployment.clone(),
+        azure_api_version: voice_cfg.azure_api_version.clone(),
+        azure_api_key_env: voice_cfg.azure_api_key_env.clone(),
+        azure_api_key_configured: crate::voice::is_azure_voice_key_configured(rt, &voice_cfg),
+        openai_base_url: voice_cfg.openai_base_url.clone(),
+        openai_stt_model: voice_cfg.openai_stt_model.clone(),
+        openai_api_key_env: voice_cfg.openai_api_key_env.clone(),
+        openai_api_key_configured: crate::voice::is_openai_voice_key_configured(rt, &voice_cfg),
+        gemini_base_url: voice_cfg.gemini_base_url.clone(),
+        gemini_stt_model: voice_cfg.gemini_stt_model.clone(),
+        gemini_api_key_env: voice_cfg.gemini_api_key_env.clone(),
+        gemini_api_key_configured: crate::voice::is_gemini_voice_key_configured(rt, &voice_cfg),
+        custom_label: voice_cfg.custom_label.clone(),
+        custom_base_url: voice_cfg.custom_base_url.clone(),
+        custom_stt_model: voice_cfg.custom_stt_model.clone(),
+        custom_api_key_env: voice_cfg.custom_api_key_env.clone(),
+        custom_api_key_configured: crate::voice::is_custom_voice_key_configured(rt, &voice_cfg),
+        whisper_cli_path: voice_cfg.whisper_cli_path.clone(),
+        whisper_model_path: voice_cfg.whisper_model_path.clone(),
+        local_whisper_available: voice_status.local_whisper_available,
+        auto_send_after_dictation: voice_cfg.auto_send_after_dictation,
+        auto_speak_responses: voice_cfg.auto_speak_responses,
+        silence_timeout_ms: voice_cfg.silence_timeout_ms,
+        active_provider: voice_status.active_provider,
+        stt_available: voice_status.stt_available,
+    };
+
     SettingsResponse {
         config_path: rt.config_path.to_string_lossy().to_string(),
         daemon: SettingsDaemonInfo {
@@ -725,6 +850,7 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
         },
         default_working_directory: rt.current_default_working_directory(),
         copilot: copilot_settings,
+        voice: voice_settings,
         security: SettingsSecurityInfo {
             redact_secrets_in_logs: redact,
             api_token_env: rt.cfg.security.api_token_env.clone(),
@@ -1027,6 +1153,202 @@ async fn update_settings(
         }
     }
 
+    let mut voice_updated = false;
+    if let Some(patch) = req.voice {
+        let mut next_voice = rt.voice_config();
+
+        if let Some(raw_provider) = patch.stt_provider {
+            let norm = raw_provider.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "auto"
+                    | "azure_openai"
+                    | "openai"
+                    | "gemini"
+                    | "custom_openai"
+                    | "local_whisper"
+                    | "browser"
+            ) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!(
+                            "unsupported voice stt_provider `{raw_provider}`; expected auto, azure_openai, openai, gemini, custom_openai, local_whisper, or browser"
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+            next_voice.stt_provider = norm;
+        }
+
+        if let Some(v) = patch.azure_endpoint {
+            next_voice.azure_endpoint = v.trim().to_string();
+        }
+        if let Some(v) = patch.azure_deployment {
+            next_voice.azure_deployment = v.trim().to_string();
+        }
+        if let Some(v) = patch.azure_api_version {
+            let trimmed = v.trim();
+            next_voice.azure_api_version = if trimmed.is_empty() {
+                default_voice_azure_api_version()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = patch.azure_api_key_env {
+            let trimmed = v.trim();
+            next_voice.azure_api_key_env = if trimmed.is_empty() {
+                default_voice_azure_api_key_env()
+            } else {
+                match validate_secret_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid azure_api_key_env: {err}") })),
+                        )
+                            .into_response();
+                    }
+                }
+            };
+            rt.secrets.register_secret_key_name(&next_voice.azure_api_key_env);
+        }
+
+        if let Some(v) = patch.openai_base_url {
+            let trimmed = v.trim();
+            next_voice.openai_base_url = if trimmed.is_empty() {
+                default_voice_openai_base_url()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = patch.openai_stt_model {
+            let trimmed = v.trim();
+            next_voice.openai_stt_model = if trimmed.is_empty() {
+                default_voice_openai_stt_model()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = patch.openai_api_key_env {
+            let trimmed = v.trim();
+            next_voice.openai_api_key_env = if trimmed.is_empty() {
+                default_voice_openai_api_key_env()
+            } else {
+                match validate_secret_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid openai_api_key_env: {err}") })),
+                        )
+                            .into_response();
+                    }
+                }
+            };
+            rt.secrets.register_secret_key_name(&next_voice.openai_api_key_env);
+        }
+
+        if let Some(v) = patch.gemini_base_url {
+            let trimmed = v.trim();
+            next_voice.gemini_base_url = if trimmed.is_empty() {
+                default_voice_gemini_base_url()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = patch.gemini_stt_model {
+            let trimmed = v.trim();
+            next_voice.gemini_stt_model = if trimmed.is_empty() {
+                default_voice_gemini_stt_model()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = patch.gemini_api_key_env {
+            let trimmed = v.trim();
+            next_voice.gemini_api_key_env = if trimmed.is_empty() {
+                default_voice_gemini_api_key_env()
+            } else {
+                match validate_secret_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid gemini_api_key_env: {err}") })),
+                        )
+                            .into_response();
+                    }
+                }
+            };
+            rt.secrets.register_secret_key_name(&next_voice.gemini_api_key_env);
+        }
+
+        if let Some(v) = patch.custom_label {
+            let trimmed = v.trim();
+            next_voice.custom_label = if trimmed.is_empty() {
+                default_voice_custom_label()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = patch.custom_base_url {
+            next_voice.custom_base_url = v.trim().to_string();
+        }
+        if let Some(v) = patch.custom_stt_model {
+            let trimmed = v.trim();
+            next_voice.custom_stt_model = if trimmed.is_empty() {
+                default_voice_custom_stt_model()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = patch.custom_api_key_env {
+            let trimmed = v.trim();
+            next_voice.custom_api_key_env = if trimmed.is_empty() {
+                default_voice_custom_api_key_env()
+            } else {
+                match validate_secret_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid custom_api_key_env: {err}") })),
+                        )
+                            .into_response();
+                    }
+                }
+            };
+            rt.secrets.register_secret_key_name(&next_voice.custom_api_key_env);
+        }
+
+        if let Some(opt_path) = patch.whisper_cli_path {
+            next_voice.whisper_cli_path = opt_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(opt_path) = patch.whisper_model_path {
+            next_voice.whisper_model_path = opt_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(v) = patch.auto_send_after_dictation {
+            next_voice.auto_send_after_dictation = v;
+        }
+        if let Some(v) = patch.auto_speak_responses {
+            next_voice.auto_speak_responses = v;
+        }
+        if let Some(v) = patch.silence_timeout_ms {
+            next_voice.silence_timeout_ms = v.clamp(300, 30_000);
+        }
+
+        if let Ok(mut guard) = rt.live_voice.write() {
+            *guard = next_voice;
+        }
+        voice_updated = true;
+    }
+
     if let Err(err) = rt.persist_settings_to_toml() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1044,6 +1366,18 @@ async fn update_settings(
         CorrelationContext::root(),
         json!({ "source": "settings_api" }),
     ));
+
+    if voice_updated {
+        rt.bus.publish_ephemeral(BusEvent::new(
+            "control_plane.voice_updated",
+            EventKind::CustomTopic,
+            None,
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({ "source": "settings_api" }),
+        ));
+    }
 
     (StatusCode::OK, Json(build_settings_response(&rt))).into_response()
 }
@@ -5166,6 +5500,33 @@ fn collect_known_secret_slots(rt: &AgentRuntime) -> Vec<KnownSecretSlot> {
         }
     }
 
+    // Voice STT (purpose-named keys separated from Chat LLM provider keys)
+    let voice_cfg = rt.voice_config();
+    push_slot(
+        &voice_cfg.azure_api_key_env,
+        "voice",
+        "Azure OpenAI Voice STT API key",
+        "voice.azure_openai".to_string(),
+    );
+    push_slot(
+        &voice_cfg.gemini_api_key_env,
+        "voice",
+        "Google Gemini Voice STT API key (dedicated; falls back to GEMINI_API_KEY)",
+        "voice.gemini".to_string(),
+    );
+    push_slot(
+        &voice_cfg.openai_api_key_env,
+        "voice",
+        "OpenAI Voice STT API key (dedicated; falls back to JARVIS_OPENAI_API_KEY)",
+        "voice.openai".to_string(),
+    );
+    push_slot(
+        &voice_cfg.custom_api_key_env,
+        "voice",
+        "Custom / other OpenAI-compatible Voice STT API key",
+        "voice.custom_openai".to_string(),
+    );
+
     // Notifications
     let notifications = rt.notifications_config();
     if !notifications.teams_webhook_url_env.trim().is_empty() {
@@ -5285,6 +5646,16 @@ async fn upsert_secret(
         rt.providers.invalidate_discovered_models("copilot");
     }
 
+    rt.bus.publish_ephemeral(BusEvent::new(
+        "control_plane.voice_updated",
+        EventKind::CustomTopic,
+        None,
+        None,
+        None,
+        CorrelationContext::root(),
+        json!({ "source": "secrets_api", "action": "upsert", "secret": name }),
+    ));
+
     let summary = rt.secrets.summary_for_name(&name, &slots);
     (StatusCode::OK, Json(summary)).into_response()
 }
@@ -5307,6 +5678,15 @@ async fn delete_secret(
     match rt.secrets.delete_secret(&name) {
         Ok(true) => {
             rt.providers.invalidate_discovered_models("copilot");
+            rt.bus.publish_ephemeral(BusEvent::new(
+                "control_plane.voice_updated",
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "source": "secrets_api", "action": "delete", "secret": name }),
+            ));
             (
                 StatusCode::OK,
                 Json(json!({ "deleted": true, "name": name })),
@@ -5352,6 +5732,18 @@ async fn import_dotenv_secrets(
     }
 
     let mut extra_keys = collect_configured_secret_names(&rt.cfg);
+    let voice_cfg = rt.voice_config();
+    for vkey in [
+        voice_cfg.azure_api_key_env,
+        voice_cfg.openai_api_key_env,
+        voice_cfg.gemini_api_key_env,
+        voice_cfg.custom_api_key_env,
+    ] {
+        let trimmed = vkey.trim().to_string();
+        if !trimmed.is_empty() && !extra_keys.contains(&trimmed) {
+            extra_keys.push(trimmed);
+        }
+    }
     for (secret_name, _) in rt.mcp_store.collect_secret_references() {
         if !extra_keys.contains(&secret_name) {
             extra_keys.push(secret_name);
@@ -5362,6 +5754,15 @@ async fn import_dotenv_secrets(
         Ok(res) => {
             if !res.imported.is_empty() {
                 rt.providers.invalidate_discovered_models("copilot");
+                rt.bus.publish_ephemeral(BusEvent::new(
+                    "control_plane.voice_updated",
+                    EventKind::CustomTopic,
+                    None,
+                    None,
+                    None,
+                    CorrelationContext::root(),
+                    json!({ "source": "secrets_api", "action": "import_dotenv" }),
+                ));
             }
             (StatusCode::OK, Json(res)).into_response()
         }
@@ -5432,17 +5833,20 @@ mod tests {
             Arc::clone(&live_copilot),
             Arc::clone(&secrets),
         ));
-        let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
-            cfg,
-            db,
-            bus,
-            harness,
-            live_copilot,
-            mcp_store,
-            secrets,
-            kb,
-            Vec::new(),
-        ));
+        let rt = Arc::new(
+            AgentRuntime::new_with_copilot_cfg(
+                cfg,
+                db,
+                bus,
+                harness,
+                live_copilot,
+                mcp_store,
+                secrets,
+                kb,
+                Vec::new(),
+            )
+            .with_config_path(dir.join("jarvis.toml")),
+        );
         let router = build_router(Arc::clone(&rt));
         (router, rt, dir)
     }
@@ -5588,6 +5992,230 @@ mod tests {
             .unwrap();
         let auth_resp = app.clone().oneshot(auth_req).await.unwrap();
         assert_eq!(auth_resp.status(), StatusCode::OK);
+
+        crate::redact::set_runtime_secrets(Vec::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_settings_patch_round_trip_and_live_secret_activation() {
+        let (app, rt, dir) = build_test_router(None);
+        let mut bus_rx = rt.bus.subscribe();
+
+        // 1. GET /api/secrets includes purpose-named Voice slots in "voice" scope
+        let secrets_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/secrets")
+            .body(Body::empty())
+            .unwrap();
+        let secrets_resp = app.clone().oneshot(secrets_req).await.unwrap();
+        assert_eq!(secrets_resp.status(), StatusCode::OK);
+        let secrets_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(secrets_resp).await).unwrap();
+        let secrets_arr = secrets_json["secrets"].as_array().unwrap();
+        for expected_key in [
+            "VOICE_AZURE_OPENAI_API_KEY",
+            "VOICE_OPENAI_API_KEY",
+            "VOICE_GEMINI_API_KEY",
+            "VOICE_CUSTOM_API_KEY",
+        ] {
+            let slot = secrets_arr
+                .iter()
+                .find(|s| s["name"] == expected_key)
+                .unwrap_or_else(|| panic!("expected voice secret slot `{expected_key}`"));
+            assert_eq!(slot["scope"], "voice");
+        }
+
+        // 2. PATCH /api/settings with Azure OpenAI + Custom Voice + UX settings
+        let patch_req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "voice": {
+                        "stt_provider": "auto",
+                        "azure_endpoint": "https://demo-res.openai.azure.com",
+                        "azure_deployment": "whisper",
+                        "azure_api_version": "2024-06-01",
+                        "azure_api_key_env": "VOICE_AZURE_OPENAI_API_KEY",
+                        "openai_base_url": "https://api.openai.com/v1",
+                        "openai_stt_model": "gpt-4o-mini-transcribe",
+                        "gemini_stt_model": "gemini-2.5-flash",
+                        "custom_label": "Local Speaches",
+                        "custom_base_url": "http://127.0.0.1:8000/v1",
+                        "custom_stt_model": "Systran/faster-whisper-small",
+                        "whisper_cli_path": "C:/tools/whisper-cli.exe",
+                        "auto_send_after_dictation": true,
+                        "auto_speak_responses": true,
+                        "silence_timeout_ms": 1750
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let patch_resp = app.clone().oneshot(patch_req).await.unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(patch_resp).await).unwrap();
+        assert_eq!(patch_json["voice"]["stt_provider"], "auto");
+        assert_eq!(
+            patch_json["voice"]["azure_endpoint"],
+            "https://demo-res.openai.azure.com"
+        );
+        assert_eq!(patch_json["voice"]["azure_deployment"], "whisper");
+        assert_eq!(patch_json["voice"]["azure_api_version"], "2024-06-01");
+        assert_eq!(
+            patch_json["voice"]["azure_api_key_env"],
+            "VOICE_AZURE_OPENAI_API_KEY"
+        );
+        assert_eq!(patch_json["voice"]["azure_api_key_configured"], false);
+        assert_eq!(
+            patch_json["voice"]["openai_stt_model"],
+            "gpt-4o-mini-transcribe"
+        );
+        assert_eq!(patch_json["voice"]["custom_label"], "Local Speaches");
+        assert_eq!(
+            patch_json["voice"]["custom_base_url"],
+            "http://127.0.0.1:8000/v1"
+        );
+        assert_eq!(
+            patch_json["voice"]["whisper_cli_path"],
+            "C:/tools/whisper-cli.exe"
+        );
+        assert_eq!(patch_json["voice"]["auto_send_after_dictation"], true);
+        assert_eq!(patch_json["voice"]["auto_speak_responses"], true);
+        assert_eq!(patch_json["voice"]["silence_timeout_ms"], 1750);
+
+        // Verify persisted to jarvis.toml on disk
+        let saved_cfg = JarvisConfig::load_raw(&dir.join("jarvis.toml")).unwrap();
+        assert_eq!(
+            saved_cfg.voice.azure_endpoint,
+            "https://demo-res.openai.azure.com"
+        );
+        assert_eq!(saved_cfg.voice.azure_deployment, "whisper");
+        assert_eq!(saved_cfg.voice.custom_label, "Local Speaches");
+        assert_eq!(saved_cfg.voice.silence_timeout_ms, 1750);
+
+        // Verify ephemeral control_plane.voice_updated event emitted on PATCH
+        let mut saw_voice_event = false;
+        while let Ok(evt) = bus_rx.try_recv() {
+            if evt.topic == "control_plane.voice_updated" {
+                saw_voice_event = true;
+            }
+        }
+        assert!(
+            saw_voice_event,
+            "PATCH /api/settings with voice must emit control_plane.voice_updated"
+        );
+
+        // 3. Before Azure secret is set, local keyless custom_openai is available, Azure is not
+        let status_before_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/voice/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_before_resp = app.clone().oneshot(status_before_req).await.unwrap();
+        assert_eq!(status_before_resp.status(), StatusCode::OK);
+        let status_before: serde_json::Value =
+            serde_json::from_str(&read_body_string(status_before_resp).await).unwrap();
+        assert_eq!(status_before["azure_openai_available"], false);
+        assert_eq!(status_before["custom_openai_available"], true);
+        assert_eq!(status_before["stt_available"], true);
+
+        // 4. Adding VOICE_AZURE_OPENAI_API_KEY via Secrets API immediately flips Azure Voice to ready
+        let azure_secret = "az-voice-secret-live-9876543210";
+        let put_secret_req = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/secrets/VOICE_AZURE_OPENAI_API_KEY")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "value": azure_secret,
+                    "scope": "voice",
+                    "description": "Azure OpenAI Voice STT key"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let put_secret_resp = app.clone().oneshot(put_secret_req).await.unwrap();
+        assert_eq!(put_secret_resp.status(), StatusCode::OK);
+        let put_secret_body = read_body_string(put_secret_resp).await;
+        assert!(!put_secret_body.contains(azure_secret));
+        let put_secret_json: serde_json::Value = serde_json::from_str(&put_secret_body).unwrap();
+        assert_eq!(put_secret_json["scope"], "voice");
+        assert_eq!(put_secret_json["configured"], true);
+
+        // Secret upsert must also emit control_plane.voice_updated
+        let mut saw_secret_voice_event = false;
+        while let Ok(evt) = bus_rx.try_recv() {
+            if evt.topic == "control_plane.voice_updated" {
+                saw_secret_voice_event = true;
+            }
+        }
+        assert!(
+            saw_secret_voice_event,
+            "PUT /api/secrets must emit control_plane.voice_updated"
+        );
+
+        // GET /api/voice/status now reports azure_openai as active (top priority in auto mode)
+        let status_after_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/voice/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_after_resp = app.clone().oneshot(status_after_req).await.unwrap();
+        assert_eq!(status_after_resp.status(), StatusCode::OK);
+        let status_after: serde_json::Value =
+            serde_json::from_str(&read_body_string(status_after_resp).await).unwrap();
+        assert_eq!(status_after["azure_openai_available"], true);
+        assert_eq!(status_after["active_provider"], "azure_openai");
+        assert_eq!(status_after["stt_available"], true);
+
+        // GET /api/settings reflects configured=true and NEVER leaks the plaintext secret
+        let get_settings_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/settings")
+            .body(Body::empty())
+            .unwrap();
+        let get_settings_resp = app.clone().oneshot(get_settings_req).await.unwrap();
+        assert_eq!(get_settings_resp.status(), StatusCode::OK);
+        let get_settings_body = read_body_string(get_settings_resp).await;
+        assert!(
+            !get_settings_body.contains(azure_secret),
+            "GET /api/settings must NEVER leak plaintext secret"
+        );
+        let get_settings_json: serde_json::Value =
+            serde_json::from_str(&get_settings_body).unwrap();
+        assert_eq!(get_settings_json["voice"]["azure_api_key_configured"], true);
+        assert_eq!(get_settings_json["voice"]["active_provider"], "azure_openai");
+        assert_eq!(get_settings_json["voice"]["stt_available"], true);
+
+        // 5. Clearing whisper_cli_path with null and rejecting invalid stt_provider
+        let clear_req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "voice": { "whisper_cli_path": null } }).to_string(),
+            ))
+            .unwrap();
+        let clear_resp = app.clone().oneshot(clear_req).await.unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(clear_resp).await).unwrap();
+        assert!(clear_json["voice"]["whisper_cli_path"].is_null());
+
+        let bad_provider_req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "voice": { "stt_provider": "invalid_engine" } }).to_string(),
+            ))
+            .unwrap();
+        let bad_provider_resp = app.clone().oneshot(bad_provider_req).await.unwrap();
+        assert_eq!(bad_provider_resp.status(), StatusCode::BAD_REQUEST);
 
         crate::redact::set_runtime_secrets(Vec::new());
         let _ = fs::remove_dir_all(&dir);

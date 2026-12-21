@@ -25,6 +25,7 @@ const SECRET_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const SCOPE_OPTIONS: Array<{ id: ScopeFilter; label: string }> = [
   { id: "all", label: "All" },
   { id: "provider", label: "Providers" },
+  { id: "voice", label: "Voice" },
   { id: "mcp", label: "MCP" },
   { id: "notification", label: "Notifications" },
   { id: "security", label: "Security" },
@@ -33,11 +34,75 @@ const SCOPE_OPTIONS: Array<{ id: ScopeFilter; label: string }> = [
 
 const SCOPE_LABELS: Record<SecretScope, string> = {
   provider: "Provider",
+  voice: "Voice",
   mcp: "MCP",
   notification: "Notification",
   security: "Security",
   custom: "Custom",
 };
+
+interface SecretPreset {
+  name: string;
+  label: string;
+  scope: SecretScope;
+  description: string;
+}
+
+const VOICE_KEY_PRESETS: SecretPreset[] = [
+  {
+    name: "VOICE_AZURE_OPENAI_API_KEY",
+    label: "Azure OpenAI Voice",
+    scope: "voice",
+    description: "Azure OpenAI Voice STT key (dedicated to Voice, separate from Chat LLM)",
+  },
+  {
+    name: "VOICE_GEMINI_API_KEY",
+    label: "Gemini Voice",
+    scope: "voice",
+    description: "Gemini Voice STT key (falls back to GEMINI_API_KEY if unset)",
+  },
+  {
+    name: "VOICE_OPENAI_API_KEY",
+    label: "OpenAI Voice",
+    scope: "voice",
+    description: "OpenAI Voice STT key (falls back to JARVIS_OPENAI_API_KEY if unset)",
+  },
+  {
+    name: "VOICE_CUSTOM_API_KEY",
+    label: "Custom Voice API",
+    scope: "voice",
+    description: "Custom OpenAI-compatible Voice API key (e.g. Groq / Speaches)",
+  },
+];
+
+const COMMON_KEY_PRESETS: SecretPreset[] = [
+  {
+    name: "GEMINI_API_KEY",
+    label: "Gemini Chat",
+    scope: "provider",
+    description: "Google Gemini Chat LLM API key",
+  },
+  {
+    name: "OPENAI_API_KEY",
+    label: "OpenAI Chat",
+    scope: "provider",
+    description: "OpenAI Chat LLM API key",
+  },
+  {
+    name: "AZURE_OPENAI_API_KEY",
+    label: "Azure OpenAI Chat",
+    scope: "provider",
+    description: "Azure OpenAI Chat LLM API key",
+  },
+  {
+    name: "TEAMS_WEBHOOK_URL",
+    label: "Teams Webhook",
+    scope: "notification",
+    description: "Microsoft Teams incoming webhook URL for notifications",
+  },
+];
+
+const ALL_SECRET_PRESETS: SecretPreset[] = [...VOICE_KEY_PRESETS, ...COMMON_KEY_PRESETS];
 
 const SOURCE_META: Record<SecretSource, { label: string; className: string }> = {
   vault: { label: "Vault", className: "secrets-source-vault" },
@@ -271,12 +336,14 @@ export const SecretsSettingsSection: React.FC<SecretsSettingsSectionProps> = ({
       }, 2800);
     } else {
       // Pre-open Add Secret form for a custom key not yet in catalog
+      const upperTarget = target.toUpperCase();
+      const preset = ALL_SECRET_PRESETS.find((p) => p.name === upperTarget);
       setEditingName(null);
-      setAddName(target.toUpperCase());
+      setAddName(upperTarget);
       setAddValue("");
       setAddShowValue(false);
-      setAddScope("provider");
-      setAddDescription("");
+      setAddScope(preset?.scope ?? (upperTarget.startsWith("VOICE_") ? "voice" : "provider"));
+      setAddDescription(preset?.description ?? "");
       setAddOpen(true);
       window.setTimeout(() => {
         addValueInputRef.current?.focus();
@@ -290,6 +357,7 @@ export const SecretsSettingsSection: React.FC<SecretsSettingsSectionProps> = ({
     const counts: Record<ScopeFilter, number> = {
       all: 0,
       provider: 0,
+      voice: 0,
       mcp: 0,
       notification: 0,
       security: 0,
@@ -338,6 +406,41 @@ export const SecretsSettingsSection: React.FC<SecretsSettingsSectionProps> = ({
     setEditShowValue(false);
     setConfirmRemoveName(null);
     setAddOpen((prev) => !prev);
+  };
+
+  const handleSelectPreset = (preset: SecretPreset) => {
+    const existing = data?.secrets.find(
+      (s) => s.name.toUpperCase() === preset.name.toUpperCase()
+    );
+    if (existing && !addOpen) {
+      setScopeFilter("all");
+      setSearchQuery("");
+      setConfirmRemoveName(null);
+      setEditingName(existing.name);
+      setEditValue("");
+      setEditShowValue(false);
+      setHighlightedName(existing.name);
+      window.setTimeout(() => {
+        rowRefs.current[existing.name]?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      }, 60);
+      window.setTimeout(() => {
+        setHighlightedName((prev) => (prev === existing.name ? null : prev));
+      }, 2400);
+      return;
+    }
+
+    setEditingName(null);
+    setConfirmRemoveName(null);
+    setAddName(preset.name);
+    setAddScope(preset.scope);
+    setAddDescription(preset.description);
+    setAddOpen(true);
+    window.setTimeout(() => {
+      addValueInputRef.current?.focus();
+    }, 50);
   };
 
   const handleSaveAdd = async (e: React.FormEvent) => {
@@ -643,6 +746,40 @@ export const SecretsSettingsSection: React.FC<SecretsSettingsSectionProps> = ({
             </button>
           </div>
 
+          <div className="settings-preset-row">
+            <span className="settings-preset-label">Voice STT keys:</span>
+            {VOICE_KEY_PRESETS.map((preset) => (
+              <button
+                key={preset.name}
+                type="button"
+                className={`settings-preset-chip ${
+                  trimmedAddName === preset.name ? "is-active" : ""
+                }`}
+                title={`${preset.name} — ${preset.description}`}
+                onClick={() => handleSelectPreset(preset)}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="settings-preset-row">
+            <span className="settings-preset-label">Chat &amp; alerts:</span>
+            {COMMON_KEY_PRESETS.map((preset) => (
+              <button
+                key={preset.name}
+                type="button"
+                className={`settings-preset-chip ${
+                  trimmedAddName === preset.name ? "is-active" : ""
+                }`}
+                title={`${preset.name} — ${preset.description}`}
+                onClick={() => handleSelectPreset(preset)}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
           <div className="secrets-add-grid">
             <label className="settings-byok-field">
               <span>Secret Name</span>
@@ -652,7 +789,7 @@ export const SecretsSettingsSection: React.FC<SecretsSettingsSectionProps> = ({
                   addNameInvalid ? "is-invalid" : ""
                 }`}
                 value={addName}
-                placeholder="e.g. OPENAI_API_KEY"
+                placeholder="e.g. VOICE_AZURE_OPENAI_API_KEY or OPENAI_API_KEY"
                 spellCheck={false}
                 autoComplete="off"
                 autoFocus
@@ -673,6 +810,7 @@ export const SecretsSettingsSection: React.FC<SecretsSettingsSectionProps> = ({
                 onChange={(e) => setAddScope(e.target.value as SecretScope)}
               >
                 <option value="provider">Providers</option>
+                <option value="voice">Voice</option>
                 <option value="mcp">MCP</option>
                 <option value="notification">Notifications</option>
                 <option value="security">Security</option>
@@ -745,6 +883,46 @@ export const SecretsSettingsSection: React.FC<SecretsSettingsSectionProps> = ({
             </button>
           </div>
         </form>
+      )}
+
+      {/* Purpose-Named Voice API Keys Quick Hint */}
+      {data && (scopeFilter === "voice" || (scopeFilter === "all" && !searchQuery.trim())) && (
+        <div className="settings-copilot-card" style={{ marginTop: 0 }}>
+          <div className="settings-byok-label-row">
+            <span className="settings-row-title" style={{ fontSize: "12px" }}>
+              Dedicated Voice STT keys
+            </span>
+            <span className="settings-copilot-footnote">
+              Kept separate from Chat LLM keys (<code>OPENAI_API_KEY</code>,{" "}
+              <code>GEMINI_API_KEY</code>, <code>AZURE_OPENAI_API_KEY</code>)
+            </span>
+          </div>
+          <div className="settings-preset-row">
+            {VOICE_KEY_PRESETS.map((preset) => {
+              const match = data.secrets.find(
+                (s) => s.name.toUpperCase() === preset.name.toUpperCase()
+              );
+              const configured = Boolean(match?.configured);
+              return (
+                <button
+                  key={preset.name}
+                  type="button"
+                  className={`settings-preset-chip ${configured ? "is-active" : ""}`}
+                  title={`${preset.name}: ${preset.description}`}
+                  disabled={!connected}
+                  onClick={() => handleSelectPreset(preset)}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                >
+                  <span
+                    className={`settings-status-dot ${configured ? "is-ok" : "is-muted"}`}
+                    aria-hidden="true"
+                  />
+                  <code>{preset.name}</code>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       )}
 
       {/* Filter Bar: Scope Chips + Search Input */}

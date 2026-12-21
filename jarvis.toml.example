@@ -71,17 +71,50 @@ failure_backoff_base_secs = 60
 failure_backoff_max_secs = 1800
 
 # Voice dictation & hands-free voice mode (STT/TTS)
+# Purpose-named Voice API keys are stored in Settings -> Secrets (or .env) so they stay clearly
+# separated from chat LLM provider keys. Configure everything live in Settings -> Voice without restart.
 [voice]
-# STT backend selection: "auto" | "local_whisper" | "openai" | "gemini" | "browser"
-# In "auto" mode, jarvisd tries local_whisper -> openai -> gemini in order,
+# STT backend selection:
+# "auto" | "azure_openai" | "local_whisper" | "openai" | "gemini" | "custom_openai" | "browser"
+# In "auto" mode, jarvisd tries:
+#   azure_openai -> local_whisper -> openai -> gemini -> custom_openai
 # falling back to browser speech recognition when no backend STT provider is available.
 stt_provider = "auto"
+
+# --- Azure OpenAI Voice STT ---
+# Resource endpoint (e.g. "https://<resource>.openai.azure.com") and deployment name (e.g. "whisper" or "gpt-4o-mini-transcribe")
+azure_endpoint = ""
+azure_deployment = ""
+azure_api_version = "2024-06-01"
+# Secret/env var holding your Azure OpenAI Voice API key (sent via `api-key` header)
+azure_api_key_env = "VOICE_AZURE_OPENAI_API_KEY"
+
+# --- OpenAI Voice STT ---
+openai_base_url = "https://api.openai.com/v1"
+openai_stt_model = "whisper-1"
+# Dedicated secret/env var (falls back to providers.openai_compat.api_key_env / JARVIS_OPENAI_API_KEY if unset)
+openai_api_key_env = "VOICE_OPENAI_API_KEY"
+
+# --- Google Gemini Voice STT ---
+gemini_base_url = "https://generativelanguage.googleapis.com/v1beta"
+gemini_stt_model = "gemini-2.5-flash"
+# Dedicated secret/env var (falls back to providers.gemini.api_key_env / GEMINI_API_KEY if unset)
+gemini_api_key_env = "VOICE_GEMINI_API_KEY"
+
+# --- Custom / Other OpenAI-Compatible Voice API (Groq Whisper, local faster-whisper-server/speaches, OpenRouter, etc.) ---
+custom_label = "Custom Voice API"
+# Example: "https://api.groq.com/openai/v1" or keyless local "http://127.0.0.1:8000/v1"
+custom_base_url = ""
+custom_stt_model = "whisper-1"
+custom_api_key_env = "VOICE_CUSTOM_API_KEY"
+
+# --- Local Whisper (Offline CLI) ---
 # Optional explicit path to local whisper-cli / whisper / faster-whisper binary
 # whisper_cli_path = "C:/tools/whisper.cpp/whisper-cli.exe"
 # Optional path to local ggml .bin model file (required for whisper-cli)
 # whisper_model_path = "C:/models/ggml-base.en.bin"
-openai_stt_model = "whisper-1"
-gemini_stt_model = "gemini-2.5-flash"
+
+# --- Dictation & Voice Mode UX ---
 auto_send_after_dictation = false
 auto_speak_responses = false
 silence_timeout_ms = 1400

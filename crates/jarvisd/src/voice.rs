@@ -1,5 +1,6 @@
 use crate::redact;
 use crate::runtime::AgentRuntime;
+use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -36,9 +37,11 @@ pub struct VoiceStatusResponse {
     pub stt_available: bool,
     pub active_provider: String,
     pub available_providers: Vec<String>,
-    pub local_whisper_available: bool,
+    pub azure_openai_available: bool,
     pub openai_stt_available: bool,
     pub gemini_stt_available: bool,
+    pub custom_openai_available: bool,
+    pub local_whisper_available: bool,
     pub default_auto_send: bool,
     pub default_auto_speak: bool,
     pub silence_timeout_ms: u64,
@@ -134,28 +137,245 @@ async fn voice_status(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse 
     Json(status)
 }
 
-fn compute_voice_status(rt: &AgentRuntime) -> VoiceStatusResponse {
-    let local_whisper_available = resolve_local_whisper(&rt.cfg.voice).is_some();
-    let openai_stt_available = rt
-        .secrets
-        .is_configured(&rt.cfg.providers.openai_compat.api_key_env);
-    let gemini_stt_available = rt.secrets.is_configured(&rt.cfg.providers.gemini.api_key_env);
+fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    }
+}
+
+/// Resolves a voice secret checking `primary_env` first, then each fallback env var in order.
+/// Returns `(resolved_env_name, secret_value)` on first configured non-placeholder match.
+pub fn resolve_voice_secret(
+    secrets: &SecretStore,
+    primary_env: &str,
+    fallback_envs: &[&str],
+) -> Option<(String, String)> {
+    let mut tried: Vec<&str> = Vec::with_capacity(1 + fallback_envs.len());
+    for candidate in std::iter::once(primary_env).chain(fallback_envs.iter().copied()) {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || tried.iter().any(|prev| prev.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        tried.push(trimmed);
+        if let Some(val) = secrets.get_non_placeholder(trimmed) {
+            return Some((trimmed.to_string(), val));
+        }
+    }
+    None
+}
+
+pub fn is_local_voice_endpoint(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
+
+fn extract_azure_deployment_from_url(endpoint: &str) -> Option<String> {
+    let base_part = endpoint.split('?').next().unwrap_or(endpoint).trim();
+    let lower = base_part.to_ascii_lowercase();
+    let marker = "/openai/deployments/";
+    let idx = lower.find(marker)?;
+    let after = &base_part[idx + marker.len()..];
+    let dep = after.split('/').next().unwrap_or("").trim();
+    if dep.is_empty() {
+        None
+    } else {
+        Some(dep.to_string())
+    }
+}
+
+/// Builds a normalized Azure OpenAI audio transcription URL.
+///
+/// Accepts either:
+/// - Resource base URL (e.g. `https://<resource>.openai.azure.com` or `.../openai`) + deployment + api_version
+/// - A full or partial `/openai/deployments/<dep>...` URL pasted directly into `azure_endpoint`
+///   (normalized without doubling `/openai/deployments/...` or `/audio/transcriptions`).
+pub fn build_azure_transcription_url(
+    endpoint: &str,
+    deployment: &str,
+    api_version: &str,
+) -> Result<String> {
+    let raw_endpoint = endpoint.trim();
+    if raw_endpoint.is_empty() {
+        return Err(anyhow!(
+            "missing Azure OpenAI endpoint — configure it in Settings -> Voice"
+        ));
+    }
+
+    let version = non_empty_or(api_version, "2024-06-01");
+    let (base_part, query_part) = match raw_endpoint.split_once('?') {
+        Some((b, q)) => (b.trim_end_matches('/'), Some(q.trim())),
+        None => (raw_endpoint.trim_end_matches('/'), None),
+    };
+    let lower_base = base_part.to_ascii_lowercase();
+
+    let marker = "/openai/deployments/";
+    if let Some(idx) = lower_base.find(marker) {
+        let after = &base_part[idx + marker.len()..];
+        let path_dep = after.split('/').next().unwrap_or("").trim();
+        if !path_dep.is_empty() {
+            let url_path = if lower_base.ends_with("/audio/transcriptions") {
+                base_part.to_string()
+            } else {
+                format!("{base_part}/audio/transcriptions")
+            };
+            let url = match query_part {
+                Some(q) if !q.is_empty() => {
+                    if q.to_ascii_lowercase().contains("api-version=") {
+                        format!("{url_path}?{q}")
+                    } else {
+                        format!("{url_path}?{q}&api-version={version}")
+                    }
+                }
+                _ => format!("{url_path}?api-version={version}"),
+            };
+            return Ok(url);
+        }
+    }
+
+    let dep = deployment.trim().trim_matches('/');
+    if dep.is_empty() {
+        return Err(anyhow!(
+            "missing Azure OpenAI deployment name — configure it in Settings -> Voice"
+        ));
+    }
+
+    // Normalize optional trailing `/openai/deployments`, `/openai/v1`, or `/openai`
+    let root = if let Some(idx) = lower_base.find("/openai/deployments") {
+        &base_part[..idx]
+    } else if lower_base.ends_with("/openai/v1") {
+        &base_part[..base_part.len() - "/openai/v1".len()]
+    } else if lower_base.ends_with("/openai") {
+        &base_part[..base_part.len() - "/openai".len()]
+    } else {
+        base_part
+    }
+    .trim_end_matches('/');
+
+    Ok(format!(
+        "{root}/openai/deployments/{dep}/audio/transcriptions?api-version={version}"
+    ))
+}
+
+/// Builds an OpenAI-compatible audio transcription URL without doubling `/audio/transcriptions`.
+pub fn build_openai_transcription_url(base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(anyhow!(
+            "missing OpenAI-compatible Voice base URL — configure it in Settings -> Voice"
+        ));
+    }
+    if trimmed
+        .to_ascii_lowercase()
+        .ends_with("/audio/transcriptions")
+    {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed}/audio/transcriptions"))
+    }
+}
+
+pub(crate) fn is_azure_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
+    let key_env = non_empty_or(&voice.azure_api_key_env, "VOICE_AZURE_OPENAI_API_KEY");
+    rt.secrets.is_configured(key_env)
+}
+
+pub(crate) fn resolve_openai_voice_secret(
+    rt: &AgentRuntime,
+    voice: &VoiceConfig,
+) -> Option<(String, String)> {
+    let primary = non_empty_or(&voice.openai_api_key_env, "VOICE_OPENAI_API_KEY");
+    let fallbacks = [
+        rt.cfg.providers.openai_compat.api_key_env.as_str(),
+        "JARVIS_OPENAI_API_KEY",
+    ];
+    resolve_voice_secret(&rt.secrets, primary, &fallbacks)
+}
+
+pub(crate) fn is_openai_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
+    resolve_openai_voice_secret(rt, voice).is_some()
+}
+
+pub(crate) fn resolve_gemini_voice_secret(
+    rt: &AgentRuntime,
+    voice: &VoiceConfig,
+) -> Option<(String, String)> {
+    let primary = non_empty_or(&voice.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
+    let fallbacks = [rt.cfg.providers.gemini.api_key_env.as_str(), "GEMINI_API_KEY"];
+    resolve_voice_secret(&rt.secrets, primary, &fallbacks)
+}
+
+pub(crate) fn is_gemini_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
+    resolve_gemini_voice_secret(rt, voice).is_some()
+}
+
+pub(crate) fn is_custom_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
+    let key_env = non_empty_or(&voice.custom_api_key_env, "VOICE_CUSTOM_API_KEY");
+    rt.secrets.is_configured(key_env)
+}
+
+fn is_azure_openai_available(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
+    let endpoint = voice.azure_endpoint.trim();
+    if endpoint.is_empty() {
+        return false;
+    }
+    let has_deployment = !voice.azure_deployment.trim().is_empty()
+        || extract_azure_deployment_from_url(endpoint).is_some();
+    has_deployment && is_azure_voice_key_configured(rt, voice)
+}
+
+fn is_custom_openai_available(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
+    let base_url = voice.custom_base_url.trim();
+    if base_url.is_empty() {
+        return false;
+    }
+    let key_env = voice.custom_api_key_env.trim();
+    is_local_voice_endpoint(base_url) || key_env.is_empty() || rt.secrets.is_configured(key_env)
+}
+
+pub(crate) fn compute_voice_status(rt: &AgentRuntime) -> VoiceStatusResponse {
+    let voice_cfg = rt.voice_config();
+    let azure_openai_available = is_azure_openai_available(rt, &voice_cfg);
+    let local_whisper_available = resolve_local_whisper(&voice_cfg).is_some();
+    let openai_stt_available = is_openai_voice_key_configured(rt, &voice_cfg);
+    let gemini_stt_available = is_gemini_voice_key_configured(rt, &voice_cfg);
+    let custom_openai_available = is_custom_openai_available(rt, &voice_cfg);
 
     resolve_voice_status(
-        &rt.cfg.voice,
+        &voice_cfg,
+        azure_openai_available,
         local_whisper_available,
         openai_stt_available,
         gemini_stt_available,
+        custom_openai_available,
     )
 }
 
 fn resolve_voice_status(
     voice_cfg: &VoiceConfig,
+    azure_openai_available: bool,
     local_whisper_available: bool,
     openai_stt_available: bool,
     gemini_stt_available: bool,
+    custom_openai_available: bool,
 ) -> VoiceStatusResponse {
+    // Auto priority order: azure_openai -> local_whisper -> openai -> gemini -> custom_openai
     let mut available_providers = Vec::new();
+    if azure_openai_available {
+        available_providers.push("azure_openai".to_string());
+    }
     if local_whisper_available {
         available_providers.push("local_whisper".to_string());
     }
@@ -165,10 +385,20 @@ fn resolve_voice_status(
     if gemini_stt_available {
         available_providers.push("gemini".to_string());
     }
+    if custom_openai_available {
+        available_providers.push("custom_openai".to_string());
+    }
 
     let configured = voice_cfg.stt_provider.trim().to_ascii_lowercase();
     let (active_provider, stt_available) = match configured.as_str() {
         "browser" => ("browser".to_string(), false),
+        "azure_openai" => {
+            if azure_openai_available {
+                ("azure_openai".to_string(), true)
+            } else {
+                ("browser".to_string(), false)
+            }
+        }
         "local_whisper" => {
             if local_whisper_available {
                 ("local_whisper".to_string(), true)
@@ -190,6 +420,13 @@ fn resolve_voice_status(
                 ("browser".to_string(), false)
             }
         }
+        "custom_openai" => {
+            if custom_openai_available {
+                ("custom_openai".to_string(), true)
+            } else {
+                ("browser".to_string(), false)
+            }
+        }
         _ => {
             if let Some(first) = available_providers.first() {
                 (first.clone(), true)
@@ -203,9 +440,11 @@ fn resolve_voice_status(
         stt_available,
         active_provider,
         available_providers,
-        local_whisper_available,
+        azure_openai_available,
         openai_stt_available,
         gemini_stt_available,
+        custom_openai_available,
+        local_whisper_available,
         default_auto_send: voice_cfg.auto_send_after_dictation,
         default_auto_speak: voice_cfg.auto_speak_responses,
         silence_timeout_ms: voice_cfg.silence_timeout_ms,
@@ -228,45 +467,51 @@ async fn transcribe_audio(
         }
     };
 
+    let voice_cfg = rt.voice_config();
     let language = sanitize_language_hint(req.language.as_deref());
     let requested = req
         .provider
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&rt.cfg.voice.stt_provider)
+        .unwrap_or(&voice_cfg.stt_provider)
         .trim()
         .to_ascii_lowercase();
 
     let providers_to_try: Vec<&'static str> = match requested.as_str() {
         "auto" => {
             let mut list = Vec::new();
-            if resolve_local_whisper(&rt.cfg.voice).is_some() {
+            if is_azure_openai_available(&rt, &voice_cfg) {
+                list.push("azure_openai");
+            }
+            if resolve_local_whisper(&voice_cfg).is_some() {
                 list.push("local_whisper");
             }
-            if rt
-                .secrets
-                .is_configured(&rt.cfg.providers.openai_compat.api_key_env)
-            {
+            if is_openai_voice_key_configured(&rt, &voice_cfg) {
                 list.push("openai");
             }
-            if rt.secrets.is_configured(&rt.cfg.providers.gemini.api_key_env) {
+            if is_gemini_voice_key_configured(&rt, &voice_cfg) {
                 list.push("gemini");
+            }
+            if is_custom_openai_available(&rt, &voice_cfg) {
+                list.push("custom_openai");
             }
             if list.is_empty() {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({
-                        "error": "No backend STT provider is available (checked local_whisper, openai, gemini). Configure a Gemini or OpenAI API key in Settings -> Secrets, install whisper-cli with a model, or fall back to browser dictation."
+                        "error": "No backend STT provider is available (checked azure_openai, local_whisper, openai, gemini, custom_openai). Configure Azure OpenAI, Gemini, OpenAI, Custom Voice API, or Local Whisper in Settings -> Voice, or fall back to browser dictation."
                     })),
                 )
                     .into_response();
             }
             list
         }
+        "azure_openai" => vec!["azure_openai"],
         "local_whisper" => vec!["local_whisper"],
         "openai" => vec!["openai"],
         "gemini" => vec!["gemini"],
+        "custom_openai" => vec!["custom_openai"],
         "browser" => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -280,7 +525,7 @@ async fn transcribe_audio(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": format!("Unsupported STT provider `{other}` (expected auto, local_whisper, openai, or gemini)")
+                    "error": format!("Unsupported STT provider `{other}` (expected auto, azure_openai, local_whisper, openai, gemini, or custom_openai)")
                 })),
             )
                 .into_response();
@@ -290,11 +535,17 @@ async fn transcribe_audio(
     let mut errors: Vec<String> = Vec::new();
     for provider in providers_to_try {
         let attempt = match provider {
+            "azure_openai" => {
+                transcribe_with_azure_openai(&rt, &decoded, language.as_deref()).await
+            }
             "local_whisper" => {
                 transcribe_with_local_whisper(&rt, &decoded, language.as_deref()).await
             }
             "openai" => transcribe_with_openai(&rt, &decoded, language.as_deref()).await,
             "gemini" => transcribe_with_gemini(&rt, &decoded, language.as_deref()).await,
+            "custom_openai" => {
+                transcribe_with_custom_openai(&rt, &decoded, language.as_deref()).await
+            }
             _ => continue,
         };
 
@@ -610,7 +861,8 @@ async fn transcribe_with_local_whisper(
     audio: &DecodedAudio,
     language: Option<&str>,
 ) -> Result<String> {
-    let resolved = resolve_local_whisper(&rt.cfg.voice).ok_or_else(|| {
+    let voice_cfg = rt.voice_config();
+    let resolved = resolve_local_whisper(&voice_cfg).ok_or_else(|| {
         anyhow!(
             "local_whisper is not available (configure voice.whisper_cli_path / voice.whisper_model_path or install whisper-cli / whisper on PATH)"
         )
@@ -792,18 +1044,101 @@ pub fn build_openai_multipart_body(
     body
 }
 
-async fn transcribe_with_openai(
+async fn transcribe_with_azure_openai(
     rt: &AgentRuntime,
     audio: &DecodedAudio,
     language: Option<&str>,
 ) -> Result<String> {
-    let key_env = &rt.cfg.providers.openai_compat.api_key_env;
+    let voice_cfg = rt.voice_config();
+    let endpoint = build_azure_transcription_url(
+        &voice_cfg.azure_endpoint,
+        &voice_cfg.azure_deployment,
+        &voice_cfg.azure_api_version,
+    )?;
+
+    let key_env = non_empty_or(&voice_cfg.azure_api_key_env, "VOICE_AZURE_OPENAI_API_KEY");
     let api_key = rt.secrets.get_non_placeholder(key_env).ok_or_else(|| {
-        anyhow!("missing OpenAI API key `{key_env}` — configure it in Settings -> Secrets")
+        anyhow!(
+            "missing Azure OpenAI Voice API key `{key_env}` — configure it in Settings -> Voice or Settings -> Secrets"
+        )
     })?;
 
-    let model = rt.cfg.voice.openai_stt_model.trim();
-    let model = if model.is_empty() { "whisper-1" } else { model };
+    let deployment_model = {
+        let dep = voice_cfg.azure_deployment.trim();
+        if !dep.is_empty() {
+            dep.to_string()
+        } else {
+            extract_azure_deployment_from_url(&voice_cfg.azure_endpoint)
+                .unwrap_or_else(|| "whisper-1".to_string())
+        }
+    };
+
+    let boundary = format!("----JarvisVoiceBoundary{}", Uuid::new_v4().simple());
+    let body = build_openai_multipart_body(
+        &boundary,
+        &audio.bytes,
+        &audio.clean_mime,
+        audio.extension,
+        &deployment_model,
+        language,
+    );
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
+        .build()
+        .context("failed to build HTTP client for Azure OpenAI STT")?;
+
+    let resp = client
+        .post(&endpoint)
+        .header("api-key", api_key.trim())
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "Azure OpenAI STT request failed: {}",
+                sanitize_error_text(&err.to_string())
+            )
+        })?;
+
+    let status = resp.status();
+    let raw_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "Azure OpenAI STT API error ({status}): {}",
+            sanitize_error_text(&raw_text)
+        ));
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_text) {
+        if let Some(text) = parsed.get("text").and_then(|v| v.as_str()) {
+            return Ok(text.trim().to_string());
+        }
+    }
+
+    Ok(raw_text.trim().to_string())
+}
+
+async fn transcribe_with_custom_openai(
+    rt: &AgentRuntime,
+    audio: &DecodedAudio,
+    language: Option<&str>,
+) -> Result<String> {
+    let voice_cfg = rt.voice_config();
+    let endpoint = build_openai_transcription_url(&voice_cfg.custom_base_url)?;
+
+    let key_env = voice_cfg.custom_api_key_env.trim();
+    let api_key = if key_env.is_empty() {
+        None
+    } else {
+        rt.secrets.get_non_placeholder(key_env)
+    };
+
+    let model = non_empty_or(&voice_cfg.custom_stt_model, "whisper-1");
 
     let boundary = format!("----JarvisVoiceBoundary{}", Uuid::new_v4().simple());
     let body = build_openai_multipart_body(
@@ -815,10 +1150,75 @@ async fn transcribe_with_openai(
         language,
     );
 
-    let endpoint = format!(
-        "{}/audio/transcriptions",
-        rt.cfg.providers.openai_compat.base_url.trim_end_matches('/')
+    let client = Client::builder()
+        .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
+        .build()
+        .context("failed to build HTTP client for Custom OpenAI-Compatible STT")?;
+
+    let mut req_builder = client.post(&endpoint).header(
+        reqwest::header::CONTENT_TYPE,
+        format!("multipart/form-data; boundary={boundary}"),
     );
+    if let Some(ref key) = api_key {
+        req_builder = req_builder.header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", key.trim()),
+        );
+    }
+
+    let resp = req_builder.body(body).send().await.map_err(|err| {
+        anyhow!(
+            "Custom Voice STT request failed: {}",
+            sanitize_error_text(&err.to_string())
+        )
+    })?;
+
+    let status = resp.status();
+    let raw_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "Custom Voice STT API error ({status}): {}",
+            sanitize_error_text(&raw_text)
+        ));
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_text) {
+        if let Some(text) = parsed.get("text").and_then(|v| v.as_str()) {
+            return Ok(text.trim().to_string());
+        }
+    }
+
+    Ok(raw_text.trim().to_string())
+}
+
+async fn transcribe_with_openai(
+    rt: &AgentRuntime,
+    audio: &DecodedAudio,
+    language: Option<&str>,
+) -> Result<String> {
+    let voice_cfg = rt.voice_config();
+    let primary_env = non_empty_or(&voice_cfg.openai_api_key_env, "VOICE_OPENAI_API_KEY");
+    let (_, api_key) = resolve_openai_voice_secret(rt, &voice_cfg).ok_or_else(|| {
+        anyhow!(
+            "missing OpenAI Voice API key (`{primary_env}` or fallback `{}`) — configure it in Settings -> Voice or Settings -> Secrets",
+            rt.cfg.providers.openai_compat.api_key_env
+        )
+    })?;
+
+    let model = non_empty_or(&voice_cfg.openai_stt_model, "whisper-1");
+
+    let boundary = format!("----JarvisVoiceBoundary{}", Uuid::new_v4().simple());
+    let body = build_openai_multipart_body(
+        &boundary,
+        &audio.bytes,
+        &audio.clean_mime,
+        audio.extension,
+        model,
+        language,
+    );
+
+    let base_url = non_empty_or(&voice_cfg.openai_base_url, "https://api.openai.com/v1");
+    let endpoint = build_openai_transcription_url(base_url)?;
 
     let client = Client::builder()
         .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
@@ -863,21 +1263,24 @@ async fn transcribe_with_gemini(
     audio: &DecodedAudio,
     language: Option<&str>,
 ) -> Result<String> {
-    let key_env = &rt.cfg.providers.gemini.api_key_env;
-    let api_key = rt.secrets.get_non_placeholder(key_env).ok_or_else(|| {
-        anyhow!("missing Gemini API key `{key_env}` — configure it in Settings -> Secrets")
+    let voice_cfg = rt.voice_config();
+    let primary_env = non_empty_or(&voice_cfg.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
+    let (_, api_key) = resolve_gemini_voice_secret(rt, &voice_cfg).ok_or_else(|| {
+        anyhow!(
+            "missing Gemini Voice API key (`{primary_env}` or fallback `{}`) — configure it in Settings -> Voice or Settings -> Secrets",
+            rt.cfg.providers.gemini.api_key_env
+        )
     })?;
 
-    let model = rt.cfg.voice.gemini_stt_model.trim();
-    let model = if model.is_empty() {
-        "gemini-2.5-flash"
-    } else {
-        model
-    };
+    let model = non_empty_or(&voice_cfg.gemini_stt_model, "gemini-2.5-flash");
+    let base_url = non_empty_or(
+        &voice_cfg.gemini_base_url,
+        "https://generativelanguage.googleapis.com/v1beta",
+    );
 
     let endpoint = format!(
         "{}/models/{}:generateContent",
-        rt.cfg.providers.gemini.base_url.trim_end_matches('/'),
+        base_url.trim_end_matches('/'),
         model
     );
 
@@ -1026,50 +1429,196 @@ mod tests {
         cfg.auto_speak_responses = true;
         cfg.silence_timeout_ms = 1600;
 
-        // Auto mode: local_whisper -> openai -> gemini
-        let s1 = resolve_voice_status(&cfg, true, true, true);
+        // Auto mode priority: azure_openai -> local_whisper -> openai -> gemini -> custom_openai
+        let s0 = resolve_voice_status(&cfg, true, true, true, true, true);
+        assert!(s0.stt_available);
+        assert_eq!(s0.active_provider, "azure_openai");
+        assert_eq!(
+            s0.available_providers,
+            vec![
+                "azure_openai",
+                "local_whisper",
+                "openai",
+                "gemini",
+                "custom_openai"
+            ]
+        );
+        assert!(s0.azure_openai_available);
+        assert!(s0.local_whisper_available);
+        assert!(s0.openai_stt_available);
+        assert!(s0.gemini_stt_available);
+        assert!(s0.custom_openai_available);
+        assert!(s0.default_auto_send);
+        assert!(s0.default_auto_speak);
+        assert_eq!(s0.silence_timeout_ms, 1600);
+
+        let s1 = resolve_voice_status(&cfg, false, true, true, true, true);
         assert!(s1.stt_available);
         assert_eq!(s1.active_provider, "local_whisper");
         assert_eq!(
             s1.available_providers,
-            vec!["local_whisper", "openai", "gemini"]
+            vec!["local_whisper", "openai", "gemini", "custom_openai"]
         );
-        assert!(s1.default_auto_send);
-        assert!(s1.default_auto_speak);
-        assert_eq!(s1.silence_timeout_ms, 1600);
 
-        let s2 = resolve_voice_status(&cfg, false, true, true);
+        let s2 = resolve_voice_status(&cfg, false, false, true, true, true);
         assert!(s2.stt_available);
         assert_eq!(s2.active_provider, "openai");
-        assert_eq!(s2.available_providers, vec!["openai", "gemini"]);
+        assert_eq!(s2.available_providers, vec!["openai", "gemini", "custom_openai"]);
 
-        let s3 = resolve_voice_status(&cfg, false, false, true);
+        let s3 = resolve_voice_status(&cfg, false, false, false, true, true);
         assert!(s3.stt_available);
         assert_eq!(s3.active_provider, "gemini");
-        assert_eq!(s3.available_providers, vec!["gemini"]);
+        assert_eq!(s3.available_providers, vec!["gemini", "custom_openai"]);
 
-        let s4 = resolve_voice_status(&cfg, false, false, false);
+        let s3b = resolve_voice_status(&cfg, false, false, false, false, true);
+        assert!(s3b.stt_available);
+        assert_eq!(s3b.active_provider, "custom_openai");
+        assert_eq!(s3b.available_providers, vec!["custom_openai"]);
+
+        let s4 = resolve_voice_status(&cfg, false, false, false, false, false);
         assert!(!s4.stt_available);
         assert_eq!(s4.active_provider, "browser");
         assert!(s4.available_providers.is_empty());
 
+        // Explicit azure_openai when available
+        cfg.stt_provider = "azure_openai".to_string();
+        let s_az = resolve_voice_status(&cfg, true, true, true, true, true);
+        assert!(s_az.stt_available);
+        assert_eq!(s_az.active_provider, "azure_openai");
+
+        // Explicit azure_openai when unavailable falls back to browser
+        let s_az_unavail = resolve_voice_status(&cfg, false, true, true, true, true);
+        assert!(!s_az_unavail.stt_available);
+        assert_eq!(s_az_unavail.active_provider, "browser");
+
         // Explicit gemini when available
         cfg.stt_provider = "gemini".to_string();
-        let s5 = resolve_voice_status(&cfg, true, true, true);
+        let s5 = resolve_voice_status(&cfg, true, true, true, true, true);
         assert!(s5.stt_available);
         assert_eq!(s5.active_provider, "gemini");
 
+        // Explicit custom_openai when available
+        cfg.stt_provider = "custom_openai".to_string();
+        let s_custom = resolve_voice_status(&cfg, true, true, true, true, true);
+        assert!(s_custom.stt_available);
+        assert_eq!(s_custom.active_provider, "custom_openai");
+
         // Explicit openai when unavailable falls back to browser
         cfg.stt_provider = "openai".to_string();
-        let s6 = resolve_voice_status(&cfg, true, false, true);
+        let s6 = resolve_voice_status(&cfg, true, true, false, true, true);
         assert!(!s6.stt_available);
         assert_eq!(s6.active_provider, "browser");
 
         // Explicit browser disables backend STT even if keys exist
         cfg.stt_provider = "browser".to_string();
-        let s7 = resolve_voice_status(&cfg, true, true, true);
+        let s7 = resolve_voice_status(&cfg, true, true, true, true, true);
         assert!(!s7.stt_available);
         assert_eq!(s7.active_provider, "browser");
+    }
+
+    #[test]
+    fn azure_transcription_url_builder_handles_base_and_full_urls() {
+        // Normal resource base URL
+        let u1 = build_azure_transcription_url(
+            "https://my-voice.openai.azure.com",
+            "whisper",
+            "2024-06-01",
+        )
+        .unwrap();
+        assert_eq!(
+            u1,
+            "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01"
+        );
+
+        // Trailing slash & trailing `/openai`
+        let u2 = build_azure_transcription_url(
+            "https://my-voice.openai.azure.com/openai/",
+            "gpt-4o-mini-transcribe",
+            "2025-01-01-preview",
+        )
+        .unwrap();
+        assert_eq!(
+            u2,
+            "https://my-voice.openai.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-01-01-preview"
+        );
+
+        // Already-full URL pasted into endpoint does NOT double paths
+        let full = "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01";
+        let u3 = build_azure_transcription_url(full, "whisper", "2024-06-01").unwrap();
+        assert_eq!(u3, full);
+
+        // Full path missing api-version query appends it cleanly
+        let u4 = build_azure_transcription_url(
+            "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions",
+            "",
+            "2024-06-01",
+        )
+        .unwrap();
+        assert_eq!(u4, full);
+
+        // Deployment-level URL missing `/audio/transcriptions`
+        let u5 = build_azure_transcription_url(
+            "https://my-voice.openai.azure.com/openai/deployments/whisper/",
+            "whisper",
+            "2024-06-01",
+        )
+        .unwrap();
+        assert_eq!(u5, full);
+
+        // Missing endpoint or missing deployment fails validation
+        assert!(build_azure_transcription_url("", "whisper", "2024-06-01").is_err());
+        assert!(build_azure_transcription_url("https://my-voice.openai.azure.com", "", "2024-06-01").is_err());
+    }
+
+    #[test]
+    fn openai_transcription_url_builder_and_local_detection() {
+        assert_eq!(
+            build_openai_transcription_url("https://api.openai.com/v1").unwrap(),
+            "https://api.openai.com/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            build_openai_transcription_url("https://api.groq.com/openai/v1/audio/transcriptions").unwrap(),
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        );
+        assert!(build_openai_transcription_url("   ").is_err());
+
+        assert!(is_local_voice_endpoint("http://127.0.0.1:8000/v1"));
+        assert!(is_local_voice_endpoint("http://localhost:8000/v1"));
+        assert!(is_local_voice_endpoint("http://[::1]:8000/v1"));
+        assert!(!is_local_voice_endpoint("https://api.groq.com/openai/v1"));
+    }
+
+    #[test]
+    fn voice_secret_resolution_prefers_dedicated_key_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-sec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Database::open(&dir.join("jarvis.db")).unwrap());
+        let secrets = SecretStore::new_in_memory(db, true);
+
+        let dedicated = format!("VOICE_TEST_GEMINI_{}", Uuid::new_v4().simple());
+        let fallback = format!("FALLBACK_TEST_GEMINI_{}", Uuid::new_v4().simple());
+
+        // Neither configured
+        assert!(resolve_voice_secret(&secrets, &dedicated, &[&fallback]).is_none());
+
+        // Only fallback configured -> resolves fallback
+        secrets
+            .set_secret(&fallback, "fallback-gemini-secret-1234", "provider", "test")
+            .unwrap();
+        let r1 = resolve_voice_secret(&secrets, &dedicated, &[&fallback]).unwrap();
+        assert_eq!(r1.0, fallback);
+        assert_eq!(r1.1, "fallback-gemini-secret-1234");
+
+        // Dedicated voice key set -> overrides fallback
+        secrets
+            .set_secret(&dedicated, "dedicated-voice-secret-9999", "voice", "test")
+            .unwrap();
+        let r2 = resolve_voice_secret(&secrets, &dedicated, &[&fallback]).unwrap();
+        assert_eq!(r2.0, dedicated);
+        assert_eq!(r2.1, "dedicated-voice-secret-9999");
+
+        crate::redact::set_runtime_secrets(Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

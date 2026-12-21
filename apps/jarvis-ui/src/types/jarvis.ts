@@ -920,11 +920,62 @@ export interface CopilotSettings {
   byok?: CopilotByokSettings | null;
 }
 
+export type VoiceSttProvider =
+  | "azure_openai"
+  | "openai"
+  | "gemini"
+  | "custom_openai"
+  | "local_whisper"
+  | "browser"
+  | "none"
+  | (string & {});
+
+export type VoiceSttProviderPreference =
+  | "auto"
+  | "azure_openai"
+  | "openai"
+  | "gemini"
+  | "custom_openai"
+  | "local_whisper"
+  | "browser"
+  | (string & {});
+
+export interface VoiceSettings {
+  stt_provider: VoiceSttProviderPreference;
+  azure_endpoint: string;
+  azure_deployment: string;
+  azure_api_version: string;
+  azure_api_key_env: string;
+  azure_api_key_configured: boolean;
+  openai_base_url: string;
+  openai_stt_model: string;
+  openai_api_key_env: string;
+  openai_api_key_configured: boolean;
+  gemini_base_url: string;
+  gemini_stt_model: string;
+  gemini_api_key_env: string;
+  gemini_api_key_configured: boolean;
+  custom_label: string;
+  custom_base_url: string;
+  custom_stt_model: string;
+  custom_api_key_env: string;
+  custom_api_key_configured: boolean;
+  whisper_cli_path: string | null;
+  whisper_model_path: string | null;
+  local_whisper_available: boolean;
+  auto_send_after_dictation: boolean;
+  auto_speak_responses: boolean;
+  silence_timeout_ms: number;
+  active_provider: string;
+  stt_available: boolean;
+}
+
 export interface SettingsResponse {
   config_path: string;
   daemon: SettingsDaemonInfo;
   default_working_directory: string;
   copilot: CopilotSettings;
+  voice?: VoiceSettings;
   notifications: NotificationsSettings;
   scheduler: SchedulerSettings;
   guardrails: GuardrailsSettings;
@@ -946,6 +997,28 @@ export interface UpdateSettingsRequest {
       bearer_token_env?: string;
       azure_api_version?: string;
     };
+  };
+  voice?: {
+    stt_provider?: VoiceSttProviderPreference;
+    azure_endpoint?: string;
+    azure_deployment?: string;
+    azure_api_version?: string;
+    azure_api_key_env?: string;
+    openai_base_url?: string;
+    openai_stt_model?: string;
+    openai_api_key_env?: string;
+    gemini_base_url?: string;
+    gemini_stt_model?: string;
+    gemini_api_key_env?: string;
+    custom_label?: string;
+    custom_base_url?: string;
+    custom_stt_model?: string;
+    custom_api_key_env?: string;
+    whisper_cli_path?: string | null;
+    whisper_model_path?: string | null;
+    auto_send_after_dictation?: boolean;
+    auto_speak_responses?: boolean;
+    silence_timeout_ms?: number;
   };
   notifications?: {
     enabled?: boolean;
@@ -981,7 +1054,7 @@ export interface NewThreadDefaults {
   agent_mode: ThreadAgentMode;
 }
 
-export type SecretScope = "provider" | "mcp" | "notification" | "security" | "custom";
+export type SecretScope = "provider" | "voice" | "mcp" | "notification" | "security" | "custom";
 export type SecretSource = "vault" | "env" | "dotenv" | "missing";
 
 export interface SecretSummary {
@@ -1022,11 +1095,13 @@ export interface ImportDotenvResponse {
 
 export interface VoiceStatusResponse {
   stt_available: boolean;
-  active_provider: string;
+  active_provider: VoiceSttProvider;
   available_providers: string[];
-  local_whisper_available: boolean;
+  azure_openai_available?: boolean;
   openai_stt_available: boolean;
   gemini_stt_available: boolean;
+  custom_openai_available?: boolean;
+  local_whisper_available: boolean;
   default_auto_send: boolean;
   default_auto_speak: boolean;
   silence_timeout_ms: number;

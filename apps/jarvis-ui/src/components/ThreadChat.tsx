@@ -119,6 +119,7 @@ interface ThreadChatProps {
   onRefreshProviders?: () => Promise<void>;
   preferredName?: string | null;
   onSavePreferredName?: (name: string) => Promise<void> | void;
+  voiceRevision?: number;
 }
 
 const MAX_ATTACHMENTS = 10;
@@ -467,6 +468,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   onRefreshProviders,
   preferredName = null,
   onSavePreferredName,
+  voiceRevision = 0,
 }) => {
   const [draft, setDraft] = useState("");
   const [dryRunMode, setDryRunMode] = useState(false);
@@ -512,7 +514,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     [pendingAttachments]
   );
 
-  // Fetch backend voice STT/TTS capability status once on mount
+  // Fetch backend voice STT/TTS capability status on mount and whenever voice settings/secrets change
   useEffect(() => {
     const controller = new AbortController();
     fetchVoiceStatus({ signal: controller.signal })
@@ -521,7 +523,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         // Voice components fall back cleanly to browser speech recognition
       });
     return () => controller.abort();
-  }, []);
+  }, [voiceRevision]);
 
   // Auto-size textarea smoothly up to max-height
   useEffect(() => {

@@ -26,6 +26,10 @@ pub const KNOWN_SECRET_ENV_NAMES: &[&str] = &[
     "AZURE_OPENAI_API_KEY",
     "OLLAMA_API_KEY",
     "GROQ_API_KEY",
+    "VOICE_AZURE_OPENAI_API_KEY",
+    "VOICE_OPENAI_API_KEY",
+    "VOICE_GEMINI_API_KEY",
+    "VOICE_CUSTOM_API_KEY",
     "TEAMS_WEBHOOK_URL",
     "JARVIS_API_TOKEN",
     "JARVIS_INBOX_SECRET",
@@ -372,6 +376,18 @@ impl SecretStore {
 
     pub fn is_configured(&self, name: &str) -> bool {
         self.get_non_placeholder(name).is_some()
+    }
+
+    /// Registers a secret env var name at runtime so subprocess scrubbing and log redaction cover it immediately.
+    pub fn register_secret_key_name(&self, raw_name: &str) {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.known_secret_keys.write() {
+            guard.insert(trimmed.to_string());
+        }
+        self.sync_redactor();
     }
 
     /// Returns true if `key` is stored in the vault, present in isolated `.env`, or a known/configured secret key.
@@ -803,10 +819,11 @@ impl SecretStore {
 fn scope_sort_rank(scope: &str) -> u8 {
     match scope {
         "provider" => 0,
-        "mcp" => 1,
-        "notification" => 2,
-        "security" => 3,
-        _ => 4,
+        "voice" => 1,
+        "mcp" => 2,
+        "notification" => 3,
+        "security" => 4,
+        _ => 5,
     }
 }
 
@@ -832,6 +849,7 @@ pub fn validate_secret_name(raw: &str) -> Result<String> {
 pub fn normalize_scope(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "provider" | "providers" => "provider".to_string(),
+        "voice" | "stt" => "voice".to_string(),
         "mcp" => "mcp".to_string(),
         "notification" | "notifications" => "notification".to_string(),
         "security" => "security".to_string(),
@@ -841,7 +859,9 @@ pub fn normalize_scope(raw: &str) -> String {
 
 pub fn infer_scope_for_key(key: &str) -> &'static str {
     let upper = key.to_ascii_uppercase();
-    if upper.contains("WEBHOOK") || upper.contains("TEAMS") || upper.contains("SLACK") {
+    if upper.starts_with("VOICE_") {
+        "voice"
+    } else if upper.contains("WEBHOOK") || upper.contains("TEAMS") || upper.contains("SLACK") {
         "notification"
     } else if upper == "JARVIS_API_TOKEN" || upper == "JARVIS_INBOX_SECRET" {
         "security"
@@ -874,6 +894,10 @@ pub fn default_description_for_key(key: &str) -> &'static str {
         "ANTHROPIC_API_KEY" => "Anthropic Claude API key",
         "OPENROUTER_API_KEY" => "OpenRouter API key",
         "AZURE_OPENAI_API_KEY" => "Azure OpenAI API key",
+        "VOICE_AZURE_OPENAI_API_KEY" => "Azure OpenAI Voice STT API key",
+        "VOICE_OPENAI_API_KEY" => "OpenAI Voice STT API key (dedicated; falls back to JARVIS_OPENAI_API_KEY)",
+        "VOICE_GEMINI_API_KEY" => "Google Gemini Voice STT API key (dedicated; falls back to GEMINI_API_KEY)",
+        "VOICE_CUSTOM_API_KEY" => "Custom / other OpenAI-compatible Voice STT API key",
         "GITHUB_TOKEN" => "GitHub Copilot / GitHub personal access token",
         "GITHUB_PERSONAL_ACCESS_TOKEN" => "GitHub MCP server personal access token",
         "TEAMS_WEBHOOK_URL" => "Microsoft Teams incoming webhook URL",
@@ -931,6 +955,10 @@ pub fn collect_configured_secret_names(cfg: &JarvisConfig) -> Vec<String> {
     push(&cfg.notifications.teams_webhook_url_env);
     push(&cfg.security.api_token_env);
     push(&cfg.security.inbox_secret_env);
+    push(&cfg.voice.azure_api_key_env);
+    push(&cfg.voice.openai_api_key_env);
+    push(&cfg.voice.gemini_api_key_env);
+    push(&cfg.voice.custom_api_key_env);
     push("GITHUB_TOKEN");
 
     names
@@ -1792,5 +1820,26 @@ mod tests {
         std::env::remove_var(&non_secret_key);
         redact::set_runtime_secrets(Vec::new());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_secret_keys_are_configured_scoped_and_isolated() {
+        let cfg = JarvisConfig::default();
+        let configured = collect_configured_secret_names(&cfg);
+        for key in [
+            "VOICE_AZURE_OPENAI_API_KEY",
+            "VOICE_OPENAI_API_KEY",
+            "VOICE_GEMINI_API_KEY",
+            "VOICE_CUSTOM_API_KEY",
+        ] {
+            assert!(
+                configured.iter().any(|k| k == key),
+                "expected `{key}` in collect_configured_secret_names"
+            );
+            assert_eq!(infer_scope_for_key(key), "voice");
+            assert_eq!(normalize_scope("voice"), "voice");
+            assert!(is_sensitive_dotenv_key(key, &[]));
+            assert!(!default_description_for_key(key).is_empty());
+        }
     }
 }

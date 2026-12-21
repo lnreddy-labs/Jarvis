@@ -158,6 +158,21 @@ impl JarvisConfig {
                 cfg.voice.stt_provider = stt_provider.trim().to_string();
             }
         }
+        if let Ok(azure_ep) = std::env::var("JARVIS_VOICE_AZURE_ENDPOINT") {
+            if !azure_ep.trim().is_empty() {
+                cfg.voice.azure_endpoint = azure_ep.trim().to_string();
+            }
+        }
+        if let Ok(azure_dep) = std::env::var("JARVIS_VOICE_AZURE_DEPLOYMENT") {
+            if !azure_dep.trim().is_empty() {
+                cfg.voice.azure_deployment = azure_dep.trim().to_string();
+            }
+        }
+        if let Ok(azure_ver) = std::env::var("JARVIS_VOICE_AZURE_API_VERSION") {
+            if !azure_ver.trim().is_empty() {
+                cfg.voice.azure_api_version = azure_ver.trim().to_string();
+            }
+        }
         if let Ok(whisper_cli) = std::env::var("JARVIS_WHISPER_CLI_PATH") {
             if !whisper_cli.trim().is_empty() {
                 cfg.voice.whisper_cli_path = Some(whisper_cli.trim().to_string());
@@ -774,19 +789,60 @@ fn default_failure_backoff_max_secs() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
-    /// STT provider selection: "auto" | "local_whisper" | "openai" | "gemini" | "browser"
+    /// STT provider selection:
+    /// "auto" | "azure_openai" | "openai" | "gemini" | "custom_openai" | "local_whisper" | "browser"
     #[serde(default = "default_voice_stt_provider")]
     pub stt_provider: String,
+
+    // --- Azure OpenAI Voice STT ---
+    /// Azure OpenAI resource endpoint (e.g. `https://<resource>.openai.azure.com`)
+    #[serde(default)]
+    pub azure_endpoint: String,
+    /// Azure OpenAI STT deployment name (e.g. `whisper` or `gpt-4o-mini-transcribe`)
+    #[serde(default)]
+    pub azure_deployment: String,
+    /// Azure OpenAI REST API version
+    #[serde(default = "default_voice_azure_api_version")]
+    pub azure_api_version: String,
+    /// Dedicated secret/env var name holding the Azure OpenAI Voice API key
+    #[serde(default = "default_voice_azure_api_key_env")]
+    pub azure_api_key_env: String,
+
+    // --- OpenAI Voice STT ---
+    #[serde(default = "default_voice_openai_base_url")]
+    pub openai_base_url: String,
+    #[serde(default = "default_voice_openai_stt_model")]
+    pub openai_stt_model: String,
+    /// Dedicated secret/env var name holding the OpenAI Voice API key (falls back to providers.openai_compat)
+    #[serde(default = "default_voice_openai_api_key_env")]
+    pub openai_api_key_env: String,
+
+    // --- Gemini Voice STT ---
+    #[serde(default = "default_voice_gemini_base_url")]
+    pub gemini_base_url: String,
+    #[serde(default = "default_voice_gemini_stt_model")]
+    pub gemini_stt_model: String,
+    /// Dedicated secret/env var name holding the Gemini Voice API key (falls back to providers.gemini)
+    #[serde(default = "default_voice_gemini_api_key_env")]
+    pub gemini_api_key_env: String,
+
+    // --- Custom / Other OpenAI-Compatible Voice API (Groq, faster-whisper-server/speaches, OpenRouter, etc.) ---
+    #[serde(default = "default_voice_custom_label")]
+    pub custom_label: String,
+    #[serde(default)]
+    pub custom_base_url: String,
+    #[serde(default = "default_voice_custom_stt_model")]
+    pub custom_stt_model: String,
+    #[serde(default = "default_voice_custom_api_key_env")]
+    pub custom_api_key_env: String,
+
+    // --- Local Whisper (Offline) & UX Behavior ---
     /// Optional path to `whisper-cli` / `whisper` / `faster-whisper` executable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whisper_cli_path: Option<String>,
     /// Optional path to local `.bin` ggml model for `whisper-cli` (or model name for `whisper`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whisper_model_path: Option<String>,
-    #[serde(default = "default_voice_openai_stt_model")]
-    pub openai_stt_model: String,
-    #[serde(default = "default_voice_gemini_stt_model")]
-    pub gemini_stt_model: String,
     #[serde(default)]
     pub auto_send_after_dictation: bool,
     #[serde(default)]
@@ -799,10 +855,22 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             stt_provider: default_voice_stt_provider(),
+            azure_endpoint: String::new(),
+            azure_deployment: String::new(),
+            azure_api_version: default_voice_azure_api_version(),
+            azure_api_key_env: default_voice_azure_api_key_env(),
+            openai_base_url: default_voice_openai_base_url(),
+            openai_stt_model: default_voice_openai_stt_model(),
+            openai_api_key_env: default_voice_openai_api_key_env(),
+            gemini_base_url: default_voice_gemini_base_url(),
+            gemini_stt_model: default_voice_gemini_stt_model(),
+            gemini_api_key_env: default_voice_gemini_api_key_env(),
+            custom_label: default_voice_custom_label(),
+            custom_base_url: String::new(),
+            custom_stt_model: default_voice_custom_stt_model(),
+            custom_api_key_env: default_voice_custom_api_key_env(),
             whisper_cli_path: None,
             whisper_model_path: None,
-            openai_stt_model: default_voice_openai_stt_model(),
-            gemini_stt_model: default_voice_gemini_stt_model(),
             auto_send_after_dictation: false,
             auto_speak_responses: false,
             silence_timeout_ms: default_voice_silence_timeout_ms(),
@@ -814,12 +882,48 @@ fn default_voice_stt_provider() -> String {
     "auto".to_string()
 }
 
-fn default_voice_openai_stt_model() -> String {
+pub fn default_voice_azure_api_version() -> String {
+    "2024-06-01".to_string()
+}
+
+pub fn default_voice_azure_api_key_env() -> String {
+    "VOICE_AZURE_OPENAI_API_KEY".to_string()
+}
+
+pub fn default_voice_openai_base_url() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+
+pub fn default_voice_openai_stt_model() -> String {
     "whisper-1".to_string()
 }
 
-fn default_voice_gemini_stt_model() -> String {
+pub fn default_voice_openai_api_key_env() -> String {
+    "VOICE_OPENAI_API_KEY".to_string()
+}
+
+pub fn default_voice_gemini_base_url() -> String {
+    "https://generativelanguage.googleapis.com/v1beta".to_string()
+}
+
+pub fn default_voice_gemini_stt_model() -> String {
     "gemini-2.5-flash".to_string()
+}
+
+pub fn default_voice_gemini_api_key_env() -> String {
+    "VOICE_GEMINI_API_KEY".to_string()
+}
+
+pub fn default_voice_custom_label() -> String {
+    "Custom Voice API".to_string()
+}
+
+pub fn default_voice_custom_stt_model() -> String {
+    "whisper-1".to_string()
+}
+
+pub fn default_voice_custom_api_key_env() -> String {
+    "VOICE_CUSTOM_API_KEY".to_string()
 }
 
 fn default_voice_silence_timeout_ms() -> u64 {
@@ -854,11 +958,23 @@ mod tests {
         cfg.secrets.backend = "dpapi".to_string();
         cfg.secrets.service_name = "jarvisd-custom".to_string();
         cfg.secrets.scrub_subprocess_env = false;
-        cfg.voice.stt_provider = "gemini".to_string();
+        cfg.voice.stt_provider = "azure_openai".to_string();
+        cfg.voice.azure_endpoint = "https://demo-voice.openai.azure.com".to_string();
+        cfg.voice.azure_deployment = "whisper".to_string();
+        cfg.voice.azure_api_version = "2024-06-01".to_string();
+        cfg.voice.azure_api_key_env = "VOICE_AZURE_OPENAI_API_KEY".to_string();
+        cfg.voice.openai_base_url = "https://api.openai.com/v1".to_string();
+        cfg.voice.openai_stt_model = "gpt-4o-mini-transcribe".to_string();
+        cfg.voice.openai_api_key_env = "VOICE_OPENAI_API_KEY".to_string();
+        cfg.voice.gemini_base_url = "https://generativelanguage.googleapis.com/v1beta".to_string();
+        cfg.voice.gemini_stt_model = "gemini-2.5-flash".to_string();
+        cfg.voice.gemini_api_key_env = "VOICE_GEMINI_API_KEY".to_string();
+        cfg.voice.custom_label = "Groq Whisper".to_string();
+        cfg.voice.custom_base_url = "https://api.groq.com/openai/v1".to_string();
+        cfg.voice.custom_stt_model = "whisper-large-v3-turbo".to_string();
+        cfg.voice.custom_api_key_env = "VOICE_CUSTOM_API_KEY".to_string();
         cfg.voice.whisper_cli_path = Some("C:/tools/whisper-cli.exe".to_string());
         cfg.voice.whisper_model_path = Some("C:/models/ggml-base.en.bin".to_string());
-        cfg.voice.openai_stt_model = "gpt-4o-mini-transcribe".to_string();
-        cfg.voice.gemini_stt_model = "gemini-2.5-flash".to_string();
         cfg.voice.auto_send_after_dictation = true;
         cfg.voice.auto_speak_responses = true;
         cfg.voice.silence_timeout_ms = 1800;
@@ -881,7 +997,30 @@ mod tests {
         assert_eq!(loaded.secrets.backend, "dpapi");
         assert_eq!(loaded.secrets.service_name, "jarvisd-custom");
         assert!(!loaded.secrets.scrub_subprocess_env);
-        assert_eq!(loaded.voice.stt_provider, "gemini");
+        assert_eq!(loaded.voice.stt_provider, "azure_openai");
+        assert_eq!(
+            loaded.voice.azure_endpoint,
+            "https://demo-voice.openai.azure.com"
+        );
+        assert_eq!(loaded.voice.azure_deployment, "whisper");
+        assert_eq!(loaded.voice.azure_api_version, "2024-06-01");
+        assert_eq!(loaded.voice.azure_api_key_env, "VOICE_AZURE_OPENAI_API_KEY");
+        assert_eq!(loaded.voice.openai_base_url, "https://api.openai.com/v1");
+        assert_eq!(loaded.voice.openai_stt_model, "gpt-4o-mini-transcribe");
+        assert_eq!(loaded.voice.openai_api_key_env, "VOICE_OPENAI_API_KEY");
+        assert_eq!(
+            loaded.voice.gemini_base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(loaded.voice.gemini_stt_model, "gemini-2.5-flash");
+        assert_eq!(loaded.voice.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
+        assert_eq!(loaded.voice.custom_label, "Groq Whisper");
+        assert_eq!(
+            loaded.voice.custom_base_url,
+            "https://api.groq.com/openai/v1"
+        );
+        assert_eq!(loaded.voice.custom_stt_model, "whisper-large-v3-turbo");
+        assert_eq!(loaded.voice.custom_api_key_env, "VOICE_CUSTOM_API_KEY");
         assert_eq!(
             loaded.voice.whisper_cli_path.as_deref(),
             Some("C:/tools/whisper-cli.exe")
@@ -890,8 +1029,6 @@ mod tests {
             loaded.voice.whisper_model_path.as_deref(),
             Some("C:/models/ggml-base.en.bin")
         );
-        assert_eq!(loaded.voice.openai_stt_model, "gpt-4o-mini-transcribe");
-        assert_eq!(loaded.voice.gemini_stt_model, "gemini-2.5-flash");
         assert!(loaded.voice.auto_send_after_dictation);
         assert!(loaded.voice.auto_speak_responses);
         assert_eq!(loaded.voice.silence_timeout_ms, 1800);
@@ -903,10 +1040,28 @@ mod tests {
     fn voice_config_defaults_from_empty_and_partial_toml() {
         let default_cfg: JarvisConfig = toml::from_str("").expect("parse empty toml");
         assert_eq!(default_cfg.voice.stt_provider, "auto");
+        assert_eq!(default_cfg.voice.azure_endpoint, "");
+        assert_eq!(default_cfg.voice.azure_deployment, "");
+        assert_eq!(default_cfg.voice.azure_api_version, "2024-06-01");
+        assert_eq!(
+            default_cfg.voice.azure_api_key_env,
+            "VOICE_AZURE_OPENAI_API_KEY"
+        );
+        assert_eq!(default_cfg.voice.openai_base_url, "https://api.openai.com/v1");
+        assert_eq!(default_cfg.voice.openai_stt_model, "whisper-1");
+        assert_eq!(default_cfg.voice.openai_api_key_env, "VOICE_OPENAI_API_KEY");
+        assert_eq!(
+            default_cfg.voice.gemini_base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(default_cfg.voice.gemini_stt_model, "gemini-2.5-flash");
+        assert_eq!(default_cfg.voice.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
+        assert_eq!(default_cfg.voice.custom_label, "Custom Voice API");
+        assert_eq!(default_cfg.voice.custom_base_url, "");
+        assert_eq!(default_cfg.voice.custom_stt_model, "whisper-1");
+        assert_eq!(default_cfg.voice.custom_api_key_env, "VOICE_CUSTOM_API_KEY");
         assert!(default_cfg.voice.whisper_cli_path.is_none());
         assert!(default_cfg.voice.whisper_model_path.is_none());
-        assert_eq!(default_cfg.voice.openai_stt_model, "whisper-1");
-        assert_eq!(default_cfg.voice.gemini_stt_model, "gemini-2.5-flash");
         assert!(!default_cfg.voice.auto_send_after_dictation);
         assert!(!default_cfg.voice.auto_speak_responses);
         assert_eq!(default_cfg.voice.silence_timeout_ms, 1400);
@@ -919,6 +1074,13 @@ mod tests {
         )
         .expect("parse partial voice toml");
         assert_eq!(partial.voice.stt_provider, "auto");
+        assert_eq!(
+            partial.voice.azure_api_key_env,
+            "VOICE_AZURE_OPENAI_API_KEY"
+        );
+        assert_eq!(partial.voice.openai_api_key_env, "VOICE_OPENAI_API_KEY");
+        assert_eq!(partial.voice.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
+        assert_eq!(partial.voice.custom_api_key_env, "VOICE_CUSTOM_API_KEY");
         assert!(partial.voice.auto_send_after_dictation);
         assert!(!partial.voice.auto_speak_responses);
         assert_eq!(partial.voice.silence_timeout_ms, 1400);

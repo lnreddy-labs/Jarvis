@@ -444,7 +444,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     // Fallback: Browser SpeechRecognition (+ optional monitor-only AudioContext for waveform)
     if (!BrowserSpeechFallback.isSupported()) {
       setErrorMsg(
-        "No backend STT provider is available and browser SpeechRecognition is unsupported here. Configure Local Whisper, OpenAI, or Gemini STT."
+        "No backend STT provider is available and browser SpeechRecognition is unsupported here. Configure Azure OpenAI, Gemini, OpenAI, Custom API, or Local Whisper in Settings -> Voice."
       );
       setPhase("idle");
       return;
@@ -1269,7 +1269,7 @@ export const DictationMicButton: React.FC<DictationMicButtonProps> = ({
     // Fallback to browser SpeechRecognition
     if (!BrowserSpeechFallback.isSupported()) {
       reportError(
-        "Speech recognition unavailable. Configure Local Whisper, OpenAI, or Gemini STT in Jarvis."
+        "Speech recognition unavailable. Configure Azure OpenAI, Gemini, OpenAI, Custom API, or Local Whisper in Settings -> Voice."
       );
       return;
     }

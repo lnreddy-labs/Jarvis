@@ -10,29 +10,13 @@
  * - Spoken approval command recognizer (`approve` / `reject`)
  */
 
+import type { VoiceStatusResponse, VoiceSttProvider } from "../types/jarvis";
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-export type VoiceSttProvider =
-  | "local_whisper"
-  | "openai"
-  | "gemini"
-  | "browser"
-  | "none"
-  | (string & {});
-
-export interface VoiceStatusResponse {
-  stt_available: boolean;
-  active_provider: VoiceSttProvider;
-  available_providers: string[];
-  local_whisper_available: boolean;
-  openai_stt_available: boolean;
-  gemini_stt_available: boolean;
-  default_auto_send: boolean;
-  default_auto_speak: boolean;
-  silence_timeout_ms: number;
-}
+export type { VoiceStatusResponse, VoiceSttProvider };
 
 export interface TranscribeResponse {
   text: string;
@@ -110,6 +94,9 @@ function extractErrorMessage(rawText: string, status: number): string {
 
 export function formatSttProviderLabel(provider?: string | null): string {
   switch ((provider || "").toLowerCase()) {
+    case "azure_openai":
+    case "azure":
+      return "Azure OpenAI";
     case "local_whisper":
     case "whisper":
       return "Local Whisper";
@@ -118,7 +105,10 @@ export function formatSttProviderLabel(provider?: string | null): string {
       return "OpenAI Whisper";
     case "gemini":
     case "gemini_stt":
-      return "Gemini STT";
+      return "Gemini Voice";
+    case "custom_openai":
+    case "custom":
+      return "Custom Voice API";
     case "browser":
     case "web_speech":
     case "none":
@@ -137,9 +127,11 @@ export const DEFAULT_VOICE_STATUS: VoiceStatusResponse = {
   stt_available: false,
   active_provider: "browser",
   available_providers: [],
-  local_whisper_available: false,
+  azure_openai_available: false,
   openai_stt_available: false,
   gemini_stt_available: false,
+  custom_openai_available: false,
+  local_whisper_available: false,
   default_auto_send: false,
   default_auto_speak: false,
   silence_timeout_ms: 1400,
@@ -163,9 +155,11 @@ export async function fetchVoiceStatus(
     stt_available: Boolean(data.stt_available),
     active_provider: data.active_provider ?? (data.stt_available ? "local_whisper" : "browser"),
     available_providers: Array.isArray(data.available_providers) ? data.available_providers : [],
-    local_whisper_available: Boolean(data.local_whisper_available),
+    azure_openai_available: Boolean(data.azure_openai_available),
     openai_stt_available: Boolean(data.openai_stt_available),
     gemini_stt_available: Boolean(data.gemini_stt_available),
+    custom_openai_available: Boolean(data.custom_openai_available),
+    local_whisper_available: Boolean(data.local_whisper_available),
     default_auto_send: Boolean(data.default_auto_send),
     default_auto_speak: Boolean(data.default_auto_speak),
     silence_timeout_ms:
@@ -1356,13 +1350,13 @@ export function formatBrowserSpeechError(errorCode?: string): string {
   switch (errorCode) {
     case "not-allowed":
     case "service-not-allowed":
-      return "Browser speech recognition was blocked. Allow microphone permission or configure Local Whisper / OpenAI / Gemini STT.";
+      return "Browser speech recognition was blocked. Allow microphone permission or configure Azure OpenAI, Gemini, OpenAI, Custom API, or Local Whisper in Settings -> Voice.";
     case "audio-capture":
       return "No microphone audio could be captured. Check that a microphone is connected and enabled.";
     case "no-speech":
       return "No speech was detected. Please try speaking again.";
     case "network":
-      return "Browser dictation network service is unavailable in this webview. Configure Local Whisper, OpenAI, or Gemini STT in Jarvis.";
+      return "Browser dictation network service is unavailable in this webview. Configure Azure OpenAI, Gemini, OpenAI, Custom API, or Local Whisper in Settings -> Voice.";
     case "aborted":
       return "";
     case "language-not-supported":
@@ -1403,7 +1397,7 @@ export class BrowserSpeechFallback {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       options.onError(
-        "No backend STT provider is configured and this browser does not support SpeechRecognition. Configure Local Whisper, OpenAI, or Gemini STT."
+        "No backend STT provider is configured and this browser does not support SpeechRecognition. Configure Azure OpenAI, Gemini, OpenAI, Custom API, or Local Whisper in Settings -> Voice."
       );
       return false;
     }

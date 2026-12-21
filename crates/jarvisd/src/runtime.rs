@@ -18,6 +18,7 @@ use chrono::{Local, Utc};
 use jarvis_core::agent::load_agents_from_dir;
 use jarvis_core::config::{
     CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
+    VoiceConfig,
 };
 use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord,
@@ -117,6 +118,7 @@ pub struct AgentRuntime {
     pub live_notifications: Arc<RwLock<NotificationsConfig>>,
     pub live_scheduler: RwLock<SchedulerConfig>,
     pub live_guardrails: RwLock<GuardrailsConfig>,
+    pub live_voice: RwLock<VoiceConfig>,
     pub live_redact_secrets: RwLock<bool>,
     pub live_default_working_directory: RwLock<String>,
     pub live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
@@ -198,6 +200,7 @@ impl AgentRuntime {
         let live_notifications = Arc::new(RwLock::new(cfg.notifications.clone()));
         let live_scheduler = RwLock::new(cfg.scheduler.clone());
         let live_guardrails = RwLock::new(cfg.guardrails.clone());
+        let live_voice = RwLock::new(cfg.voice.clone());
         let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
         let live_default_working_directory = RwLock::new(default_working_directory.clone());
 
@@ -221,6 +224,7 @@ impl AgentRuntime {
             live_notifications,
             live_scheduler,
             live_guardrails,
+            live_voice,
             live_redact_secrets,
             live_default_working_directory,
             live_copilot,
@@ -254,6 +258,13 @@ impl AgentRuntime {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.cfg.guardrails.clone())
+    }
+
+    pub fn voice_config(&self) -> VoiceConfig {
+        self.live_voice
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.voice.clone())
     }
 
     pub fn redact_secrets_enabled(&self) -> bool {
@@ -340,6 +351,7 @@ impl AgentRuntime {
         disk_cfg.notifications = self.notifications_config();
         disk_cfg.scheduler = self.scheduler_config();
         disk_cfg.guardrails = self.guardrails_config();
+        disk_cfg.voice = self.voice_config();
         disk_cfg.security.redact_secrets_in_logs = self.redact_secrets_enabled();
 
         let cwd_default = self.current_default_working_directory();
