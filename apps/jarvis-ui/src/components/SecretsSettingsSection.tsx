@@ -59,13 +59,13 @@ const VOICE_KEY_PRESETS: SecretPreset[] = [
     name: "VOICE_GEMINI_API_KEY",
     label: "Gemini Voice",
     scope: "voice",
-    description: "Gemini Voice STT key (falls back to GEMINI_API_KEY if unset)",
+    description: "Gemini Voice STT key (dedicated to Voice, separate from Chat LLM)",
   },
   {
     name: "VOICE_OPENAI_API_KEY",
     label: "OpenAI Voice",
     scope: "voice",
-    description: "OpenAI Voice STT key (falls back to JARVIS_OPENAI_API_KEY if unset)",
+    description: "OpenAI Voice STT key (dedicated to Voice, separate from Chat LLM)",
   },
   {
     name: "VOICE_CUSTOM_API_KEY",

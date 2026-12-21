@@ -13,7 +13,6 @@ import type {
   ThreadAgentMode,
   ThreadPermissionMode,
   UpdateSettingsRequest,
-  VoiceSttProviderPreference,
 } from "../types/jarvis";
 import { SecretsSettingsSection } from "./SecretsSettingsSection";
 
@@ -91,6 +90,52 @@ const BYOK_PRESETS: ByokPreset[] = [
   },
 ];
 
+type VoiceProviderTab =
+  | "azure_openai"
+  | "openai"
+  | "gemini"
+  | "custom_openai"
+  | "local_whisper"
+  | "browser";
+
+const VOICE_PROVIDER_OPTIONS: Array<{ id: VoiceProviderTab; label: string }> = [
+  { id: "azure_openai", label: "Azure OpenAI" },
+  { id: "openai", label: "OpenAI" },
+  { id: "gemini", label: "Gemini" },
+  { id: "custom_openai", label: "Other API" },
+  { id: "local_whisper", label: "Local Whisper" },
+  { id: "browser", label: "Browser" },
+];
+
+function resolveVoiceProviderTab(
+  sttProvider?: string | null,
+  activeProvider?: string | null
+): VoiceProviderTab {
+  const valid: VoiceProviderTab[] = [
+    "azure_openai",
+    "openai",
+    "gemini",
+    "custom_openai",
+    "local_whisper",
+    "browser",
+  ];
+  const raw = (sttProvider || "").toLowerCase() as VoiceProviderTab;
+  if (valid.includes(raw)) {
+    return raw;
+  }
+  const active = (activeProvider || "").toLowerCase() as VoiceProviderTab;
+  if (valid.includes(active) && active !== "browser") {
+    return active;
+  }
+  return "azure_openai";
+}
+
+function formatMissingList(items: string[]): string {
+  if (items.length <= 1) return items[0] ?? "";
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+}
+
 interface CustomVoicePreset {
   id: string;
   label: string;
@@ -102,15 +147,15 @@ interface CustomVoicePreset {
 const CUSTOM_VOICE_PRESETS: CustomVoicePreset[] = [
   {
     id: "groq",
-    label: "Groq Whisper",
+    label: "Groq",
     custom_label: "Groq Whisper",
     custom_base_url: "https://api.groq.com/openai/v1",
     custom_stt_model: "whisper-large-v3-turbo",
   },
   {
-    id: "speaches",
-    label: "Speaches / Faster-Whisper (Local)",
-    custom_label: "Local Faster-Whisper",
+    id: "local_whisper_server",
+    label: "Local Whisper Server",
+    custom_label: "Local Whisper Server",
     custom_base_url: "http://127.0.0.1:8000/v1",
     custom_stt_model: "Systran/faster-whisper-small",
   },
@@ -241,15 +286,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
   const [refreshingVoice, setRefreshingVoice] = useState(false);
   const [savingVoice, setSavingVoice] = useState(false);
-  const [savingVoiceKey, setSavingVoiceKey] = useState<
-    "azure" | "gemini" | "openai" | "custom" | null
-  >(null);
   const [voiceFeedback, setVoiceFeedback] = useState<{
     kind: "ok" | "warn";
     text: string;
   } | null>(null);
 
-  const [voiceProvider, setVoiceProvider] = useState<VoiceSttProviderPreference>("auto");
+  const [voiceProvider, setVoiceProvider] = useState<VoiceProviderTab>("azure_openai");
   const [voiceAzureEndpoint, setVoiceAzureEndpoint] = useState("");
   const [voiceAzureDeployment, setVoiceAzureDeployment] = useState("whisper");
   const [voiceAzureApiVersion, setVoiceAzureApiVersion] = useState("2024-06-01");
@@ -303,36 +345,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }, []);
 
-  const syncVoiceDraft = useCallback((data: SettingsResponse) => {
-    const v = data.voice;
-    if (!v) return;
-    setVoiceProvider(v.stt_provider || "auto");
-    setVoiceAzureEndpoint(v.azure_endpoint ?? "");
-    setVoiceAzureDeployment(v.azure_deployment ?? "whisper");
-    setVoiceAzureApiVersion(v.azure_api_version ?? "2024-06-01");
-    setVoiceAzureApiKeyEnv(v.azure_api_key_env || "VOICE_AZURE_OPENAI_API_KEY");
-    setVoiceOpenaiBaseUrl(v.openai_base_url || "https://api.openai.com/v1");
-    setVoiceOpenaiSttModel(v.openai_stt_model || "whisper-1");
-    setVoiceOpenaiApiKeyEnv(v.openai_api_key_env || "VOICE_OPENAI_API_KEY");
-    setVoiceGeminiBaseUrl(
-      v.gemini_base_url || "https://generativelanguage.googleapis.com/v1beta"
-    );
-    setVoiceGeminiSttModel(v.gemini_stt_model || "gemini-2.5-flash");
-    setVoiceGeminiApiKeyEnv(v.gemini_api_key_env || "VOICE_GEMINI_API_KEY");
-    setVoiceCustomLabel(v.custom_label ?? "");
-    setVoiceCustomBaseUrl(v.custom_base_url ?? "");
-    setVoiceCustomSttModel(v.custom_stt_model ?? "");
-    setVoiceCustomApiKeyEnv(v.custom_api_key_env || "VOICE_CUSTOM_API_KEY");
-    setVoiceWhisperCliPath(v.whisper_cli_path ?? "");
-    setVoiceWhisperModelPath(v.whisper_model_path ?? "");
-    setVoiceAutoSend(Boolean(v.auto_send_after_dictation));
-    setVoiceAutoSpeak(Boolean(v.auto_speak_responses));
-    setVoiceSilenceTimeoutMs(
-      typeof v.silence_timeout_ms === "number" && v.silence_timeout_ms >= 300
-        ? v.silence_timeout_ms
-        : 1400
-    );
-  }, []);
+  const syncVoiceDraft = useCallback(
+    (data: SettingsResponse, liveStatus?: VoiceStatusResponse | null) => {
+      const v = data.voice;
+      if (!v) return;
+      setVoiceProvider(
+        resolveVoiceProviderTab(v.stt_provider, liveStatus?.active_provider ?? v.active_provider)
+      );
+      setVoiceAzureEndpoint(v.azure_endpoint ?? "");
+      setVoiceAzureDeployment(v.azure_deployment ?? "whisper");
+      setVoiceAzureApiVersion(v.azure_api_version ?? "2024-06-01");
+      setVoiceAzureApiKeyEnv(v.azure_api_key_env || "VOICE_AZURE_OPENAI_API_KEY");
+      setVoiceOpenaiBaseUrl(v.openai_base_url || "https://api.openai.com/v1");
+      setVoiceOpenaiSttModel(v.openai_stt_model || "whisper-1");
+      setVoiceOpenaiApiKeyEnv(v.openai_api_key_env || "VOICE_OPENAI_API_KEY");
+      setVoiceGeminiBaseUrl(
+        v.gemini_base_url || "https://generativelanguage.googleapis.com/v1beta"
+      );
+      setVoiceGeminiSttModel(v.gemini_stt_model || "gemini-2.5-flash");
+      setVoiceGeminiApiKeyEnv(v.gemini_api_key_env || "VOICE_GEMINI_API_KEY");
+      setVoiceCustomLabel(v.custom_label ?? "");
+      setVoiceCustomBaseUrl(v.custom_base_url ?? "");
+      setVoiceCustomSttModel(v.custom_stt_model ?? "");
+      setVoiceCustomApiKeyEnv(v.custom_api_key_env || "VOICE_CUSTOM_API_KEY");
+      setVoiceWhisperCliPath(v.whisper_cli_path ?? "");
+      setVoiceWhisperModelPath(v.whisper_model_path ?? "");
+      setVoiceAutoSend(Boolean(v.auto_send_after_dictation));
+      setVoiceAutoSpeak(Boolean(v.auto_speak_responses));
+      setVoiceSilenceTimeoutMs(
+        typeof v.silence_timeout_ms === "number" && v.silence_timeout_ms >= 300
+          ? v.silence_timeout_ms
+          : 1400
+      );
+    },
+    []
+  );
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
@@ -344,7 +391,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       ]);
       setSettings(data);
       syncCopilotDraft(data);
-      syncVoiceDraft(data);
+      syncVoiceDraft(data, liveVoice);
       if (liveVoice) {
         setVoiceStatus(liveVoice);
       }
@@ -630,7 +677,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       ]);
       setSettings(freshSettings);
       syncCopilotDraft(freshSettings);
-      syncVoiceDraft(freshSettings);
+      syncVoiceDraft(freshSettings, freshStatus);
       if (freshStatus) {
         setVoiceStatus(freshStatus);
       }
@@ -639,58 +686,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setError(err instanceof Error ? err.message : "Failed to refresh voice status");
     } finally {
       setRefreshingVoice(false);
-    }
-  };
-
-  const handleSaveVoiceKey = async (
-    providerKind: "azure" | "gemini" | "openai" | "custom",
-    rawEnvName: string,
-    defaultEnvName: string,
-    rawValue: string,
-    description: string
-  ) => {
-    const val = rawValue.trim();
-    const keyEnv = (rawEnvName.trim() || defaultEnvName).toUpperCase();
-    if (!val) return;
-    setSavingVoiceKey(providerKind);
-    setError(null);
-    setVoiceFeedback(null);
-    try {
-      await jarvisClient.upsertSecret(keyEnv, {
-        value: val,
-        scope: "voice",
-        description,
-      });
-      if (providerKind === "azure") {
-        setAzureKeyDraft("");
-        setShowAzureKey(false);
-      } else if (providerKind === "gemini") {
-        setGeminiKeyDraft("");
-        setShowGeminiKey(false);
-      } else if (providerKind === "openai") {
-        setOpenaiKeyDraft("");
-        setShowOpenaiKey(false);
-      } else {
-        setCustomKeyDraft("");
-        setShowCustomKey(false);
-      }
-      const [freshSettings, freshStatus] = await Promise.all([
-        jarvisClient.getSettings(),
-        fetchVoiceStatus().catch(() => null),
-      ]);
-      setSettings(freshSettings);
-      syncVoiceDraft(freshSettings);
-      if (freshStatus) setVoiceStatus(freshStatus);
-      onSettingsMutated?.();
-      setVoiceFeedback({
-        kind: "ok",
-        text: `Encrypted ${keyEnv} saved to Secrets Vault.`,
-      });
-      flashSaved(`Saved ${keyEnv}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : `Failed to save ${keyEnv}`);
-    } finally {
-      setSavingVoiceKey(null);
     }
   };
 
@@ -790,9 +785,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         },
       });
 
-      setSettings(updated);
-      syncVoiceDraft(updated);
       const freshStatus = await fetchVoiceStatus().catch(() => null);
+      setSettings(updated);
+      syncVoiceDraft(updated, freshStatus);
       if (freshStatus) {
         setVoiceStatus(freshStatus);
       }
@@ -802,13 +797,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         freshStatus?.active_provider ?? updated.voice?.active_provider ?? "browser"
       );
       const isReady = Boolean(freshStatus?.stt_available ?? updated.voice?.stt_available);
-      const keyNote =
-        savedKeys.length > 0 ? ` Stored ${savedKeys.join(", ")} in encrypted vault.` : "";
+      const keyNote = savedKeys.length > 0 ? " API key saved to Vault." : "";
       setVoiceFeedback({
         kind: isReady ? "ok" : "warn",
         text: isReady
-          ? `Voice settings saved. Active provider: ${activeProviderName}.${keyNote}`
-          : `Voice settings saved (currently using Browser Dictation fallback).${keyNote}`,
+          ? `Saved. Active provider: ${activeProviderName}.${keyNote}`
+          : voiceProvider === "browser"
+            ? `Saved. Using Browser only.${keyNote}`
+            : `Saved, but ${formatSttProviderLabel(voiceProvider)} still needs required fields before it is ready.${keyNote}`,
       });
       flashSaved("Voice settings saved");
     } catch (err) {
@@ -881,8 +877,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const effectiveVoiceActiveProvider =
     voiceStatus?.active_provider ?? settings?.voice?.active_provider ?? "browser";
-  const effectiveVoiceAvailableProviders = voiceStatus?.available_providers ?? [];
   const effectiveVoiceProviderLabel = formatSttProviderLabel(effectiveVoiceActiveProvider);
+
+  const isVoiceProviderConfigured = (providerId: VoiceProviderTab): boolean => {
+    switch (providerId) {
+      case "azure_openai":
+        return voiceStatus
+          ? Boolean(voiceStatus.azure_openai_available)
+          : Boolean(
+              settings?.voice?.azure_api_key_configured && settings?.voice?.azure_endpoint?.trim()
+            );
+      case "openai":
+        return voiceStatus
+          ? Boolean(voiceStatus.openai_stt_available)
+          : Boolean(settings?.voice?.openai_api_key_configured);
+      case "gemini":
+        return voiceStatus
+          ? Boolean(voiceStatus.gemini_stt_available)
+          : Boolean(settings?.voice?.gemini_api_key_configured);
+      case "custom_openai":
+        return voiceStatus
+          ? Boolean(voiceStatus.custom_openai_available)
+          : Boolean(settings?.voice?.custom_base_url?.trim());
+      case "local_whisper":
+        return voiceStatus
+          ? Boolean(voiceStatus.local_whisper_available)
+          : Boolean(settings?.voice?.local_whisper_available);
+      case "browser":
+        return false;
+    }
+  };
+
+  const getVoiceSetupHint = (): string => {
+    switch (voiceProvider) {
+      case "azure_openai": {
+        const missing: string[] = [];
+        const endpointTrimmed = voiceAzureEndpoint.trim();
+        const hasInlineDep = endpointTrimmed.toLowerCase().includes("/openai/deployments/");
+        if (!endpointTrimmed) missing.push("Endpoint URL");
+        if (!voiceAzureDeployment.trim() && !hasInlineDep) missing.push("Deployment Name");
+        if (!settings?.voice?.azure_api_key_configured && !azureKeyDraft.trim()) {
+          missing.push("API Key");
+        }
+        return missing.length > 0
+          ? `Enter ${formatMissingList(missing)} below, then click Save.`
+          : "Click Save Voice Settings below to activate Azure OpenAI.";
+      }
+      case "openai":
+        return !settings?.voice?.openai_api_key_configured && !openaiKeyDraft.trim()
+          ? "Enter your OpenAI API Key below, then click Save."
+          : "Click Save Voice Settings below to activate OpenAI.";
+      case "gemini":
+        return !settings?.voice?.gemini_api_key_configured && !geminiKeyDraft.trim()
+          ? "Enter your Gemini API Key below, then click Save."
+          : "Click Save Voice Settings below to activate Gemini.";
+      case "custom_openai": {
+        const missing: string[] = [];
+        const baseTrimmed = voiceCustomBaseUrl.trim();
+        const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/|$)/i.test(
+          baseTrimmed
+        );
+        if (!baseTrimmed) missing.push("Base URL");
+        if (!voiceCustomSttModel.trim()) missing.push("Model");
+        if (baseTrimmed && !isLocal && !settings?.voice?.custom_api_key_configured && !customKeyDraft.trim()) {
+          missing.push("API Key");
+        }
+        return missing.length > 0
+          ? `Enter ${formatMissingList(missing)} below, then click Save.`
+          : "Click Save Voice Settings below to activate Other API.";
+      }
+      case "local_whisper":
+        return !voiceWhisperModelPath.trim()
+          ? "Enter the Whisper Model Path (and CLI Path if not on PATH) below, then click Save."
+          : "Verify your Whisper CLI and Model paths below, then click Save.";
+      case "browser":
+        return "WebView2 may block browser speech recognition.";
+    }
+  };
 
   return (
     <div
@@ -1441,15 +1512,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {section === "voice" && (
               <div className="secrets-section">
-                {/* Live Voice Status Header Card */}
-                <div className="secrets-status-card">
-                  <div className="secrets-status-top">
+                {/* Compact Single-Line Status Header */}
+                <div className="secrets-status-card" style={{ padding: "11px 14px" }}>
+                  <div className="secrets-status-top" style={{ alignItems: "center" }}>
                     <div className="secrets-status-main">
                       <div className="secrets-status-title-row">
                         <span
                           className={`secrets-shield-badge ${
-                            effectiveVoiceSttAvailable ? "is-ok" : "is-warn"
+                            effectiveVoiceSttAvailable
+                              ? "is-ok"
+                              : voiceProvider === "browser"
+                                ? ""
+                                : "is-warn"
                           }`}
+                          style={
+                            !effectiveVoiceSttAvailable && voiceProvider === "browser"
+                              ? {
+                                  background: "var(--bg-tint-2)",
+                                  border: "1px solid var(--border)",
+                                  color: "var(--text-1)",
+                                }
+                              : undefined
+                          }
                         >
                           <svg
                             width="14"
@@ -1468,26 +1552,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <line x1="8" y1="23" x2="16" y2="23" />
                           </svg>
                         </span>
-                        <span className="secrets-backend-label">
-                          {effectiveVoiceProviderLabel}
-                        </span>
-                        <span
-                          className={`secrets-health-pill ${
-                            effectiveVoiceSttAvailable ? "is-ok" : "is-warn"
-                          }`}
-                        >
-                          <span
-                            className={`settings-status-dot ${
-                              effectiveVoiceSttAvailable ? "is-ok" : "is-warn"
-                            }`}
-                          />
-                          {effectiveVoiceSttAvailable ? "Ready" : "Needs Setup"}
-                        </span>
-                      </div>
-                      <div className="secrets-backend-detail">
-                        {effectiveVoiceSttAvailable
-                          ? "Backend speech-to-text is active for dictation and Live Voice Mode."
-                          : "No backend STT provider is ready yet. Configure Azure OpenAI, Gemini, OpenAI, Custom API, or Local Whisper below."}
+
+                        {effectiveVoiceSttAvailable ? (
+                          <>
+                            <span className="secrets-health-pill is-ok">
+                              <span className="settings-status-dot is-ok" />
+                              Ready
+                            </span>
+                            <span className="secrets-backend-label">
+                              Active: {effectiveVoiceProviderLabel}
+                            </span>
+                          </>
+                        ) : voiceProvider === "browser" ? (
+                          <>
+                            <span
+                              className="secrets-health-pill"
+                              style={{
+                                background: "var(--bg-tint-2)",
+                                border: "1px solid var(--border)",
+                                color: "var(--text-1)",
+                              }}
+                            >
+                              <span className="settings-status-dot is-muted" />
+                              Browser only
+                            </span>
+                            <span className="secrets-backend-detail">
+                              WebView2 may block browser speech recognition.
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="secrets-health-pill is-warn">
+                              <span className="settings-status-dot is-warn" />
+                              Needs setup
+                            </span>
+                            <span className="secrets-backend-detail">{getVoiceSetupHint()}</span>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -1501,23 +1602,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {refreshingVoice ? "Refreshing…" : "Refresh"}
                       </button>
                     </div>
-                  </div>
-
-                  <div className="secrets-status-pills">
-                    <span className="secrets-meta-pill is-muted">
-                      Active: {effectiveVoiceProviderLabel}
-                    </span>
-                    {effectiveVoiceAvailableProviders.length > 0 ? (
-                      effectiveVoiceAvailableProviders.map((prov) => (
-                        <span key={prov} className="secrets-meta-pill is-ok">
-                          {formatSttProviderLabel(prov)}
-                        </span>
-                      ))
-                    ) : (
-                      <span className="secrets-meta-pill is-muted">
-                        Fallback: Browser Dictation
-                      </span>
-                    )}
                   </div>
                 </div>
 
@@ -1541,118 +1625,118 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* Provider Selection */}
+                {/* Provider Selector + Single Selected Provider Card */}
                 <div className="settings-group">
                   <div className="settings-group-label">Speech-to-text provider</div>
-                  <div className="settings-row">
-                    <div className="settings-row-info">
-                      <div className="settings-row-title">Active STT provider</div>
-                      <div className="settings-row-desc">
-                        Auto selects the best configured backend; pin a provider to override fallback order
-                      </div>
-                    </div>
-                    <div className="settings-row-control">
-                      <select
-                        className="settings-select"
-                        aria-label="Speech-to-text provider"
-                        value={voiceProvider}
-                        disabled={!connected || savingVoice}
-                        onChange={(e) =>
-                          setVoiceProvider(e.target.value as VoiceSttProviderPreference)
-                        }
-                      >
-                        <option value="auto">Auto</option>
-                        <option value="azure_openai">Azure OpenAI</option>
-                        <option value="gemini">Gemini</option>
-                        <option value="openai">OpenAI</option>
-                        <option value="custom_openai">Custom / Other API</option>
-                        <option value="local_whisper">Local Whisper</option>
-                        <option value="browser">Browser Only</option>
-                      </select>
-                    </div>
+
+                  <div
+                    className="settings-preset-row"
+                    role="radiogroup"
+                    aria-label="Speech-to-text provider"
+                    style={{ marginTop: 2, marginBottom: 4 }}
+                  >
+                    {VOICE_PROVIDER_OPTIONS.map((opt) => {
+                      const isSelected = voiceProvider === opt.id;
+                      const configured = isVoiceProviderConfigured(opt.id);
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={isSelected}
+                          disabled={!connected || savingVoice}
+                          className={`settings-preset-chip ${isSelected ? "is-active" : ""}`}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "6px",
+                            padding: "5px 10px",
+                            fontWeight: isSelected ? 600 : 500,
+                          }}
+                          onClick={() => {
+                            setVoiceProvider(opt.id);
+                            setVoiceFeedback(null);
+                          }}
+                        >
+                          {configured && (
+                            <span
+                              className="settings-status-dot is-ok"
+                              aria-label="Configured"
+                            />
+                          )}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
-                </div>
 
-                {/* Azure OpenAI Voice Card */}
-                <div className="settings-group">
-                  <div className="settings-group-label-row">
-                    <span className="settings-group-label">Azure OpenAI Voice</span>
-                    <div className="settings-env-status">
-                      <span
-                        className={`settings-status-dot ${
-                          settings?.voice?.azure_api_key_configured ? "is-ok" : "is-muted"
-                        }`}
-                      />
-                      <span className="settings-env-label">
-                        {settings?.voice?.azure_api_key_configured ? "Configured" : "Not set"}
-                      </span>
-                      <button
-                        type="button"
-                        className="settings-secret-link"
-                        onClick={() =>
-                          openSecretInVault(
-                            voiceAzureApiKeyEnv.trim() || "VOICE_AZURE_OPENAI_API_KEY"
-                          )
-                        }
-                      >
-                        Secrets →
-                      </button>
-                    </div>
-                  </div>
-                  <div className="settings-copilot-card" style={{ marginTop: 4 }}>
-                    <div className="settings-byok-grid">
-                      <label className="settings-byok-field settings-byok-field-full">
-                        <span>Endpoint URL</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceAzureEndpoint}
-                          placeholder="https://<resource>.openai.azure.com"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceAzureEndpoint(e.target.value)}
-                        />
-                      </label>
+                  {/* Selected Provider Config Card */}
+                  {voiceProvider === "azure_openai" && (
+                    <div className="settings-copilot-card">
+                      <div className="settings-byok-grid">
+                        <label className="settings-byok-field settings-byok-field-full">
+                          <span>Endpoint URL</span>
+                          <input
+                            type="text"
+                            className="settings-input"
+                            value={voiceAzureEndpoint}
+                            placeholder="https://<resource>.openai.azure.com"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceAzureEndpoint(e.target.value)}
+                          />
+                        </label>
 
-                      <label className="settings-byok-field">
-                        <span>Deployment Name</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceAzureDeployment}
-                          placeholder="whisper or gpt-4o-mini-transcribe"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceAzureDeployment(e.target.value)}
-                        />
-                      </label>
+                        <label className="settings-byok-field">
+                          <span>Deployment Name</span>
+                          <input
+                            type="text"
+                            className="settings-input"
+                            value={voiceAzureDeployment}
+                            placeholder="whisper or gpt-4o-mini-transcribe"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceAzureDeployment(e.target.value)}
+                          />
+                        </label>
 
-                      <label className="settings-byok-field">
-                        <span>API Version</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceAzureApiVersion}
-                          placeholder="2024-06-01"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceAzureApiVersion(e.target.value)}
-                        />
-                      </label>
+                        <label className="settings-byok-field">
+                          <span>API Version</span>
+                          <input
+                            type="text"
+                            className="settings-input"
+                            value={voiceAzureApiVersion}
+                            placeholder="2024-06-01"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceAzureApiVersion(e.target.value)}
+                          />
+                          <span className="settings-copilot-footnote">
+                            Use <code>2025-03-01-preview</code> for <code>gpt-4o-mini-transcribe</code>
+                          </span>
+                        </label>
 
-                      <div className="settings-byok-field settings-byok-field-full">
-                        <div className="settings-byok-label-row">
-                          <label
-                            htmlFor="voice-azure-key-input"
-                            className="settings-byok-label-main"
-                          >
-                            <span>
-                              API Key (<code>{voiceAzureApiKeyEnv || "VOICE_AZURE_OPENAI_API_KEY"}</code>)
-                            </span>
-                            {settings?.voice?.azure_api_key_configured && (
-                              <span className="secrets-health-pill is-ok">Configured</span>
-                            )}
-                          </label>
-                        </div>
-                        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                          <div className="secrets-password-wrap" style={{ flex: 1 }}>
+                        <div className="settings-byok-field settings-byok-field-full">
+                          <div className="settings-byok-label-row">
+                            <label
+                              htmlFor="voice-azure-key-input"
+                              className="settings-byok-label-main"
+                            >
+                              <span>API Key</span>
+                              {settings?.voice?.azure_api_key_configured && (
+                                <span className="secrets-health-pill is-ok">Saved in Vault</span>
+                              )}
+                            </label>
+                            <button
+                              type="button"
+                              className="settings-secret-link"
+                              onClick={() =>
+                                openSecretInVault(
+                                  voiceAzureApiKeyEnv.trim() || "VOICE_AZURE_OPENAI_API_KEY"
+                                )
+                              }
+                            >
+                              Secrets →
+                            </button>
+                          </div>
+                          <div className="secrets-password-wrap">
                             <input
                               id="voice-azure-key-input"
                               type={showAzureKey ? "text" : "password"}
@@ -1660,8 +1744,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               value={azureKeyDraft}
                               placeholder={
                                 settings?.voice?.azure_api_key_configured
-                                  ? "Stored in encrypted vault — paste new key to rotate…"
-                                  : "Paste Azure OpenAI Voice API key (write-only)…"
+                                  ? "Saved in Vault — paste new key to replace…"
+                                  : "Paste Azure OpenAI API key…"
                               }
                               spellCheck={false}
                               autoComplete="new-password"
@@ -1676,225 +1760,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               <VoiceEyeIcon open={showAzureKey} />
                             </button>
                           </div>
-                          <button
-                            type="button"
-                            className="settings-btn"
-                            disabled={
-                              !connected ||
-                              !azureKeyDraft.trim() ||
-                              savingVoiceKey === "azure" ||
-                              savingVoice
-                            }
-                            onClick={() =>
-                              void handleSaveVoiceKey(
-                                "azure",
-                                voiceAzureApiKeyEnv,
-                                "VOICE_AZURE_OPENAI_API_KEY",
-                                azureKeyDraft,
-                                "Azure OpenAI Voice STT key"
-                              )
-                            }
-                          >
-                            {savingVoiceKey === "azure" ? "Saving…" : "Save Key"}
-                          </button>
                         </div>
-                        <span className="settings-copilot-footnote">
-                          Encrypted in Vault under <code>{voiceAzureApiKeyEnv || "VOICE_AZURE_OPENAI_API_KEY"}</code> — separate from Chat LLM keys.
-                        </span>
                       </div>
                     </div>
-                  </div>
-                </div>
+                  )}
 
-                {/* Gemini Voice Card */}
-                <div className="settings-group">
-                  <div className="settings-group-label-row">
-                    <span className="settings-group-label">Gemini Voice</span>
-                    <div className="settings-env-status">
-                      <span
-                        className={`settings-status-dot ${
-                          settings?.voice?.gemini_api_key_configured ? "is-ok" : "is-muted"
-                        }`}
-                      />
-                      <span className="settings-env-label">
-                        {settings?.voice?.gemini_api_key_configured ? "Configured" : "Not set"}
-                      </span>
-                      <button
-                        type="button"
-                        className="settings-secret-link"
-                        onClick={() =>
-                          openSecretInVault(
-                            voiceGeminiApiKeyEnv.trim() || "VOICE_GEMINI_API_KEY"
-                          )
-                        }
-                      >
-                        Secrets →
-                      </button>
-                    </div>
-                  </div>
-                  <div className="settings-copilot-card" style={{ marginTop: 4 }}>
-                    <div className="settings-byok-grid">
-                      <label className="settings-byok-field">
-                        <span>Base URL</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceGeminiBaseUrl}
-                          placeholder="https://generativelanguage.googleapis.com/v1beta"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceGeminiBaseUrl(e.target.value)}
-                        />
-                      </label>
+                  {voiceProvider === "openai" && (
+                    <div className="settings-copilot-card">
+                      <div className="settings-byok-grid">
+                        <label className="settings-byok-field settings-byok-field-full">
+                          <span>Model</span>
+                          <input
+                            type="text"
+                            className="settings-input"
+                            value={voiceOpenaiSttModel}
+                            placeholder="whisper-1 or gpt-4o-mini-transcribe"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceOpenaiSttModel(e.target.value)}
+                          />
+                        </label>
 
-                      <label className="settings-byok-field">
-                        <span>Model</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceGeminiSttModel}
-                          placeholder="gemini-2.5-flash"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceGeminiSttModel(e.target.value)}
-                        />
-                      </label>
-
-                      <div className="settings-byok-field settings-byok-field-full">
-                        <div className="settings-byok-label-row">
-                          <label
-                            htmlFor="voice-gemini-key-input"
-                            className="settings-byok-label-main"
-                          >
-                            <span>
-                              API Key (<code>{voiceGeminiApiKeyEnv || "VOICE_GEMINI_API_KEY"}</code>)
-                            </span>
-                            {settings?.voice?.gemini_api_key_configured && (
-                              <span className="secrets-health-pill is-ok">Configured</span>
-                            )}
-                          </label>
-                        </div>
-                        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                          <div className="secrets-password-wrap" style={{ flex: 1 }}>
-                            <input
-                              id="voice-gemini-key-input"
-                              type={showGeminiKey ? "text" : "password"}
-                              className="settings-input secrets-mono-input"
-                              value={geminiKeyDraft}
-                              placeholder={
-                                settings?.voice?.gemini_api_key_configured
-                                  ? "Configured — paste new key to save to Vault…"
-                                  : "Paste Gemini Voice API key (write-only)…"
-                              }
-                              spellCheck={false}
-                              autoComplete="new-password"
-                              onChange={(e) => setGeminiKeyDraft(e.target.value)}
-                            />
+                        <div className="settings-byok-field settings-byok-field-full">
+                          <div className="settings-byok-label-row">
+                            <label
+                              htmlFor="voice-openai-key-input"
+                              className="settings-byok-label-main"
+                            >
+                              <span>API Key</span>
+                              {settings?.voice?.openai_api_key_configured && (
+                                <span className="secrets-health-pill is-ok">Saved in Vault</span>
+                              )}
+                            </label>
                             <button
                               type="button"
-                              className="secrets-eye-btn"
-                              aria-label={showGeminiKey ? "Hide key" : "Show key"}
-                              onClick={() => setShowGeminiKey((v) => !v)}
+                              className="settings-secret-link"
+                              onClick={() =>
+                                openSecretInVault(
+                                  voiceOpenaiApiKeyEnv.trim() || "VOICE_OPENAI_API_KEY"
+                                )
+                              }
                             >
-                              <VoiceEyeIcon open={showGeminiKey} />
+                              Secrets →
                             </button>
                           </div>
-                          <button
-                            type="button"
-                            className="settings-btn"
-                            disabled={
-                              !connected ||
-                              !geminiKeyDraft.trim() ||
-                              savingVoiceKey === "gemini" ||
-                              savingVoice
-                            }
-                            onClick={() =>
-                              void handleSaveVoiceKey(
-                                "gemini",
-                                voiceGeminiApiKeyEnv,
-                                "VOICE_GEMINI_API_KEY",
-                                geminiKeyDraft,
-                                "Gemini Voice STT key"
-                              )
-                            }
-                          >
-                            {savingVoiceKey === "gemini" ? "Saving…" : "Save Key"}
-                          </button>
-                        </div>
-                        <span className="settings-copilot-footnote">
-                          Saves to <code>{voiceGeminiApiKeyEnv || "VOICE_GEMINI_API_KEY"}</code> in Vault (falls back to <code>GEMINI_API_KEY</code> if unset).
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* OpenAI Voice Card */}
-                <div className="settings-group">
-                  <div className="settings-group-label-row">
-                    <span className="settings-group-label">OpenAI Voice</span>
-                    <div className="settings-env-status">
-                      <span
-                        className={`settings-status-dot ${
-                          settings?.voice?.openai_api_key_configured ? "is-ok" : "is-muted"
-                        }`}
-                      />
-                      <span className="settings-env-label">
-                        {settings?.voice?.openai_api_key_configured ? "Configured" : "Not set"}
-                      </span>
-                      <button
-                        type="button"
-                        className="settings-secret-link"
-                        onClick={() =>
-                          openSecretInVault(
-                            voiceOpenaiApiKeyEnv.trim() || "VOICE_OPENAI_API_KEY"
-                          )
-                        }
-                      >
-                        Secrets →
-                      </button>
-                    </div>
-                  </div>
-                  <div className="settings-copilot-card" style={{ marginTop: 4 }}>
-                    <div className="settings-byok-grid">
-                      <label className="settings-byok-field">
-                        <span>Base URL</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceOpenaiBaseUrl}
-                          placeholder="https://api.openai.com/v1"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceOpenaiBaseUrl(e.target.value)}
-                        />
-                      </label>
-
-                      <label className="settings-byok-field">
-                        <span>Model</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceOpenaiSttModel}
-                          placeholder="whisper-1 or gpt-4o-mini-transcribe"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceOpenaiSttModel(e.target.value)}
-                        />
-                      </label>
-
-                      <div className="settings-byok-field settings-byok-field-full">
-                        <div className="settings-byok-label-row">
-                          <label
-                            htmlFor="voice-openai-key-input"
-                            className="settings-byok-label-main"
-                          >
-                            <span>
-                              API Key (<code>{voiceOpenaiApiKeyEnv || "VOICE_OPENAI_API_KEY"}</code>)
-                            </span>
-                            {settings?.voice?.openai_api_key_configured && (
-                              <span className="secrets-health-pill is-ok">Configured</span>
-                            )}
-                          </label>
-                        </div>
-                        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                          <div className="secrets-password-wrap" style={{ flex: 1 }}>
+                          <div className="secrets-password-wrap">
                             <input
                               id="voice-openai-key-input"
                               type={showOpenaiKey ? "text" : "password"}
@@ -1902,8 +1811,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               value={openaiKeyDraft}
                               placeholder={
                                 settings?.voice?.openai_api_key_configured
-                                  ? "Configured — paste new key to save to Vault…"
-                                  : "Paste OpenAI Voice API key (write-only)…"
+                                  ? "Saved in Vault — paste new key to replace…"
+                                  : "Paste OpenAI Voice API key…"
                               }
                               spellCheck={false}
                               autoComplete="new-password"
@@ -1918,141 +1827,149 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               <VoiceEyeIcon open={showOpenaiKey} />
                             </button>
                           </div>
-                          <button
-                            type="button"
-                            className="settings-btn"
-                            disabled={
-                              !connected ||
-                              !openaiKeyDraft.trim() ||
-                              savingVoiceKey === "openai" ||
-                              savingVoice
-                            }
-                            onClick={() =>
-                              void handleSaveVoiceKey(
-                                "openai",
-                                voiceOpenaiApiKeyEnv,
-                                "VOICE_OPENAI_API_KEY",
-                                openaiKeyDraft,
-                                "OpenAI Voice STT key"
-                              )
-                            }
-                          >
-                            {savingVoiceKey === "openai" ? "Saving…" : "Save Key"}
-                          </button>
                         </div>
-                        <span className="settings-copilot-footnote">
-                          Saves to <code>{voiceOpenaiApiKeyEnv || "VOICE_OPENAI_API_KEY"}</code> in Vault (falls back to <code>JARVIS_OPENAI_API_KEY</code> if unset).
-                        </span>
                       </div>
                     </div>
-                  </div>
-                </div>
+                  )}
 
-                {/* Custom / Other API Card */}
-                <div className="settings-group">
-                  <div className="settings-group-label-row">
-                    <span className="settings-group-label">Custom / Other API (OpenAI-Compatible)</span>
-                    <div className="settings-env-status">
-                      <span
-                        className={`settings-status-dot ${
-                          settings?.voice?.custom_api_key_configured || voiceCustomBaseUrl.trim()
-                            ? "is-ok"
-                            : "is-muted"
-                        }`}
-                      />
-                      <span className="settings-env-label">
-                        {settings?.voice?.custom_api_key_configured
-                          ? "Key Set"
-                          : voiceCustomBaseUrl.trim()
-                            ? "URL Set"
-                            : "Optional"}
-                      </span>
-                      <button
-                        type="button"
-                        className="settings-secret-link"
-                        onClick={() =>
-                          openSecretInVault(
-                            voiceCustomApiKeyEnv.trim() || "VOICE_CUSTOM_API_KEY"
-                          )
-                        }
-                      >
-                        Secrets →
-                      </button>
-                    </div>
-                  </div>
-                  <div className="settings-copilot-card" style={{ marginTop: 4 }}>
-                    <div className="settings-preset-row">
-                      <span className="settings-preset-label">Presets:</span>
-                      {CUSTOM_VOICE_PRESETS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          className={`settings-preset-chip ${
-                            voiceCustomBaseUrl.trim() === preset.custom_base_url ? "is-active" : ""
-                          }`}
-                          onClick={() => {
-                            setVoiceCustomLabel(preset.custom_label);
-                            setVoiceCustomBaseUrl(preset.custom_base_url);
-                            setVoiceCustomSttModel(preset.custom_stt_model);
-                          }}
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
+                  {voiceProvider === "gemini" && (
+                    <div className="settings-copilot-card">
+                      <div className="settings-byok-grid">
+                        <label className="settings-byok-field settings-byok-field-full">
+                          <span>Model</span>
+                          <input
+                            type="text"
+                            className="settings-input"
+                            value={voiceGeminiSttModel}
+                            placeholder="gemini-2.5-flash"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceGeminiSttModel(e.target.value)}
+                          />
+                        </label>
 
-                    <div className="settings-byok-grid">
-                      <label className="settings-byok-field">
-                        <span>Label</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceCustomLabel}
-                          placeholder="e.g. Groq Whisper or Local Speaches"
-                          onChange={(e) => setVoiceCustomLabel(e.target.value)}
-                        />
-                      </label>
-
-                      <label className="settings-byok-field">
-                        <span>Model</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceCustomSttModel}
-                          placeholder="whisper-large-v3-turbo"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceCustomSttModel(e.target.value)}
-                        />
-                      </label>
-
-                      <label className="settings-byok-field settings-byok-field-full">
-                        <span>Base URL</span>
-                        <input
-                          type="text"
-                          className="settings-input"
-                          value={voiceCustomBaseUrl}
-                          placeholder="https://api.groq.com/openai/v1 or http://127.0.0.1:8000/v1"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceCustomBaseUrl(e.target.value)}
-                        />
-                      </label>
-
-                      <div className="settings-byok-field settings-byok-field-full">
-                        <div className="settings-byok-label-row">
-                          <label
-                            htmlFor="voice-custom-key-input"
-                            className="settings-byok-label-main"
-                          >
-                            <span>
-                              API Key (<code>{voiceCustomApiKeyEnv || "VOICE_CUSTOM_API_KEY"}</code>)
-                            </span>
-                            {settings?.voice?.custom_api_key_configured && (
-                              <span className="secrets-health-pill is-ok">Configured</span>
-                            )}
-                          </label>
+                        <div className="settings-byok-field settings-byok-field-full">
+                          <div className="settings-byok-label-row">
+                            <label
+                              htmlFor="voice-gemini-key-input"
+                              className="settings-byok-label-main"
+                            >
+                              <span>API Key</span>
+                              {settings?.voice?.gemini_api_key_configured && (
+                                <span className="secrets-health-pill is-ok">Saved in Vault</span>
+                              )}
+                            </label>
+                            <button
+                              type="button"
+                              className="settings-secret-link"
+                              onClick={() =>
+                                openSecretInVault(
+                                  voiceGeminiApiKeyEnv.trim() || "VOICE_GEMINI_API_KEY"
+                                )
+                              }
+                            >
+                              Secrets →
+                            </button>
+                          </div>
+                          <div className="secrets-password-wrap">
+                            <input
+                              id="voice-gemini-key-input"
+                              type={showGeminiKey ? "text" : "password"}
+                              className="settings-input secrets-mono-input"
+                              value={geminiKeyDraft}
+                              placeholder={
+                                settings?.voice?.gemini_api_key_configured
+                                  ? "Saved in Vault — paste new key to replace…"
+                                  : "Paste Gemini Voice API key…"
+                              }
+                              spellCheck={false}
+                              autoComplete="new-password"
+                              onChange={(e) => setGeminiKeyDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="secrets-eye-btn"
+                              aria-label={showGeminiKey ? "Hide key" : "Show key"}
+                              onClick={() => setShowGeminiKey((v) => !v)}
+                            >
+                              <VoiceEyeIcon open={showGeminiKey} />
+                            </button>
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                          <div className="secrets-password-wrap" style={{ flex: 1 }}>
+                      </div>
+                    </div>
+                  )}
+
+                  {voiceProvider === "custom_openai" && (
+                    <div className="settings-copilot-card">
+                      <div className="settings-preset-row">
+                        <span className="settings-preset-label">Presets:</span>
+                        {CUSTOM_VOICE_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`settings-preset-chip ${
+                              voiceCustomBaseUrl.trim() === preset.custom_base_url ? "is-active" : ""
+                            }`}
+                            onClick={() => {
+                              setVoiceCustomLabel(preset.custom_label);
+                              setVoiceCustomBaseUrl(preset.custom_base_url);
+                              setVoiceCustomSttModel(preset.custom_stt_model);
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="settings-byok-grid">
+                        <label className="settings-byok-field settings-byok-field-full">
+                          <span>Base URL</span>
+                          <input
+                            type="text"
+                            className="settings-input"
+                            value={voiceCustomBaseUrl}
+                            placeholder="https://api.groq.com/openai/v1 or http://127.0.0.1:8000/v1"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceCustomBaseUrl(e.target.value)}
+                          />
+                        </label>
+
+                        <label className="settings-byok-field settings-byok-field-full">
+                          <span>Model</span>
+                          <input
+                            type="text"
+                            className="settings-input"
+                            value={voiceCustomSttModel}
+                            placeholder="whisper-large-v3-turbo"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceCustomSttModel(e.target.value)}
+                          />
+                        </label>
+
+                        <div className="settings-byok-field settings-byok-field-full">
+                          <div className="settings-byok-label-row">
+                            <label
+                              htmlFor="voice-custom-key-input"
+                              className="settings-byok-label-main"
+                            >
+                              <span>API Key (optional for localhost)</span>
+                              {settings?.voice?.custom_api_key_configured && (
+                                <span className="secrets-health-pill is-ok">Saved in Vault</span>
+                              )}
+                            </label>
+                            <button
+                              type="button"
+                              className="settings-secret-link"
+                              onClick={() =>
+                                openSecretInVault(
+                                  voiceCustomApiKeyEnv.trim() || "VOICE_CUSTOM_API_KEY"
+                                )
+                              }
+                            >
+                              Secrets →
+                            </button>
+                          </div>
+                          <div className="secrets-password-wrap">
                             <input
                               id="voice-custom-key-input"
                               type={showCustomKey ? "text" : "password"}
@@ -2060,8 +1977,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               value={customKeyDraft}
                               placeholder={
                                 settings?.voice?.custom_api_key_configured
-                                  ? "Stored in encrypted vault — paste new key to rotate…"
-                                  : "Optional for localhost servers; paste API key if required…"
+                                  ? "Saved in Vault — paste new key to replace…"
+                                  : "Optional for localhost; paste API key if required…"
                               }
                               spellCheck={false}
                               autoComplete="new-password"
@@ -2076,81 +1993,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               <VoiceEyeIcon open={showCustomKey} />
                             </button>
                           </div>
-                          <button
-                            type="button"
-                            className="settings-btn"
-                            disabled={
-                              !connected ||
-                              !customKeyDraft.trim() ||
-                              savingVoiceKey === "custom" ||
-                              savingVoice
-                            }
-                            onClick={() =>
-                              void handleSaveVoiceKey(
-                                "custom",
-                                voiceCustomApiKeyEnv,
-                                "VOICE_CUSTOM_API_KEY",
-                                customKeyDraft,
-                                "Custom OpenAI-compatible Voice API key"
-                              )
-                            }
-                          >
-                            {savingVoiceKey === "custom" ? "Saving…" : "Save Key"}
-                          </button>
                         </div>
-                        <span className="settings-copilot-footnote">
-                          Works with Groq, local Faster-Whisper / Speaches, or any OpenAI <code>/audio/transcriptions</code> server. API key is optional for localhost.
-                        </span>
                       </div>
                     </div>
-                  </div>
+                  )}
+
+                  {voiceProvider === "local_whisper" && (
+                    <div className="settings-copilot-card">
+                      <div className="settings-byok-grid">
+                        <label className="settings-byok-field settings-byok-field-full">
+                          <span>CLI Path</span>
+                          <input
+                            type="text"
+                            className="settings-input secrets-mono-input"
+                            value={voiceWhisperCliPath}
+                            placeholder="whisper-cli.exe (leave blank to auto-detect on PATH)"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceWhisperCliPath(e.target.value)}
+                          />
+                        </label>
+
+                        <label className="settings-byok-field settings-byok-field-full">
+                          <span>Model Path</span>
+                          <input
+                            type="text"
+                            className="settings-input secrets-mono-input"
+                            value={voiceWhisperModelPath}
+                            placeholder="e.g. C:\models\ggml-base.en.bin"
+                            spellCheck={false}
+                            onChange={(e) => setVoiceWhisperModelPath(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+
+                  {voiceProvider === "browser" && (
+                    <div className="settings-copilot-card">
+                      <div className="settings-copilot-footnote">
+                        Uses the browser&apos;s built-in speech recognition with no API key. Desktop WebView2 may block this API — select a cloud or local provider above for reliable transcription.
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {/* Local Whisper (Offline) Card */}
-                <div className="settings-group">
-                  <div className="settings-group-label-row">
-                    <span className="settings-group-label">Local Whisper (Offline)</span>
-                    <div className="settings-env-status">
-                      <span
-                        className={`settings-status-dot ${
-                          settings?.voice?.local_whisper_available ? "is-ok" : "is-muted"
-                        }`}
-                      />
-                      <span className="settings-env-label">
-                        {settings?.voice?.local_whisper_available ? "Available" : "Not detected"}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="settings-copilot-card" style={{ marginTop: 4 }}>
-                    <div className="settings-byok-grid">
-                      <label className="settings-byok-field settings-byok-field-full">
-                        <span>Whisper CLI Path</span>
-                        <input
-                          type="text"
-                          className="settings-input secrets-mono-input"
-                          value={voiceWhisperCliPath}
-                          placeholder="Leave blank to auto-detect whisper-cli / whisper.exe on PATH"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceWhisperCliPath(e.target.value)}
-                        />
-                      </label>
-
-                      <label className="settings-byok-field settings-byok-field-full">
-                        <span>Model .bin Path</span>
-                        <input
-                          type="text"
-                          className="settings-input secrets-mono-input"
-                          value={voiceWhisperModelPath}
-                          placeholder="e.g. C:\models\ggml-base.en.bin"
-                          spellCheck={false}
-                          onChange={(e) => setVoiceWhisperModelPath(e.target.value)}
-                        />
-                      </label>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Behavior Toggles */}
+                {/* Compact Behavior Section */}
                 <div className="settings-group">
                   <div className="settings-group-label">Behavior</div>
 
@@ -2158,7 +2045,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="settings-row-info">
                       <div className="settings-row-title">Auto-send after dictation</div>
                       <div className="settings-row-desc">
-                        Submit transcribed speech immediately instead of inserting into the draft box
+                        Send transcribed speech immediately instead of leaving it in the draft box
                       </div>
                     </div>
                     <Switch
@@ -2171,13 +2058,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="settings-row">
                     <div className="settings-row-info">
-                      <div className="settings-row-title">Auto-speak responses in Voice Mode</div>
+                      <div className="settings-row-title">Auto-speak replies in Voice Mode</div>
                       <div className="settings-row-desc">
-                        Read Jarvis replies aloud automatically during hands-free Voice Mode
+                        Read Jarvis replies aloud automatically during Voice Mode
                       </div>
                     </div>
                     <Switch
-                      label="Auto-speak responses in Voice Mode"
+                      label="Auto-speak replies in Voice Mode"
                       checked={voiceAutoSpeak}
                       disabled={!connected || savingVoice}
                       onChange={setVoiceAutoSpeak}
@@ -2188,7 +2075,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="settings-row-info">
                       <div className="settings-row-title">Silence timeout (ms)</div>
                       <div className="settings-row-desc">
-                        Pause duration after speech before Voice Activity Detection stops recording (300–10000 ms)
+                        Pause before recording stops automatically (300–10000 ms)
                       </div>
                     </div>
                     <div className="settings-row-control settings-inline-input">
@@ -2209,15 +2096,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* Save Action Footer */}
+                {/* Single Unified Save Action */}
                 <div className="settings-byok-actions">
                   <div className="settings-copilot-footnote">
-                    Settings persist to <code>jarvis.toml</code>. API keys are encrypted in the Vault and activate Voice immediately.
+                    Saves settings to <code>jarvis.toml</code> and encrypts any entered API key in the Vault.
                   </div>
                   <button
                     type="button"
                     className="settings-btn-primary"
-                    disabled={savingVoice || savingVoiceKey !== null || !connected}
+                    disabled={savingVoice || !connected}
                     onClick={() => void handleSaveVoiceSettings()}
                   >
                     {savingVoice ? "Saving…" : "Save Voice Settings"}

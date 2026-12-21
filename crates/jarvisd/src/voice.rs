@@ -183,7 +183,7 @@ pub fn is_local_voice_endpoint(url: &str) -> bool {
 }
 
 fn extract_azure_deployment_from_url(endpoint: &str) -> Option<String> {
-    let base_part = endpoint.split('?').next().unwrap_or(endpoint).trim();
+    let base_part = endpoint.split(['?', '#']).next().unwrap_or(endpoint).trim();
     let lower = base_part.to_ascii_lowercase();
     let marker = "/openai/deployments/";
     let idx = lower.find(marker)?;
@@ -289,7 +289,7 @@ pub fn build_openai_transcription_url(base_url: &str) -> Result<String> {
 
 pub(crate) fn is_azure_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
     let key_env = non_empty_or(&voice.azure_api_key_env, "VOICE_AZURE_OPENAI_API_KEY");
-    rt.secrets.is_configured(key_env)
+    rt.secrets.get_non_placeholder(key_env).is_some()
 }
 
 pub(crate) fn resolve_openai_voice_secret(
@@ -297,11 +297,7 @@ pub(crate) fn resolve_openai_voice_secret(
     voice: &VoiceConfig,
 ) -> Option<(String, String)> {
     let primary = non_empty_or(&voice.openai_api_key_env, "VOICE_OPENAI_API_KEY");
-    let fallbacks = [
-        rt.cfg.providers.openai_compat.api_key_env.as_str(),
-        "JARVIS_OPENAI_API_KEY",
-    ];
-    resolve_voice_secret(&rt.secrets, primary, &fallbacks)
+    resolve_voice_secret(&rt.secrets, primary, &[])
 }
 
 pub(crate) fn is_openai_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
@@ -313,8 +309,7 @@ pub(crate) fn resolve_gemini_voice_secret(
     voice: &VoiceConfig,
 ) -> Option<(String, String)> {
     let primary = non_empty_or(&voice.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
-    let fallbacks = [rt.cfg.providers.gemini.api_key_env.as_str(), "GEMINI_API_KEY"];
-    resolve_voice_secret(&rt.secrets, primary, &fallbacks)
+    resolve_voice_secret(&rt.secrets, primary, &[])
 }
 
 pub(crate) fn is_gemini_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
@@ -323,7 +318,7 @@ pub(crate) fn is_gemini_voice_key_configured(rt: &AgentRuntime, voice: &VoiceCon
 
 pub(crate) fn is_custom_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
     let key_env = non_empty_or(&voice.custom_api_key_env, "VOICE_CUSTOM_API_KEY");
-    rt.secrets.is_configured(key_env)
+    rt.secrets.get_non_placeholder(key_env).is_some()
 }
 
 fn is_azure_openai_available(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
@@ -1200,8 +1195,7 @@ async fn transcribe_with_openai(
     let primary_env = non_empty_or(&voice_cfg.openai_api_key_env, "VOICE_OPENAI_API_KEY");
     let (_, api_key) = resolve_openai_voice_secret(rt, &voice_cfg).ok_or_else(|| {
         anyhow!(
-            "missing OpenAI Voice API key (`{primary_env}` or fallback `{}`) — configure it in Settings -> Voice or Settings -> Secrets",
-            rt.cfg.providers.openai_compat.api_key_env
+            "missing OpenAI Voice API key `{primary_env}` — configure it in Settings -> Voice or Settings -> Secrets"
         )
     })?;
 
@@ -1267,8 +1261,7 @@ async fn transcribe_with_gemini(
     let primary_env = non_empty_or(&voice_cfg.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
     let (_, api_key) = resolve_gemini_voice_secret(rt, &voice_cfg).ok_or_else(|| {
         anyhow!(
-            "missing Gemini Voice API key (`{primary_env}` or fallback `{}`) — configure it in Settings -> Voice or Settings -> Secrets",
-            rt.cfg.providers.gemini.api_key_env
+            "missing Gemini Voice API key `{primary_env}` — configure it in Settings -> Voice or Settings -> Secrets"
         )
     })?;
 
@@ -1589,33 +1582,156 @@ mod tests {
     }
 
     #[test]
-    fn voice_secret_resolution_prefers_dedicated_key_and_falls_back() {
+    fn voice_secret_resolution_strict_isolation_and_azure_target_uri() {
+        use crate::bus::EventBus;
+        use crate::harness::copilot::CopilotSdkHarness;
+        use crate::mcp_store::McpStore;
+        use crate::wiki::KnowledgeBase;
+        use jarvis_core::JarvisConfig;
+        use std::sync::RwLock as StdRwLock;
+
         let dir = std::env::temp_dir().join(format!("jarvis-voice-sec-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = Arc::new(crate::db::Database::open(&dir.join("jarvis.db")).unwrap());
-        let secrets = SecretStore::new_in_memory(db, true);
 
-        let dedicated = format!("VOICE_TEST_GEMINI_{}", Uuid::new_v4().simple());
-        let fallback = format!("FALLBACK_TEST_GEMINI_{}", Uuid::new_v4().simple());
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.providers.copilot.mock_mode = true;
 
-        // Neither configured
-        assert!(resolve_voice_secret(&secrets, &dedicated, &[&fallback]).is_none());
+        // Use unique key env names so ambient process env vars cannot interfere.
+        let suffix = Uuid::new_v4().simple().to_string();
+        let chat_gemini_env = format!("TEST_CHAT_GEMINI_KEY_{suffix}");
+        let chat_openai_env = format!("TEST_CHAT_OPENAI_KEY_{suffix}");
+        let voice_gemini_env = format!("VOICE_TEST_GEMINI_{suffix}");
+        let voice_openai_env = format!("VOICE_TEST_OPENAI_{suffix}");
+        let voice_azure_env = format!("VOICE_TEST_AZURE_{suffix}");
 
-        // Only fallback configured -> resolves fallback
+        cfg.providers.gemini.api_key_env = chat_gemini_env.clone();
+        cfg.providers.openai_compat.api_key_env = chat_openai_env.clone();
+        cfg.voice.gemini_api_key_env = voice_gemini_env.clone();
+        cfg.voice.openai_api_key_env = voice_openai_env.clone();
+        cfg.voice.azure_api_key_env = voice_azure_env.clone();
+
+        let db = Arc::new(crate::db::Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), true));
+        let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+        let mcp_store = Arc::new(
+            McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+                .unwrap()
+                .with_secrets(Arc::clone(&secrets)),
+        );
+        let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+        let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+        let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+            Arc::clone(&live_copilot),
+            Arc::clone(&secrets),
+        ));
+        let rt = AgentRuntime::new_with_copilot_cfg(
+            cfg.clone(),
+            db,
+            bus,
+            harness,
+            live_copilot,
+            mcp_store,
+            Arc::clone(&secrets),
+            kb,
+            Vec::new(),
+        );
+
+        // Configure chat LLM keys (both configured provider env vars and default chat env names).
         secrets
-            .set_secret(&fallback, "fallback-gemini-secret-1234", "provider", "test")
+            .set_secret(&chat_gemini_env, "AIzaChatGeminiOnlyKey1234", "provider", "test")
             .unwrap();
-        let r1 = resolve_voice_secret(&secrets, &dedicated, &[&fallback]).unwrap();
-        assert_eq!(r1.0, fallback);
-        assert_eq!(r1.1, "fallback-gemini-secret-1234");
-
-        // Dedicated voice key set -> overrides fallback
         secrets
-            .set_secret(&dedicated, "dedicated-voice-secret-9999", "voice", "test")
+            .set_secret(&chat_openai_env, "sk-chat-openai-only-1234", "provider", "test")
             .unwrap();
-        let r2 = resolve_voice_secret(&secrets, &dedicated, &[&fallback]).unwrap();
-        assert_eq!(r2.0, dedicated);
-        assert_eq!(r2.1, "dedicated-voice-secret-9999");
+        secrets
+            .set_secret("GEMINI_API_KEY", "AIzaDefaultChatGeminiKey1234", "provider", "test")
+            .unwrap();
+        secrets
+            .set_secret(
+                "JARVIS_OPENAI_API_KEY",
+                "sk-default-chat-openai-1234",
+                "provider",
+                "test",
+            )
+            .unwrap();
+
+        let mut voice_cfg = rt.voice_config();
+
+        // Strict isolation: chat LLM keys MUST NOT satisfy Voice Gemini or Voice OpenAI.
+        assert!(resolve_gemini_voice_secret(&rt, &voice_cfg).is_none());
+        assert!(!is_gemini_voice_key_configured(&rt, &voice_cfg));
+        assert!(resolve_openai_voice_secret(&rt, &voice_cfg).is_none());
+        assert!(!is_openai_voice_key_configured(&rt, &voice_cfg));
+        assert!(!is_azure_voice_key_configured(&rt, &voice_cfg));
+
+        // Even if dedicated voice env names are cleared to defaults, chat keys still must not leak.
+        let mut default_env_voice = voice_cfg.clone();
+        default_env_voice.gemini_api_key_env.clear();
+        default_env_voice.openai_api_key_env.clear();
+        if std::env::var("VOICE_GEMINI_API_KEY").is_err() {
+            assert!(resolve_gemini_voice_secret(&rt, &default_env_voice).is_none());
+            assert!(!is_gemini_voice_key_configured(&rt, &default_env_voice));
+        }
+        if std::env::var("VOICE_OPENAI_API_KEY").is_err() {
+            assert!(resolve_openai_voice_secret(&rt, &default_env_voice).is_none());
+            assert!(!is_openai_voice_key_configured(&rt, &default_env_voice));
+        }
+
+        // Setting dedicated Voice Gemini / OpenAI keys activates ONLY their respective providers.
+        secrets
+            .set_secret(&voice_gemini_env, "AIzaDedicatedVoiceGemini9999", "voice", "test")
+            .unwrap();
+        let resolved_gemini = resolve_gemini_voice_secret(&rt, &voice_cfg).unwrap();
+        assert_eq!(resolved_gemini.0, voice_gemini_env);
+        assert_eq!(resolved_gemini.1, "AIzaDedicatedVoiceGemini9999");
+        assert!(is_gemini_voice_key_configured(&rt, &voice_cfg));
+        assert!(!is_openai_voice_key_configured(&rt, &voice_cfg));
+
+        secrets
+            .set_secret(&voice_openai_env, "sk-dedicated-voice-openai-8888", "voice", "test")
+            .unwrap();
+        let resolved_openai = resolve_openai_voice_secret(&rt, &voice_cfg).unwrap();
+        assert_eq!(resolved_openai.0, voice_openai_env);
+        assert_eq!(resolved_openai.1, "sk-dedicated-voice-openai-8888");
+        assert!(is_openai_voice_key_configured(&rt, &voice_cfg));
+
+        // Azure OpenAI: full Target URI containing `/openai/deployments/<dep>` works even when `azure_deployment` is empty.
+        voice_cfg.azure_endpoint =
+            "https://my-voice.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview"
+                .to_string();
+        voice_cfg.azure_deployment.clear();
+        assert_eq!(
+            extract_azure_deployment_from_url(&voice_cfg.azure_endpoint).as_deref(),
+            Some("gpt-4o-mini-transcribe")
+        );
+        assert_eq!(
+            extract_azure_deployment_from_url(
+                "https://my-voice.openai.azure.com/OPENAI/DEPLOYMENTS/whisper#section"
+            )
+            .as_deref(),
+            Some("whisper")
+        );
+        assert_eq!(
+            extract_azure_deployment_from_url("https://my-voice.openai.azure.com/openai/deployments/"),
+            None
+        );
+
+        // Placeholder Azure key must NOT mark Azure Voice as configured or available.
+        secrets
+            .set_secret(&voice_azure_env, "sk-your-key-here", "voice", "test")
+            .unwrap();
+        assert!(!is_azure_voice_key_configured(&rt, &voice_cfg));
+        assert!(!is_azure_openai_available(&rt, &voice_cfg));
+
+        // Real Azure key + full Target URI (with empty azure_deployment) makes Azure Voice available.
+        secrets
+            .set_secret(&voice_azure_env, "az-real-voice-key-12345678", "voice", "test")
+            .unwrap();
+        assert!(is_azure_voice_key_configured(&rt, &voice_cfg));
+        assert!(is_azure_openai_available(&rt, &voice_cfg));
 
         crate::redact::set_runtime_secrets(Vec::new());
         let _ = std::fs::remove_dir_all(&dir);

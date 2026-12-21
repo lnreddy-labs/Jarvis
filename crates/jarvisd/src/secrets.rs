@@ -894,10 +894,10 @@ pub fn default_description_for_key(key: &str) -> &'static str {
         "ANTHROPIC_API_KEY" => "Anthropic Claude API key",
         "OPENROUTER_API_KEY" => "OpenRouter API key",
         "AZURE_OPENAI_API_KEY" => "Azure OpenAI API key",
-        "VOICE_AZURE_OPENAI_API_KEY" => "Azure OpenAI Voice STT API key",
-        "VOICE_OPENAI_API_KEY" => "OpenAI Voice STT API key (dedicated; falls back to JARVIS_OPENAI_API_KEY)",
-        "VOICE_GEMINI_API_KEY" => "Google Gemini Voice STT API key (dedicated; falls back to GEMINI_API_KEY)",
-        "VOICE_CUSTOM_API_KEY" => "Custom / other OpenAI-compatible Voice STT API key",
+        "VOICE_AZURE_OPENAI_API_KEY" => "Dedicated Azure OpenAI Voice STT API key",
+        "VOICE_OPENAI_API_KEY" => "Dedicated OpenAI Voice STT API key",
+        "VOICE_GEMINI_API_KEY" => "Dedicated Google Gemini Voice STT API key",
+        "VOICE_CUSTOM_API_KEY" => "Dedicated custom OpenAI-compatible Voice STT API key",
         "GITHUB_TOKEN" => "GitHub Copilot / GitHub personal access token",
         "GITHUB_PERSONAL_ACCESS_TOKEN" => "GitHub MCP server personal access token",
         "TEAMS_WEBHOOK_URL" => "Microsoft Teams incoming webhook URL",
@@ -1839,7 +1839,12 @@ mod tests {
             assert_eq!(infer_scope_for_key(key), "voice");
             assert_eq!(normalize_scope("voice"), "voice");
             assert!(is_sensitive_dotenv_key(key, &[]));
-            assert!(!default_description_for_key(key).is_empty());
+            let desc = default_description_for_key(key);
+            assert!(!desc.is_empty());
+            assert!(
+                !desc.to_ascii_lowercase().contains("falls back"),
+                "description for `{key}` must not mention fallback to chat LLM keys: `{desc}`"
+            );
         }
     }
 }

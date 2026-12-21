@@ -5500,30 +5500,30 @@ fn collect_known_secret_slots(rt: &AgentRuntime) -> Vec<KnownSecretSlot> {
         }
     }
 
-    // Voice STT (purpose-named keys separated from Chat LLM provider keys)
+    // Voice STT (strictly isolated dedicated keys separated from Chat LLM provider keys)
     let voice_cfg = rt.voice_config();
     push_slot(
         &voice_cfg.azure_api_key_env,
         "voice",
-        "Azure OpenAI Voice STT API key",
+        "Dedicated Azure OpenAI Voice STT API key",
         "voice.azure_openai".to_string(),
     );
     push_slot(
         &voice_cfg.gemini_api_key_env,
         "voice",
-        "Google Gemini Voice STT API key (dedicated; falls back to GEMINI_API_KEY)",
+        "Dedicated Google Gemini Voice STT API key",
         "voice.gemini".to_string(),
     );
     push_slot(
         &voice_cfg.openai_api_key_env,
         "voice",
-        "OpenAI Voice STT API key (dedicated; falls back to JARVIS_OPENAI_API_KEY)",
+        "Dedicated OpenAI Voice STT API key",
         "voice.openai".to_string(),
     );
     push_slot(
         &voice_cfg.custom_api_key_env,
         "voice",
-        "Custom / other OpenAI-compatible Voice STT API key",
+        "Dedicated custom OpenAI-compatible Voice STT API key",
         "voice.custom_openai".to_string(),
     );
 
@@ -6216,6 +6216,226 @@ mod tests {
             .unwrap();
         let bad_provider_resp = app.clone().oneshot(bad_provider_req).await.unwrap();
         assert_eq!(bad_provider_resp.status(), StatusCode::BAD_REQUEST);
+
+        crate::redact::set_runtime_secrets(Vec::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_keys_are_strictly_isolated_from_chat_llm_keys() {
+        let (app, _rt, dir) = build_test_router(None);
+
+        // 1. Verify Voice secret slot descriptions never advertise fallback to chat LLM keys.
+        let secrets_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/secrets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(secrets_resp.status(), StatusCode::OK);
+        let secrets_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(secrets_resp).await).unwrap();
+        let secrets_arr = secrets_json["secrets"].as_array().unwrap();
+        for key in ["VOICE_GEMINI_API_KEY", "VOICE_OPENAI_API_KEY"] {
+            let slot = secrets_arr
+                .iter()
+                .find(|s| s["name"] == key)
+                .unwrap_or_else(|| panic!("expected secret slot `{key}`"));
+            let desc = slot["description"].as_str().unwrap_or("");
+            assert!(
+                !desc.to_ascii_lowercase().contains("falls back"),
+                "`{key}` slot description must not mention chat fallback: `{desc}`"
+            );
+        }
+
+        // 2. Store Chat LLM keys (GEMINI_API_KEY & JARVIS_OPENAI_API_KEY) in the vault.
+        for (name, val) in [
+            ("GEMINI_API_KEY", "AIzaChatGeminiOnlyKey998877"),
+            ("JARVIS_OPENAI_API_KEY", "sk-chat-openai-only-998877"),
+        ] {
+            let put_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/api/secrets/{name}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "value": val,
+                                "scope": "provider",
+                                "description": "Chat LLM key"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put_resp.status(), StatusCode::OK);
+        }
+
+        // 3. Configure Azure OpenAI Voice using a full Target URI (with empty azure_deployment).
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "voice": {
+                                "stt_provider": "auto",
+                                "azure_endpoint": "https://demo-res.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01",
+                                "azure_deployment": ""
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(patch_resp).await).unwrap();
+
+        // Chat LLM keys MUST NOT mark Gemini Voice or OpenAI Voice as configured.
+        assert_eq!(patch_json["voice"]["gemini_api_key_configured"], false);
+        assert_eq!(patch_json["voice"]["openai_api_key_configured"], false);
+        assert_eq!(patch_json["voice"]["azure_api_key_configured"], false);
+
+        let status_before_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_before_resp.status(), StatusCode::OK);
+        let status_before: serde_json::Value =
+            serde_json::from_str(&read_body_string(status_before_resp).await).unwrap();
+        assert_eq!(status_before["gemini_stt_available"], false);
+        assert_eq!(status_before["openai_stt_available"], false);
+        assert_eq!(status_before["azure_openai_available"], false);
+
+        // 4. Setting a placeholder Azure Voice key keeps Azure unavailable.
+        let placeholder_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/secrets/VOICE_AZURE_OPENAI_API_KEY")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "value": "sk-your-key-here", "scope": "voice" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(placeholder_resp.status(), StatusCode::OK);
+
+        let status_placeholder_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status_placeholder: serde_json::Value =
+            serde_json::from_str(&read_body_string(status_placeholder_resp).await).unwrap();
+        assert_eq!(status_placeholder["azure_openai_available"], false);
+
+        // 5. Setting a real VOICE_AZURE_OPENAI_API_KEY activates Azure (via Target URI) while Gemini/OpenAI stay false.
+        let real_azure_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/secrets/VOICE_AZURE_OPENAI_API_KEY")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "value": "az-real-voice-secret-998877", "scope": "voice" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(real_azure_resp.status(), StatusCode::OK);
+
+        let status_azure_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status_azure: serde_json::Value =
+            serde_json::from_str(&read_body_string(status_azure_resp).await).unwrap();
+        assert_eq!(status_azure["azure_openai_available"], true);
+        assert_eq!(status_azure["gemini_stt_available"], false);
+        assert_eq!(status_azure["openai_stt_available"], false);
+        assert_eq!(status_azure["active_provider"], "azure_openai");
+        assert_eq!(status_azure["stt_available"], true);
+
+        // 6. Setting dedicated VOICE_GEMINI_API_KEY and VOICE_OPENAI_API_KEY activates them.
+        for (name, val) in [
+            ("VOICE_GEMINI_API_KEY", "AIzaDedicatedVoiceGemini12345"),
+            ("VOICE_OPENAI_API_KEY", "sk-dedicated-voice-openai-12345"),
+        ] {
+            let put_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/api/secrets/{name}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "value": val, "scope": "voice" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put_resp.status(), StatusCode::OK);
+        }
+
+        let final_settings_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let final_settings: serde_json::Value =
+            serde_json::from_str(&read_body_string(final_settings_resp).await).unwrap();
+        assert_eq!(final_settings["voice"]["gemini_api_key_configured"], true);
+        assert_eq!(final_settings["voice"]["openai_api_key_configured"], true);
+        assert_eq!(final_settings["voice"]["azure_api_key_configured"], true);
 
         crate::redact::set_runtime_secrets(Vec::new());
         let _ = fs::remove_dir_all(&dir);
