@@ -39,6 +39,7 @@ import type {
   AccountQuotaResponse,
   AgentSummary,
   ApprovalRecord,
+  AttachmentRecord,
   AutomationRecord,
   BusEvent,
   ClarificationRecord,
@@ -47,7 +48,6 @@ import type {
   EvaluatorMetrics,
   GlobalUsageResponse,
   HarnessStatusResponse,
-  ImageAttachment,
   McpIntegration,
   MemoryRecord,
   MessageRecord,
@@ -1321,7 +1321,7 @@ export const App: React.FC = () => {
     threadId: string,
     content: string,
     dryRun = false,
-    attachments?: ImageAttachment[]
+    attachments?: AttachmentRecord[]
   ) => {
     setSendingThreadId(threadId);
     try {

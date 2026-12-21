@@ -11,7 +11,7 @@ pub use config::{JarvisConfig, NotificationsConfig, SchedulerConfig, SecurityCon
 pub use events::{BusEvent, CorrelationContext, EventKind};
 pub use protocol::{
     AccountQuotaResponse, AccountQuotaSnapshotRecord, AgentSummary, AgentUsageBreakdown,
-    ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus, AutomationRecord,
+    ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus, AttachmentRecord, AutomationRecord,
     AutomationRunSummary, ClarificationRecord, ContextUsageSnapshot, CreateMessageRequest,
     DailyUsageBucket, ExternalThreadRecord, GlobalUsageResponse, HarnessCapabilities,
     HarnessStatusResponse, HarnessToolSummary, HealthResponse, InboxEventRequest,

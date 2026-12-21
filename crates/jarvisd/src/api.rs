@@ -366,6 +366,8 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/browser/tabs/:id", delete(browser_close_tab))
         .route("/ws/browser/:id", get(ws_browser_handler))
         .route("/ws", get(ws_handler))
+        .merge(crate::attachments::router())
+        .merge(crate::voice::router())
         .layer(middleware::from_fn_with_state(
             Arc::clone(&runtime),
             api_auth_middleware,

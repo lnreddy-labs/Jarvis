@@ -4,6 +4,7 @@ import type {
   AgentRawResponse,
   AgentSummary,
   ApprovalRecord,
+  AttachmentRecord,
   AutomationRecord,
   BrowserStatus,
   BrowserTabInfo,
@@ -15,7 +16,6 @@ import type {
   GlobalUsageResponse,
   HarnessStatusResponse,
   HealthResponse,
-  ImageAttachment,
   ImportDotenvResponse,
   McpConfigResponse,
   McpIntegration,
@@ -234,7 +234,7 @@ export class JarvisClient {
     prompt?: string,
     threadId?: string,
     dryRun = false,
-    attachments?: ImageAttachment[],
+    attachments?: AttachmentRecord[],
     freshThread?: boolean
   ): Promise<RunRecord> {
     return this.request(`/api/agents/${encodeURIComponent(agentId)}/trigger`, {
@@ -342,7 +342,7 @@ export class JarvisClient {
     threadId: string,
     content: string,
     dryRun = false,
-    attachments?: ImageAttachment[]
+    attachments?: AttachmentRecord[]
   ): Promise<RunRecord> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: "POST",

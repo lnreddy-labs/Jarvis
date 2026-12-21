@@ -1,13 +1,33 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
 import { buildDynamicGreeting } from "../lib/greetings";
+import {
+  ACCEPT_ATTRIBUTE,
+  MAX_ATTACHMENT_BYTES,
+  compressImageToDataUrl,
+  createPastedTextAttachment,
+  createWorkspaceAttachment,
+  fileToBase64,
+  formatFileSize,
+  generateAttachmentId,
+  inferAttachmentKind,
+  inferMimeType,
+  parseDataUrl,
+  readTextPreviewAndLines,
+  resolveAttachmentUrl,
+  shouldCollapseLargePaste,
+  textToBase64,
+  uploadAttachment,
+  type ComposerAttachment,
+} from "../lib/attachments";
+import { fetchVoiceStatus, type VoiceStatusResponse } from "../lib/voice";
 import type {
   A2ATaskRecord,
   ApprovalRecord,
+  AttachmentRecord,
   BusEvent,
   ClarificationRecord,
   HarnessStatusResponse,
-  ImageAttachment,
   McpIntegration,
   MessageRecord,
   ProvidersStatusResponse,
@@ -20,55 +40,28 @@ import type {
   ThreadWorkspacePatch,
 } from "../types/jarvis";
 import { ApprovalCard } from "./ApprovalCard";
+import {
+  AttachmentChips,
+  DragDropOverlay,
+  MessageAttachments,
+} from "./AttachmentChips";
 import { ClarificationCard } from "./ClarificationCard";
 import { LiveActivityCard } from "./LiveActivityCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { ProviderSwitcher } from "./ProviderSwitcher";
+import { SpeakButton } from "./SpeakButton";
 import { InlineSubagentStrip } from "./SubagentMonitor";
 import { ThemeToggleButton } from "./ThemeToggleButton";
 import { ThreadUsagePill } from "./ThreadUsagePill";
 import { ToolStepCard } from "./ToolStepCard";
+import { DictationMicButton, VoiceModeOverlay } from "./VoiceModeOverlay";
+import {
+  WorkspaceMentionPopover,
+  extractAtMentionQuery,
+  type AtMentionMatch,
+  type WorkspaceMentionSelection,
+} from "./WorkspaceMentionPopover";
 import type { ResolvedTheme, ThemePreference } from "../lib/theme";
-
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-}
-
-interface SpeechRecognitionResultLike {
-  isFinal: boolean;
-  length: number;
-  [index: number]: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: SpeechRecognitionResultLike;
-  };
-}
-
-interface SpeechRecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
-  if (typeof window === "undefined") return null;
-  const w = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
 
 interface ThreadChatProps {
   thread: ThreadRecord | null;
@@ -94,7 +87,7 @@ interface ThreadChatProps {
     threadId: string,
     content: string,
     dryRun?: boolean,
-    attachments?: ImageAttachment[]
+    attachments?: AttachmentRecord[]
   ) => Promise<void>;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => Promise<void>;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
@@ -128,14 +121,7 @@ interface ThreadChatProps {
   onSavePreferredName?: (name: string) => Promise<void> | void;
 }
 
-const MAX_ATTACHMENTS = 4;
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
-const SUPPORTED_IMAGE_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
-]);
+const MAX_ATTACHMENTS = 10;
 
 const DEFAULT_HARNESS_TOOLS = [
   "powershell",
@@ -226,35 +212,6 @@ const QUICK_PROMPTS: Array<{
   },
 ];
 
-function readFileAsAttachment(file: File): Promise<ImageAttachment | null> {
-  return new Promise((resolve) => {
-    if (!SUPPORTED_IMAGE_TYPES.has(file.type) || file.size > MAX_FILE_BYTES) {
-      resolve(null);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : "";
-      if (!dataUrl.startsWith("data:image/")) {
-        resolve(null);
-        return;
-      }
-      resolve({
-        id:
-          typeof crypto !== "undefined" && "randomUUID" in crypto
-            ? crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        mime_type: file.type,
-        data_url: dataUrl,
-        label: file.name || "Pasted screenshot",
-        source: "user_upload",
-      });
-    };
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
-  });
-}
-
 type StreamSegment =
   | { kind: "message"; message: MessageRecord }
   | { kind: "tool-group"; id: string; tools: MessageRecord[]; isTrailing: boolean };
@@ -334,7 +291,7 @@ function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
 const ToolBatchGroup: React.FC<{
   tools: MessageRecord[];
   defaultOpen: boolean;
-  onPreviewImage: (att: ImageAttachment) => void;
+  onPreviewImage: (att: AttachmentRecord) => void;
 }> = ({ tools, defaultOpen, onPreviewImage }) => {
   const [open, setOpen] = useState(defaultOpen);
 
@@ -513,12 +470,14 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 }) => {
   const [draft, setDraft] = useState("");
   const [dryRunMode, setDryRunMode] = useState(false);
-  const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([]);
+  const [pendingAttachments, setPendingAttachments] = useState<ComposerAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-  const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<AttachmentRecord | null>(null);
   const [stopArmed, setStopArmed] = useState(false);
-  const [isListening, setIsListening] = useState(false);
+  const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
+  const [voiceModeActive, setVoiceModeActive] = useState(false);
 
   // Inline title & directory edit states
   const [editingTitle, setEditingTitle] = useState(false);
@@ -546,10 +505,23 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const titleInputRef = useRef<HTMLInputElement>(null);
   const dirInputRef = useRef<HTMLInputElement>(null);
   const composerControlsRef = useRef<HTMLDivElement>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const voiceBaseDraftRef = useRef<string>("");
-  const speechSupported = Boolean(getSpeechRecognitionCtor());
+  const dragDepthRef = useRef(0);
   const isBusy = sending || Boolean(activeRun);
+  const hasUploadingAttachments = useMemo(
+    () => pendingAttachments.some((att) => att.uploading),
+    [pendingAttachments]
+  );
+
+  // Fetch backend voice STT/TTS capability status once on mount
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchVoiceStatus({ signal: controller.signal })
+      .then((res) => setVoiceStatus(res))
+      .catch(() => {
+        // Voice components fall back cleanly to browser speech recognition
+      });
+    return () => controller.abort();
+  }, []);
 
   // Auto-size textarea smoothly up to max-height
   useEffect(() => {
@@ -575,13 +547,13 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     setEditingDir(false);
     setEditingTitle(false);
     setOpenPopover(null);
+    setMentionMatch(null);
+    setPendingAttachments([]);
+    setAttachmentError(null);
+    dragDepthRef.current = 0;
+    setIsDragging(false);
     isNearBottomRef.current = true;
     setShowJumpBottom(false);
-    return () => {
-      recognitionRef.current?.stop();
-      recognitionRef.current = null;
-      setIsListening(false);
-    };
   }, [thread?.id]);
 
   useEffect(() => {
@@ -648,53 +620,6 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   };
 
-  const toggleVoiceInput = () => {
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) return;
-
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      recognitionRef.current = null;
-      setIsListening(false);
-      return;
-    }
-
-    try {
-      const rec = new Ctor();
-      rec.lang = typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
-      rec.interimResults = true;
-      rec.continuous = false;
-      voiceBaseDraftRef.current = draft.trim();
-
-      rec.onresult = (event) => {
-        let spoken = "";
-        for (let i = 0; i < event.results.length; i++) {
-          const piece = event.results[i]?.[0]?.transcript ?? "";
-          if (piece) spoken += piece;
-        }
-        const prefix = voiceBaseDraftRef.current;
-        setDraft(prefix ? `${prefix} ${spoken.trim()}` : spoken.trim());
-      };
-
-      rec.onerror = () => {
-        recognitionRef.current = null;
-        setIsListening(false);
-      };
-
-      rec.onend = () => {
-        recognitionRef.current = null;
-        setIsListening(false);
-      };
-
-      recognitionRef.current = rec;
-      setIsListening(true);
-      rec.start();
-    } catch {
-      recognitionRef.current = null;
-      setIsListening(false);
-    }
-  };
-
   useEffect(() => {
     if (!lightboxImage) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -704,27 +629,125 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightboxImage]);
 
-  const addImageFiles = async (files: FileList | File[]) => {
+  const addFiles = async (files: FileList | File[]) => {
+    if (!thread) return;
     setAttachmentError(null);
     const list = Array.from(files);
-    const imageFiles = list.filter((f) => f.type.startsWith("image/"));
-    if (imageFiles.length === 0) return;
+    if (list.length === 0) return;
 
-    const results = await Promise.all(imageFiles.map(readFileAsAttachment));
-    const accepted = results.filter((a): a is ImageAttachment => a !== null);
-
-    if (accepted.length < imageFiles.length) {
-      setAttachmentError("Only PNG, JPEG, WEBP, or GIF images under 8 MB are supported.");
+    const remainingSlots = Math.max(0, MAX_ATTACHMENTS - pendingAttachments.length);
+    if (remainingSlots === 0) {
+      setAttachmentError(`You can attach up to ${MAX_ATTACHMENTS} items per message.`);
+      return;
     }
 
-    if (accepted.length > 0) {
-      setPendingImages((prev) => [...prev, ...accepted].slice(0, MAX_ATTACHMENTS));
+    const selected = list.slice(0, remainingSlots);
+    if (list.length > remainingSlots) {
+      setAttachmentError(`Only the first ${remainingSlots} attachment(s) were added (max ${MAX_ATTACHMENTS}).`);
     }
+
+    const validFiles: File[] = [];
+    for (const file of selected) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        setAttachmentError(
+          `"${file.name}" exceeds the ${formatFileSize(MAX_ATTACHMENT_BYTES)} limit.`
+        );
+        continue;
+      }
+      validFiles.push(file);
+    }
+    if (validFiles.length === 0) return;
+
+    const targetThreadId = thread.id;
+
+    await Promise.all(
+      validFiles.map(async (file) => {
+        const tempId = generateAttachmentId();
+        const kind = inferAttachmentKind(file);
+        const mime = inferMimeType(file);
+        const fileName =
+          file.name || (kind === "image" ? "pasted-screenshot.png" : "attachment");
+
+        const placeholder: ComposerAttachment = {
+          id: tempId,
+          kind,
+          name: fileName,
+          mime_type: mime,
+          size_bytes: file.size,
+          source: "user_upload",
+          uploading: true,
+        };
+        setPendingAttachments((prev) => [...prev, placeholder]);
+
+        try {
+          if (kind === "image") {
+            const compressedDataUrl = await compressImageToDataUrl(file);
+            // Show local thumbnail immediately while upload completes
+            setPendingAttachments((prev) =>
+              prev.map((item) =>
+                item.id === tempId ? { ...item, data_url: compressedDataUrl } : item
+              )
+            );
+            const parsed = parseDataUrl(compressedDataUrl);
+            const uploadMime = parsed?.mimeType || mime;
+            const dataBase64 = parsed?.base64 ?? (await fileToBase64(file));
+            const uploaded = await uploadAttachment(targetThreadId, {
+              name: fileName,
+              mime_type: uploadMime,
+              data_base64: dataBase64,
+              kind: "image",
+              source: "user_upload",
+            });
+            setPendingAttachments((prev) =>
+              prev.map((item) =>
+                item.id === tempId
+                  ? {
+                      ...uploaded,
+                      data_url: uploaded.url ? undefined : uploaded.data_url || compressedDataUrl,
+                      uploading: false,
+                    }
+                  : item
+              )
+            );
+          } else {
+            const [stats, dataBase64] = await Promise.all([
+              readTextPreviewAndLines(file),
+              fileToBase64(file),
+            ]);
+            const uploaded = await uploadAttachment(targetThreadId, {
+              name: fileName,
+              mime_type: mime,
+              data_base64: dataBase64,
+              kind: "file",
+              source: "user_upload",
+              preview_text: stats?.preview_text,
+              line_count: stats?.line_count,
+            });
+            setPendingAttachments((prev) =>
+              prev.map((item) =>
+                item.id === tempId ? { ...uploaded, uploading: false } : item
+              )
+            );
+          }
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : `Failed to attach ${fileName}`;
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === tempId
+                ? { ...item, uploading: false, error: message }
+                : item
+            )
+          );
+          setAttachmentError(message);
+        }
+      })
+    );
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      await addImageFiles(e.target.files);
+      await addFiles(e.target.files);
       e.target.value = "";
     }
   };
@@ -733,41 +756,169 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     const items = Array.from(e.clipboardData?.items ?? []);
     const files: File[] = [];
     for (const item of items) {
-      if (item.type.startsWith("image/")) {
+      if (item.kind === "file") {
         const f = item.getAsFile();
         if (f) files.push(f);
       }
     }
     if (files.length > 0) {
       e.preventDefault();
-      await addImageFiles(files);
+      await addFiles(files);
+      return;
+    }
+
+    const pastedText = e.clipboardData?.getData("text/plain") ?? "";
+    if (thread && shouldCollapseLargePaste(pastedText)) {
+      if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+        setAttachmentError(`You can attach up to ${MAX_ATTACHMENTS} items per message.`);
+        return;
+      }
+      e.preventDefault();
+      setAttachmentError(null);
+
+      const pastedChip = createPastedTextAttachment(pastedText);
+      const tempId = pastedChip.id;
+      const targetThreadId = thread.id;
+
+      setPendingAttachments((prev) => [...prev, { ...pastedChip, uploading: true }]);
+
+      try {
+        const uploaded = await uploadAttachment(targetThreadId, {
+          name: pastedChip.name,
+          mime_type: pastedChip.mime_type,
+          data_base64: textToBase64(pastedText),
+          kind: "pasted_text",
+          source: "paste",
+          preview_text: pastedChip.preview_text,
+          line_count: pastedChip.line_count,
+        });
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.id === tempId ? { ...uploaded, uploading: false } : item
+          )
+        );
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to save pasted text";
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.id === tempId ? { ...item, uploading: false, error: message } : item
+          )
+        );
+        setAttachmentError(message);
+      }
+    }
+  };
+
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDragging(true);
     }
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     if (Array.from(e.dataTransfer.types).includes("Files")) {
       e.preventDefault();
-      setIsDragging(true);
+      e.dataTransfer.dropEffect = "copy";
+      if (!isDragging) setIsDragging(true);
     }
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (e.currentTarget === e.target) {
-      setIsDragging(false);
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDragging(false);
+      }
     }
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    dragDepthRef.current = 0;
     setIsDragging(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      await addImageFiles(e.dataTransfer.files);
+      await addFiles(e.dataTransfer.files);
     }
   };
 
-  const removePendingImage = (id: string) => {
-    setPendingImages((prev) => prev.filter((img) => img.id !== id));
+  const removePendingAttachment = (id: string) => {
+    setPendingAttachments((prev) => prev.filter((att) => att.id !== id));
   };
+
+  const syncMentionState = useCallback((value: string, cursorPos: number | null) => {
+    const pos = cursorPos ?? value.length;
+    setMentionMatch(extractAtMentionQuery(value, pos));
+  }, []);
+
+  const handleSelectWorkspaceMention = useCallback(
+    (selection: WorkspaceMentionSelection) => {
+      if (mentionMatch) {
+        const before = draft.slice(0, mentionMatch.start);
+        const after = draft.slice(mentionMatch.end);
+        const nextDraft =
+          before.endsWith(" ") && after.startsWith(" ")
+            ? `${before}${after.slice(1)}`
+            : `${before}${after}`;
+        setDraft(nextDraft);
+        window.requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            const nextPos = Math.min(before.length, nextDraft.length);
+            el.setSelectionRange(nextPos, nextPos);
+          }
+        });
+      }
+      setMentionMatch(null);
+      setAttachmentError(null);
+      setPendingAttachments((prev) => {
+        if (prev.some((a) => a.path && a.path === selection.path)) {
+          return prev;
+        }
+        if (prev.length >= MAX_ATTACHMENTS) {
+          setAttachmentError(`You can attach up to ${MAX_ATTACHMENTS} items per message.`);
+          return prev;
+        }
+        return [...prev, createWorkspaceAttachment(selection)];
+      });
+    },
+    [draft, mentionMatch]
+  );
+
+  const handleDictationTranscript = useCallback((spokenText: string) => {
+    const cleaned = spokenText.trim();
+    if (!cleaned) return;
+    setDraft((prev) => {
+      const existing = prev.trimEnd();
+      return existing ? `${existing} ${cleaned}` : cleaned;
+    });
+    textareaRef.current?.focus();
+  }, []);
+
+  const handleVoiceSendMessage = useCallback(
+    async (spokenText: string) => {
+      if (!thread || isBusy) return;
+      const text = spokenText.trim();
+      if (!text) return;
+      isNearBottomRef.current = true;
+      await onSendMessage(thread.id, text, dryRunMode);
+    },
+    [thread, isBusy, dryRunMode, onSendMessage]
+  );
+
+  const handleVoiceApprovalDecision = useCallback(
+    async (approvalId: string, approved: boolean) => {
+      await onDecideApproval(approvalId, {
+        approved,
+        note: approved ? "Approved via Voice Mode" : "Rejected via Voice Mode",
+      });
+    },
+    [onDecideApproval]
+  );
 
   const handleCopyMessage = async (msgId: string, content: string) => {
     try {
@@ -782,26 +933,32 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   };
 
   const submitCurrentDraft = async () => {
-    if (!thread || isBusy) return;
+    if (!thread || isBusy || hasUploadingAttachments) return;
     const text = draft.trim();
-    if (!text && pendingImages.length === 0) return;
-
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      recognitionRef.current = null;
-      setIsListening(false);
-    }
+    const readyAttachments = pendingAttachments.filter((att) => !att.error);
+    if (!text && readyAttachments.length === 0) return;
 
     isNearBottomRef.current = true;
-    const outgoingImages = pendingImages;
+    const outgoing: AttachmentRecord[] = readyAttachments.map(
+      ({ uploading: _u, error: _e, ...rest }) => rest
+    );
     setDraft("");
-    setPendingImages([]);
+    setMentionMatch(null);
+    setPendingAttachments([]);
     setAttachmentError(null);
+
+    const fallbackPrompt =
+      outgoing.length > 0 && outgoing.every((a) => a.kind === "image")
+        ? outgoing.length === 1
+          ? "Please inspect this image."
+          : "Please inspect these images."
+        : "Please inspect the attached files.";
+
     await onSendMessage(
       thread.id,
-      text || "Please inspect this screenshot.",
+      text || fallbackPrompt,
       dryRunMode,
-      outgoingImages.length > 0 ? outgoingImages : undefined
+      outgoing.length > 0 ? outgoing : undefined
     );
   };
 
@@ -811,6 +968,9 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionMatch && ["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) {
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void submitCurrentDraft();
@@ -950,6 +1110,16 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
   const streamSegments = useMemo(() => groupMessagesForCanvas(messages), [messages]);
 
+  const latestAssistantMessage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === "assistant" && m.content.trim().length > 0) {
+        return { id: m.id, content: m.content };
+      }
+    }
+    return null;
+  }, [messages]);
+
   const isEmptyThread =
     messages.length === 0 &&
     pendingApprovals.length === 0 &&
@@ -1052,6 +1222,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       className={`chat-pane-inner ${isSecondaryPane ? "secondary-pane" : ""} ${
         isDragging ? "chat-drop-active" : ""
       }`}
+      onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -1255,11 +1426,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         </div>
       </header>
 
-      {isDragging && (
-        <div className="drop-overlay-banner">
-          Drop image to attach for visual inspection
-        </div>
-      )}
+      <DragDropOverlay visible={isDragging} />
 
       {/* Main Scrollable Canvas */}
       <div
@@ -1410,26 +1577,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                     <div key={m.id} className="mc-user-turn">
                       <div className="mc-user-bubble">
                         {m.attachments && m.attachments.length > 0 && (
-                          <div className="msg-attachments">
-                            {m.attachments.map((att) => (
-                              <button
-                                key={att.id}
-                                type="button"
-                                className="attachment-thumb-btn"
-                                title="Click to zoom screenshot"
-                                onClick={() => setLightboxImage(att)}
-                              >
-                                <img
-                                  src={att.data_url}
-                                  alt={att.label || "Attached screenshot"}
-                                  className="attachment-thumb-img"
-                                />
-                                {att.label && (
-                                  <span className="attachment-thumb-caption">{att.label}</span>
-                                )}
-                              </button>
-                            ))}
-                          </div>
+                          <MessageAttachments attachments={m.attachments} />
                         )}
                         <div className="msg-user-text">{m.content}</div>
                       </div>
@@ -1463,37 +1611,32 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                           minute: "2-digit",
                         })}
                       </span>
-                      <button
-                        type="button"
-                        className="mc-copy-btn"
-                        title="Copy response markdown"
-                        onClick={() => void handleCopyMessage(m.id, m.content)}
+                      <div
+                        style={{
+                          marginLeft: "auto",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "4px",
+                        }}
                       >
-                        {copiedMsgId === m.id ? "Copied" : "Copy"}
-                      </button>
+                        <SpeakButton messageId={m.id} content={m.content} />
+                        <button
+                          type="button"
+                          className="mc-copy-btn"
+                          style={{ marginLeft: 0 }}
+                          title="Copy response markdown"
+                          onClick={() => void handleCopyMessage(m.id, m.content)}
+                        >
+                          {copiedMsgId === m.id ? "Copied" : "Copy"}
+                        </button>
+                      </div>
                     </div>
 
                     {m.attachments && m.attachments.length > 0 && (
-                      <div className="msg-attachments mc-assistant-indent">
-                        {m.attachments.map((att) => (
-                          <button
-                            key={att.id}
-                            type="button"
-                            className="attachment-thumb-btn"
-                            title="Click to zoom screenshot"
-                            onClick={() => setLightboxImage(att)}
-                          >
-                            <img
-                              src={att.data_url}
-                              alt={att.label || "Attached screenshot"}
-                              className="attachment-thumb-img"
-                            />
-                            {att.label && (
-                              <span className="attachment-thumb-caption">{att.label}</span>
-                            )}
-                          </button>
-                        ))}
-                      </div>
+                      <MessageAttachments
+                        attachments={m.attachments}
+                        className="mc-assistant-indent"
+                      />
                     )}
 
                     {m.reasoning_text && m.reasoning_text.trim().length > 0 && (
@@ -1617,48 +1760,79 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
       {/* Focused Floating Composer Card with Inline Session Controls */}
       <div className="composer-dock mc-composer-dock">
-        <form className="composer-card mc-composer-card" onSubmit={handleSubmit}>
-          {(pendingImages.length > 0 || attachmentError) && (
-            <div className="pending-attachments-bar">
-              {pendingImages.map((img) => (
-                <div key={img.id} className="pending-attachment-chip">
-                  <img
-                    src={img.data_url}
-                    alt={img.label || "Pending screenshot"}
-                    onClick={() => setLightboxImage(img)}
-                  />
-                  <span className="pending-attachment-label">{img.label || "Screenshot"}</span>
-                  <button
-                    type="button"
-                    className="pending-attachment-remove"
-                    aria-label="Remove attached image"
-                    onClick={() => removePendingImage(img.id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-              {attachmentError && <span className="attachment-error">{attachmentError}</span>}
-            </div>
-          )}
+        {voiceModeActive && (
+          <div style={{ width: "100%", maxWidth: "780px", margin: "0 auto" }}>
+            <VoiceModeOverlay
+              active={voiceModeActive}
+              onClose={() => setVoiceModeActive(false)}
+              onSendMessage={handleVoiceSendMessage}
+              onInsertDraft={handleDictationTranscript}
+              isBusy={isBusy}
+              streamingText={streamingText}
+              lastAssistantMessage={latestAssistantMessage}
+              pendingApproval={pendingApprovals[0] ?? null}
+              onDecideApproval={handleVoiceApprovalDecision}
+              onCancelRun={
+                onCancelRun
+                  ? () => onCancelRun(activeRun?.id ?? "", thread.id)
+                  : undefined
+              }
+              voiceStatus={voiceStatus}
+            />
+          </div>
+        )}
+
+        <form
+          className="composer-card mc-composer-card"
+          style={{ position: "relative" }}
+          onSubmit={handleSubmit}
+        >
+          <WorkspaceMentionPopover
+            open={Boolean(mentionMatch && !isBusy)}
+            query={mentionMatch?.query ?? ""}
+            workingDirectory={effectiveWorkingDir}
+            onSelect={handleSelectWorkspaceMention}
+            onClose={() => setMentionMatch(null)}
+          />
+
+          <AttachmentChips
+            attachments={pendingAttachments}
+            onRemove={removePendingAttachment}
+            error={attachmentError}
+            onClearError={() => setAttachmentError(null)}
+            disabled={isBusy}
+          />
 
           <textarea
             ref={textareaRef}
             rows={1}
             className="composer-textarea mc-textarea"
             placeholder={
-              isListening
-                ? "Listening… speak your command"
+              voiceModeActive
+                ? "Live Voice Mode active — speak or type here…"
                 : activeRun?.status === "waiting_approval"
                   ? "Waiting for your approval above — or press Stop to cancel…"
                   : activeRun?.status === "waiting_input"
                     ? "Waiting for your answer above — or press Stop to cancel…"
                     : activeRun
                       ? `${assistantDisplayName} is working — press Stop to cancel…`
-                      : `Ask ${assistantDisplayName} anything…`
+                      : `Ask ${assistantDisplayName} anything… (type @ to attach files)`
             }
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setDraft(nextVal);
+              syncMentionState(nextVal, e.target.selectionStart);
+            }}
+            onClick={(e) => {
+              const el = e.currentTarget;
+              syncMentionState(el.value, el.selectionStart);
+            }}
+            onKeyUp={(e) => {
+              if (["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) return;
+              const el = e.currentTarget;
+              syncMentionState(el.value, el.selectionStart);
+            }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             disabled={isBusy}
@@ -1866,7 +2040,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
+                accept={ACCEPT_ATTRIBUTE}
                 multiple
                 className="sr-only-input"
                 onChange={handleFileChange}
@@ -1875,35 +2049,49 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               <button
                 type="button"
                 className="composer-icon-btn"
-                title="Attach image or paste screenshot (Ctrl/Cmd+V)"
-                aria-label="Attach screenshot or image"
-                disabled={isBusy || pendingImages.length >= MAX_ATTACHMENTS}
+                title="Attach files or images (or drag & drop / paste / type @)"
+                aria-label="Attach files or images"
+                disabled={isBusy || pendingAttachments.length >= MAX_ATTACHMENTS}
                 onClick={() => fileInputRef.current?.click()}
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                  <circle cx="8.5" cy="8.5" r="1.5" />
-                  <polyline points="21 15 16 10 5 21" />
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
                 </svg>
               </button>
 
-              {speechSupported && (
-                <button
-                  type="button"
-                  className={`composer-icon-btn mic-btn ${isListening ? "listening" : ""}`}
-                  title={isListening ? "Stop voice input" : "Voice input"}
-                  aria-label={isListening ? "Stop voice input" : "Start voice input"}
-                  disabled={isBusy}
-                  onClick={toggleVoiceInput}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                    <line x1="12" y1="19" x2="12" y2="23" />
-                    <line x1="8" y1="23" x2="16" y2="23" />
-                  </svg>
-                </button>
-              )}
+              <DictationMicButton
+                onTranscript={handleDictationTranscript}
+                onAutoSend={handleVoiceSendMessage}
+                disabled={isBusy || voiceModeActive}
+                voiceStatus={voiceStatus}
+                enableShortcut={!isSecondaryPane && !voiceModeActive}
+              />
+
+              <button
+                type="button"
+                className={`composer-icon-btn ${voiceModeActive ? "active" : ""}`}
+                title={voiceModeActive ? "Close Live Voice Mode" : "Open Live Voice Mode (hands-free conversation)"}
+                aria-label={voiceModeActive ? "Close Live Voice Mode" : "Open Live Voice Mode"}
+                aria-pressed={voiceModeActive}
+                onClick={() => setVoiceModeActive((prev) => !prev)}
+                style={
+                  voiceModeActive
+                    ? {
+                        color: "var(--accent)",
+                        background: "var(--accent-soft)",
+                        borderColor: "var(--accent-border)",
+                      }
+                    : undefined
+                }
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="4" y1="10" x2="4" y2="14" />
+                  <line x1="8" y1="6" x2="8" y2="18" />
+                  <line x1="12" y1="3" x2="12" y2="21" />
+                  <line x1="16" y1="7" x2="16" y2="17" />
+                  <line x1="20" y1="10" x2="20" y2="14" />
+                </svg>
+              </button>
 
               {(activeRun || sending) && onCancelRun ? (
                 <button
@@ -1924,8 +2112,16 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   key="composer-send-btn"
                   type="submit"
                   className="composer-circle-btn composer-send-btn"
-                  disabled={isBusy || (!draft.trim() && pendingImages.length === 0)}
-                  title="Send message (Enter)"
+                  disabled={
+                    isBusy ||
+                    hasUploadingAttachments ||
+                    (!draft.trim() && pendingAttachments.filter((a) => !a.error).length === 0)
+                  }
+                  title={
+                    hasUploadingAttachments
+                      ? "Waiting for attachment upload to finish…"
+                      : "Send message (Enter)"
+                  }
                   aria-label="Send message"
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
@@ -1949,7 +2145,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         >
           <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
             <div className="lightbox-header">
-              <span>{lightboxImage.label || "Screenshot"}</span>
+              <span>{lightboxImage.label || lightboxImage.name || "Screenshot"}</span>
               <button
                 type="button"
                 className="btn-ghost btn-xs"
@@ -1959,8 +2155,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               </button>
             </div>
             <img
-              src={lightboxImage.data_url}
-              alt={lightboxImage.label || "Full screenshot"}
+              src={resolveAttachmentUrl(lightboxImage)}
+              alt={lightboxImage.label || lightboxImage.name || "Full screenshot"}
               className="lightbox-img"
             />
           </div>

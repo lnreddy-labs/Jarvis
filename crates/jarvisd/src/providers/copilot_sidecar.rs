@@ -1,4 +1,4 @@
-use crate::harness::{AgentHarness, HarnessAuthStatus, HarnessTurnRequest};
+use crate::harness::{AgentHarness, HarnessAttachment, HarnessAuthStatus, HarnessTurnRequest};
 use crate::providers::{
     ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolSpec,
 };
@@ -435,7 +435,7 @@ impl ModelProvider for CopilotSidecarProvider {
 
         let mut system_parts = Vec::new();
         let mut prompt_parts = Vec::new();
-        let mut attachments = Vec::new();
+        let mut attachments: Vec<HarnessAttachment> = Vec::new();
         for m in messages {
             if m.role == "system" {
                 if !m.content.trim().is_empty() {
@@ -444,7 +444,15 @@ impl ModelProvider for CopilotSidecarProvider {
             } else {
                 prompt_parts.push(format!("[{}]\n{}", m.role.to_ascii_uppercase(), m.content));
             }
-            attachments.extend(m.images.iter().cloned());
+            for img in &m.images {
+                attachments.push(HarnessAttachment {
+                    kind: "image".to_string(),
+                    path: None,
+                    display_name: None,
+                    mime_type: None,
+                    data_url: Some(img.clone()),
+                });
+            }
         }
 
         let session_id = format!("jarvis-oneshot-{}", Uuid::new_v4());

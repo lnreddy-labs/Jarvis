@@ -19,6 +19,8 @@ pub struct JarvisConfig {
     #[serde(default)]
     pub scheduler: SchedulerConfig,
     #[serde(default)]
+    pub voice: VoiceConfig,
+    #[serde(default)]
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -33,6 +35,7 @@ impl Default for JarvisConfig {
             security: SecurityConfig::default(),
             secrets: SecretsConfig::default(),
             scheduler: SchedulerConfig::default(),
+            voice: VoiceConfig::default(),
             providers: ProvidersConfig::default(),
             mcp_servers: Vec::new(),
         }
@@ -148,6 +151,21 @@ impl JarvisConfig {
                 .collect();
             if !parsed.is_empty() {
                 cfg.security.allowed_origins = parsed;
+            }
+        }
+        if let Ok(stt_provider) = std::env::var("JARVIS_VOICE_STT_PROVIDER") {
+            if !stt_provider.trim().is_empty() {
+                cfg.voice.stt_provider = stt_provider.trim().to_string();
+            }
+        }
+        if let Ok(whisper_cli) = std::env::var("JARVIS_WHISPER_CLI_PATH") {
+            if !whisper_cli.trim().is_empty() {
+                cfg.voice.whisper_cli_path = Some(whisper_cli.trim().to_string());
+            }
+        }
+        if let Ok(whisper_model) = std::env::var("JARVIS_WHISPER_MODEL_PATH") {
+            if !whisper_model.trim().is_empty() {
+                cfg.voice.whisper_model_path = Some(whisper_model.trim().to_string());
             }
         }
 
@@ -754,6 +772,60 @@ fn default_failure_backoff_max_secs() -> u64 {
     1800
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    /// STT provider selection: "auto" | "local_whisper" | "openai" | "gemini" | "browser"
+    #[serde(default = "default_voice_stt_provider")]
+    pub stt_provider: String,
+    /// Optional path to `whisper-cli` / `whisper` / `faster-whisper` executable
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whisper_cli_path: Option<String>,
+    /// Optional path to local `.bin` ggml model for `whisper-cli` (or model name for `whisper`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whisper_model_path: Option<String>,
+    #[serde(default = "default_voice_openai_stt_model")]
+    pub openai_stt_model: String,
+    #[serde(default = "default_voice_gemini_stt_model")]
+    pub gemini_stt_model: String,
+    #[serde(default)]
+    pub auto_send_after_dictation: bool,
+    #[serde(default)]
+    pub auto_speak_responses: bool,
+    #[serde(default = "default_voice_silence_timeout_ms")]
+    pub silence_timeout_ms: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            stt_provider: default_voice_stt_provider(),
+            whisper_cli_path: None,
+            whisper_model_path: None,
+            openai_stt_model: default_voice_openai_stt_model(),
+            gemini_stt_model: default_voice_gemini_stt_model(),
+            auto_send_after_dictation: false,
+            auto_speak_responses: false,
+            silence_timeout_ms: default_voice_silence_timeout_ms(),
+        }
+    }
+}
+
+fn default_voice_stt_provider() -> String {
+    "auto".to_string()
+}
+
+fn default_voice_openai_stt_model() -> String {
+    "whisper-1".to_string()
+}
+
+fn default_voice_gemini_stt_model() -> String {
+    "gemini-2.5-flash".to_string()
+}
+
+fn default_voice_silence_timeout_ms() -> u64 {
+    1400
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,6 +854,14 @@ mod tests {
         cfg.secrets.backend = "dpapi".to_string();
         cfg.secrets.service_name = "jarvisd-custom".to_string();
         cfg.secrets.scrub_subprocess_env = false;
+        cfg.voice.stt_provider = "gemini".to_string();
+        cfg.voice.whisper_cli_path = Some("C:/tools/whisper-cli.exe".to_string());
+        cfg.voice.whisper_model_path = Some("C:/models/ggml-base.en.bin".to_string());
+        cfg.voice.openai_stt_model = "gpt-4o-mini-transcribe".to_string();
+        cfg.voice.gemini_stt_model = "gemini-2.5-flash".to_string();
+        cfg.voice.auto_send_after_dictation = true;
+        cfg.voice.auto_speak_responses = true;
+        cfg.voice.silence_timeout_ms = 1800;
 
         cfg.save(&path).expect("save config");
         let loaded = JarvisConfig::load_raw(&path).expect("load_raw config");
@@ -801,8 +881,47 @@ mod tests {
         assert_eq!(loaded.secrets.backend, "dpapi");
         assert_eq!(loaded.secrets.service_name, "jarvisd-custom");
         assert!(!loaded.secrets.scrub_subprocess_env);
+        assert_eq!(loaded.voice.stt_provider, "gemini");
+        assert_eq!(
+            loaded.voice.whisper_cli_path.as_deref(),
+            Some("C:/tools/whisper-cli.exe")
+        );
+        assert_eq!(
+            loaded.voice.whisper_model_path.as_deref(),
+            Some("C:/models/ggml-base.en.bin")
+        );
+        assert_eq!(loaded.voice.openai_stt_model, "gpt-4o-mini-transcribe");
+        assert_eq!(loaded.voice.gemini_stt_model, "gemini-2.5-flash");
+        assert!(loaded.voice.auto_send_after_dictation);
+        assert!(loaded.voice.auto_speak_responses);
+        assert_eq!(loaded.voice.silence_timeout_ms, 1800);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_config_defaults_from_empty_and_partial_toml() {
+        let default_cfg: JarvisConfig = toml::from_str("").expect("parse empty toml");
+        assert_eq!(default_cfg.voice.stt_provider, "auto");
+        assert!(default_cfg.voice.whisper_cli_path.is_none());
+        assert!(default_cfg.voice.whisper_model_path.is_none());
+        assert_eq!(default_cfg.voice.openai_stt_model, "whisper-1");
+        assert_eq!(default_cfg.voice.gemini_stt_model, "gemini-2.5-flash");
+        assert!(!default_cfg.voice.auto_send_after_dictation);
+        assert!(!default_cfg.voice.auto_speak_responses);
+        assert_eq!(default_cfg.voice.silence_timeout_ms, 1400);
+
+        let partial: JarvisConfig = toml::from_str(
+            r#"
+            [voice]
+            auto_send_after_dictation = true
+            "#,
+        )
+        .expect("parse partial voice toml");
+        assert_eq!(partial.voice.stt_provider, "auto");
+        assert!(partial.voice.auto_send_after_dictation);
+        assert!(!partial.voice.auto_speak_responses);
+        assert_eq!(partial.voice.silence_timeout_ms, 1400);
     }
 
     #[test]

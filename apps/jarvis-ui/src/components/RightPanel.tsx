@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { isImageAttachment, resolveAttachmentUrl } from "../lib/attachments";
 import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
 import type {
   ApprovalRecord,
+  AttachmentRecord,
   BusEvent,
-  ImageAttachment,
   MessageRecord,
   RightPanelTab,
   RunRecord,
@@ -128,7 +129,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [copiedPath, setCopiedPath] = useState(false);
 
   // ---------------- BROWSER STATE ----------------
-  const [previewLightbox, setPreviewLightbox] = useState<ImageAttachment | null>(null);
+  const [previewLightbox, setPreviewLightbox] = useState<AttachmentRecord | null>(null);
 
   // ---------------- TASKS STATE ----------------
   const [showRawEvents, setShowRawEvents] = useState(false);
@@ -216,13 +217,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     }
   };
 
-  // Browser captures from thread messages
-  const capturedScreenshots = useMemo<ImageAttachment[]>(() => {
-    const out: ImageAttachment[] = [];
+  // Browser captures from thread messages (image attachments only)
+  const capturedScreenshots = useMemo<AttachmentRecord[]>(() => {
+    const out: AttachmentRecord[] = [];
     for (const m of messages) {
       if (m.attachments && m.attachments.length > 0) {
         for (const att of m.attachments) {
-          out.push(att);
+          if (!isImageAttachment(att)) continue;
+          const resolvedSrc = resolveAttachmentUrl(att);
+          if (!resolvedSrc) continue;
+          out.push({
+            ...att,
+            data_url: resolvedSrc,
+            label: att.label || att.name || "Screenshot",
+          });
         }
       }
     }
@@ -925,7 +933,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         >
           <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
             <div className="lightbox-header">
-              <span>{previewLightbox.label || "Screenshot"}</span>
+              <span>{previewLightbox.label || previewLightbox.name || "Screenshot"}</span>
               <button
                 type="button"
                 className="btn-ghost btn-xs"
@@ -935,8 +943,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </button>
             </div>
             <img
-              src={previewLightbox.data_url}
-              alt={previewLightbox.label || "Full screenshot"}
+              src={resolveAttachmentUrl(previewLightbox)}
+              alt={previewLightbox.label || previewLightbox.name || "Full screenshot"}
               className="lightbox-img"
             />
           </div>

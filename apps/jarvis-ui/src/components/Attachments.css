@@ -1,0 +1,999 @@
+/* ==========================================================================
+   Phase 1 Attachments, Message Chips, Drag-Drop Overlay & @Mention Popover
+   Uses Jarvis design tokens for seamless light & dark theme parity.
+   ========================================================================== */
+
+@keyframes att-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes att-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.att-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  animation: att-spin 0.7s linear infinite;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Composer Pending Attachment Chips
+   -------------------------------------------------------------------------- */
+
+.att-composer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 14px 4px;
+}
+
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 248px;
+  padding: 3px 4px 3px 4px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.att-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.att-chip.is-uploading {
+  opacity: 0.85;
+  border-color: var(--accent-border);
+}
+
+.att-chip.has-error {
+  border-color: var(--err-border);
+  background: var(--err-tint);
+}
+
+.att-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 4px 2px 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.att-chip-main:disabled {
+  cursor: default;
+}
+
+.att-chip-visual {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+  color: var(--text-1);
+}
+
+.att-chip-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.att-chip-spinner-overlay {
+  position: absolute;
+  inset: 0;
+  background: var(--bg-backdrop);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.att-chip-error-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--err);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--bg-surface);
+}
+
+/* Tone accents shared between composer & message chips */
+.tone-folder {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.tone-paste {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.tone-pdf {
+  color: var(--err);
+  background: var(--err-soft);
+  border-color: var(--err-border);
+}
+
+.tone-sheet {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+}
+
+.tone-slides {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.tone-code {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.tone-doc {
+  color: var(--text-0);
+  background: var(--bg-tint-3);
+  border-color: var(--border);
+}
+
+.tone-file {
+  color: var(--text-1);
+  background: var(--bg-tint-2);
+  border-color: var(--border);
+}
+
+.att-chip-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.att-chip-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-0);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-chip-meta {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-chip-meta.is-error {
+  color: var(--err-text);
+  font-family: var(--font-sans);
+}
+
+.att-chip-remove {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.att-chip-remove:hover:not(:disabled) {
+  color: var(--err);
+  background: var(--err-soft);
+}
+
+.att-chip-remove:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.att-composer-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--err-border);
+  background: var(--err-soft);
+  color: var(--err-text);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.att-composer-error-dismiss {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.8;
+}
+
+.att-composer-error-dismiss:hover {
+  opacity: 1;
+}
+
+/* --------------------------------------------------------------------------
+   Persisted Message Attachments (Images + File/Folder/Paste Chips)
+   -------------------------------------------------------------------------- */
+
+.att-msg-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0 8px;
+}
+
+.att-msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.att-msg-img-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+  max-width: 280px;
+  cursor: zoom-in;
+  text-align: left;
+  transition: border-color 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
+}
+
+.att-msg-img-card:hover {
+  border-color: var(--accent-border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.att-msg-img {
+  display: block;
+  max-width: 270px;
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 6px;
+  background: var(--bg-media);
+}
+
+.att-msg-img-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 3px 1px;
+}
+
+.att-msg-img-caption {
+  font-size: 11px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-msg-img-size {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.att-msg-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.att-msg-chip {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 300px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+  overflow: hidden;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.att-msg-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.att-msg-chip.is-expanded {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.att-msg-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-0);
+  text-align: left;
+  cursor: pointer;
+}
+
+.att-msg-chip-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.att-msg-chip-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.att-msg-chip-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-0);
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-msg-chip-meta {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-msg-chip-badge {
+  font-size: 9.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  letter-spacing: 0.03em;
+  color: var(--text-2);
+  background: var(--bg-tint-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 1px 4px;
+  flex-shrink: 0;
+}
+
+.att-msg-chip-caret {
+  font-size: 10px;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.att-msg-chip-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  border-left: 1px solid var(--border);
+  color: var(--text-2);
+  text-decoration: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.att-msg-chip-open:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+/* Inline expandable preview under message attachment chips */
+.att-inline-preview {
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-code-block);
+  overflow: hidden;
+  max-width: 100%;
+  animation: att-pop-in 0.12s ease;
+}
+
+.att-inline-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+}
+
+.att-inline-preview-title {
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-inline-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.att-inline-preview-btn {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-1);
+  color: var(--text-1);
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.att-inline-preview-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+  border-color: var(--border-strong);
+}
+
+.att-inline-preview-code {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.att-inline-preview-path {
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-1);
+  word-break: break-all;
+}
+
+/* --------------------------------------------------------------------------
+   Built-in Preview / Lightbox Modal
+   -------------------------------------------------------------------------- */
+
+.att-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  background: var(--bg-backdrop-strong);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.att-modal-dialog {
+  width: min(760px, 94vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  animation: att-pop-in 0.14s ease;
+}
+
+.att-modal-dialog.is-image {
+  width: auto;
+  max-width: min(1040px, 94vw);
+}
+
+.att-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+}
+
+.att-modal-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.att-modal-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-0);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-modal-meta {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.att-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.att-modal-btn {
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.att-modal-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+  border-color: var(--border-strong);
+}
+
+.att-modal-body {
+  padding: 14px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.att-modal-image {
+  max-width: 100%;
+  max-height: calc(90vh - 90px);
+  object-fit: contain;
+  border-radius: 8px;
+  background: var(--bg-media);
+}
+
+.att-modal-doc-body {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.att-modal-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-code);
+}
+
+.att-modal-path-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.att-modal-path-value {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-1);
+  word-break: break-all;
+}
+
+.att-modal-code {
+  margin: 0;
+  padding: 12px;
+  max-height: 62vh;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.att-modal-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-1);
+}
+
+.att-modal-open-link {
+  color: var(--accent);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.att-modal-open-link:hover {
+  text-decoration: underline;
+}
+
+/* --------------------------------------------------------------------------
+   Full-Pane Drag & Drop Overlay
+   -------------------------------------------------------------------------- */
+
+.att-drop-overlay {
+  position: absolute;
+  inset: 52px 14px 14px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  border: 2px dashed var(--accent);
+  background: var(--bg-header-glass);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+  animation: att-pop-in 0.12s ease;
+}
+
+.att-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 380px;
+  padding: 22px 28px;
+  border-radius: 14px;
+  border: 1px solid var(--accent-border);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+  text-align: center;
+}
+
+.att-drop-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.att-drop-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.att-drop-subtitle {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-1);
+}
+
+/* --------------------------------------------------------------------------
+   @ Workspace Mention Autocomplete Popover
+   -------------------------------------------------------------------------- */
+
+.ws-mention-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  max-width: 480px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-lg);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: att-pop-in 0.1s ease;
+}
+
+.ws-mention-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+}
+
+.ws-mention-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-0);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-mention-at {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ws-mention-header-meta {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.ws-mention-list {
+  max-height: 256px;
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ws-mention-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-0);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.1s ease, border-color 0.1s ease;
+}
+
+.ws-mention-row:hover {
+  background: var(--bg-hover);
+}
+
+.ws-mention-row.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.ws-mention-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ws-mention-icon.is-dir {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.ws-mention-icon.is-file {
+  color: var(--text-1);
+  background: var(--bg-tint-2);
+}
+
+.ws-mention-row.is-active .ws-mention-icon.is-file {
+  color: var(--accent);
+  background: var(--accent-soft-hover);
+}
+
+.ws-mention-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.ws-mention-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-0);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-mention-slash {
+  color: var(--text-2);
+  margin-left: 1px;
+}
+
+.ws-mention-parent {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-mention-mark {
+  background: var(--accent-soft-hover);
+  color: var(--accent-text);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.ws-mention-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ws-mention-git {
+  font-size: 9.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid var(--warn-border);
+}
+
+.ws-mention-kind {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+}
+
+.ws-mention-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px 12px;
+  font-size: 12px;
+  color: var(--text-2);
+  text-align: center;
+}
+
+.ws-mention-empty.is-error {
+  color: var(--err-text);
+}
+
+.ws-mention-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 11px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.ws-mention-footer kbd {
+  display: inline-block;
+  padding: 1px 4px;
+  margin-right: 2px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-1);
+}

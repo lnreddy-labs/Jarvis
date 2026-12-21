@@ -70,6 +70,22 @@ weekdays_only = false
 failure_backoff_base_secs = 60
 failure_backoff_max_secs = 1800
 
+# Voice dictation & hands-free voice mode (STT/TTS)
+[voice]
+# STT backend selection: "auto" | "local_whisper" | "openai" | "gemini" | "browser"
+# In "auto" mode, jarvisd tries local_whisper -> openai -> gemini in order,
+# falling back to browser speech recognition when no backend STT provider is available.
+stt_provider = "auto"
+# Optional explicit path to local whisper-cli / whisper / faster-whisper binary
+# whisper_cli_path = "C:/tools/whisper.cpp/whisper-cli.exe"
+# Optional path to local ggml .bin model file (required for whisper-cli)
+# whisper_model_path = "C:/models/ggml-base.en.bin"
+openai_stt_model = "whisper-1"
+gemini_stt_model = "gemini-2.5-flash"
+auto_send_after_dictation = false
+auto_speak_responses = false
+silence_timeout_ms = 1400
+
 [providers]
 # Active default provider: "copilot" (native AgentHarness with Copilot SDK + BYOK),
 # "gemini", "openai_compat", or any [providers.custom.<id>] profile.

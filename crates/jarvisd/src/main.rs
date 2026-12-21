@@ -1,5 +1,6 @@
 mod api;
 mod app_tools;
+mod attachments;
 mod browser;
 mod bus;
 mod db;
@@ -12,6 +13,7 @@ mod runtime;
 mod scheduler;
 mod secrets;
 mod teams_webhook;
+mod voice;
 mod wiki;
 mod windows_service;
 

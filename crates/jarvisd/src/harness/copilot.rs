@@ -895,7 +895,7 @@ impl AgentHarness for CopilotSdkHarness {
         });
 
         if !req.attachments.is_empty() {
-            params["attachments"] = json!(req.attachments);
+            params["attachments"] = serde_json::to_value(&req.attachments)?;
         }
         if let Some(sys) = req
             .system_instruction

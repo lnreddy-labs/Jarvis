@@ -5,7 +5,8 @@ use crate::db::{
     CreateThreadOptions, Database, UsageRecordInput,
 };
 use crate::harness::{
-    AgentHarness, HarnessAuthStatus, HarnessEvent, HarnessMcpServer, HarnessTurnRequest,
+    AgentHarness, HarnessAttachment, HarnessAuthStatus, HarnessEvent, HarnessMcpServer,
+    HarnessTurnRequest,
 };
 use crate::mcp_store::{resolve_map_with_secrets, resolve_template_with_secrets, McpStore};
 use crate::providers::{ChatMessage, ProviderRegistry};
@@ -529,6 +530,7 @@ impl AgentRuntime {
         let _ = self.cancel_thread_runs(thread_id, Some("Thread deleted.".to_string()));
         let deleted = self.db.delete_thread(thread_id)?;
         if let Some(ref thread) = deleted {
+            crate::attachments::delete_thread_attachments(&self.cfg.daemon.db_path, thread_id);
             if let Some(ref sid) = thread.harness_session_id {
                 if let Err(err) = self.harness.delete_session(sid).await {
                     warn!(session_id = %sid, %err, "Failed to delete harness session for deleted thread");
@@ -820,9 +822,22 @@ impl AgentRuntime {
             )
         });
 
-        let user_msg = self
-            .db
-            .append_message(&thread.id, "user", &trigger_prompt, None, None)?;
+        let (persisted_attachments, harness_attachments) =
+            crate::attachments::normalize_and_persist_incoming_attachments(
+                &self.cfg.daemon.db_path,
+                &thread.id,
+                &attachments,
+            );
+
+        let user_msg = self.db.append_message_full(
+            &thread.id,
+            "user",
+            &trigger_prompt,
+            None,
+            None,
+            None,
+            persisted_attachments,
+        )?;
 
         let _ = self.bus.publish(BusEvent::new(
             format!("thread.{}.message", thread.id),
@@ -838,7 +853,7 @@ impl AgentRuntime {
             agent,
             thread,
             trigger_prompt,
-            extract_attachment_data_urls(&attachments),
+            harness_attachments,
             dry_run,
             trigger_source.to_string(),
             correlation,
@@ -876,11 +891,26 @@ impl AgentRuntime {
             .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
         let agent = self.get_agent(&thread.agent_id)?;
 
+        let (persisted_attachments, harness_attachments) =
+            crate::attachments::normalize_and_persist_incoming_attachments(
+                &self.cfg.daemon.db_path,
+                thread_id,
+                &attachments,
+            );
+
         // Auto-title new/generic threads from the user's first message (instant + async LLM polish)
         if is_generic_thread_title(&thread.title)
             || (thread.agent_id == "jarvis" && thread.title.eq_ignore_ascii_case(&agent.meta.name))
         {
-            let instant_title = derive_thread_title_from_prompt(content);
+            let title_seed = if content.trim().is_empty() {
+                persisted_attachments
+                    .first()
+                    .map(|a| format!("Attachment: {}", a.name))
+                    .unwrap_or_default()
+            } else {
+                content.to_string()
+            };
+            let instant_title = derive_thread_title_from_prompt(&title_seed);
             if !is_generic_thread_title(&instant_title) {
                 let _ = self
                     .db
@@ -958,9 +988,15 @@ impl AgentRuntime {
             }
         }
 
-        let msg = self
-            .db
-            .append_message(thread_id, "user", content, None, None)?;
+        let msg = self.db.append_message_full(
+            thread_id,
+            "user",
+            content,
+            None,
+            None,
+            None,
+            persisted_attachments,
+        )?;
         let _ = self.bus.publish(BusEvent::new(
             format!("thread.{thread_id}.message"),
             EventKind::MessagePosted,
@@ -971,11 +1007,17 @@ impl AgentRuntime {
             json!({ "message": msg }),
         ));
 
+        let harness_prompt = if content.trim().is_empty() && !harness_attachments.is_empty() {
+            "Please inspect the attached file(s).".to_string()
+        } else {
+            content.to_string()
+        };
+
         self.spawn_run(
             agent,
             thread,
-            content.to_string(),
-            extract_attachment_data_urls(&attachments),
+            harness_prompt,
+            harness_attachments,
             dry_run,
             "user_reply".to_string(),
             correlation,
@@ -1015,7 +1057,7 @@ impl AgentRuntime {
         agent: AgentDefinition,
         thread: ThreadRecord,
         user_prompt: String,
-        attachments: Vec<String>,
+        attachments: Vec<HarnessAttachment>,
         dry_run: bool,
         trigger_source: String,
         correlation: CorrelationContext,
@@ -1792,7 +1834,7 @@ impl AgentRuntime {
         thread: ThreadRecord,
         mut run: RunRecord,
         user_prompt: String,
-        attachments: Vec<String>,
+        attachments: Vec<HarnessAttachment>,
         dry_run: bool,
         trigger_source: String,
         correlation: CorrelationContext,
@@ -1862,7 +1904,7 @@ impl AgentRuntime {
         thread: &ThreadRecord,
         run: &mut RunRecord,
         user_prompt: String,
-        attachments: Vec<String>,
+        attachments: Vec<HarnessAttachment>,
         dry_run: bool,
         effective_model: Option<String>,
         correlation: CorrelationContext,
@@ -1900,6 +1942,24 @@ impl AgentRuntime {
         let mcp_servers = self.build_thread_mcp_servers(thread).await;
         let custom_tools = crate::app_tools::harness_specs_for_agent(agent);
 
+        let mut additional_directories = vec![self.kb.root_dir_display()];
+        if !attachments.is_empty() {
+            if let Some(att_dir) = crate::attachments::thread_attachments_dir_for_db(
+                &self.cfg.daemon.db_path,
+                &thread.id,
+            ) {
+                if att_dir.is_dir() {
+                    let abs = std::fs::canonicalize(&att_dir).unwrap_or(att_dir);
+                    let raw = abs.to_string_lossy().to_string();
+                    #[cfg(target_os = "windows")]
+                    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+                    #[cfg(not(target_os = "windows"))]
+                    let clean = raw;
+                    additional_directories.push(clean);
+                }
+            }
+        }
+
         let req = HarnessTurnRequest {
             session_id: session_id.clone(),
             thread_id: thread.id.clone(),
@@ -1909,7 +1969,7 @@ impl AgentRuntime {
             attachments,
             system_instruction: Some(system_instruction),
             working_directory: Some(working_directory),
-            additional_directories: vec![self.kb.root_dir_display()],
+            additional_directories,
             permission_mode: thread.permission_mode.clone(),
             agent_mode: thread.agent_mode.clone(),
             mcp_servers,
@@ -3158,24 +3218,6 @@ impl AgentRuntime {
         }
         out
     }
-}
-
-fn extract_attachment_data_urls(attachments: &[Value]) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in attachments {
-        if let Some(s) = item.as_str() {
-            let trimmed = s.trim();
-            if trimmed.starts_with("data:") {
-                out.push(trimmed.to_string());
-            }
-        } else if let Some(url) = item.get("data_url").and_then(|v| v.as_str()) {
-            let trimmed = url.trim();
-            if trimmed.starts_with("data:") {
-                out.push(trimmed.to_string());
-            }
-        }
-    }
-    out
 }
 
 fn truncate_preview(raw: &str, max_chars: usize) -> String {

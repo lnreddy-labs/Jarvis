@@ -113,13 +113,24 @@ export interface HarnessStatusResponse {
   default_working_directory: string;
 }
 
-export interface ImageAttachment {
+export type AttachmentKind = "image" | "file" | "directory" | "pasted_text";
+
+export interface AttachmentRecord {
   id: string;
-  mime_type: string;
-  data_url: string;
+  kind?: AttachmentKind;
+  name?: string;
   label?: string;
-  source?: "user_upload" | "playwright_screenshot";
+  mime_type: string;
+  size_bytes?: number;
+  path?: string;
+  url?: string;
+  data_url?: string;
+  preview_text?: string;
+  line_count?: number;
+  source?: string;
 }
+
+export type ImageAttachment = AttachmentRecord;
 
 export interface MessageRecord {
   id: string;
@@ -129,7 +140,7 @@ export interface MessageRecord {
   reasoning_text?: string | null;
   tool_name?: string | null;
   tool_args?: unknown;
-  attachments?: ImageAttachment[];
+  attachments?: AttachmentRecord[];
   created_at: string;
 }
 
@@ -1007,4 +1018,16 @@ export interface ImportDotenvResponse {
   skipped: string[];
   scrubbed_dotenv: boolean;
   dotenv_path: string | null;
+}
+
+export interface VoiceStatusResponse {
+  stt_available: boolean;
+  active_provider: string;
+  available_providers: string[];
+  local_whisper_available: boolean;
+  openai_stt_available: boolean;
+  gemini_stt_available: boolean;
+  default_auto_send: boolean;
+  default_auto_speak: boolean;
+  silence_timeout_ms: number;
 }

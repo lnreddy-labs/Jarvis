@@ -41,6 +41,20 @@ pub struct HarnessCustomToolSpec {
     pub idempotent: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessAttachment {
+    /// "file" | "directory" | "image" | "pasted_text"
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HarnessTurnRequest {
     pub session_id: String,
@@ -48,7 +62,7 @@ pub struct HarnessTurnRequest {
     pub run_id: String,
     pub model: Option<String>,
     pub prompt: String,
-    pub attachments: Vec<String>,
+    pub attachments: Vec<HarnessAttachment>,
     pub system_instruction: Option<String>,
     pub working_directory: Option<String>,
     pub additional_directories: Vec<String>,

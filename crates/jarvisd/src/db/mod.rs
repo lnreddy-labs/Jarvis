@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone, Utc};
 use jarvis_core::{
-    AgentUsageBreakdown, ApprovalRecord, ApprovalStatus, BusEvent, ClarificationRecord,
-    ContextUsageSnapshot, CorrelationContext, DailyUsageBucket, EventKind, ExternalThreadRecord,
-    GlobalUsageResponse, MessageRecord, ModelUsageBreakdown, RunRecord, RunStatus,
-    SubagentRunRecord, SubagentToolCallRecord, ThreadRecord, ThreadUsageRankItem,
+    AgentUsageBreakdown, ApprovalRecord, ApprovalStatus, AttachmentRecord, BusEvent,
+    ClarificationRecord, ContextUsageSnapshot, CorrelationContext, DailyUsageBucket, EventKind,
+    ExternalThreadRecord, GlobalUsageResponse, MessageRecord, ModelUsageBreakdown, RunRecord,
+    RunStatus, SubagentRunRecord, SubagentToolCallRecord, ThreadRecord, ThreadUsageRankItem,
     ThreadUsageResponse, UpdateThreadRequest, UsageSummary,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -498,6 +498,28 @@ impl Database {
         tool_name: Option<String>,
         tool_args: Option<Value>,
     ) -> Result<MessageRecord> {
+        self.append_message_full(
+            thread_id,
+            role,
+            content,
+            reasoning_text,
+            tool_name,
+            tool_args,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_message_full(
+        &self,
+        thread_id: &str,
+        role: &str,
+        content: &str,
+        reasoning_text: Option<String>,
+        tool_name: Option<String>,
+        tool_args: Option<Value>,
+        attachments: Vec<AttachmentRecord>,
+    ) -> Result<MessageRecord> {
         let now = Utc::now();
         let cleaned_reasoning = reasoning_text
             .map(|s| s.trim().to_string())
@@ -510,17 +532,23 @@ impl Database {
             reasoning_text: cleaned_reasoning,
             tool_name,
             tool_args,
+            attachments,
             created_at: now,
         };
         let tool_args_json = record
             .tool_args
             .as_ref()
             .map(|v| serde_json::to_string(v).unwrap_or_default());
+        let attachments_json = if record.attachments.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&record.attachments).ok()
+        };
 
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO messages (id, thread_id, role, content, reasoning_text, tool_name, tool_args_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO messages (id, thread_id, role, content, reasoning_text, tool_name, tool_args_json, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 record.id,
                 record.thread_id,
@@ -529,6 +557,7 @@ impl Database {
                 record.reasoning_text,
                 record.tool_name,
                 tool_args_json,
+                attachments_json,
                 record.created_at.to_rfc3339(),
             ],
         )?;
@@ -542,7 +571,7 @@ impl Database {
     pub fn list_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, role, content, tool_name, tool_args_json, created_at, reasoning_text
+            "SELECT id, thread_id, role, content, tool_name, tool_args_json, created_at, reasoning_text, attachments_json
              FROM messages
              WHERE thread_id = ?1
              ORDER BY created_at ASC
@@ -555,6 +584,10 @@ impl Database {
                 .get::<_, Option<String>>(7)?
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let attachments_str: Option<String> = row.get(8)?;
+            let attachments: Vec<AttachmentRecord> = attachments_str
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             Ok(MessageRecord {
                 id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -563,6 +596,7 @@ impl Database {
                 reasoning_text,
                 tool_name: row.get(4)?,
                 tool_args,
+                attachments,
                 created_at: parse_dt(&row.get::<_, String>(6)?),
             })
         })?;
@@ -2192,6 +2226,9 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
     if !msg_cols.contains("reasoning_text") {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN reasoning_text TEXT")?;
     }
+    if !msg_cols.contains("attachments_json") {
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN attachments_json TEXT")?;
+    }
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS clarifications (
@@ -3266,6 +3303,60 @@ mod tests {
         );
         assert_eq!(reloaded[0].content, "Here is the complete answer.");
         assert!(reloaded[1].reasoning_text.is_none());
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn message_attachments_persist_and_hydrate_backwards_compatibly() {
+        let path = temp_db_path("msg-attachments");
+        let db = Database::open(&path).expect("open db");
+        let thread = db
+            .create_thread("jarvis", "Attachments Test")
+            .expect("thread");
+
+        // Legacy message with no attachments (NULL attachments_json)
+        let plain = db
+            .append_message(&thread.id, "user", "Plain message", None, None)
+            .expect("append plain");
+        assert!(plain.attachments.is_empty());
+
+        // Message with structured attachments
+        let att = AttachmentRecord {
+            id: "att-123".to_string(),
+            kind: "file".to_string(),
+            name: "quarterly-report.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            size_bytes: 4096,
+            path: Some("D:/Github/Jarvis/data/attachments/t/att-123-quarterly-report.pdf".to_string()),
+            url: Some(format!("/api/attachments/{}/att-123", thread.id)),
+            data_url: None,
+            preview_text: Some("Q4 revenue summary".to_string()),
+            line_count: Some(120),
+            source: Some("upload".to_string()),
+        };
+        let saved = db
+            .append_message_full(
+                &thread.id,
+                "user",
+                "Please summarize this report.",
+                None,
+                None,
+                None,
+                vec![att.clone()],
+            )
+            .expect("append message with attachment");
+        assert_eq!(saved.attachments.len(), 1);
+        assert_eq!(saved.attachments[0], att);
+
+        let reloaded = db.list_messages(&thread.id, 20).expect("list messages");
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded[0].attachments.is_empty());
+        assert_eq!(reloaded[1].attachments.len(), 1);
+        assert_eq!(reloaded[1].attachments[0], att);
 
         drop(db);
         let _ = fs::remove_file(&path);
