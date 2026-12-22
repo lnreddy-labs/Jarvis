@@ -30,7 +30,7 @@ use jarvis_core::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -2324,6 +2324,11 @@ impl AgentRuntime {
         let consumer_committed_count = Arc::clone(&committed_assistant_count);
         let last_committed_len = Arc::new(AtomicUsize::new(0));
         let consumer_last_committed_len = Arc::clone(&last_committed_len);
+        let last_committed_assistant_text: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let consumer_last_committed_text = Arc::clone(&last_committed_assistant_text);
+        let had_tool_since_last_assistant = Arc::new(AtomicBool::new(false));
+        let consumer_had_tool = Arc::clone(&had_tool_since_last_assistant);
 
         let consumer_handle = tokio::spawn(async move {
             let mut subagent_states: HashMap<String, SubagentRunRecord> = HashMap::new();
@@ -2450,27 +2455,42 @@ impl AgentRuntime {
                                 }
                             }
                         } else {
-                            if let Ok(msg) = consumer_db.append_message_with_agent(
-                                &c_thread_id,
-                                "assistant",
-                                &content,
-                                c_speaker_agent_id.clone(),
-                                combined_reasoning,
-                                None,
-                                None,
-                            ) {
-                                consumer_committed_count.fetch_add(1, Ordering::AcqRel);
-                                consumer_last_committed_len
-                                    .store(content.trim().chars().count(), Ordering::Release);
-                                let _ = consumer_bus.publish(BusEvent::new(
-                                    format!("thread.{c_thread_id}.message"),
-                                    EventKind::MessagePosted,
-                                    Some(c_agent_id.clone()),
-                                    Some(c_thread_id.clone()),
-                                    Some(c_run_id.clone()),
-                                    c_corr.clone(),
-                                    json!({ "message": msg }),
-                                ));
+                            let norm = normalize_assistant_text_for_dedupe(&content);
+                            let is_consecutive_dup = !consumer_had_tool.load(Ordering::Acquire)
+                                && consumer_last_committed_text
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .as_deref()
+                                    == Some(norm.as_str());
+
+                            if !is_consecutive_dup {
+                                if let Ok(msg) = consumer_db.append_message_with_agent(
+                                    &c_thread_id,
+                                    "assistant",
+                                    &content,
+                                    c_speaker_agent_id.clone(),
+                                    combined_reasoning,
+                                    None,
+                                    None,
+                                ) {
+                                    consumer_committed_count.fetch_add(1, Ordering::AcqRel);
+                                    consumer_last_committed_len
+                                        .store(content.trim().chars().count(), Ordering::Release);
+                                    if let Ok(mut guard) = consumer_last_committed_text.lock() {
+                                        *guard = Some(norm);
+                                    }
+                                    consumer_had_tool.store(false, Ordering::Release);
+                                    let _ = consumer_bus.publish(BusEvent::new(
+                                        format!("thread.{c_thread_id}.message"),
+                                        EventKind::MessagePosted,
+                                        Some(c_agent_id.clone()),
+                                        Some(c_thread_id.clone()),
+                                        Some(c_run_id.clone()),
+                                        c_corr.clone(),
+                                        json!({ "message": msg }),
+                                    ));
+                                }
                             }
                             consumer_bus.publish_ephemeral(BusEvent::new(
                                 format!("thread.{c_thread_id}.delta"),
@@ -2501,6 +2521,10 @@ impl AgentRuntime {
                     } => {
                         let step_num = consumer_steps.fetch_add(1, Ordering::AcqRel) + 1;
                         let _ = consumer_db.update_run(&c_run_id, RunStatus::Running, step_num, None);
+
+                        if subagent_id.is_none() {
+                            consumer_had_tool.store(true, Ordering::Release);
+                        }
 
                         if let Some(sid) = subagent_id.clone() {
                             let rec = subagent_states.entry(sid.clone()).or_insert_with(|| {
@@ -2597,6 +2621,10 @@ impl AgentRuntime {
                         parent_tool_call_id,
                         spawned_subagent_id,
                     } => {
+                        if subagent_id.is_none() {
+                            consumer_had_tool.store(true, Ordering::Release);
+                        }
+
                         let lowered = tool_name.trim().to_ascii_lowercase();
                         let normalized_tool =
                             lowered.strip_prefix("tool.").unwrap_or(&lowered);
@@ -3304,7 +3332,7 @@ impl AgentRuntime {
                 let prev_committed_len = last_committed_len.load(Ordering::Acquire);
                 let raw_content = result.content.trim();
 
-                let text_to_append: Option<String> = if result.already_committed && committed_count > 0 {
+                let mut text_to_append: Option<String> = if result.already_committed && committed_count > 0 {
                     // The final assistant message was already persisted via `session.assistant_message`.
                     // Only append `task_complete` if autopilot put a substantially fuller report there.
                     task_complete_summary
@@ -3325,6 +3353,21 @@ impl AgentRuntime {
                         (false, _) => Some(result.content),
                     }
                 };
+
+                if let Some(ref txt) = text_to_append {
+                    if !had_tool_since_last_assistant.load(Ordering::Acquire) {
+                        let norm = normalize_assistant_text_for_dedupe(txt);
+                        let matches_last = last_committed_assistant_text
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .as_deref()
+                            == Some(norm.as_str());
+                        if !norm.is_empty() && matches_last {
+                            text_to_append = None;
+                        }
+                    }
+                }
 
                 if let Some(final_text) = text_to_append {
                     if let Ok(msg) = self.db.append_message_with_agent(
@@ -3801,6 +3844,10 @@ impl AgentRuntime {
     }
 }
 
+fn normalize_assistant_text_for_dedupe(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_string()
+}
+
 fn truncate_preview(raw: &str, max_chars: usize) -> String {
     if raw.chars().count() <= max_chars {
         return raw.to_string();
@@ -4245,6 +4292,187 @@ mod tests {
         assert!(!unarchived.meta.archived);
         assert!(unarchived.meta.enabled);
         assert!(unarchived.meta.archived_at.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct DuplicateReplayHarness;
+
+    #[async_trait]
+    impl AgentHarness for DuplicateReplayHarness {
+        fn name(&self) -> &str {
+            "duplicate-replay"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: true,
+                subagents: true,
+                streaming: true,
+                approvals: true,
+                clarifications: true,
+                infinite_sessions: true,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            let preamble = "Launching two workers to inspect the repo.";
+            // 1. Pre-tool assistant message
+            let _ = event_tx.send(HarnessEvent::AssistantMessage {
+                content: preamble.to_string(),
+                reasoning_text: None,
+            });
+            // 2. Back-to-back duplicate (with CRLF + trailing space) and NO intervening tool -> MUST be suppressed
+            let _ = event_tx.send(HarnessEvent::AssistantMessage {
+                content: format!("{preamble}\r\n  "),
+                reasoning_text: None,
+            });
+            // 3. Intervening root tool call
+            let _ = event_tx.send(HarnessEvent::ToolStart {
+                tool_call_id: "tc-1".to_string(),
+                tool_name: "read_file".to_string(),
+                arguments: json!({ "path": "README.md" }),
+                subagent_id: None,
+                parent_tool_call_id: None,
+            });
+            let _ = event_tx.send(HarnessEvent::ToolComplete {
+                tool_call_id: "tc-1".to_string(),
+                tool_name: "read_file".to_string(),
+                success: true,
+                result_preview: "ok".to_string(),
+                error: None,
+                subagent_id: None,
+                parent_tool_call_id: None,
+                spawned_subagent_id: None,
+            });
+            // 4. Identical text AFTER a root tool call -> MUST be persisted
+            let _ = event_tx.send(HarnessEvent::AssistantMessage {
+                content: preamble.to_string(),
+                reasoning_text: None,
+            });
+            // 5. Final result repeats the same text with already_committed=false and no tool -> MUST be suppressed
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: preamble.to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_duplicate_assistant_messages_are_suppressed_unless_tool_intervenes() {
+        let dir = std::env::temp_dir().join(format!("jarvis-dedupe-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 32));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let harness: Arc<dyn AgentHarness> = Arc::new(DuplicateReplayHarness);
+
+        let jarvis = AgentDefinition {
+            meta: AgentFrontmatter {
+                id: "jarvis".to_string(),
+                name: "Jarvis".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Primary assistant".to_string(),
+                enabled: true,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: Some(true),
+                max_steps: 5,
+                triggers: Vec::new(),
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
+            },
+            instructions: "Be helpful.".to_string(),
+            source_path: dir.join("jarvis/AGENT.md"),
+        };
+
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            Arc::clone(&db),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            vec![jarvis.clone()],
+        ));
+
+        let thread = db
+            .get_or_create_default_thread_with_defaults("jarvis", "Test", None, &[])
+            .unwrap();
+        let mut run = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-1", "test", false, 0)
+            .unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        rt.execute_harness_run(
+            &jarvis,
+            &thread,
+            &mut run,
+            "run test".to_string(),
+            Vec::new(),
+            false,
+            None,
+            CorrelationContext::root(),
+            cancel_rx,
+        )
+        .await;
+
+        let messages = db.list_messages(&thread.id, 100).unwrap();
+        let assistant_msgs: Vec<&MessageRecord> =
+            messages.iter().filter(|m| m.role == "assistant").collect();
+        let tool_msgs: Vec<&MessageRecord> =
+            messages.iter().filter(|m| m.role == "tool").collect();
+
+        assert_eq!(tool_msgs.len(), 1, "expected 1 tool message");
+        assert_eq!(
+            assistant_msgs.len(),
+            2,
+            "expected exactly 2 assistant messages (pre-tool + post-tool), got: {:?}",
+            assistant_msgs.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            assistant_msgs[0].content,
+            "Launching two workers to inspect the repo."
+        );
+        assert_eq!(
+            assistant_msgs[1].content,
+            "Launching two workers to inspect the repo."
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2052,6 +2052,10 @@ async function handleSessionSend(
     let currentReasoningText = "";
     let pendingReasoningText = "";
     let lastReasoningId: string | null = null;
+    let lastCommittedTextNorm = "";
+    let lastCommittedReasoning = "";
+    let preToolFlushedThisStep = false;
+    let hadToolActivitySinceLastCommit = false;
     const committedMessageIds = new Set<string>();
     const toolExecutions = new Map<string, ToolExecutionRecord>();
     const toolSubagentMap = new Map<string, string | null>();
@@ -2072,13 +2076,26 @@ async function handleSessionSend(
       return dedupeRepeatedReasoning(`${a}\n\n${b}`);
     };
 
+    const normalizeMessageForDedupe = (text: string): string =>
+      text.replace(/\r\n/g, "\n").trim();
+
     const flushRootAssistantMessage = (
       content: string,
       explicitReasoning: string | null | undefined,
       messageId: string | null | undefined,
-      isIntermediate: boolean
+      isIntermediate: boolean,
+      source: "assistant_event" | "pre_tool"
     ) => {
+      // Guard 1: messageId idempotency
+      if (messageId && committedMessageIds.has(messageId)) {
+        currentStreamedText = "";
+        currentReasoningText = "";
+        lastReasoningId = null;
+        return;
+      }
+
       const trimmedContent = content.trim();
+      const incomingNorm = normalizeMessageForDedupe(trimmedContent);
       const explicitClean = explicitReasoning ? dedupeRepeatedReasoning(explicitReasoning) : "";
       const currentClean = dedupeRepeatedReasoning(currentReasoningText);
       const stepReasoning =
@@ -2087,6 +2104,53 @@ async function handleSessionSend(
         mergeReasoningBlocks(pendingReasoningText, stepReasoning)
       );
 
+      // Guard 2: pre_tool -> assistant_event reconciliation
+      if (source === "assistant_event" && preToolFlushedThisStep) {
+        preToolFlushedThisStep = false;
+        if (messageId) {
+          committedMessageIds.add(messageId);
+        }
+        if (
+          !incomingNorm ||
+          incomingNorm === lastCommittedTextNorm ||
+          (lastCommittedTextNorm.length > 0 &&
+            (lastCommittedTextNorm.startsWith(incomingNorm) ||
+              incomingNorm.startsWith(lastCommittedTextNorm)))
+        ) {
+          currentStreamedText = "";
+          currentReasoningText = "";
+          lastReasoningId = null;
+          if (
+            explicitClean.length > lastCommittedReasoning.length &&
+            explicitClean !== lastCommittedReasoning &&
+            !lastCommittedReasoning.endsWith(explicitClean)
+          ) {
+            pendingReasoningText = dedupeRepeatedReasoning(
+              mergeReasoningBlocks(pendingReasoningText, explicitClean)
+            );
+          } else {
+            pendingReasoningText = "";
+          }
+          return;
+        }
+      }
+
+      // Guard 3: Consecutive duplicate without intervening tool activity
+      if (
+        incomingNorm.length > 0 &&
+        !hadToolActivitySinceLastCommit &&
+        lastCommittedTextNorm === incomingNorm
+      ) {
+        if (messageId) {
+          committedMessageIds.add(messageId);
+        }
+        currentStreamedText = "";
+        currentReasoningText = "";
+        lastReasoningId = null;
+        return;
+      }
+
+      // Commit
       if (messageId) {
         committedMessageIds.add(messageId);
       }
@@ -2102,6 +2166,11 @@ async function handleSessionSend(
       }
 
       pendingReasoningText = "";
+      lastCommittedTextNorm = incomingNorm;
+      lastCommittedReasoning = combinedReasoning;
+      preToolFlushedThisStep = source === "pre_tool";
+      hadToolActivitySinceLastCommit = false;
+
       sendNotification("session.assistant_message", {
         request_id: requestId,
         session_id: session.sessionId,
@@ -2133,8 +2202,20 @@ async function handleSessionSend(
         const delta = evt.data?.deltaContent ?? "";
         if (typeof delta === "string" && delta.length > 0) {
           const subagentId = evt.agentId?.trim() || null;
+          let emitDelta = delta;
           if (!subagentId) {
-            currentStreamedText += delta;
+            if (hadToolActivitySinceLastCommit) {
+              preToolFlushedThisStep = false;
+            }
+            if (
+              currentStreamedText.trim().length >= 16 &&
+              delta.startsWith(currentStreamedText)
+            ) {
+              const suffix = delta.slice(currentStreamedText.length);
+              if (!suffix) return;
+              emitDelta = suffix;
+            }
+            currentStreamedText += emitDelta;
           }
           sendNotification("session.delta", {
             request_id: requestId,
@@ -2142,7 +2223,7 @@ async function handleSessionSend(
             thread_id: threadId ?? null,
             run_id: runId ?? null,
             subagent_id: subagentId,
-            delta,
+            delta: emitDelta,
           });
         }
       })
@@ -2266,7 +2347,8 @@ async function handleSessionSend(
           resolvedContent,
           evtReasoning,
           messageId,
-          hasToolCalls || isNonFinalChunk
+          hasToolCalls || isNonFinalChunk,
+          "assistant_event"
         );
       })
     );
@@ -2283,7 +2365,13 @@ async function handleSessionSend(
         toolSubagentMap.set(toolCallId, subagentId);
 
         if (!subagentId && currentStreamedText.trim().length > 0) {
-          flushRootAssistantMessage(currentStreamedText, currentReasoningText, null, true);
+          flushRootAssistantMessage(
+            currentStreamedText,
+            currentReasoningText,
+            null,
+            true,
+            "pre_tool"
+          );
         }
 
         if (toolName === "task" && args && typeof args === "object" && !Array.isArray(args)) {
@@ -2340,6 +2428,10 @@ async function handleSessionSend(
           resolveSubagentId(evt.agentId, evt.data.parentToolCallId) ??
           toolSubagentMap.get(toolCallId) ??
           null;
+        if (!subagentId) {
+          hadToolActivitySinceLastCommit = true;
+          preToolFlushedThisStep = false;
+        }
         const spawnedSubagentId = subagentByTaskToolCallId.get(toolCallId) ?? null;
 
         const record: ToolExecutionRecord = {
@@ -2643,9 +2735,13 @@ async function handleSessionSend(
       const replyReasoning =
         typeof reply?.data?.reasoningText === "string" ? reply.data.reasoningText : "";
 
+      const replyNorm = normalizeMessageForDedupe(replyContent);
       const alreadyCommitted =
-        Boolean(replyMsgId && committedMessageIds.has(replyMsgId)) &&
-        currentStreamedText.trim().length === 0;
+        currentStreamedText.trim().length === 0 &&
+        (Boolean(replyMsgId && committedMessageIds.has(replyMsgId)) ||
+          (replyNorm.length > 0 &&
+            replyNorm === lastCommittedTextNorm &&
+            !hadToolActivitySinceLastCommit));
 
       if (alreadyCommitted) {
         return {
