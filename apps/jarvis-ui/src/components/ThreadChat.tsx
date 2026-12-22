@@ -233,7 +233,7 @@ const QUICK_PROMPTS: Array<{
 
 type StreamSegment =
   | { kind: "message"; message: MessageRecord }
-  | { kind: "tool-group"; id: string; tools: MessageRecord[]; isTrailing: boolean };
+  | { kind: "tool-group"; id: string; tools: MessageRecord[] };
 
 function isTaskCompleteTool(m: MessageRecord): boolean {
   if (m.role !== "tool") return false;
@@ -299,7 +299,6 @@ function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
         kind: "tool-group",
         id: `tg-${group[0].id}`,
         tools: group,
-        isTrailing: j === messages.length,
       });
     }
     i = j;
@@ -309,14 +308,9 @@ function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
 
 const ToolBatchGroup: React.FC<{
   tools: MessageRecord[];
-  defaultOpen: boolean;
   onPreviewImage: (att: AttachmentRecord) => void;
-}> = ({ tools, defaultOpen, onPreviewImage }) => {
-  const [open, setOpen] = useState(defaultOpen);
-
-  useEffect(() => {
-    if (defaultOpen) setOpen(true);
-  }, [defaultOpen]);
+}> = ({ tools, onPreviewImage }) => {
+  const [open, setOpen] = useState(false);
 
   const uniqueNames = useMemo(() => {
     const names: string[] = [];
@@ -1743,13 +1737,12 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </div>
           ) : (
             <>
-              {streamSegments.map((seg) => {
+              {streamSegments.map((seg, segIdx) => {
                 if (seg.kind === "tool-group") {
                   return (
                     <ToolBatchGroup
                       key={seg.id}
                       tools={seg.tools}
-                      defaultOpen={seg.isTrailing && Boolean(activeRun)}
                       onPreviewImage={setLightboxImage}
                     />
                   );
@@ -1794,67 +1787,78 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                     : msgAgent?.name || formatAgentFallbackLabel(msgAgentId)
                   : assistantDisplayName;
 
+                const currSpeaker = msgAgentId || thread?.agent_id?.trim() || "jarvis";
+                let isContinuationOfSameSpeaker = false;
+                for (let i = segIdx - 1; i >= 0; i -= 1) {
+                  const prevSeg = streamSegments[i];
+                  if (prevSeg.kind === "tool-group" || prevSeg.message.role === "tool") {
+                    continue;
+                  }
+                  if (prevSeg.message.role === "assistant") {
+                    const prevSpeaker =
+                      prevSeg.message.agent_id?.trim() || thread?.agent_id?.trim() || "jarvis";
+                    isContinuationOfSameSpeaker = prevSpeaker === currSpeaker;
+                  }
+                  break;
+                }
+
+                let hasSubsequentAssistantInTurn = false;
+                let hasSubsequentUser = false;
+                for (let i = segIdx + 1; i < streamSegments.length; i += 1) {
+                  const nextSeg = streamSegments[i];
+                  if (nextSeg.kind === "tool-group" || nextSeg.message.role === "tool") {
+                    continue;
+                  }
+                  if (nextSeg.message.role === "user") {
+                    hasSubsequentUser = true;
+                    break;
+                  }
+                  if (nextSeg.message.role === "assistant") {
+                    hasSubsequentAssistantInTurn = true;
+                    break;
+                  }
+                }
+                const isLastAssistantInTurn =
+                  !hasSubsequentAssistantInTurn && (hasSubsequentUser || !activeRun);
+
                 return (
-                  <article key={m.id} className="mc-assistant-turn">
-                    <div className="mc-assistant-head">
-                      <span className="assistant-badge" aria-hidden="true">
-                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
-                          <path
-                            d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                          />
-                          <circle cx="12" cy="12" r="3" fill="currentColor" />
-                        </svg>
-                      </span>
-                      <span className="mc-assistant-name">{speakerDisplayName}</span>
-                      {showSpeakerBadge && msgAgentId && (
-                        <span
-                          className="mc-speaker-agent-badge"
-                          title={
-                            msgAgent?.description
-                              ? `${msgAgent.name} — ${msgAgent.description}`
-                              : `Replied as @${msgAgentId}`
-                          }
-                        >
-                          @{msgAgentId}
+                  <article
+                    key={m.id}
+                    className={`mc-assistant-turn${isContinuationOfSameSpeaker ? " is-continuation" : ""}`}
+                  >
+                    {!isContinuationOfSameSpeaker && (
+                      <div className="mc-assistant-head">
+                        <span className="assistant-badge" aria-hidden="true">
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
+                            <path
+                              d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                            />
+                            <circle cx="12" cy="12" r="3" fill="currentColor" />
+                          </svg>
                         </span>
-                      )}
-                      <span className="mc-turn-time">
-                        {new Date(m.created_at).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
-                      <div
-                        style={{
-                          marginLeft: "auto",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: "4px",
-                        }}
-                      >
-                        <SpeakButton messageId={m.id} content={m.content} />
-                        <DeliverableActions
-                          content={m.content}
-                          title={thread?.title || "Jarvis Deliverable"}
-                          onSaveToWiki={
-                            onSaveToWiki
-                              ? (c, t) => onSaveToWiki(c, t, thread?.id)
-                              : undefined
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="mc-copy-btn"
-                          style={{ marginLeft: 0 }}
-                          title="Copy response markdown"
-                          onClick={() => void handleCopyMessage(m.id, m.content)}
-                        >
-                          {copiedMsgId === m.id ? "Copied" : "Copy"}
-                        </button>
+                        <span className="mc-assistant-name">{speakerDisplayName}</span>
+                        {showSpeakerBadge && msgAgentId && (
+                          <span
+                            className="mc-speaker-agent-badge"
+                            title={
+                              msgAgent?.description
+                                ? `${msgAgent.name} — ${msgAgent.description}`
+                                : `Replied as @${msgAgentId}`
+                            }
+                          >
+                            @{msgAgentId}
+                          </span>
+                        )}
+                        <span className="mc-turn-time">
+                          {new Date(m.created_at).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
                       </div>
-                    </div>
+                    )}
 
                     {m.attachments && m.attachments.length > 0 && (
                       <MessageAttachments
@@ -1885,6 +1889,29 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                         onOpenWikiLink={onOpenWikiLink}
                       />
                     </div>
+
+                    {isLastAssistantInTurn && (
+                      <div className="mc-assistant-actions mc-assistant-indent">
+                        <SpeakButton messageId={m.id} content={m.content} />
+                        <DeliverableActions
+                          content={m.content}
+                          title={thread?.title || "Jarvis Deliverable"}
+                          onSaveToWiki={
+                            onSaveToWiki
+                              ? (c, t) => onSaveToWiki(c, t, thread?.id)
+                              : undefined
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="mc-copy-btn"
+                          title="Copy response markdown"
+                          onClick={() => void handleCopyMessage(m.id, m.content)}
+                        >
+                          {copiedMsgId === m.id ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                    )}
                   </article>
                 );
               })}
@@ -1917,53 +1944,77 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 />
               ))}
 
-              {(streamingText || (reasoningText && reasoningText.trim().length > 0)) && (
-                <article className="mc-assistant-turn msg-streaming" aria-live="polite">
-                  <div className="mc-assistant-head">
-                    <span className="assistant-badge streaming" aria-hidden="true">
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
-                        <path
-                          d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                        />
-                        <circle cx="12" cy="12" r="3" fill="currentColor" />
-                      </svg>
-                    </span>
-                    <span className="mc-assistant-name">{streamingDisplayName}</span>
-                    {streamingAgentId && streamingAgentId !== "jarvis" && (
-                      <span
-                        className="mc-speaker-agent-badge"
-                        title={
-                          streamingAgent?.description
-                            ? `${streamingAgent.name} — ${streamingAgent.description}`
-                            : `Responding as @${streamingAgentId}`
-                        }
-                      >
-                        @{streamingAgentId}
-                      </span>
+              {(streamingText || (reasoningText && reasoningText.trim().length > 0)) && (() => {
+                const streamingSpeaker =
+                  streamingAgentId || thread?.agent_id?.trim() || "jarvis";
+                let isStreamingContinuation = false;
+                for (let i = streamSegments.length - 1; i >= 0; i -= 1) {
+                  const prevSeg = streamSegments[i];
+                  if (prevSeg.kind === "tool-group" || prevSeg.message.role === "tool") {
+                    continue;
+                  }
+                  if (prevSeg.message.role === "assistant") {
+                    const prevSpeaker =
+                      prevSeg.message.agent_id?.trim() || thread?.agent_id?.trim() || "jarvis";
+                    isStreamingContinuation = prevSpeaker === streamingSpeaker;
+                  }
+                  break;
+                }
+                return (
+                  <article
+                    className={`mc-assistant-turn msg-streaming${
+                      isStreamingContinuation ? " is-continuation" : ""
+                    }`}
+                    aria-live="polite"
+                  >
+                    {!isStreamingContinuation && (
+                      <div className="mc-assistant-head">
+                        <span className="assistant-badge streaming" aria-hidden="true">
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
+                            <path
+                              d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                            />
+                            <circle cx="12" cy="12" r="3" fill="currentColor" />
+                          </svg>
+                        </span>
+                        <span className="mc-assistant-name">{streamingDisplayName}</span>
+                        {streamingAgentId && streamingAgentId !== "jarvis" && (
+                          <span
+                            className="mc-speaker-agent-badge"
+                            title={
+                              streamingAgent?.description
+                                ? `${streamingAgent.name} — ${streamingAgent.description}`
+                                : `Responding as @${streamingAgentId}`
+                            }
+                          >
+                            @{streamingAgentId}
+                          </span>
+                        )}
+                        <span className="streaming-label">
+                          {streamingText ? "Streaming" : "Thinking"}
+                        </span>
+                      </div>
                     )}
-                    <span className="streaming-label">
-                      {streamingText ? "Streaming" : "Thinking"}
-                    </span>
-                  </div>
-                  {reasoningText && reasoningText.trim().length > 0 && (
-                    <div className="mc-assistant-indent">
-                      <ThinkingBlock
-                        content={reasoningText}
-                        isStreaming={Boolean(activeRun) && !streamingText}
-                        hasResponseStarted={Boolean(streamingText)}
-                      />
-                    </div>
-                  )}
-                  {streamingText && (
-                    <div className="mc-assistant-body">
-                      <MarkdownBody content={streamingText} />
-                      <span className="stream-cursor" aria-hidden="true" />
-                    </div>
-                  )}
-                </article>
-              )}
+                    {reasoningText && reasoningText.trim().length > 0 && (
+                      <div className="mc-assistant-indent">
+                        <ThinkingBlock
+                          content={reasoningText}
+                          isStreaming={Boolean(activeRun) && !streamingText}
+                          hasResponseStarted={Boolean(streamingText)}
+                        />
+                      </div>
+                    )}
+                    {streamingText && (
+                      <div className="mc-assistant-body">
+                        <MarkdownBody content={streamingText} />
+                        <span className="stream-cursor" aria-hidden="true" />
+                      </div>
+                    )}
+                  </article>
+                );
+              })()}
 
               {subagents.length > 0 && onInspectSubagent && onOpenSubagentMonitor && (
                 <InlineSubagentStrip

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
 import type { ApprovalDecisionPayload } from "../lib/client";
-import type { SwarmRecord, TodayBriefingResponse } from "../types/jarvis";
+import { emitToast } from "../lib/toast";
+import type { SwarmRecord, TaskRecord, TodayBriefingResponse } from "../types/jarvis";
 import { MarkdownBody } from "./MarkdownBody";
 import { DeliverableActions } from "./DeliverableActions";
 import "./TodayView.css";
@@ -100,6 +101,30 @@ function swarmProgress(swarm: SwarmRecord): { working: number; done: number; tot
 
 function approvalLabel(toolName: string): string {
   return toolName.replace(/[_.-]+/g, " ");
+}
+
+function formatTaskDue(
+  dueAt?: string | null,
+  nowMs: number = Date.now()
+): { label: string; tone: "err" | "warn" | "idle" } {
+  if (!dueAt) return { label: "No due date", tone: "idle" };
+  const ts = Date.parse(dueAt);
+  if (Number.isNaN(ts)) return { label: "No due date", tone: "idle" };
+  if (ts < nowMs) return { label: "Overdue", tone: "err" };
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (ts >= startToday && ts < startToday + 86_400_000) {
+    return { label: `Today ${time}`, tone: "warn" };
+  }
+  if (ts >= startToday + 86_400_000 && ts < startToday + 2 * 86_400_000) {
+    return { label: `Tomorrow ${time}`, tone: "idle" };
+  }
+  return {
+    label: d.toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+    tone: "idle",
+  };
 }
 
 export const TodayView: React.FC<TodayViewProps> = ({
@@ -222,6 +247,26 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [onTriggerAgent, load, withBusy]
   );
 
+  const completeTask = useCallback(
+    (task: TaskRecord) =>
+      withBusy(`task:${task.id}`, async () => {
+        await jarvisClient.updateTask(task.id, { status: "done" });
+        emitToast({ kind: "ok", title: "Completed task", detail: task.title });
+        await load(true);
+      }),
+    [load, withBusy]
+  );
+
+  const snoozeTask = useCallback(
+    (task: TaskRecord) =>
+      withBusy(`task:${task.id}`, async () => {
+        await jarvisClient.updateTask(task.id, { snooze_minutes: 60 });
+        emitToast({ kind: "info", title: "Snoozed 1 hour", detail: task.title });
+        await load(true);
+      }),
+    [load, withBusy]
+  );
+
   const nowDate = useMemo(() => new Date(now), [now]);
   const dateLabel = nowDate.toLocaleDateString(undefined, {
     weekday: "long",
@@ -240,6 +285,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const wikiPages = data?.recent_wiki_pages ?? [];
   const uncompiled = data?.uncompiled_raw_count ?? 0;
   const briefing = data?.latest_briefing;
+  const pendingTasks = data?.pending_tasks ?? [];
+  const taskSummary = data?.task_summary;
+  const openTasksCount = taskSummary?.open ?? pendingTasks.length;
+  const overdueTasksCount = taskSummary?.overdue ?? 0;
 
   const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
   const runsToday = recentRuns.filter((r) => Date.parse(r.started_at) >= startOfToday).length;
@@ -247,11 +296,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const needsAttention = approvals.length > 0 || clarifications.length > 0 || failedRuns.length > 0;
   const briefingThreadId = generatedThreadId ?? briefing?.thread_id ?? null;
 
-  const kpis: string[] = [
-    `${plural(approvals.length + clarifications.length, "item")} waiting`,
-    `${plural(swarms.length, "active swarm")}`,
-    `${plural(runsToday, "run")} today`,
-    `${plural(uncompiled, "uncompiled note")}`,
+  const kpis: Array<{ label: string; tone?: "err" }> = [
+    { label: `${plural(approvals.length + clarifications.length, "item")} waiting` },
+    ...(openTasksCount > 0 ? [{ label: `${plural(openTasksCount, "task")} open` }] : []),
+    ...(overdueTasksCount > 0
+      ? [{ label: `${overdueTasksCount} overdue`, tone: "err" as const }]
+      : []),
+    { label: `${plural(swarms.length, "active swarm")}` },
+    { label: `${plural(runsToday, "run")} today` },
+    { label: `${plural(uncompiled, "uncompiled note")}` },
   ];
 
   return (
@@ -264,9 +317,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <h1 className="today-greeting">{greeting}</h1>
               <div className="today-kpis" aria-label="Today at a glance">
                 {kpis.map((k, i) => (
-                  <React.Fragment key={k}>
+                  <React.Fragment key={k.label}>
                     {i > 0 && <span className="today-kpi-dot" aria-hidden="true">·</span>}
-                    <span className="today-kpi">{k}</span>
+                    <span className={k.tone === "err" ? "today-kpi today-kpi-err" : "today-kpi"}>
+                      {k.label}
+                    </span>
                   </React.Fragment>
                 ))}
               </div>
@@ -478,6 +533,74 @@ export const TodayView: React.FC<TodayViewProps> = ({
               </div>
 
               <aside className="today-col today-col-rail">
+                <section className="today-section today-tasks-card">
+                  <div className="today-section-head">
+                    <h2 className="today-section-title">Pending tasks</h2>
+                    {openTasksCount > 0 && (
+                      <span className="today-muted">
+                        {openTasksCount} open
+                        {overdueTasksCount > 0 ? ` · ${overdueTasksCount} overdue` : ""}
+                      </span>
+                    )}
+                  </div>
+                  {pendingTasks.length === 0 ? (
+                    <div className="today-empty">
+                      No pending tasks — tell Jarvis your pending work &amp; due dates in any chat thread.
+                    </div>
+                  ) : (
+                    <ul className="today-task-list">
+                      {pendingTasks.map((task) => {
+                        const busy = busyKeys.has(`task:${task.id}`);
+                        const due = formatTaskDue(task.due_at, now);
+                        const canSnooze = Boolean(task.due_at || task.remind_at);
+                        return (
+                          <li key={task.id} className="today-task-row">
+                            <button
+                              type="button"
+                              className="today-task-check"
+                              aria-label={`Complete task: ${task.title}`}
+                              title="Mark done"
+                              disabled={busy}
+                              onClick={() => void completeTask(task)}
+                            >
+                              <span className="today-task-check-box" aria-hidden="true" />
+                            </button>
+                            <div className="today-task-main">
+                              <div className="today-task-title-line">
+                                <span
+                                  className={`today-task-prio today-task-prio-${task.priority}`}
+                                  title={`Priority: ${task.priority}`}
+                                  aria-hidden="true"
+                                />
+                                <span className="today-task-title">{task.title}</span>
+                              </div>
+                              <div className="today-task-meta">
+                                {task.project && (
+                                  <span className="today-task-project">{task.project}</span>
+                                )}
+                                <span className={`today-task-due today-task-due-${due.tone}`}>
+                                  {due.label}
+                                </span>
+                              </div>
+                            </div>
+                            {canSnooze && (
+                              <button
+                                type="button"
+                                className="today-task-snooze"
+                                title="Snooze 1 hour"
+                                disabled={busy}
+                                onClick={() => void snoozeTask(task)}
+                              >
+                                +1h
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+
                 <section className="today-section">
                   <div className="today-section-head">
                     <h2 className="today-section-title">Active swarms</h2>

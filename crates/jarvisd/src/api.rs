@@ -1,4 +1,4 @@
-use crate::db::CreateThreadOptions;
+use crate::db::{parse_task_timestamp, CreateThreadOptions, TaskQueryFilter};
 use crate::harness::HarnessAuthStatus;
 use crate::mcp_store::probe_mcp_server_with_secrets;
 use crate::providers::copilot_sidecar::CopilotSidecarProvider;
@@ -30,11 +30,11 @@ use jarvis_core::{
     AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, AgentPermissions,
     ApprovalDecisionRequest, ApprovalStatus, ArchiveAutomationRequest, BusEvent, CaptureToWikiRequest,
     CaptureToWikiResponse, CorrelationContext, CreateMessageRequest, CreateSwarmRequest,
-    EventKind, HealthResponse, InboxEventRequest, MergeSwarmWorktreeRequest,
+    CreateTasksRequest, EventKind, HealthResponse, InboxEventRequest, MergeSwarmWorktreeRequest,
     PostSwarmMessageRequest, RunRecord, RunStatus, TodayAutomationRunItem, TodayBriefingDigest,
     TodayBriefingResponse, TodayUpcomingItem, TodayWikiPulseItem, ToggleAutomationRequest,
     TriggerAgentRequest, TriggerSpec, UpdateSwarmStatusRequest, UpdateSwarmWorkerModelRequest,
-    UpdateThreadRequest, UpsertAutomationRequest,
+    UpdateTaskRequest, UpdateThreadRequest, UpsertAutomationRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -336,6 +336,8 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/kb/capture", post(capture_to_wiki))
         .route("/api/today", get(get_today_briefing))
         .route("/api/today/briefing", post(generate_today_briefing))
+        .route("/api/tasks", get(list_tasks).post(create_tasks))
+        .route("/api/tasks/:id", patch(update_task).delete(delete_task))
         .route("/api/integrations", get(list_integrations))
         .route("/api/mcp", get(list_integrations).post(create_mcp_integration))
         .route(
@@ -3132,6 +3134,14 @@ fn build_today_briefing(rt: &AgentRuntime) -> TodayBriefingResponse {
         }
     }
 
+    let (pending_tasks, task_summary) = rt
+        .db
+        .list_tasks(&TaskQueryFilter {
+            limit: Some(8),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+
     TodayBriefingResponse {
         generated_at: now,
         pending_approvals,
@@ -3142,6 +3152,191 @@ fn build_today_briefing(rt: &AgentRuntime) -> TodayBriefingResponse {
         recent_wiki_pages,
         uncompiled_raw_count,
         latest_briefing,
+        pending_tasks,
+        task_summary,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TasksQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    overdue_only: bool,
+    #[serde(default)]
+    no_due_date: bool,
+    #[serde(default)]
+    due_before: Option<String>,
+    #[serde(default)]
+    due_after: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_tasks(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<TasksQuery>,
+) -> impl IntoResponse {
+    let due_before = match q.due_before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_task_timestamp(raw) {
+            Ok(dt) => Some(dt),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid due_before: {err}") })),
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let due_after = match q.due_after.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_task_timestamp(raw) {
+            Ok(dt) => Some(dt),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid due_after: {err}") })),
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+
+    let filter = TaskQueryFilter {
+        status: q.status,
+        overdue_only: q.overdue_only,
+        due_before,
+        due_after,
+        no_due_date: q.no_due_date,
+        priority: q.priority,
+        project: q.project,
+        tag: q.tag,
+        search: q.search,
+        limit: q.limit.map(|l| l.clamp(1, 500)),
+    };
+
+    match rt.db.list_tasks(&filter) {
+        Ok((tasks, summary)) => (
+            StatusCode::OK,
+            Json(json!({ "summary": summary, "tasks": tasks })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_tasks(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<CreateTasksRequest>,
+) -> impl IntoResponse {
+    let items = req.into_items();
+    if items.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "at least one task item is required" })),
+        )
+            .into_response();
+    }
+
+    let mut created = Vec::with_capacity(items.len());
+    for item in &items {
+        match rt.db.create_task(item) {
+            Ok(record) => created.push(record),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response()
+            }
+        }
+    }
+
+    let _ = rt.bus.publish(BusEvent::new(
+        "task.created",
+        EventKind::TaskUpdated,
+        None,
+        None,
+        None,
+        CorrelationContext::root(),
+        json!({ "action": "created", "count": created.len(), "tasks": &created }),
+    ));
+
+    (StatusCode::OK, Json(json!({ "created": created }))).into_response()
+}
+
+async fn update_task(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+    Json(patch): Json<UpdateTaskRequest>,
+) -> impl IntoResponse {
+    match rt.db.update_task(&id, &patch) {
+        Ok(Some(updated)) => {
+            let _ = rt.bus.publish(BusEvent::new(
+                format!("task.{}.updated", updated.id),
+                EventKind::TaskUpdated,
+                None,
+                updated.source_thread_id.clone(),
+                None,
+                CorrelationContext::root(),
+                json!({ "action": "updated", "task": &updated }),
+            ));
+            (StatusCode::OK, Json(json!(updated))).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("task `{id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_task(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match rt.db.delete_task(&id) {
+        Ok(true) => {
+            let _ = rt.bus.publish(BusEvent::new(
+                format!("task.{id}.deleted"),
+                EventKind::TaskUpdated,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "action": "deleted", "id": id }),
+            ));
+            (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("task `{id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -3161,9 +3356,10 @@ async fn generate_today_briefing(State(rt): State<Arc<AgentRuntime>>) -> impl In
             Some(format!(
                 "Prepare my concise morning briefing for today.\n\
                  1. Read `{root_dir}/index.md` and skim the most relevant/recent pages in my Personal Knowledge Base (`{root_dir}/wiki/`, recent `{root_dir}/raw/` notes).\n\
-                 2. Use `jarvis_review_traces` / `jarvis_list_threads` (if available) to review automation runs from the last 24–48h, highlighting failures.\n\
-                 3. Use `jarvis_list_pending_gates` to surface pending approvals or questions waiting on me.\n\
-                 Reply in Markdown with sections: **Top Priorities**, **Automation Activity**, **Needs Your Attention**, **From Your Knowledge Base**. Keep it under 300 words."
+                 2. Use `jarvis_list_tasks` to summarize overdue and due-today tasks (plus top-priority open items).\n\
+                 3. Use `jarvis_review_traces` / `jarvis_list_threads` (if available) to review automation runs from the last 24–48h, highlighting failures.\n\
+                 4. Use `jarvis_list_pending_gates` to surface pending approvals or questions waiting on me.\n\
+                 Reply in Markdown with sections: **Top Priorities**, **Tasks & Deadlines**, **Automation Activity**, **Needs Your Attention**, **From Your Knowledge Base**. Keep it under 300 words."
             )),
         )
     };
@@ -7418,6 +7614,141 @@ mod tests {
         assert!(content.contains("Build Today + Wiki backend"));
         assert!(content.contains("Landed /api/today and /api/kb/capture"));
         assert!(content.contains(&format!("source: \"swarm:{}\"", swarm.id)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tasks_rest_api_and_today_briefing_integration() {
+        let (app, _rt, dir) = build_test_router(None);
+
+        // Create tasks via POST /api/tasks (batch)
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tasks": [
+                                { "title": "Ship release notes", "priority": "high", "due_at": "2026-01-01T09:00:00Z", "project": "Release" },
+                                { "title": "Organize bookmarks", "priority": "low" }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let create_body = axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created_json: serde_json::Value = serde_json::from_slice(&create_body).unwrap();
+        let created_arr = created_json["created"].as_array().unwrap();
+        assert_eq!(created_arr.len(), 2);
+        let first_id = created_arr[0]["id"].as_str().unwrap().to_string();
+
+        // Single task via POST /api/tasks
+        let single_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Follow up with Alex" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_resp.status(), StatusCode::OK);
+
+        // GET /api/today includes pending_tasks and task_summary
+        let today_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/today")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(today_resp.status(), StatusCode::OK);
+        let today_body = axum::body::to_bytes(today_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let today_json: serde_json::Value = serde_json::from_slice(&today_body).unwrap();
+        assert_eq!(today_json["task_summary"]["open"], 3);
+        assert_eq!(today_json["task_summary"]["overdue"], 1);
+        assert_eq!(today_json["pending_tasks"].as_array().unwrap().len(), 3);
+
+        // PATCH /api/tasks/:id marks done
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/tasks/{first_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "status": "done" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_body = axum::body::to_bytes(patch_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let patched_json: serde_json::Value = serde_json::from_slice(&patch_body).unwrap();
+        assert_eq!(patched_json["status"], "done");
+        assert!(patched_json["completed_at"].is_string());
+
+        // GET /api/tasks?no_due_date=true
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/tasks?no_due_date=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list_json["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(list_json["summary"]["completed"], 1);
+
+        // DELETE /api/tasks/:id
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/tasks/{first_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_body = axum::body::to_bytes(del_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let del_json: serde_json::Value = serde_json::from_slice(&del_body).unwrap();
+        assert_eq!(del_json["deleted"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

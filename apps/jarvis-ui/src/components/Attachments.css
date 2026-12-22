@@ -1625,3 +1625,79 @@
     display: none;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Unified Assistant Turn Continuation & Bottom Action Strip
+   -------------------------------------------------------------------------- */
+
+.mc-assistant-turn.is-continuation {
+  padding-top: 0;
+  margin-top: -6px;
+}
+
+.mc-assistant-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  opacity: 0.78;
+  transition: opacity 0.14s ease;
+}
+
+.mc-assistant-turn:hover .mc-assistant-actions,
+.mc-assistant-actions:focus-within {
+  opacity: 1;
+}
+
+.mc-assistant-actions .mc-copy-btn {
+  margin-left: 0;
+  opacity: 1;
+}
+
+/* --------------------------------------------------------------------------
+   Compact Single-Line Composer Controls Bar (Desktop)
+   -------------------------------------------------------------------------- */
+
+.composer-footer.mc-composer-footer {
+  gap: 6px;
+  padding: 6px 10px 8px 10px;
+}
+
+.composer-footer.mc-composer-footer .mc-controls-left {
+  gap: 4px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.composer-footer.mc-composer-footer .mc-ctrl-pill {
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.composer-footer.mc-composer-footer .provider-switcher {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.composer-footer.mc-composer-footer .provider-pill {
+  height: 26px;
+  padding: 0 7px;
+  gap: 5px;
+  font-size: 11px;
+  max-width: 170px;
+}
+
+.composer-footer.mc-composer-footer .composer-tools-right {
+  gap: 4px;
+}
+
+@media (max-width: 680px) {
+  .composer-footer.mc-composer-footer .mc-controls-left {
+    flex-wrap: wrap;
+  }
+}

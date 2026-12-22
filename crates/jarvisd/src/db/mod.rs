@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use jarvis_core::{
     AgentUsageBreakdown, ApprovalRecord, ApprovalStatus, AttachmentRecord, BusEvent,
-    ClarificationRecord, ContextUsageSnapshot, CorrelationContext, DailyUsageBucket, EventKind,
-    ExternalThreadRecord, GlobalUsageResponse, MessageRecord, ModelUsageBreakdown, RunRecord,
-    RunStatus, SubagentRunRecord, SubagentToolCallRecord, SwarmMessageRecord, SwarmRecord,
-    SwarmWorkerRecord, ThreadRecord, ThreadUsageRankItem, ThreadUsageResponse,
-    UpdateThreadRequest, UsageSummary,
+    ClarificationRecord, ContextUsageSnapshot, CorrelationContext, CreateTaskItem,
+    DailyUsageBucket, EventKind, ExternalThreadRecord, GlobalUsageResponse, MessageRecord,
+    ModelUsageBreakdown, RunRecord, RunStatus, SubagentRunRecord, SubagentToolCallRecord,
+    SwarmMessageRecord, SwarmRecord, SwarmWorkerRecord, TaskListSummary, TaskRecord, ThreadRecord,
+    ThreadUsageRankItem, ThreadUsageResponse, UpdateTaskRequest, UpdateThreadRequest, UsageSummary,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,21 @@ pub struct EncryptedSecretRow {
     #[allow(dead_code)]
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskQueryFilter {
+    /// `"open"` (default: `todo`, `in_progress`, `waiting`), `"all"`, or an exact status.
+    pub status: Option<String>,
+    pub overdue_only: bool,
+    pub due_before: Option<DateTime<Utc>>,
+    pub due_after: Option<DateTime<Utc>>,
+    pub no_due_date: bool,
+    pub priority: Option<String>,
+    pub project: Option<String>,
+    pub tag: Option<String>,
+    pub search: Option<String>,
+    pub limit: Option<usize>,
 }
 
 pub struct Database {
@@ -2774,6 +2789,473 @@ impl Database {
         }
         Ok(out)
     }
+
+    // -----------------------------------------------------------------------
+    // Native Tasks & Smart Reminders
+    // -----------------------------------------------------------------------
+
+    pub fn create_task(&self, item: &CreateTaskItem) -> Result<TaskRecord> {
+        let title = item.title.trim();
+        if title.is_empty() {
+            anyhow::bail!("task title cannot be empty");
+        }
+        let now = Utc::now();
+        let priority = normalize_task_priority(item.priority.as_deref());
+        let due_at = match item.due_at.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => Some(parse_task_timestamp(s)?),
+            _ => None,
+        };
+        let remind_at = match item.remind_at.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => Some(parse_task_timestamp(s)?),
+            _ => None,
+        };
+        let project = item
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let tags = normalize_task_tags(&item.tags);
+        let notify_teams = item.notify_teams.unwrap_or(true);
+        let source_thread_id = item
+            .source_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let record = TaskRecord {
+            id: Uuid::new_v4().to_string(),
+            title: title.to_string(),
+            notes: item.notes.trim().to_string(),
+            status: "todo".to_string(),
+            priority,
+            due_at,
+            remind_at,
+            reminded_at: None,
+            project,
+            tags,
+            notify_teams,
+            source_thread_id,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        };
+
+        let tags_json = serde_json::to_string(&record.tags)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO tasks (
+                id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                project, tags_json, notify_teams, source_thread_id, created_at, updated_at, completed_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                record.id,
+                record.title,
+                record.notes,
+                record.status,
+                record.priority,
+                record.due_at.map(|d| d.to_rfc3339()),
+                record.remind_at.map(|d| d.to_rfc3339()),
+                record.reminded_at.map(|d| d.to_rfc3339()),
+                record.project,
+                tags_json,
+                if record.notify_teams { 1 } else { 0 },
+                record.source_thread_id,
+                record.created_at.to_rfc3339(),
+                record.updated_at.to_rfc3339(),
+                record.completed_at.map(|d| d.to_rfc3339()),
+            ],
+        )?;
+        Ok(record)
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<TaskRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                    project, tags_json, notify_teams, source_thread_id,
+                    created_at, updated_at, completed_at
+             FROM tasks
+             WHERE id = ?1",
+        )?;
+        let res = stmt.query_row(params![id], row_to_task).optional()?;
+        Ok(res)
+    }
+
+    fn load_all_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                    project, tags_json, notify_teams, source_thread_id,
+                    created_at, updated_at, completed_at
+             FROM tasks",
+        )?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_task_by_id_or_title(&self, id_or_query: &str) -> Result<Option<TaskRecord>> {
+        let needle = id_or_query.trim();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        if let Some(exact) = self.get_task(needle)? {
+            return Ok(Some(exact));
+        }
+
+        let all = self.load_all_tasks()?;
+        let lower = needle.to_ascii_lowercase();
+
+        // Case-insensitive exact title match (prefer open tasks first)
+        if let Some(found) = all
+            .iter()
+            .find(|t| is_open_task_status(&t.status) && t.title.to_ascii_lowercase() == lower)
+        {
+            return Ok(Some(found.clone()));
+        }
+        if let Some(found) = all
+            .iter()
+            .find(|t| t.title.to_ascii_lowercase() == lower)
+        {
+            return Ok(Some(found.clone()));
+        }
+
+        // Unique open substring match
+        let open_matches: Vec<&TaskRecord> = all
+            .iter()
+            .filter(|t| {
+                is_open_task_status(&t.status) && t.title.to_ascii_lowercase().contains(&lower)
+            })
+            .collect();
+        if open_matches.len() == 1 {
+            return Ok(Some(open_matches[0].clone()));
+        }
+
+        // Fallback: unique substring match across all tasks (e.g. reopening a done task)
+        if open_matches.is_empty() {
+            let all_matches: Vec<&TaskRecord> = all
+                .iter()
+                .filter(|t| t.title.to_ascii_lowercase().contains(&lower))
+                .collect();
+            if all_matches.len() == 1 {
+                return Ok(Some(all_matches[0].clone()));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn list_tasks(&self, filter: &TaskQueryFilter) -> Result<(Vec<TaskRecord>, TaskListSummary)> {
+        let all = self.load_all_tasks()?;
+        let now = Utc::now();
+        let today_local = Local::now().date_naive();
+
+        let mut summary = TaskListSummary::default();
+        for task in &all {
+            if task.status == "done" {
+                summary.completed += 1;
+            } else if is_open_task_status(&task.status) {
+                summary.open += 1;
+                match task.due_at {
+                    None => summary.no_due_date += 1,
+                    Some(due) => {
+                        if due < now {
+                            summary.overdue += 1;
+                        }
+                        if due.with_timezone(&Local).date_naive() == today_local {
+                            summary.due_today += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let status_filter = filter
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("open")
+            .to_ascii_lowercase();
+        let priority_filter = filter
+            .priority
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| normalize_task_priority(Some(p)));
+        let project_filter = filter
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let tag_filter = filter
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let search_filter = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut filtered: Vec<TaskRecord> = all
+            .into_iter()
+            .filter(|task| {
+                let status_ok = match status_filter.as_str() {
+                    "all" => true,
+                    "open" => is_open_task_status(&task.status),
+                    exact => {
+                        let norm = normalize_task_status(Some(exact));
+                        task.status == norm
+                    }
+                };
+                if !status_ok {
+                    return false;
+                }
+                if filter.overdue_only
+                    && !(is_open_task_status(&task.status)
+                        && task.due_at.is_some_and(|due| due < now))
+                {
+                    return false;
+                }
+                if filter.no_due_date && task.due_at.is_some() {
+                    return false;
+                }
+                if let Some(before) = filter.due_before {
+                    if !task.due_at.is_some_and(|due| due <= before) {
+                        return false;
+                    }
+                }
+                if let Some(after) = filter.due_after {
+                    if !task.due_at.is_some_and(|due| due >= after) {
+                        return false;
+                    }
+                }
+                if let Some(ref prio) = priority_filter {
+                    if &task.priority != prio {
+                        return false;
+                    }
+                }
+                if let Some(ref proj) = project_filter {
+                    if !task
+                        .project
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase() == *proj)
+                    {
+                        return false;
+                    }
+                }
+                if let Some(ref tag) = tag_filter {
+                    if !task.tags.iter().any(|t| t.to_ascii_lowercase() == *tag) {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = search_filter {
+                    let hit = task.title.to_ascii_lowercase().contains(q)
+                        || task.notes.to_ascii_lowercase().contains(q)
+                        || task
+                            .project
+                            .as_deref()
+                            .is_some_and(|p| p.to_ascii_lowercase().contains(q))
+                        || task
+                            .tags
+                            .iter()
+                            .any(|t| t.to_ascii_lowercase().contains(q));
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        filtered.sort_by(|a, b| {
+            let due_cmp = match (a.due_at, b.due_at) {
+                (Some(da), Some(db)) => da.cmp(&db),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            if due_cmp != std::cmp::Ordering::Equal {
+                return due_cmp;
+            }
+            let prio_cmp = task_priority_rank(&a.priority).cmp(&task_priority_rank(&b.priority));
+            if prio_cmp != std::cmp::Ordering::Equal {
+                return prio_cmp;
+            }
+            b.created_at.cmp(&a.created_at)
+        });
+
+        if let Some(limit) = filter.limit {
+            filtered.truncate(limit);
+        }
+
+        Ok((filtered, summary))
+    }
+
+    pub fn update_task(&self, id: &str, patch: &UpdateTaskRequest) -> Result<Option<TaskRecord>> {
+        let Some(mut current) = self.get_task(id)? else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+
+        if let Some(title) = patch.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            current.title = title.to_string();
+        }
+        if let Some(notes) = patch.notes.as_deref() {
+            current.notes = notes.trim().to_string();
+        }
+        if let Some(priority) = patch.priority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            current.priority = normalize_task_priority(Some(priority));
+        }
+        if let Some(project) = patch.project.as_deref() {
+            let trimmed = project.trim();
+            current.project = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(tags) = patch.tags.as_ref() {
+            current.tags = normalize_task_tags(tags);
+        }
+        if let Some(notify_teams) = patch.notify_teams {
+            current.notify_teams = notify_teams;
+        }
+        if let Some(due_raw) = patch.due_at.as_deref() {
+            let trimmed = due_raw.trim();
+            if trimmed.is_empty() {
+                current.due_at = None;
+            } else {
+                let parsed = parse_task_timestamp(trimmed)?;
+                if current.due_at != Some(parsed) {
+                    current.due_at = Some(parsed);
+                    current.reminded_at = None;
+                }
+            }
+        }
+        if let Some(remind_raw) = patch.remind_at.as_deref() {
+            let trimmed = remind_raw.trim();
+            if trimmed.is_empty() {
+                current.remind_at = None;
+            } else {
+                let parsed = parse_task_timestamp(trimmed)?;
+                if current.remind_at != Some(parsed) {
+                    current.remind_at = Some(parsed);
+                    current.reminded_at = None;
+                }
+            }
+        }
+        if let Some(snooze_mins) = patch.snooze_minutes {
+            if snooze_mins > 0 {
+                current.remind_at = Some(now + ChronoDuration::minutes(snooze_mins));
+                current.reminded_at = None;
+            }
+        }
+        if let Some(status_raw) = patch.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let new_status = normalize_task_status(Some(status_raw));
+            if matches!(new_status.as_str(), "done" | "canceled") {
+                if current.completed_at.is_none() || current.status != new_status {
+                    current.completed_at = Some(now);
+                }
+            } else {
+                current.completed_at = None;
+            }
+            current.status = new_status;
+        }
+
+        current.updated_at = now;
+        let tags_json = serde_json::to_string(&current.tags)?;
+
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE tasks
+             SET title = ?1,
+                 notes = ?2,
+                 status = ?3,
+                 priority = ?4,
+                 due_at = ?5,
+                 remind_at = ?6,
+                 reminded_at = ?7,
+                 project = ?8,
+                 tags_json = ?9,
+                 notify_teams = ?10,
+                 updated_at = ?11,
+                 completed_at = ?12
+             WHERE id = ?13",
+            params![
+                current.title,
+                current.notes,
+                current.status,
+                current.priority,
+                current.due_at.map(|d| d.to_rfc3339()),
+                current.remind_at.map(|d| d.to_rfc3339()),
+                current.reminded_at.map(|d| d.to_rfc3339()),
+                current.project,
+                tags_json,
+                if current.notify_teams { 1 } else { 0 },
+                current.updated_at.to_rfc3339(),
+                current.completed_at.map(|d| d.to_rfc3339()),
+                id,
+            ],
+        )?;
+
+        Ok(Some(current))
+    }
+
+    pub fn delete_task(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let changed = conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_due_task_reminders(&self, now: DateTime<Utc>) -> Result<Vec<TaskRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                    project, tags_json, notify_teams, source_thread_id,
+                    created_at, updated_at, completed_at
+             FROM tasks
+             WHERE status NOT IN ('done', 'canceled')
+               AND reminded_at IS NULL
+               AND (remind_at IS NOT NULL OR due_at IS NOT NULL)",
+        )?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let mut due = Vec::new();
+        for r in rows {
+            let task = r?;
+            let is_due = match (task.remind_at, task.due_at) {
+                (Some(remind_at), _) => remind_at <= now,
+                (None, Some(due_at)) => due_at <= now,
+                (None, None) => false,
+            };
+            if is_due {
+                due.push(task);
+            }
+        }
+        due.sort_by_key(|t| t.remind_at.or(t.due_at));
+        Ok(due)
+    }
+
+    pub fn mark_task_reminded(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let ts = now.to_rfc3339();
+        conn.execute(
+            "UPDATE tasks SET reminded_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![ts, id],
+        )?;
+        Ok(())
+    }
 }
 
 fn apply_additive_migrations(conn: &Connection) -> Result<()> {
@@ -2998,7 +3480,26 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_swarm_messages_swarm_seq
             ON swarm_messages (swarm_id, seq ASC);
         CREATE INDEX IF NOT EXISTS idx_swarms_coordinator_thread
-            ON swarms (coordinator_thread_id, updated_at DESC);",
+            ON swarms (coordinator_thread_id, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'todo',
+            priority TEXT NOT NULL DEFAULT 'medium',
+            due_at TEXT,
+            remind_at TEXT,
+            reminded_at TEXT,
+            project TEXT,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            notify_teams INTEGER NOT NULL DEFAULT 1,
+            source_thread_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_tasks_status_due ON tasks(status, due_at);
+        CREATE INDEX IF NOT EXISTS idx_tasks_remind ON tasks(status, remind_at, reminded_at);",
     )?;
 
     ensure_column(
@@ -3747,6 +4248,135 @@ pub fn sanitize_llm_thread_title(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+fn row_to_task(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let due_str: Option<String> = row.get(5)?;
+    let remind_str: Option<String> = row.get(6)?;
+    let reminded_str: Option<String> = row.get(7)?;
+    let tags_json: String = row.get(9)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let notify_teams_int: i64 = row.get(10)?;
+    let created_at = parse_dt(&row.get::<_, String>(12)?);
+    let updated_at = parse_dt(&row.get::<_, String>(13)?);
+    let completed_str: Option<String> = row.get(14)?;
+
+    Ok(TaskRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        notes: row.get(2)?,
+        status: row.get(3)?,
+        priority: row.get(4)?,
+        due_at: due_str.as_deref().map(parse_dt),
+        remind_at: remind_str.as_deref().map(parse_dt),
+        reminded_at: reminded_str.as_deref().map(parse_dt),
+        project: row.get(8)?,
+        tags,
+        notify_teams: notify_teams_int != 0,
+        source_thread_id: row.get(11)?,
+        created_at,
+        updated_at,
+        completed_at: completed_str.as_deref().map(parse_dt),
+    })
+}
+
+pub fn parse_task_timestamp(raw: &str) -> Result<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("timestamp cannot be empty");
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = date
+            .and_hms_opt(9, 0, 0)
+            .ok_or_else(|| anyhow::anyhow!("invalid date `{trimmed}`"))?;
+        let local_dt = Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&naive).latest())
+            .ok_or_else(|| anyhow::anyhow!("could not resolve local time for `{trimmed}`"))?;
+        return Ok(local_dt.with_timezone(&Utc));
+    }
+    for fmt in &[
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            if let Some(local_dt) = Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&naive).latest())
+            {
+                return Ok(local_dt.with_timezone(&Utc));
+            }
+        }
+    }
+    anyhow::bail!(
+        "invalid timestamp `{trimmed}` (expected RFC3339 like 2026-12-22T15:00:00+05:30 or YYYY-MM-DD)"
+    )
+}
+
+fn normalize_task_status(raw: Option<&str>) -> String {
+    match raw
+        .map(str::trim)
+        .unwrap_or("todo")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "in_progress" | "in-progress" | "in progress" | "doing" => "in_progress".to_string(),
+        "waiting" | "blocked" | "on_hold" => "waiting".to_string(),
+        "done" | "completed" | "complete" => "done".to_string(),
+        "canceled" | "cancelled" => "canceled".to_string(),
+        _ => "todo".to_string(),
+    }
+}
+
+fn normalize_task_priority(raw: Option<&str>) -> String {
+    match raw
+        .map(str::trim)
+        .unwrap_or("medium")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "urgent" | "critical" | "p0" => "urgent".to_string(),
+        "high" | "p1" => "high".to_string(),
+        "low" | "p3" => "low".to_string(),
+        _ => "medium".to_string(),
+    }
+}
+
+fn normalize_task_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn is_open_task_status(status: &str) -> bool {
+    !matches!(status, "done" | "canceled")
+}
+
+fn task_priority_rank(priority: &str) -> u8 {
+    match priority {
+        "urgent" => 0,
+        "high" => 1,
+        "medium" => 2,
+        "low" => 3,
+        _ => 4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4489,6 +5119,215 @@ mod tests {
         assert_eq!(usage.top_threads[0].thread_id, deleted_thread.id);
         assert_eq!(usage.top_threads[0].title, "Delete Me (deleted)");
         assert_eq!(usage.top_threads[0].total_tokens, 6_000);
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn tasks_crud_filtering_summary_and_reminders() {
+        let path = temp_db_path("tasks-engine");
+        let db = Database::open(&path).expect("open temp db");
+
+        let past_due = (Utc::now() - ChronoDuration::hours(2)).to_rfc3339();
+        let future_due = (Utc::now() + ChronoDuration::hours(6)).to_rfc3339();
+        let today_date_only = Local::now().format("%Y-%m-%d").to_string();
+
+        // Bulk creation: RFC3339 overdue, YYYY-MM-DD date-only, future due, and no due date
+        let t_overdue = db
+            .create_task(&CreateTaskItem {
+                title: "Submit quarterly report".to_string(),
+                notes: "Send to finance".to_string(),
+                priority: Some("urgent".to_string()),
+                due_at: Some(past_due),
+                remind_at: None,
+                project: Some("Finance".to_string()),
+                tags: vec!["q4".to_string(), "finance".to_string()],
+                notify_teams: Some(true),
+                source_thread_id: Some("thread-1".to_string()),
+            })
+            .expect("create overdue task");
+        assert_eq!(t_overdue.status, "todo");
+        assert_eq!(t_overdue.priority, "urgent");
+        assert!(t_overdue.due_at.is_some());
+
+        let t_date_only = db
+            .create_task(&CreateTaskItem {
+                title: "Review PR #42".to_string(),
+                notes: String::new(),
+                priority: Some("high".to_string()),
+                due_at: Some(today_date_only),
+                remind_at: Some(future_due),
+                project: Some("Jarvis".to_string()),
+                tags: vec!["code-review".to_string()],
+                notify_teams: Some(false),
+                source_thread_id: None,
+            })
+            .expect("create date-only task");
+        assert!(t_date_only.due_at.is_some());
+        assert!(!t_date_only.notify_teams);
+
+        let t_no_due = db
+            .create_task(&CreateTaskItem {
+                title: "Clean up backlog".to_string(),
+                notes: "Triage old tickets".to_string(),
+                priority: Some("low".to_string()),
+                due_at: None,
+                remind_at: None,
+                project: Some("Jarvis".to_string()),
+                tags: vec![],
+                notify_teams: None,
+                source_thread_id: None,
+            })
+            .expect("create no-due task");
+        assert!(t_no_due.due_at.is_none());
+        assert!(t_no_due.notify_teams);
+
+        // Filtering & summary
+        let (open_tasks, summary) = db
+            .list_tasks(&TaskQueryFilter::default())
+            .expect("list open tasks");
+        assert_eq!(open_tasks.len(), 3);
+        assert_eq!(summary.open, 3);
+        assert_eq!(summary.no_due_date, 1);
+        assert!(summary.overdue >= 1);
+        assert_eq!(summary.completed, 0);
+        // Overdue / earliest due_at comes first, no-due-date last
+        assert_eq!(open_tasks[2].id, t_no_due.id);
+
+        let (overdue_list, _) = db
+            .list_tasks(&TaskQueryFilter {
+                overdue_only: true,
+                ..Default::default()
+            })
+            .expect("list overdue");
+        assert!(overdue_list.iter().any(|t| t.id == t_overdue.id));
+        assert!(!overdue_list.iter().any(|t| t.id == t_no_due.id));
+
+        let (no_due_list, _) = db
+            .list_tasks(&TaskQueryFilter {
+                no_due_date: true,
+                ..Default::default()
+            })
+            .expect("list no due date");
+        assert_eq!(no_due_list.len(), 1);
+        assert_eq!(no_due_list[0].id, t_no_due.id);
+
+        let (proj_list, _) = db
+            .list_tasks(&TaskQueryFilter {
+                project: Some("jarvis".to_string()),
+                ..Default::default()
+            })
+            .expect("list by project");
+        assert_eq!(proj_list.len(), 2);
+
+        let (search_list, _) = db
+            .list_tasks(&TaskQueryFilter {
+                search: Some("quarterly".to_string()),
+                ..Default::default()
+            })
+            .expect("list by search");
+        assert_eq!(search_list.len(), 1);
+        assert_eq!(search_list[0].id, t_overdue.id);
+
+        // Lookup by ID, exact title, and unique substring
+        assert_eq!(
+            db.find_task_by_id_or_title(&t_overdue.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            t_overdue.id
+        );
+        assert_eq!(
+            db.find_task_by_id_or_title("review pr #42")
+                .unwrap()
+                .unwrap()
+                .id,
+            t_date_only.id
+        );
+        assert_eq!(
+            db.find_task_by_id_or_title("backlog")
+                .unwrap()
+                .unwrap()
+                .id,
+            t_no_due.id
+        );
+
+        // Due reminders: t_overdue has due_at <= now and no remind_at, so it's due!
+        // t_date_only has remind_at in the future, so NOT due yet!
+        let now = Utc::now();
+        let due_reminders = db.list_due_task_reminders(now).expect("due reminders");
+        assert_eq!(due_reminders.len(), 1);
+        assert_eq!(due_reminders[0].id, t_overdue.id);
+
+        // Mark reminded -> no longer returned
+        db.mark_task_reminded(&t_overdue.id, now)
+            .expect("mark reminded");
+        assert!(db.list_due_task_reminders(now).unwrap().is_empty());
+
+        // Snooze resets reminded_at and sets remind_at in the future
+        let snoozed = db
+            .update_task(
+                &t_overdue.id,
+                &UpdateTaskRequest {
+                    snooze_minutes: Some(30),
+                    ..Default::default()
+                },
+            )
+            .expect("snooze")
+            .expect("exists");
+        assert!(snoozed.reminded_at.is_none());
+        assert!(snoozed.remind_at.unwrap() > now);
+        assert!(db.list_due_task_reminders(now).unwrap().is_empty());
+        assert_eq!(
+            db.list_due_task_reminders(now + ChronoDuration::minutes(31))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Marking done sets completed_at and excludes task from reminders
+        let done_task = db
+            .update_task(
+                &t_overdue.id,
+                &UpdateTaskRequest {
+                    status: Some("done".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("mark done")
+            .expect("exists");
+        assert_eq!(done_task.status, "done");
+        assert!(done_task.completed_at.is_some());
+        assert!(db
+            .list_due_task_reminders(now + ChronoDuration::hours(2))
+            .unwrap()
+            .is_empty());
+
+        let (_, updated_summary) = db
+            .list_tasks(&TaskQueryFilter::default())
+            .expect("summary after done");
+        assert_eq!(updated_summary.open, 2);
+        assert_eq!(updated_summary.completed, 1);
+
+        // Reopening clears completed_at
+        let reopened = db
+            .update_task(
+                &t_overdue.id,
+                &UpdateTaskRequest {
+                    status: Some("todo".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("reopen")
+            .expect("exists");
+        assert!(reopened.completed_at.is_none());
+
+        // Delete
+        assert!(db.delete_task(&t_no_due.id).expect("delete"));
+        assert!(!db.delete_task(&t_no_due.id).expect("delete twice"));
 
         drop(db);
         let _ = fs::remove_file(&path);

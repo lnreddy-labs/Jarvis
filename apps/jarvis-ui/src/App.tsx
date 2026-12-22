@@ -37,6 +37,7 @@ import {
   notifyJarvisEvent,
   requestNotificationPermissionIfNeeded,
 } from "./lib/notifications";
+import { emitToast } from "./lib/toast";
 import type {
   A2ATaskRecord,
   AccountQuotaResponse,
@@ -61,6 +62,7 @@ import type {
   StandingRule,
   SubagentRunRecord,
   SwarmRecord,
+  TaskRecord,
   ThreadRecord,
   ThreadUsageResponse,
   ThreadWorkspacePatch,
@@ -790,6 +792,8 @@ export const App: React.FC = () => {
           evt.kind === "swarm_updated" ||
           evt.kind === "swarm_worker_updated" ||
           evt.kind === "swarm_message_posted" ||
+          evt.kind === "task_updated" ||
+          evt.kind === "task_reminder_due" ||
           (evt.kind === "custom_topic" &&
             (evt.topic === "control_plane.kb_updated" ||
               evt.topic === "control_plane.memory_updated"))
@@ -942,6 +946,44 @@ export const App: React.FC = () => {
             body,
             onClick: () => navigateFromNotification(sourceKind, targetTid, payload?.tab),
           });
+          return;
+        }
+
+        if (evt.kind === "task_reminder_due") {
+          const payload = evt.payload as { task?: TaskRecord } | null;
+          const task = payload?.task;
+          const title = `Reminder: ${task?.title ?? "Pending Task"}`;
+          const detail = task?.notes?.trim()
+            ? task.notes.slice(0, 120)
+            : task?.due_at
+              ? `Due ${new Date(task.due_at).toLocaleString()}`
+              : "Scheduled task reminder";
+          emitToast({
+            kind: "info",
+            title,
+            detail,
+            durationMs: 8000,
+          });
+          notifyJarvisEvent({
+            key: buildNotificationDedupeKey(
+              "task_reminder_due",
+              task?.source_thread_id ?? tid,
+              task?.id ?? evt.id,
+              evt.id
+            ),
+            title,
+            body: detail,
+            onClick: () =>
+              navigateFromNotification(
+                "task_reminder_due",
+                task?.source_thread_id ?? tid ?? null,
+                "today"
+              ),
+          });
+          return;
+        }
+
+        if (evt.kind === "task_updated") {
           return;
         }
 

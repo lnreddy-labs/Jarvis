@@ -204,6 +204,8 @@ export type EventKind =
   | "a2a_task_updated"
   | "notification_dispatched"
   | "inbox_event_received"
+  | "task_updated"
+  | "task_reminder_due"
   | "custom_topic"
   | (string & {});
 
@@ -1269,6 +1271,48 @@ export interface TodayBriefingDigest {
   content?: string | null;
 }
 
+export type TaskStatus = "todo" | "in_progress" | "waiting" | "done" | "canceled";
+export type TaskPriority = "urgent" | "high" | "medium" | "low";
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  notes: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  due_at?: string | null;
+  remind_at?: string | null;
+  reminded_at?: string | null;
+  project?: string | null;
+  tags: string[];
+  notify_teams: boolean;
+  source_thread_id?: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string | null;
+}
+
+export interface TaskListSummary {
+  open: number;
+  overdue: number;
+  due_today: number;
+  no_due_date: number;
+  completed: number;
+}
+
+export interface UpdateTaskRequest {
+  title?: string;
+  notes?: string;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  due_at?: string;
+  remind_at?: string;
+  snooze_minutes?: number;
+  project?: string;
+  tags?: string[];
+  notify_teams?: boolean;
+}
+
 export interface TodayBriefingResponse {
   generated_at: string;
   pending_approvals: ApprovalRecord[];
@@ -1279,6 +1323,8 @@ export interface TodayBriefingResponse {
   recent_wiki_pages: TodayWikiPulseItem[];
   uncompiled_raw_count: number;
   latest_briefing: TodayBriefingDigest;
+  pending_tasks?: TaskRecord[];
+  task_summary?: TaskListSummary;
 }
 
 export interface CaptureToWikiRequest {

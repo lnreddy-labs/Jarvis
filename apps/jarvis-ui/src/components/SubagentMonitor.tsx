@@ -217,11 +217,7 @@ const SubagentToolStepsBatch: React.FC<{
         .find((c) => c.status === "running") ?? null,
     [calls]
   );
-  const [open, setOpen] = useState(Boolean(activeTool));
-
-  useEffect(() => {
-    if (activeTool) setOpen(true);
-  }, [activeTool]);
+  const [open, setOpen] = useState(false);
 
   const previewNames = useMemo(() => {
     const names: string[] = [];

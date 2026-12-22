@@ -55,6 +55,8 @@ pub enum EventKind {
     ContextUpdated,
     NotificationDispatched,
     InboxEventReceived,
+    TaskUpdated,
+    TaskReminderDue,
     CustomTopic,
 }
 

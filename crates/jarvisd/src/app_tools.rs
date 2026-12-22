@@ -1,4 +1,4 @@
-use crate::db::CreateThreadOptions;
+use crate::db::{parse_task_timestamp, CreateThreadOptions, TaskQueryFilter};
 use crate::harness::HarnessCustomToolSpec;
 use crate::mcp_store::probe_mcp_server;
 use crate::runtime::AgentRuntime;
@@ -7,8 +7,9 @@ use anyhow::{anyhow, Result};
 use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
     AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, ApprovalStatus, BusEvent,
-    CorrelationContext, CreateSwarmRequest, EventKind, MergeSwarmWorktreeRequest, RunRecord,
-    RunStatus, TriggerSpec, UpdateThreadRequest,
+    CorrelationContext, CreateSwarmRequest, CreateTaskItem, CreateTasksRequest, EventKind,
+    MergeSwarmWorktreeRequest, RunRecord, RunStatus, TriggerSpec, UpdateTaskRequest,
+    UpdateThreadRequest,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -47,6 +48,7 @@ const READ_AND_MEMORY_TOOLS: &[&str] = &[
     "jarvis_swarm_read_worker",
     "jarvis_swarm_worktree_diff",
     "jarvis_swarm_post",
+    "jarvis_list_tasks",
 ];
 
 /// Returns all Jarvis native control-plane & memory/KB tool specs available to the given agent.
@@ -1209,6 +1211,108 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
             true,
             false,
         ),
+        // ---- Native Tasks & Smart Reminders ----
+        spec(
+            "jarvis_create_tasks",
+            "Create Tasks",
+            "Create one or more personal tasks/to-dos with optional due dates, smart reminders, priority, project, and tags. Accepts either `{ tasks: [...] }` for bulk capture or a single top-level `{ title, ... }` object. Use this instead of creating AGENT.md automations for personal tasks and reminders.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "List of tasks to create in bulk.",
+                        "items": {
+                            "type": "object",
+                            "required": ["title"],
+                            "properties": {
+                                "title": { "type": "string", "description": "Short, actionable task title." },
+                                "notes": { "type": "string", "description": "Optional details or context." },
+                                "priority": { "type": "string", "enum": ["urgent", "high", "medium", "low"] },
+                                "due_at": { "type": "string", "description": "Optional due timestamp (RFC-3339 with local offset or YYYY-MM-DD)." },
+                                "remind_at": { "type": "string", "description": "Optional explicit reminder timestamp (RFC-3339 with local offset or YYYY-MM-DD). Defaults to due_at if omitted." },
+                                "project": { "type": "string", "description": "Optional project/area name." },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "notify_teams": { "type": "boolean", "description": "Whether to also send a Microsoft Teams reminder when due (default true)." }
+                            }
+                        }
+                    },
+                    "title": { "type": "string", "description": "Single-task shorthand: task title." },
+                    "notes": { "type": "string" },
+                    "priority": { "type": "string", "enum": ["urgent", "high", "medium", "low"] },
+                    "due_at": { "type": "string" },
+                    "remind_at": { "type": "string" },
+                    "project": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "notify_teams": { "type": "boolean" }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_list_tasks",
+            "List Tasks",
+            "Query and filter native Jarvis tasks (open, overdue, due today, no due date, by priority/project/tag/search) and return accurate summary counts.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "description": "Filter by status: 'open' (default: todo, in_progress, waiting), 'all', 'todo', 'in_progress', 'waiting', 'done', or 'canceled'."
+                    },
+                    "overdue_only": { "type": "boolean", "description": "If true, only return open tasks whose due_at is in the past." },
+                    "due_before": { "type": "string", "description": "Return tasks due on or before this timestamp (RFC-3339 or YYYY-MM-DD)." },
+                    "due_after": { "type": "string", "description": "Return tasks due on or after this timestamp (RFC-3339 or YYYY-MM-DD)." },
+                    "no_due_date": { "type": "boolean", "description": "If true, only return tasks with no due_at." },
+                    "priority": { "type": "string", "enum": ["urgent", "high", "medium", "low"] },
+                    "project": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "search": { "type": "string", "description": "Case-insensitive substring search across title, notes, project, and tags." },
+                    "limit": { "type": "integer", "description": "Maximum number of tasks to return (default 50)." }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_update_task",
+            "Update Task",
+            "Update, complete, reopen, reschedule, or snooze an existing task by its ID or title.",
+            json!({
+                "type": "object",
+                "required": ["id_or_title"],
+                "properties": {
+                    "id_or_title": { "type": "string", "description": "Exact task ID, exact title, or unique open title substring." },
+                    "title": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "status": { "type": "string", "enum": ["todo", "in_progress", "waiting", "done", "canceled"] },
+                    "priority": { "type": "string", "enum": ["urgent", "high", "medium", "low"] },
+                    "due_at": { "type": "string", "description": "New due timestamp (RFC-3339 or YYYY-MM-DD), or empty string '' to clear." },
+                    "remind_at": { "type": "string", "description": "New reminder timestamp (RFC-3339 or YYYY-MM-DD), or empty string '' to clear." },
+                    "snooze_minutes": { "type": "integer", "description": "Snooze reminder by N minutes from now (resets reminded_at)." },
+                    "project": { "type": "string", "description": "New project name, or empty string '' to clear." },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "notify_teams": { "type": "boolean" }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_delete_task",
+            "Delete Task",
+            "Permanently delete a task by its ID or title.",
+            json!({
+                "type": "object",
+                "required": ["id_or_title"],
+                "properties": {
+                    "id_or_title": { "type": "string", "description": "Exact task ID, exact title, or unique open title substring." }
+                }
+            }),
+            true,
+            false,
+        ),
     ]
 }
 
@@ -1259,6 +1363,10 @@ pub async fn execute_app_tool(
         "jarvis_swarm_worktree_diff" => tool_swarm_worktree_diff(rt, args),
         "jarvis_swarm_merge_worktree" => tool_swarm_merge_worktree(rt, args).await,
         "jarvis_swarm_set_worker_model" => tool_swarm_set_worker_model(rt, args).await,
+        "jarvis_create_tasks" => tool_create_tasks(rt, ctx, args),
+        "jarvis_list_tasks" => tool_list_tasks(rt, args),
+        "jarvis_update_task" => tool_update_task(rt, ctx, args),
+        "jarvis_delete_task" => tool_delete_task(rt, ctx, args),
         other => Err(anyhow!("unknown Jarvis app tool `{other}`")),
     }
 }
@@ -3700,6 +3808,146 @@ async fn tool_swarm_set_worker_model(rt: &Arc<AgentRuntime>, args: &Value) -> Re
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Native Tasks & Smart Reminders Tools
+// ---------------------------------------------------------------------------
+
+fn emit_task_updated(rt: &AgentRuntime, ctx: &AppToolContext, action: &str, payload: Value) {
+    let _ = rt.bus.publish(BusEvent::new(
+        format!("task.{action}"),
+        EventKind::TaskUpdated,
+        Some(ctx.agent_id.clone()),
+        Some(ctx.thread_id.clone()),
+        Some(ctx.run_id.clone()),
+        ctx.correlation.clone(),
+        payload,
+    ));
+}
+
+fn tool_create_tasks(rt: &AgentRuntime, ctx: &AppToolContext, args: &Value) -> Result<Value> {
+    let req: CreateTasksRequest = serde_json::from_value(args.clone()).map_err(|err| {
+        anyhow!("invalid arguments for jarvis_create_tasks (expected `tasks: [...]` or `title`): {err}")
+    })?;
+    let mut items: Vec<CreateTaskItem> = req.into_items();
+    if items.is_empty() {
+        return Err(anyhow!("at least one task item is required"));
+    }
+
+    let mut created = Vec::with_capacity(items.len());
+    for item in &mut items {
+        if item
+            .source_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            item.source_thread_id = Some(ctx.thread_id.clone());
+        }
+        let record = rt.db.create_task(item)?;
+        created.push(record);
+    }
+
+    emit_task_updated(
+        rt,
+        ctx,
+        "created",
+        json!({ "action": "created", "count": created.len(), "tasks": &created }),
+    );
+
+    Ok(json!({
+        "count": created.len(),
+        "created": created,
+    }))
+}
+
+fn tool_list_tasks(rt: &AgentRuntime, args: &Value) -> Result<Value> {
+    let due_before = match opt_str(args, "due_before") {
+        Some(s) => Some(parse_task_timestamp(s)?),
+        None => None,
+    };
+    let due_after = match opt_str(args, "due_after") {
+        Some(s) => Some(parse_task_timestamp(s)?),
+        None => None,
+    };
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 200))
+        .or(Some(50));
+
+    let filter = TaskQueryFilter {
+        status: opt_str(args, "status").map(str::to_string),
+        overdue_only: opt_bool(args, "overdue_only").unwrap_or(false),
+        due_before,
+        due_after,
+        no_due_date: opt_bool(args, "no_due_date").unwrap_or(false),
+        priority: opt_str(args, "priority").map(str::to_string),
+        project: opt_str(args, "project").map(str::to_string),
+        tag: opt_str(args, "tag").map(str::to_string),
+        search: opt_str(args, "search").map(str::to_string),
+        limit,
+    };
+
+    let (tasks, summary) = rt.db.list_tasks(&filter)?;
+    Ok(json!({
+        "summary": summary,
+        "tasks": tasks,
+    }))
+}
+
+fn tool_update_task(rt: &AgentRuntime, ctx: &AppToolContext, args: &Value) -> Result<Value> {
+    let id_or_title = opt_str(args, "id_or_title")
+        .ok_or_else(|| anyhow!("`id_or_title` is required"))?;
+    let found = rt
+        .db
+        .find_task_by_id_or_title(id_or_title)?
+        .ok_or_else(|| anyhow!("no matching task found for `{id_or_title}`"))?;
+
+    let patch: UpdateTaskRequest = serde_json::from_value(args.clone())
+        .map_err(|err| anyhow!("invalid update fields for jarvis_update_task: {err}"))?;
+    let updated = rt
+        .db
+        .update_task(&found.id, &patch)?
+        .ok_or_else(|| anyhow!("task `{}` no longer exists", found.id))?;
+
+    emit_task_updated(
+        rt,
+        ctx,
+        "updated",
+        json!({ "action": "updated", "task": &updated }),
+    );
+
+    Ok(json!({
+        "task": updated,
+    }))
+}
+
+fn tool_delete_task(rt: &AgentRuntime, ctx: &AppToolContext, args: &Value) -> Result<Value> {
+    let id_or_title = opt_str(args, "id_or_title")
+        .ok_or_else(|| anyhow!("`id_or_title` is required"))?;
+    let found = rt
+        .db
+        .find_task_by_id_or_title(id_or_title)?
+        .ok_or_else(|| anyhow!("no matching task found for `{id_or_title}`"))?;
+
+    let deleted = rt.db.delete_task(&found.id)?;
+    if deleted {
+        emit_task_updated(
+            rt,
+            ctx,
+            "deleted",
+            json!({ "action": "deleted", "id": found.id, "title": found.title }),
+        );
+    }
+
+    Ok(json!({
+        "deleted": deleted,
+        "id": found.id,
+        "title": found.title,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4578,5 +4826,120 @@ mod tests {
         assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
         assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_merge_worktree"));
         assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_set_worker_model"));
+    }
+
+    #[tokio::test]
+    async fn task_tools_lifecycle_and_visibility() {
+        let (_dir, rt, ctx) = make_test_runtime();
+
+        // Bulk create via jarvis_create_tasks
+        let created = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_create_tasks",
+            &json!({
+                "tasks": [
+                    {
+                        "title": "Finalize Q4 budget",
+                        "priority": "high",
+                        "due_at": "2026-12-25",
+                        "project": "Finance",
+                        "tags": ["budget"]
+                    },
+                    {
+                        "title": "Buy coffee beans",
+                        "priority": "low"
+                    }
+                ]
+            }),
+        )
+        .await
+        .expect("bulk jarvis_create_tasks");
+        assert_eq!(created["count"], 2);
+        assert_eq!(created["created"][0]["source_thread_id"], ctx.thread_id);
+
+        // Single-task shorthand
+        let single = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_create_tasks",
+            &json!({
+                "title": "Call dentist",
+                "priority": "medium"
+            }),
+        )
+        .await
+        .expect("single jarvis_create_tasks");
+        assert_eq!(single["count"], 1);
+
+        // List tasks
+        let listed = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_list_tasks",
+            &json!({ "status": "open" }),
+        )
+        .await
+        .expect("jarvis_list_tasks");
+        assert_eq!(listed["summary"]["open"], 3);
+        assert_eq!(listed["summary"]["no_due_date"], 2);
+        assert_eq!(listed["tasks"].as_array().unwrap().len(), 3);
+
+        // Update by title substring (snooze + mark in_progress)
+        let updated = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_update_task",
+            &json!({
+                "id_or_title": "Q4 budget",
+                "status": "in_progress",
+                "snooze_minutes": 45
+            }),
+        )
+        .await
+        .expect("jarvis_update_task");
+        assert_eq!(updated["task"]["status"], "in_progress");
+        assert!(updated["task"]["remind_at"].is_string());
+
+        // Delete by title
+        let deleted = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_delete_task",
+            &json!({ "id_or_title": "Buy coffee beans" }),
+        )
+        .await
+        .expect("jarvis_delete_task");
+        assert_eq!(deleted["deleted"], true);
+
+        let after_delete = execute_app_tool(&rt, &ctx, "jarvis_list_tasks", &json!({}))
+            .await
+            .expect("list after delete");
+        assert_eq!(after_delete["summary"]["open"], 2);
+
+        // Verify tool visibility: jarvis gets all 4; specialists get jarvis_list_tasks
+        let jarvis_agent = rt.get_agent("jarvis").expect("jarvis");
+        let jarvis_tools: Vec<String> = harness_specs_for_agent(&jarvis_agent)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for name in [
+            "jarvis_create_tasks",
+            "jarvis_list_tasks",
+            "jarvis_update_task",
+            "jarvis_delete_task",
+        ] {
+            assert!(jarvis_tools.iter().any(|t| t == name), "missing {name}");
+        }
+
+        let mut specialist = jarvis_agent.clone();
+        specialist.meta.id = "daily-briefing".to_string();
+        specialist.meta.tools.clear();
+        let specialist_tools: Vec<String> = harness_specs_for_agent(&specialist)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(specialist_tools.iter().any(|t| t == "jarvis_list_tasks"));
+        assert!(!specialist_tools.iter().any(|t| t == "jarvis_delete_task"));
     }
 }

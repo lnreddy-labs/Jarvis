@@ -42,12 +42,15 @@ import type {
   SwarmRecord,
   SwarmWorkerRecord,
   SwarmWorktreeDiffResponse,
+  TaskListSummary,
+  TaskRecord,
   ThreadRecord,
   ThreadUsageResponse,
   ThreadWorkspacePatch,
   UpdateSettingsRequest,
   UpdateSwarmStatusRequest,
   UpdateSwarmWorkerModelRequest,
+  UpdateTaskRequest,
   UpsertAutomationRequest,
   UpsertMcpServerRequest,
   UpsertSecretRequest,
@@ -385,6 +388,34 @@ export class JarvisClient {
 
   generateTodayBriefing(): Promise<{ run: RunRecord; thread_id: string }> {
     return this.request("/api/today/briefing", { method: "POST", body: JSON.stringify({}) });
+  }
+
+  listTasks(params?: {
+    status?: string;
+    overdue_only?: boolean;
+    no_due_date?: boolean;
+    limit?: number;
+  }): Promise<{ summary: TaskListSummary; tasks: TaskRecord[] }> {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set("status", params.status);
+    if (params?.overdue_only !== undefined) qs.set("overdue_only", String(params.overdue_only));
+    if (params?.no_due_date !== undefined) qs.set("no_due_date", String(params.no_due_date));
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const query = qs.toString();
+    return this.request(`/api/tasks${query ? `?${query}` : ""}`);
+  }
+
+  updateTask(taskId: string, patch: UpdateTaskRequest): Promise<TaskRecord> {
+    return this.request(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  deleteTask(taskId: string): Promise<{ deleted: boolean; id: string }> {
+    return this.request(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: "DELETE",
+    });
   }
 
   captureToWiki(payload: CaptureToWikiRequest): Promise<CaptureToWikiResponse> {

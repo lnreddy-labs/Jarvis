@@ -3412,14 +3412,23 @@ impl AgentRuntime {
 
         let control_plane_block = format!(
             "\n\n## Session Context\n\
-             - Thread: `{}` (`{}`) | Mode: `{}` / `{}` | Date: `{}`\n\
+             - Thread: `{}` (`{}`) | Mode: `{}` / `{}` | Local time: `{}`\n\
              - Native `jarvis_*` control-plane tools are available (via tool search if deferred).",
             thread.id,
             thread.title,
             thread.agent_mode,
             thread.permission_mode,
-            Local::now().format("%Y-%m-%d %Z"),
+            Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
         );
+
+        let tasks_block = if agent.meta.id == "jarvis" {
+            "\n\n## Native Tasks & Reminders\n\
+             - Whenever the user shares pending work, to-dos, deadlines, or asks to track, query, update, snooze, or complete tasks/reminders, use `jarvis_create_tasks`, `jarvis_list_tasks`, `jarvis_update_task`, and `jarvis_delete_task` directly.\n\
+             - Do NOT create separate `AGENT.md` automations for normal personal tasks or reminders.\n\
+             - Use RFC-3339 timestamps with the current local timezone offset (from Local time above) for `due_at`/`remind_at`, or `YYYY-MM-DD` for date-only deadlines."
+        } else {
+            ""
+        };
 
         let delegation_block = if agent.meta.id == "jarvis" {
             let mut specialists: Vec<String> = {
@@ -3505,11 +3514,12 @@ impl AgentRuntime {
         };
 
         format!(
-            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}",
+            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}{}",
             agent.meta.name,
             agent.meta.id,
             agent.instructions,
             control_plane_block,
+            tasks_block,
             delegation_block,
             linked_swarms_block,
             kb_block,

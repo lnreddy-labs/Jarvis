@@ -941,6 +941,120 @@ pub struct TodayBriefingResponse {
     pub uncompiled_raw_count: usize,
     #[serde(default)]
     pub latest_briefing: TodayBriefingDigest,
+    #[serde(default)]
+    pub pending_tasks: Vec<TaskRecord>,
+    #[serde(default)]
+    pub task_summary: TaskListSummary,
+}
+
+// ---------------------------------------------------------------------------
+// Native Tasks & Smart Reminders Engine
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub notes: String,
+    /// "todo" | "in_progress" | "waiting" | "done" | "canceled"
+    pub status: String,
+    /// "urgent" | "high" | "medium" | "low"
+    pub priority: String,
+    #[serde(default)]
+    pub due_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reminded_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_task_notify_teams")]
+    pub notify_teams: bool,
+    #[serde(default)]
+    pub source_thread_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+fn default_task_notify_teams() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskListSummary {
+    pub open: usize,
+    pub overdue: usize,
+    pub due_today: usize,
+    pub no_due_date: usize,
+    pub completed: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateTaskItem {
+    pub title: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub due_at: Option<String>,
+    #[serde(default)]
+    pub remind_at: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub notify_teams: Option<bool>,
+    #[serde(default)]
+    pub source_thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CreateTasksRequest {
+    Batch { tasks: Vec<CreateTaskItem> },
+    Single(CreateTaskItem),
+}
+
+impl CreateTasksRequest {
+    pub fn into_items(self) -> Vec<CreateTaskItem> {
+        match self {
+            Self::Batch { tasks } => tasks,
+            Self::Single(item) => vec![item],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateTaskRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    /// Empty string clears `due_at`.
+    #[serde(default)]
+    pub due_at: Option<String>,
+    /// Empty string clears `remind_at`.
+    #[serde(default)]
+    pub remind_at: Option<String>,
+    #[serde(default)]
+    pub snooze_minutes: Option<i64>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub notify_teams: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1169,6 +1283,8 @@ mod tests {
                 generated_at: Some(now),
                 content: Some("# Briefing".into()),
             },
+            pending_tasks: vec![],
+            task_summary: TaskListSummary::default(),
         };
         let val = serde_json::to_value(&resp).expect("serialize TodayBriefingResponse");
         assert_eq!(val["uncompiled_raw_count"], 2);
@@ -1207,5 +1323,26 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&cap_resp).unwrap()).unwrap();
         assert!(cap_parsed.compiled);
         assert_eq!(cap_parsed.compile_run_id.as_deref(), Some("r-2"));
+
+        assert_eq!(
+            serde_json::to_value(EventKind::TaskUpdated).unwrap(),
+            json!("task_updated")
+        );
+        assert_eq!(
+            serde_json::to_value(EventKind::TaskReminderDue).unwrap(),
+            json!("task_reminder_due")
+        );
+
+        let batch_req: CreateTasksRequest = serde_json::from_value(json!({
+            "tasks": [{ "title": "Ship tasks", "priority": "high" }]
+        }))
+        .expect("deserialize batch CreateTasksRequest");
+        assert_eq!(batch_req.into_items().len(), 1);
+
+        let single_req: CreateTasksRequest = serde_json::from_value(json!({
+            "title": "Single task"
+        }))
+        .expect("deserialize single CreateTasksRequest");
+        assert_eq!(single_req.into_items()[0].title, "Single task");
     }
 }
