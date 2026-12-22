@@ -410,6 +410,33 @@ function triggerFromFields(fields: Record<string, string>): TriggerSpec | null {
     const topic = (fields.topic || "").trim();
     return topic ? { type: "event", topic } : null;
   }
+  if (t === "once") {
+    const run_at = (fields.run_at || "").trim();
+    return run_at ? { type: "once", run_at } : null;
+  }
+  if (t === "watch-folder") {
+    const path = (fields.path || "").trim();
+    if (!path) return null;
+    const rawPatterns = (fields.patterns || "").trim();
+    let patterns: string[] | undefined;
+    if (rawPatterns) {
+      const inner =
+        rawPatterns.startsWith("[") && rawPatterns.endsWith("]")
+          ? rawPatterns.slice(1, -1)
+          : rawPatterns;
+      const list = splitTopLevelCommas(inner)
+        .map(unquoteYamlScalar)
+        .filter((item) => item.length > 0);
+      if (list.length > 0) patterns = list;
+    }
+    const debounce = Number.parseInt(fields.debounce_secs || "", 10);
+    return {
+      type: "watch-folder",
+      path,
+      ...(patterns ? { patterns } : {}),
+      ...(Number.isFinite(debounce) && debounce > 0 ? { debounce_secs: debounce } : {}),
+    };
+  }
   return null;
 }
 
@@ -635,6 +662,20 @@ function serializeAgentMarkdown(doc: ParsedAgentDoc): string {
       } else if (trig.type === "event") {
         lines.push("  - type: event");
         lines.push(`    topic: ${formatYamlScalar(trig.topic)}`);
+      } else if (trig.type === "once") {
+        lines.push("  - type: once");
+        lines.push(`    run_at: ${formatYamlScalar(trig.run_at)}`);
+      } else if (trig.type === "watch-folder") {
+        lines.push("  - type: watch-folder");
+        lines.push(`    path: ${formatYamlScalar(trig.path)}`);
+        if (trig.patterns && trig.patterns.length > 0) {
+          lines.push(
+            `    patterns: [${trig.patterns.map((p) => formatYamlScalar(p)).join(", ")}]`
+          );
+        }
+        if (typeof trig.debounce_secs === "number" && trig.debounce_secs > 0) {
+          lines.push(`    debounce_secs: ${Math.round(trig.debounce_secs)}`);
+        }
       }
     }
   }
@@ -1612,6 +1653,32 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
                           type="button"
                           className="studio-chip-remove"
                           aria-label={`Remove one-time trigger ${trig.run_at}`}
+                          onClick={() => handleRemoveTriggerAt(idx)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  }
+                  if (trig.type === "watch-folder") {
+                    const patLabel =
+                      trig.patterns && trig.patterns.length > 0
+                        ? ` (${trig.patterns.join(", ")})`
+                        : "";
+                    return (
+                      <span
+                        key={`watch-${idx}-${trig.path}`}
+                        className="studio-trigger-chip kind-event"
+                      >
+                        <span>watch</span>
+                        <code>
+                          {trig.path}
+                          {patLabel}
+                        </code>
+                        <button
+                          type="button"
+                          className="studio-chip-remove"
+                          aria-label={`Remove watched folder trigger ${trig.path}`}
                           onClick={() => handleRemoveTriggerAt(idx)}
                         >
                           ×

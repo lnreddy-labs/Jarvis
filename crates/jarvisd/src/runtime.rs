@@ -17,15 +17,15 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local, Utc};
 use jarvis_core::agent::load_agents_from_dir;
 use jarvis_core::config::{
-    CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
-    VoiceConfig,
+    CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, MemoryConfig, NotificationsConfig,
+    SchedulerConfig, VoiceConfig,
 };
 use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord,
     AutomationRunSummary, BusEvent, ClarificationRecord, ContextUsageSnapshot, CorrelationContext,
     CreateSwarmRequest, EventKind, HarnessStatusResponse, InboxEventRequest, InboxEventResponse,
     JarvisConfig, MessageRecord, RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord,
-    SubagentToolCallRecord, ThreadRecord,
+    SubagentToolCallRecord, ThreadRecord, WikiLibrarianRunResponse,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -117,6 +117,7 @@ pub struct AgentRuntime {
     pub default_working_directory: String,
     pub live_notifications: Arc<RwLock<NotificationsConfig>>,
     pub live_scheduler: RwLock<SchedulerConfig>,
+    pub live_memory: RwLock<MemoryConfig>,
     pub live_guardrails: RwLock<GuardrailsConfig>,
     pub live_voice: RwLock<VoiceConfig>,
     pub live_redact_secrets: RwLock<bool>,
@@ -199,6 +200,7 @@ impl AgentRuntime {
             .join("chromium-profile");
         let live_notifications = Arc::new(RwLock::new(cfg.notifications.clone()));
         let live_scheduler = RwLock::new(cfg.scheduler.clone());
+        let live_memory = RwLock::new(cfg.memory.clone());
         let live_guardrails = RwLock::new(cfg.guardrails.clone());
         let live_voice = RwLock::new(cfg.voice.clone());
         let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
@@ -223,6 +225,7 @@ impl AgentRuntime {
             default_working_directory,
             live_notifications,
             live_scheduler,
+            live_memory,
             live_guardrails,
             live_voice,
             live_redact_secrets,
@@ -244,6 +247,13 @@ impl AgentRuntime {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.cfg.scheduler.clone())
+    }
+
+    pub fn memory_config(&self) -> MemoryConfig {
+        self.live_memory
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.memory.clone())
     }
 
     pub fn notifications_config(&self) -> NotificationsConfig {
@@ -350,6 +360,7 @@ impl AgentRuntime {
 
         disk_cfg.notifications = self.notifications_config();
         disk_cfg.scheduler = self.scheduler_config();
+        disk_cfg.memory = self.memory_config();
         disk_cfg.guardrails = self.guardrails_config();
         disk_cfg.voice = self.voice_config();
         disk_cfg.security.redact_secrets_in_logs = self.redact_secrets_enabled();
@@ -2214,7 +2225,8 @@ impl AgentRuntime {
             }
         }
 
-        let system_instruction = self.build_harness_system_instruction(agent, thread, dry_run);
+        let system_instruction =
+            self.build_harness_system_instruction(agent, thread, &user_prompt, dry_run);
         let working_directory = thread
             .working_directory
             .clone()
@@ -3391,10 +3403,59 @@ impl AgentRuntime {
         }
     }
 
+    /// Trigger the Automatic Wiki Librarian on a fresh thread to compile uncompiled `raw/` sources.
+    pub async fn trigger_wiki_librarian(
+        self: &Arc<Self>,
+        trigger_source: &str,
+    ) -> Result<WikiLibrarianRunResponse> {
+        let lint = self.kb.lint()?;
+        let uncompiled: Vec<String> = lint
+            .uncompiled_raw_sources
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        if uncompiled.is_empty() {
+            return Ok(WikiLibrarianRunResponse {
+                triggered: false,
+                uncompiled_count: 0,
+                thread_id: None,
+                run_id: None,
+                message: "All raw sources are already compiled into your Wiki.".to_string(),
+            });
+        }
+
+        let count = uncompiled.len();
+        let prompt = self.kb.build_librarian_prompt(&uncompiled);
+        let run = self
+            .trigger_agent_with_fresh_thread(
+                "jarvis",
+                Some(prompt),
+                None,
+                Some(true),
+                trigger_source,
+                CorrelationContext::root(),
+                false,
+                Vec::new(),
+            )
+            .await?;
+
+        let title = format!("Wiki Librarian · {}", Local::now().format("%Y-%m-%d"));
+        let _ = self.db.update_thread_title_preserve_time(&run.thread_id, &title);
+
+        Ok(WikiLibrarianRunResponse {
+            triggered: true,
+            uncompiled_count: count,
+            thread_id: Some(run.thread_id),
+            run_id: Some(run.id),
+            message: format!("Wiki Librarian started for {count} uncompiled raw source(s)."),
+        })
+    }
+
     fn build_harness_system_instruction(
         &self,
         agent: &AgentDefinition,
         thread: &ThreadRecord,
+        user_prompt: &str,
         dry_run: bool,
     ) -> String {
         let memories = self.db.list_memories(&agent.meta.id).unwrap_or_default();
@@ -3409,6 +3470,11 @@ impl AgentRuntime {
         };
 
         let kb_block = self.kb.prompt_context();
+        let proactive_recall = if self.memory_config().proactive_wiki_recall && !dry_run {
+            self.kb.proactive_recall_block(user_prompt, 3, 4500)
+        } else {
+            String::new()
+        };
 
         let control_plane_block = format!(
             "\n\n## Session Context\n\
@@ -3514,7 +3580,7 @@ impl AgentRuntime {
         };
 
         format!(
-            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}{}",
+            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}{}{}",
             agent.meta.name,
             agent.meta.id,
             agent.instructions,
@@ -3523,6 +3589,7 @@ impl AgentRuntime {
             delegation_block,
             linked_swarms_block,
             kb_block,
+            proactive_recall,
             memory_block,
             dry_run_note
         )

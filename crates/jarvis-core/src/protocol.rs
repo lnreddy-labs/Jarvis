@@ -1085,6 +1085,58 @@ pub struct CaptureToWikiResponse {
     pub compile_run_id: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Event-Driven Automations & Wiki Librarian
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestEventRequest {
+    pub topic: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestEventResponse {
+    pub published: bool,
+    pub event_id: String,
+    pub topic: String,
+    pub matched_agents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookRecipeItem {
+    pub id: String,
+    pub label: String,
+    pub source: String,
+    pub topic_pattern: String,
+    pub url: String,
+    pub sample_payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventRecipesResponse {
+    pub bind_addr: String,
+    pub inbox_secret_required: bool,
+    pub inbox_secret_header: String,
+    pub recipes: Vec<WebhookRecipeItem>,
+    pub active_event_agents: Vec<String>,
+    pub active_watch_agents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiLibrarianRunResponse {
+    pub triggered: bool,
+    pub uncompiled_count: usize,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

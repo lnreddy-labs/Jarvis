@@ -18,6 +18,7 @@ import type {
   CorrelationTrace,
   CreateSwarmRequest,
   EvaluatorMetrics,
+  EventRecipesResponse,
   GlobalUsageResponse,
   HarnessStatusResponse,
   HealthResponse,
@@ -44,6 +45,8 @@ import type {
   SwarmWorktreeDiffResponse,
   TaskListSummary,
   TaskRecord,
+  TestEventRequest,
+  TestEventResponse,
   ThreadRecord,
   ThreadUsageResponse,
   ThreadWorkspacePatch,
@@ -55,6 +58,7 @@ import type {
   UpsertMcpServerRequest,
   UpsertSecretRequest,
   UsageRange,
+  WikiLibrarianRunResponse,
   WikiLintReport,
   WikiOverview,
   WikiPageDetail,
@@ -252,6 +256,10 @@ export class JarvisClient {
     return this.request(`/api/automations/${encodeURIComponent(automationId)}`, {
       method: "DELETE",
     });
+  }
+
+  listAutomationEvents(agentId: string): Promise<{ events: BusEvent[] }> {
+    return this.request(`/api/automations/${encodeURIComponent(agentId)}/events`);
   }
 
   triggerAgent(
@@ -537,6 +545,12 @@ export class JarvisClient {
     });
   }
 
+  runWikiLibrarian(): Promise<WikiLibrarianRunResponse> {
+    return this.request("/api/kb/librarian/run", {
+      method: "POST",
+    });
+  }
+
   listMemory(): Promise<MemoryRecord[]> {
     return this.request("/api/memory");
   }
@@ -608,6 +622,17 @@ export class JarvisClient {
 
   listEvents(): Promise<BusEvent[]> {
     return this.request("/api/events");
+  }
+
+  getEventRecipes(): Promise<EventRecipesResponse> {
+    return this.request("/api/events/recipes");
+  }
+
+  sendTestEvent(payload: TestEventRequest): Promise<TestEventResponse> {
+    return this.request("/api/events/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   listRuns(): Promise<RunRecord[]> {

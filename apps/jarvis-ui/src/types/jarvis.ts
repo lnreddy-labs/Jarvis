@@ -44,6 +44,7 @@ export type TriggerSpec =
   | { type: "cron"; expression: string }
   | { type: "interval"; every_secs: number }
   | { type: "event"; topic: string }
+  | { type: "watch-folder"; path: string; patterns?: string[]; debounce_secs?: number | null }
   | { type: "once"; run_at: string }
   | { type: "manual" };
 
@@ -986,12 +987,58 @@ export interface VoiceSettings {
   stt_available: boolean;
 }
 
+export interface MemoryConfig {
+  proactive_wiki_recall: boolean;
+  auto_librarian_enabled: boolean;
+  librarian_hour_local: number;
+}
+
+export interface TestEventRequest {
+  topic: string;
+  source?: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface TestEventResponse {
+  published: boolean;
+  event_id: string;
+  topic: string;
+  matched_agents: string[];
+}
+
+export interface WebhookRecipeItem {
+  id: string;
+  label: string;
+  source: string;
+  topic_pattern: string;
+  url: string;
+  sample_payload: Record<string, unknown>;
+}
+
+export interface EventRecipesResponse {
+  bind_addr: string;
+  inbox_secret_required: boolean;
+  inbox_secret_header: string;
+  recipes: WebhookRecipeItem[];
+  active_event_agents: string[];
+  active_watch_agents: string[];
+}
+
+export interface WikiLibrarianRunResponse {
+  triggered: boolean;
+  uncompiled_count: number;
+  thread_id?: string | null;
+  run_id?: string | null;
+  message: string;
+}
+
 export interface SettingsResponse {
   config_path: string;
   daemon: SettingsDaemonInfo;
   default_working_directory: string;
   copilot: CopilotSettings;
   voice?: VoiceSettings;
+  memory?: MemoryConfig;
   notifications: NotificationsSettings;
   scheduler: SchedulerSettings;
   guardrails: GuardrailsSettings;
@@ -1063,6 +1110,7 @@ export interface UpdateSettingsRequest {
     default_max_steps?: number;
     approval_timeout_secs?: number;
   };
+  memory?: Partial<MemoryConfig>;
 }
 
 export interface NewThreadDefaults {

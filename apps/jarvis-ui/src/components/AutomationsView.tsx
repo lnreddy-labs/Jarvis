@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
 import { emitToast } from "../lib/toast";
 import type {
   AutomationRecord,
   AutomationRunSummary,
+  BusEvent,
+  EventRecipesResponse,
   HarnessStatusResponse,
   McpIntegration,
   ProvidersStatusResponse,
@@ -47,8 +49,145 @@ type ScheduleKind =
   | "interval"
   | "once"
   | "event"
+  | "watch-folder"
   | "manual"
   | "custom_cron";
+
+type EventSubMode = "webhook" | "agent" | "custom";
+
+const WEBHOOK_SOURCES = [
+  { id: "outlook", label: "Outlook" },
+  { id: "jira", label: "Jira" },
+  { id: "github", label: "GitHub" },
+  { id: "teams", label: "Teams" },
+  { id: "custom", label: "Custom" },
+] as const;
+
+const KNOWN_WEBHOOK_SOURCE_IDS = new Set(["outlook", "jira", "github", "teams"]);
+
+const WATCH_PATTERN_PRESETS: Array<{ label: string; patterns: string }> = [
+  { label: "All files", patterns: "" },
+  { label: "Docs (*.md, *.txt, *.pdf)", patterns: "*.md, *.txt, *.pdf" },
+  { label: "Data (*.csv, *.json)", patterns: "*.csv, *.json" },
+  { label: "Logs (*.log, *.txt)", patterns: "*.log, *.txt" },
+];
+
+function extractFolderBasename(folderPath: string): string {
+  const cleaned = folderPath.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "folder";
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? cleaned;
+}
+
+function parsePatternsInput(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function extractInboxSource(topic: string): string | null {
+  const m = /^inbox\.([a-z0-9_-]+)(?:\.|$)/i.exec(topic.trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+function concreteTestTopic(topic: string): string {
+  const trimmed = topic.trim();
+  return trimmed.includes("*") ? trimmed.replace(/\*/g, "test") : trimmed;
+}
+
+function extractEventSummary(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return typeof payload === "string" && payload.trim() ? payload.trim() : null;
+  }
+  const obj = payload as Record<string, unknown>;
+  for (const key of ["summary", "filename", "message", "source"] as const) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function formatEventPayloadJson(payload: unknown): string {
+  try {
+    return JSON.stringify(payload ?? {}, null, 2);
+  } catch {
+    return String(payload);
+  }
+}
+
+function resolveWebhookUrl(source: string, recipes: EventRecipesResponse | null): string {
+  const clean = slugify(source) || "custom";
+  const found = recipes?.recipes.find((r) => r.source.toLowerCase() === clean);
+  if (found?.url) return found.url;
+  const addr = recipes?.bind_addr?.trim() || "127.0.0.1:4789";
+  const base = /^https?:\/\//i.test(addr) ? addr : `http://${addr}`;
+  return `${base.replace(/\/+$/, "")}/api/inbox/${clean}`;
+}
+
+function resolveWebhookSamplePayload(
+  source: string,
+  recipes: EventRecipesResponse | null
+): Record<string, unknown> {
+  const clean = slugify(source) || "custom";
+  const found = recipes?.recipes.find((r) => r.source.toLowerCase() === clean);
+  if (found?.sample_payload) return found.sample_payload;
+  return {
+    event_type: "item_received",
+    title: `Sample ${clean} event`,
+    sender: "automation@example.com",
+    message: "Triggered via Jarvis Webhook Inbox",
+  };
+}
+
+function parseEventTopicToBuilder(topic: string): {
+  subMode: EventSubMode;
+  webhookSource: string;
+  webhookCustomSource: string;
+  agentId: string;
+  agentOutcome: "completed" | "failed";
+} {
+  const trimmed = topic.trim();
+  const inboxMatch = /^inbox\.([a-z0-9_-]+)\.\*$/i.exec(trimmed);
+  if (inboxMatch) {
+    const src = inboxMatch[1].toLowerCase();
+    if (KNOWN_WEBHOOK_SOURCE_IDS.has(src)) {
+      return {
+        subMode: "webhook",
+        webhookSource: src,
+        webhookCustomSource: "",
+        agentId: "*",
+        agentOutcome: "completed",
+      };
+    }
+    return {
+      subMode: "webhook",
+      webhookSource: "custom",
+      webhookCustomSource: src,
+      agentId: "*",
+      agentOutcome: "completed",
+    };
+  }
+  const agentMatch = /^agent\.([a-z0-9_*-]+)\.(completed|failed)$/i.exec(trimmed);
+  if (agentMatch) {
+    return {
+      subMode: "agent",
+      webhookSource: "outlook",
+      webhookCustomSource: "",
+      agentId: agentMatch[1],
+      agentOutcome: agentMatch[2].toLowerCase() === "failed" ? "failed" : "completed",
+    };
+  }
+  return {
+    subMode: "custom",
+    webhookSource: "outlook",
+    webhookCustomSource: "",
+    agentId: "*",
+    agentOutcome: "completed",
+  };
+}
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
@@ -420,7 +559,12 @@ function describeTrigger(trigger: TriggerSpec): string {
     case "once":
       return describeOnce(trigger.run_at);
     case "event":
-      return `On event: ${trigger.topic}`;
+      return `Event · ${trigger.topic}`;
+    case "watch-folder": {
+      const folder = extractFolderBasename(trigger.path);
+      const pats = trigger.patterns?.filter(Boolean) ?? [];
+      return pats.length > 0 ? `Watch · ${folder} (${pats.join(", ")})` : `Watch · ${folder}`;
+    }
     case "manual":
       return "Manual only";
   }
@@ -450,7 +594,7 @@ function primaryScheduleSummary(triggers: TriggerSpec[]): string {
 function primaryTriggerCategory(triggers: TriggerSpec[]): "scheduled" | "event" | "manual" {
   if (triggers.some((t) => t.type === "cron" || t.type === "interval" || t.type === "once"))
     return "scheduled";
-  if (triggers.some((t) => t.type === "event")) return "event";
+  if (triggers.some((t) => t.type === "event" || t.type === "watch-folder")) return "event";
   return "manual";
 }
 
@@ -542,7 +686,15 @@ interface EditorDraft {
   localDays: number[];
   intervalValue: number;
   intervalUnit: "minutes" | "hours";
+  eventSubMode: EventSubMode;
+  eventWebhookSource: string;
+  eventWebhookCustomSource: string;
+  eventAgentId: string;
+  eventAgentOutcome: "completed" | "failed";
   eventTopic: string;
+  watchPath: string;
+  watchPatterns: string;
+  watchDebounceSecs: number;
   customCron: string;
   workingDirectory: string;
   permissionMode: ThreadPermissionMode;
@@ -573,7 +725,15 @@ function createEmptyDraft(defaultWorkdir: string): EditorDraft {
     localDays: [1, 2, 3, 4, 5],
     intervalValue: 30,
     intervalUnit: "minutes",
-    eventTopic: "agent.completed",
+    eventSubMode: "webhook",
+    eventWebhookSource: "outlook",
+    eventWebhookCustomSource: "",
+    eventAgentId: "*",
+    eventAgentOutcome: "completed",
+    eventTopic: "inbox.outlook.*",
+    watchPath: "",
+    watchPatterns: "*.md, *.txt",
+    watchDebounceSecs: 5,
     customCron: "0 30 3 * * Mon-Fri",
     workingDirectory: defaultWorkdir,
     permissionMode: "manual",
@@ -597,7 +757,15 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
   let localDays = [1, 2, 3, 4, 5];
   let intervalValue = 30;
   let intervalUnit: "minutes" | "hours" = "minutes";
-  let eventTopic = "agent.completed";
+  let eventSubMode: EventSubMode = "webhook";
+  let eventWebhookSource = "outlook";
+  let eventWebhookCustomSource = "";
+  let eventAgentId = "*";
+  let eventAgentOutcome: "completed" | "failed" = "completed";
+  let eventTopic = "inbox.outlook.*";
+  let watchPath = "";
+  let watchPatterns = "*.md, *.txt";
+  let watchDebounceSecs = 5;
   let customCron = "0 0 9 * * *";
   const onceDefaults = defaultOnceParts();
   let onceDate = onceDefaults.date;
@@ -647,6 +815,17 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
     } else if (nonManual.type === "event") {
       scheduleKind = "event";
       eventTopic = nonManual.topic;
+      const parsedEvt = parseEventTopicToBuilder(nonManual.topic);
+      eventSubMode = parsedEvt.subMode;
+      eventWebhookSource = parsedEvt.webhookSource;
+      eventWebhookCustomSource = parsedEvt.webhookCustomSource;
+      eventAgentId = parsedEvt.agentId;
+      eventAgentOutcome = parsedEvt.agentOutcome;
+    } else if (nonManual.type === "watch-folder") {
+      scheduleKind = "watch-folder";
+      watchPath = nonManual.path;
+      watchPatterns = (nonManual.patterns ?? []).join(", ");
+      watchDebounceSecs = nonManual.debounce_secs ?? 5;
     }
   }
 
@@ -677,7 +856,15 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
     localDays,
     intervalValue,
     intervalUnit,
+    eventSubMode,
+    eventWebhookSource,
+    eventWebhookCustomSource,
+    eventAgentId,
+    eventAgentOutcome,
     eventTopic,
+    watchPath,
+    watchPatterns,
+    watchDebounceSecs,
     customCron,
     workingDirectory: auto.working_directory ?? "",
     permissionMode: normalizedPerm,
@@ -691,6 +878,21 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
     archivedOnEdit: !!auto.archived,
     unarchive: false,
   };
+}
+
+function resolveDraftEventTopic(draft: EditorDraft): string {
+  if (draft.eventSubMode === "webhook") {
+    const src =
+      draft.eventWebhookSource === "custom"
+        ? slugify(draft.eventWebhookCustomSource)
+        : draft.eventWebhookSource;
+    return src ? `inbox.${src}.*` : "";
+  }
+  if (draft.eventSubMode === "agent") {
+    const target = draft.eventAgentId.trim() || "*";
+    return `agent.${target}.${draft.eventAgentOutcome}`;
+  }
+  return draft.eventTopic.trim();
 }
 
 function buildTriggersFromDraft(draft: EditorDraft): TriggerSpec[] {
@@ -722,7 +924,20 @@ function buildTriggersFromDraft(draft: EditorDraft): TriggerSpec[] {
       return runAt ? [{ type: "once", run_at: runAt }, { type: "manual" }] : [{ type: "manual" }];
     }
     case "event":
-      return [{ type: "event", topic: draft.eventTopic.trim() }, { type: "manual" }];
+      return [{ type: "event", topic: resolveDraftEventTopic(draft) }, { type: "manual" }];
+    case "watch-folder": {
+      const patterns = parsePatternsInput(draft.watchPatterns);
+      const debounce = Math.max(1, Math.round(draft.watchDebounceSecs || 5));
+      return [
+        {
+          type: "watch-folder",
+          path: draft.watchPath.trim(),
+          ...(patterns.length > 0 ? { patterns } : {}),
+          debounce_secs: debounce,
+        },
+        { type: "manual" },
+      ];
+    }
     case "custom_cron":
       return [{ type: "cron", expression: draft.customCron.trim() }, { type: "manual" }];
     case "manual":
@@ -766,10 +981,32 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   const [generatingAi, setGeneratingAi] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
+  const [eventRecipes, setEventRecipes] = useState<EventRecipesResponse | null>(null);
+  const [testingEventTopic, setTestingEventTopic] = useState<string | null>(null);
+  const [pickingWatchDir, setPickingWatchDir] = useState(false);
+  const [matchedEvents, setMatchedEvents] = useState<BusEvent[]>([]);
+  const [loadingMatchedEvents, setLoadingMatchedEvents] = useState(false);
+  const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
+  const matchedEventsReqSeqRef = useRef(0);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 15000);
     return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    jarvisClient
+      .getEventRecipes()
+      .then((res) => {
+        if (active) setEventRecipes(res);
+      })
+      .catch(() => {
+        // Fallback defaults handle unavailable recipe endpoint cleanly
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const filtered = useMemo(() => {
@@ -818,6 +1055,45 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     () => automations.find((a) => a.id === selectedId) ?? null,
     [automations, selectedId]
   );
+
+  const selectedReactiveAgentId = useMemo(() => {
+    if (!selected) return null;
+    const hasReactive = selected.triggers.some(
+      (t) => t.type === "event" || t.type === "watch-folder"
+    );
+    return hasReactive ? selected.id : null;
+  }, [selected]);
+
+  const fetchMatchedEvents = useCallback(async (agentId: string) => {
+    const seq = ++matchedEventsReqSeqRef.current;
+    setLoadingMatchedEvents(true);
+    try {
+      const res = await jarvisClient.listAutomationEvents(agentId);
+      if (matchedEventsReqSeqRef.current !== seq) return;
+      const sorted = [...(res.events ?? [])]
+        .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0))
+        .slice(0, 10);
+      setMatchedEvents(sorted);
+    } catch {
+      if (matchedEventsReqSeqRef.current !== seq) return;
+      setMatchedEvents([]);
+    } finally {
+      if (matchedEventsReqSeqRef.current === seq) {
+        setLoadingMatchedEvents(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    setExpandedEventId(null);
+    if (!selectedReactiveAgentId) {
+      matchedEventsReqSeqRef.current += 1;
+      setMatchedEvents([]);
+      setLoadingMatchedEvents(false);
+      return;
+    }
+    void fetchMatchedEvents(selectedReactiveAgentId);
+  }, [selectedReactiveAgentId, fetchMatchedEvents]);
 
   useEffect(() => {
     if (!selected) {
@@ -1130,6 +1406,71 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     }
   };
 
+  const handleBrowseWatchDir = async () => {
+    if (!editorDraft || pickingWatchDir) return;
+    setPickingWatchDir(true);
+    try {
+      const res = await jarvisClient.pickWorkspaceFolder(
+        editorDraft.watchPath.trim() ||
+          editorDraft.workingDirectory.trim() ||
+          harnessStatus?.default_working_directory ||
+          null,
+        "Select Folder to Watch"
+      );
+      if (!res.canceled && res.path) {
+        setEditorDraft((prev) => (prev ? { ...prev, watchPath: res.path ?? "" } : prev));
+      }
+    } catch {
+      // ignore if dialog unavailable
+    } finally {
+      setPickingWatchDir(false);
+    }
+  };
+
+  const handleCopyText = async (text: string, title: string, detail?: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      emitToast({ kind: "ok", title, detail });
+    } catch {
+      emitToast({ kind: "err", title: "Could not copy to clipboard", detail: text });
+    }
+  };
+
+  const handleSendTestEvent = async (topic: string) => {
+    if (testingEventTopic) return;
+    const targetTopic = concreteTestTopic(topic);
+    if (!targetTopic) return;
+    setTestingEventTopic(topic);
+    try {
+      const inboxSource = extractInboxSource(topic);
+      const res = await jarvisClient.sendTestEvent({
+        topic: targetTopic,
+        source: inboxSource ?? "jarvis-ui",
+        payload: inboxSource
+          ? resolveWebhookSamplePayload(inboxSource, eventRecipes)
+          : { test: true, triggered_from: "AutomationsView" },
+      });
+      const matched =
+        res.matched_agents.length > 0
+          ? `Matched: ${res.matched_agents.join(", ")}`
+          : "Published (no active matching listeners)";
+      emitToast({
+        kind: res.matched_agents.length > 0 ? "ok" : "info",
+        title: `Test event sent · ${res.topic}`,
+        detail: matched,
+      });
+      await onRefresh();
+      if (selectedReactiveAgentId) {
+        await fetchMatchedEvents(selectedReactiveAgentId);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      emitToast({ kind: "err", title: "Test event failed", detail: msg });
+    } finally {
+      setTestingEventTopic(null);
+    }
+  };
+
   const openEditModal = (auto: AutomationRecord) => {
     setEditorError(null);
     setAiDraftPrompt("");
@@ -1197,10 +1538,24 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
             ...(parts ? { onceDate: parts.date, onceTime: parts.time } : {}),
           };
         } else if (nonManual.type === "event") {
+          const parsedEvt = parseEventTopicToBuilder(nonManual.topic);
           patch = {
             ...patch,
             scheduleKind: "event",
             eventTopic: nonManual.topic,
+            eventSubMode: parsedEvt.subMode,
+            eventWebhookSource: parsedEvt.webhookSource,
+            eventWebhookCustomSource: parsedEvt.webhookCustomSource,
+            eventAgentId: parsedEvt.agentId,
+            eventAgentOutcome: parsedEvt.agentOutcome,
+          };
+        } else if (nonManual.type === "watch-folder") {
+          patch = {
+            ...patch,
+            scheduleKind: "watch-folder",
+            watchPath: nonManual.path,
+            watchPatterns: (nonManual.patterns ?? []).join(", "),
+            watchDebounceSecs: nonManual.debounce_secs ?? 5,
           };
         }
       }
@@ -1222,8 +1577,12 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
       setEditorError("Please enter instructions for what this automation should do.");
       return;
     }
-    if (editorDraft.scheduleKind === "event" && !editorDraft.eventTopic.trim()) {
-      setEditorError("Please enter an event topic.");
+    if (editorDraft.scheduleKind === "event" && !resolveDraftEventTopic(editorDraft)) {
+      setEditorError("Please configure a valid event topic or webhook source.");
+      return;
+    }
+    if (editorDraft.scheduleKind === "watch-folder" && !editorDraft.watchPath.trim()) {
+      setEditorError("Please enter or browse for a folder path to watch.");
       return;
     }
     if (editorDraft.scheduleKind === "custom_cron" && !editorDraft.customCron.trim()) {
@@ -1758,6 +2117,8 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                   const pill = statusPillMeta(auto.last_run?.status);
                   const isArchivedCard = !!auto.archived;
                   const isOnce = isOnceAutomation(auto);
+                  const hasEventTrigger = auto.triggers.some((t) => t.type === "event");
+                  const hasWatchTrigger = auto.triggers.some((t) => t.type === "watch-folder");
                   const countdown =
                     auto.enabled && !isArchivedCard ? formatCountdown(auto.next_run_at, nowMs) : null;
                   const archivedWhen =
@@ -1808,6 +2169,12 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                         <span className="auto-schedule-chip">
                           {primaryScheduleSummary(auto.triggers)}
                         </span>
+                        {hasEventTrigger && (
+                          <span className="auto-reactive-badge kind-event">Event</span>
+                        )}
+                        {hasWatchTrigger && (
+                          <span className="auto-reactive-badge kind-watch">Watch</span>
+                        )}
                         {isOnce && <span className="auto-onetime-badge">One-Time</span>}
                         {countdown && (
                           <span className="auto-next-chip" title={formatDateTime(auto.next_run_at)}>
@@ -1970,6 +2337,39 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                     </div>
 
                     <div className="automation-detail-actions">
+                      {(() => {
+                        const eventTrig = selected.triggers.find(
+                          (t): t is { type: "event"; topic: string } => t.type === "event"
+                        );
+                        if (!eventTrig) return null;
+                        const inboxSrc = extractInboxSource(eventTrig.topic);
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              disabled={testingEventTopic === eventTrig.topic}
+                              title={`Publish a test event to ${concreteTestTopic(eventTrig.topic)}`}
+                              onClick={() => void handleSendTestEvent(eventTrig.topic)}
+                            >
+                              {testingEventTopic === eventTrig.topic ? "Sending..." : "Test Event"}
+                            </button>
+                            {inboxSrc && (
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                title={`Copy POST ${resolveWebhookUrl(inboxSrc, eventRecipes)}`}
+                                onClick={() => {
+                                  const url = resolveWebhookUrl(inboxSrc, eventRecipes);
+                                  void handleCopyText(url, "Copied Webhook URL", url);
+                                }}
+                              >
+                                Copy Webhook URL
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
                       <button
                         type="button"
                         className="btn-primary"
@@ -2050,6 +2450,78 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {selectedReactiveAgentId && (
+                    <div className="auto-matched-events-panel">
+                      <div className="auto-matched-events-head">
+                        <div className="auto-matched-events-title">
+                          <h4>Recent Matched Events ({matchedEvents.length})</h4>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={loadingMatchedEvents}
+                          onClick={() => void fetchMatchedEvents(selectedReactiveAgentId)}
+                        >
+                          {loadingMatchedEvents ? "Refreshing..." : "Refresh"}
+                        </button>
+                      </div>
+
+                      {matchedEvents.length === 0 ? (
+                        <p className="auto-matched-events-empty muted">
+                          {loadingMatchedEvents
+                            ? "Loading recent matched events..."
+                            : "No matching events received yet — send a Test Event above or trigger your webhook / watch folder."}
+                        </p>
+                      ) : (
+                        <div className="auto-matched-events-list">
+                          {matchedEvents.map((ev) => {
+                            const isExpanded = expandedEventId === ev.id;
+                            const summary = extractEventSummary(ev.payload);
+                            return (
+                              <div
+                                key={ev.id}
+                                className={`auto-matched-event-row ${isExpanded ? "expanded" : ""}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="auto-matched-event-toggle"
+                                  aria-expanded={isExpanded}
+                                  onClick={() =>
+                                    setExpandedEventId((prev) => (prev === ev.id ? null : ev.id))
+                                  }
+                                >
+                                  <span className="auto-matched-event-chevron" aria-hidden="true">
+                                    {isExpanded ? "▾" : "▸"}
+                                  </span>
+                                  <span className="auto-matched-event-topic" title={ev.topic}>
+                                    {ev.topic}
+                                  </span>
+                                  <span
+                                    className="auto-matched-event-summary"
+                                    title={summary ?? undefined}
+                                  >
+                                    {summary ?? "Click to inspect payload"}
+                                  </span>
+                                  <span
+                                    className="auto-matched-event-time"
+                                    title={formatDateTime(ev.created_at)}
+                                  >
+                                    {formatRelativeAgo(ev.created_at, nowMs)}
+                                  </span>
+                                </button>
+                                {isExpanded && (
+                                  <pre className="auto-matched-event-payload">
+                                    {formatEventPayloadJson(ev.payload)}
+                                  </pre>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div
                     className="automation-detail-tabs"
@@ -2196,11 +2668,29 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                             {primaryScheduleSummary(selected.triggers)}
                           </div>
                           <div className="muted auto-meta-sub">
-                            {selected.enabled && selected.next_run_at
-                              ? `Next run: ${formatDateTime(selected.next_run_at)} (${formatCountdown(selected.next_run_at, nowMs)})`
-                              : selected.enabled
-                                ? "Triggered manually or by event"
-                                : "Paused — toggle switch to resume"}
+                            {(() => {
+                              const watchTrig = selected.triggers.find(
+                                (t): t is Extract<TriggerSpec, { type: "watch-folder" }> =>
+                                  t.type === "watch-folder"
+                              );
+                              const eventTrig = selected.triggers.find(
+                                (t): t is { type: "event"; topic: string } => t.type === "event"
+                              );
+                              if (!selected.enabled) return "Paused — toggle switch to resume";
+                              if (selected.next_run_at) {
+                                return `Next run: ${formatDateTime(selected.next_run_at)} (${formatCountdown(selected.next_run_at, nowMs)})`;
+                              }
+                              if (watchTrig) {
+                                return `Watching ${watchTrig.path} (${watchTrig.debounce_secs ?? 5}s debounce)`;
+                              }
+                              if (eventTrig) {
+                                const inboxSrc = extractInboxSource(eventTrig.topic);
+                                return inboxSrc
+                                  ? `Webhook POST ${resolveWebhookUrl(inboxSrc, eventRecipes)}`
+                                  : `Listening on topic ${eventTrig.topic}`;
+                              }
+                              return "Triggered manually or by event";
+                            })()}
                           </div>
                         </div>
 
@@ -2410,7 +2900,8 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                       ["weekly", "Weekly"],
                       ["once", "Once (One-Time)"],
                       ["interval", "Interval"],
-                      ["event", "Event"],
+                      ["event", "Event / Webhook"],
+                      ["watch-folder", "Watched Folder"],
                       ["manual", "Manual Only"],
                       ["custom_cron", "Custom Cron"],
                     ] as Array<[ScheduleKind, string]>
@@ -2622,21 +3113,321 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                 )}
 
                 {editorDraft.scheduleKind === "event" && (
-                  <div className="auto-field">
-                    <label className="field-label" htmlFor="auto-event-topic">
-                      Event Bus Topic
-                    </label>
-                    <input
-                      id="auto-event-topic"
-                      type="text"
-                      placeholder="e.g., github.pr.flagged or agent.completed"
-                      value={editorDraft.eventTopic}
-                      onChange={(e) =>
-                        setEditorDraft((prev) =>
-                          prev ? { ...prev, eventTopic: e.target.value } : prev
-                        )
-                      }
-                    />
+                  <div className="auto-reactive-builder">
+                    <div
+                      className="auto-submode-pills"
+                      role="tablist"
+                      aria-label="Event trigger mode"
+                    >
+                      {(
+                        [
+                          ["webhook", "Webhook Inbox"],
+                          ["agent", "Agent Finishes"],
+                          ["custom", "Custom Topic"],
+                        ] as Array<[EventSubMode, string]>
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          role="tab"
+                          aria-selected={editorDraft.eventSubMode === mode}
+                          className={`auto-submode-pill ${
+                            editorDraft.eventSubMode === mode ? "active" : ""
+                          }`}
+                          onClick={() =>
+                            setEditorDraft((prev) =>
+                              prev ? { ...prev, eventSubMode: mode } : prev
+                            )
+                          }
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {editorDraft.eventSubMode === "webhook" && (() => {
+                      const activeSource =
+                        editorDraft.eventWebhookSource === "custom"
+                          ? slugify(editorDraft.eventWebhookCustomSource) || "custom"
+                          : editorDraft.eventWebhookSource;
+                      const webhookUrl = resolveWebhookUrl(activeSource, eventRecipes);
+                      const samplePayload = resolveWebhookSamplePayload(activeSource, eventRecipes);
+                      const secretHeader =
+                        eventRecipes?.inbox_secret_header || "X-Jarvis-Inbox-Secret";
+                      return (
+                        <div className="auto-reactive-body">
+                          <div className="auto-form-grid">
+                            <div className="auto-field">
+                              <label className="field-label" htmlFor="auto-webhook-source">
+                                Webhook Source
+                              </label>
+                              <select
+                                id="auto-webhook-source"
+                                value={editorDraft.eventWebhookSource}
+                                onChange={(e) =>
+                                  setEditorDraft((prev) =>
+                                    prev ? { ...prev, eventWebhookSource: e.target.value } : prev
+                                  )
+                                }
+                              >
+                                {WEBHOOK_SOURCES.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            {editorDraft.eventWebhookSource === "custom" && (
+                              <div className="auto-field">
+                                <label className="field-label" htmlFor="auto-webhook-custom-source">
+                                  Custom Source Name
+                                </label>
+                                <input
+                                  id="auto-webhook-custom-source"
+                                  type="text"
+                                  placeholder="e.g., linear, slack, pagerduty"
+                                  value={editorDraft.eventWebhookCustomSource}
+                                  onChange={(e) =>
+                                    setEditorDraft((prev) =>
+                                      prev
+                                        ? { ...prev, eventWebhookCustomSource: e.target.value }
+                                        : prev
+                                    )
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="auto-webhook-endpoint-card">
+                            <div className="auto-webhook-endpoint-row">
+                              <span className="auto-http-method">POST</span>
+                              <code className="auto-webhook-url" title={webhookUrl}>
+                                {webhookUrl}
+                              </code>
+                            </div>
+                            <div className="auto-webhook-meta-row">
+                              <span className="muted">
+                                Topic: <code>inbox.{activeSource}.*</code>
+                                {eventRecipes?.inbox_secret_required
+                                  ? ` · Requires header ${secretHeader}`
+                                  : ` · Optional header ${secretHeader}`}
+                              </span>
+                              <div className="auto-webhook-actions">
+                                <button
+                                  type="button"
+                                  className="auto-card-btn"
+                                  onClick={() =>
+                                    void handleCopyText(webhookUrl, "Copied Webhook URL", webhookUrl)
+                                  }
+                                >
+                                  Copy URL
+                                </button>
+                                <button
+                                  type="button"
+                                  className="auto-card-btn"
+                                  onClick={() =>
+                                    void handleCopyText(
+                                      JSON.stringify(samplePayload, null, 2),
+                                      "Copied Sample Payload",
+                                      `POST ${webhookUrl}`
+                                    )
+                                  }
+                                >
+                                  Copy Sample Payload
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {editorDraft.eventSubMode === "agent" && (
+                      <div className="auto-reactive-body">
+                        <div className="auto-form-grid">
+                          <div className="auto-field">
+                            <label className="field-label" htmlFor="auto-event-agent">
+                              Source Agent
+                            </label>
+                            <select
+                              id="auto-event-agent"
+                              value={editorDraft.eventAgentId}
+                              onChange={(e) =>
+                                setEditorDraft((prev) =>
+                                  prev ? { ...prev, eventAgentId: e.target.value } : prev
+                                )
+                              }
+                            >
+                              <option value="*">Any agent (*)</option>
+                              {automations
+                                .filter((a) => a.id !== editorDraft.id)
+                                .map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.name} ({a.id})
+                                  </option>
+                                ))}
+                              {editorDraft.eventAgentId &&
+                                editorDraft.eventAgentId !== "*" &&
+                                !automations.some((a) => a.id === editorDraft.eventAgentId) && (
+                                  <option value={editorDraft.eventAgentId}>
+                                    {editorDraft.eventAgentId}
+                                  </option>
+                                )}
+                            </select>
+                          </div>
+                          <div className="auto-field">
+                            <label className="field-label" htmlFor="auto-event-outcome">
+                              Outcome
+                            </label>
+                            <select
+                              id="auto-event-outcome"
+                              value={editorDraft.eventAgentOutcome}
+                              onChange={(e) =>
+                                setEditorDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        eventAgentOutcome:
+                                          e.target.value === "failed" ? "failed" : "completed",
+                                      }
+                                    : prev
+                                )
+                              }
+                            >
+                              <option value="completed">Completed</option>
+                              <option value="failed">Failed</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="muted auto-reactive-hint">
+                          Generated topic: <code>{resolveDraftEventTopic(editorDraft)}</code>
+                        </div>
+                      </div>
+                    )}
+
+                    {editorDraft.eventSubMode === "custom" && (
+                      <div className="auto-field">
+                        <label className="field-label" htmlFor="auto-event-topic">
+                          Event Bus Topic
+                        </label>
+                        <input
+                          id="auto-event-topic"
+                          type="text"
+                          placeholder="e.g., inbox.outlook.* or agent.*.failed"
+                          value={editorDraft.eventTopic}
+                          onChange={(e) =>
+                            setEditorDraft((prev) =>
+                              prev ? { ...prev, eventTopic: e.target.value } : prev
+                            )
+                          }
+                        />
+                        <span className="muted auto-reactive-hint">
+                          Supports wildcards like <code>inbox.outlook.*</code> or{" "}
+                          <code>agent.*.failed</code>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {editorDraft.scheduleKind === "watch-folder" && (
+                  <div className="auto-reactive-builder">
+                    <div className="auto-field">
+                      <label className="field-label" htmlFor="auto-watch-path">
+                        Folder Path to Watch
+                      </label>
+                      <div className="auto-workdir-row">
+                        <input
+                          id="auto-watch-path"
+                          type="text"
+                          placeholder="e.g., C:\Users\you\Documents\MeetingNotes"
+                          value={editorDraft.watchPath}
+                          onChange={(e) =>
+                            setEditorDraft((prev) =>
+                              prev ? { ...prev, watchPath: e.target.value } : prev
+                            )
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary auto-dir-browse-btn"
+                          title="Browse for folder to watch…"
+                          disabled={pickingWatchDir}
+                          onClick={() => void handleBrowseWatchDir()}
+                        >
+                          {pickingWatchDir ? "…" : "Browse…"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="auto-field">
+                      <span className="field-label">Quick File Presets</span>
+                      <div className="auto-preset-chips">
+                        {WATCH_PATTERN_PRESETS.map((preset) => {
+                          const isActive =
+                            editorDraft.watchPatterns.trim() === preset.patterns.trim();
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              className={`auto-preset-chip ${isActive ? "active" : ""}`}
+                              onClick={() =>
+                                setEditorDraft((prev) =>
+                                  prev ? { ...prev, watchPatterns: preset.patterns } : prev
+                                )
+                              }
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="auto-form-grid">
+                      <div className="auto-field">
+                        <label className="field-label" htmlFor="auto-watch-patterns">
+                          File Patterns (comma-separated, blank for all)
+                        </label>
+                        <input
+                          id="auto-watch-patterns"
+                          type="text"
+                          placeholder="*.md, *.txt, *.pdf"
+                          value={editorDraft.watchPatterns}
+                          onChange={(e) =>
+                            setEditorDraft((prev) =>
+                              prev ? { ...prev, watchPatterns: e.target.value } : prev
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="auto-field" style={{ maxWidth: "160px" }}>
+                        <label className="field-label" htmlFor="auto-watch-debounce">
+                          Debounce (seconds)
+                        </label>
+                        <input
+                          id="auto-watch-debounce"
+                          type="number"
+                          min={1}
+                          max={300}
+                          value={editorDraft.watchDebounceSecs}
+                          onChange={(e) =>
+                            setEditorDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    watchDebounceSecs: Math.max(
+                                      1,
+                                      Math.min(300, Number(e.target.value) || 5)
+                                    ),
+                                  }
+                                : prev
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
 

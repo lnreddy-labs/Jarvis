@@ -49,6 +49,7 @@ const READ_AND_MEMORY_TOOLS: &[&str] = &[
     "jarvis_swarm_worktree_diff",
     "jarvis_swarm_post",
     "jarvis_list_tasks",
+    "jarvis_emit_event",
 ];
 
 /// Returns all Jarvis native control-plane & memory/KB tool specs available to the given agent.
@@ -472,7 +473,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_upsert_automation",
             "Create or Update Automation",
-            "Create a new Jarvis automation/agent or update an existing one by writing its AGENT.md, validating all cron/interval/event/once triggers, reloading agents, and reconciling the live background scheduler immediately. On update, omitted fields preserve existing values. For one-time reminders or single-run tasks, ALWAYS use `{ \"type\": \"once\", \"run_at\": \"<RFC3339 timestamp with local offset>\" }` — Jarvis runs it once at that exact time and automatically archives it so the user can inspect what happened. NEVER use cron or ask the automation to disable itself.",
+            "Create a new Jarvis automation/agent or update an existing one by writing its AGENT.md, validating all cron/interval/event/watch-folder/once triggers, reloading agents, and reconciling the live background scheduler immediately. On update, omitted fields preserve existing values. For one-time reminders or single-run tasks, ALWAYS use `{ \"type\": \"once\", \"run_at\": \"<RFC3339 timestamp with local offset>\" }` — Jarvis runs it once at that exact time and automatically archives it so the user can inspect what happened. NEVER use cron or ask the automation to disable itself.",
             json!({
                 "type": "object",
                 "properties": {
@@ -494,16 +495,26 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                     },
                     "triggers": {
                         "type": "array",
-                        "description": "One or more triggers. Supports once (`run_at` RFC3339 timestamp with local timezone offset, e.g. `2026-12-22T22:00:00+05:30` — auto-archives after running once), cron (5-field 'min hour dom month dow' or 6-field 'sec min hour dom month dow' in UTC), interval (every_secs >= 15), event (topic), and manual.",
+                        "description": "One or more triggers. Supports once (`run_at` RFC3339 timestamp with local timezone offset — auto-archives after running once), cron (5-field 'min hour dom month dow' or 6-field 'sec min hour dom month dow' in UTC), interval (every_secs >= 15), event (wildcard topics like 'inbox.outlook.*', 'agent.<id>.completed', or '**'), watch-folder (local directory `path`, optional glob `patterns` like ['*.pdf', '*.md'], optional `debounce_secs` 2..300 default 5), and manual.",
                         "items": {
                             "type": "object",
                             "required": ["type"],
                             "properties": {
-                                "type": { "type": "string", "enum": ["once", "cron", "interval", "event", "manual"] },
+                                "type": { "type": "string", "enum": ["once", "cron", "interval", "event", "watch-folder", "manual"] },
                                 "run_at": { "type": "string", "description": "RFC3339 timestamp with local timezone offset (e.g. '2026-12-22T22:00:00+05:30') when type='once'." },
                                 "expression": { "type": "string", "description": "Cron expression when type='cron'." },
                                 "every_secs": { "type": "integer", "description": "Polling interval in seconds (>= 15) when type='interval'." },
-                                "topic": { "type": "string", "description": "Event bus topic when type='event'." }
+                                "topic": { "type": "string", "description": "Event bus topic pattern when type='event' (supports wildcards like 'inbox.outlook.*' or 'agent.<id>.completed')." },
+                                "path": { "type": "string", "description": "Local folder path to watch when type='watch-folder'." },
+                                "patterns": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "Optional filename glob patterns when type='watch-folder' (e.g. ['*.pdf', '*.md', 'meeting-*.txt']). Empty matches all regular files."
+                                },
+                                "debounce_secs": {
+                                    "type": "integer",
+                                    "description": "Optional debounce stability window in seconds (2..300, default 5) when type='watch-folder'."
+                                }
                             }
                         }
                     },
@@ -1313,6 +1324,36 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
             true,
             false,
         ),
+        // ---- Event Bus (Conditional Agent-to-Agent Events) ----
+        spec(
+            "jarvis_emit_event",
+            "Emit Custom Event",
+            "Publish a custom domain event on the Jarvis EventBus to conditionally trigger downstream subscribed automations (e.g. 'alert.prod.anomaly' or 'review.needs_security'). Reserved internal prefixes (control_plane., swarm., task., agent., thread., approval., clarification.) are rejected. Pass `external_id` to preserve thread continuity across follow-up events on downstream agents.",
+            json!({
+                "type": "object",
+                "required": ["topic"],
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "Dot-separated custom event topic using [a-z0-9._-] (e.g. 'alert.prod.anomaly', 'review.needs_security')."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Optional human-readable summary of the event."
+                    },
+                    "external_id": {
+                        "type": "string",
+                        "description": "Optional correlation/entity key (e.g. ticket ID or incident ID) so downstream agents continue in one persistent thread."
+                    },
+                    "payload": {
+                        "type": "object",
+                        "description": "Optional structured JSON object payload attached to the event."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
     ]
 }
 
@@ -1367,6 +1408,7 @@ pub async fn execute_app_tool(
         "jarvis_list_tasks" => tool_list_tasks(rt, args),
         "jarvis_update_task" => tool_update_task(rt, ctx, args),
         "jarvis_delete_task" => tool_delete_task(rt, ctx, args),
+        "jarvis_emit_event" => tool_emit_event(rt, ctx, args),
         other => Err(anyhow!("unknown Jarvis app tool `{other}`")),
     }
 }
@@ -3948,6 +3990,104 @@ fn tool_delete_task(rt: &AgentRuntime, ctx: &AppToolContext, args: &Value) -> Re
     }))
 }
 
+const RESERVED_CUSTOM_EVENT_PREFIXES: &[&str] = &[
+    "control_plane.",
+    "swarm.",
+    "task.",
+    "agent.",
+    "thread.",
+    "approval.",
+    "clarification.",
+];
+
+fn tool_emit_event(rt: &AgentRuntime, ctx: &AppToolContext, args: &Value) -> Result<Value> {
+    let raw_topic = opt_str(args, "topic").ok_or_else(|| anyhow!("`topic` is required"))?;
+    let clean_topic = raw_topic.trim().to_ascii_lowercase();
+    if clean_topic.is_empty()
+        || clean_topic.starts_with('.')
+        || clean_topic.ends_with('.')
+        || clean_topic.contains("..")
+        || !clean_topic
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(anyhow!(
+            "invalid event topic `{raw_topic}`: must be non-empty dot-separated segments using [a-z0-9._-]"
+        ));
+    }
+
+    if let Some(prefix) = RESERVED_CUSTOM_EVENT_PREFIXES
+        .iter()
+        .find(|p| clean_topic.starts_with(**p))
+    {
+        return Err(anyhow!(
+            "event topic `{clean_topic}` uses reserved internal prefix `{prefix}` and cannot be emitted by agents"
+        ));
+    }
+
+    let max_hops = rt.guardrails_config().max_event_hops;
+    if ctx.correlation.hop_count >= max_hops {
+        return Err(anyhow!(
+            "cannot emit event `{clean_topic}`: max_event_hops guardrail reached (hop {} >= max {})",
+            ctx.correlation.hop_count,
+            max_hops
+        ));
+    }
+
+    let mut payload_map = match args.get("payload") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return Err(anyhow!("`payload` must be a JSON object")),
+    };
+    if let Some(summary) = opt_str(args, "summary") {
+        payload_map.insert("summary".to_string(), json!(summary));
+    }
+    if let Some(external_id) = opt_str(args, "external_id") {
+        payload_map.insert("external_id".to_string(), json!(external_id));
+    }
+    payload_map
+        .entry("source".to_string())
+        .or_insert_with(|| json!(ctx.agent_id));
+
+    let mut matched_agents: Vec<String> = Vec::new();
+    if let Ok(guard) = rt.agents.read() {
+        for agent in guard.values() {
+            if !agent.meta.enabled || agent.meta.archived || agent.meta.id == ctx.agent_id {
+                continue;
+            }
+            let matched = agent.meta.triggers.iter().any(|t| match t {
+                TriggerSpec::Event { topic: pat } => {
+                    crate::scheduler::event_topic_matches(pat, &clean_topic)
+                }
+                _ => false,
+            });
+            if matched {
+                matched_agents.push(agent.meta.id.clone());
+            }
+        }
+    }
+    matched_agents.sort();
+
+    let event = BusEvent::new(
+        clean_topic.clone(),
+        EventKind::InboxEventReceived,
+        Some(ctx.agent_id.clone()),
+        Some(ctx.thread_id.clone()),
+        Some(ctx.run_id.clone()),
+        ctx.correlation.clone(),
+        Value::Object(payload_map),
+    );
+    let event_id = event.id.clone();
+    rt.bus.publish(event)?;
+
+    Ok(json!({
+        "emitted": true,
+        "event_id": event_id,
+        "topic": clean_topic,
+        "matched_agents": matched_agents,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4941,5 +5081,125 @@ mod tests {
             .collect();
         assert!(specialist_tools.iter().any(|t| t == "jarvis_list_tasks"));
         assert!(!specialist_tools.iter().any(|t| t == "jarvis_delete_task"));
+    }
+
+    #[tokio::test]
+    async fn emit_event_validates_topics_matches_subscribers_and_enforces_hops() {
+        let (_dir, rt, ctx) = make_test_runtime();
+
+        // Tool is exposed to both jarvis and specialist agents
+        let jarvis_agent = rt.get_agent("jarvis").expect("jarvis");
+        assert!(harness_specs_for_agent(&jarvis_agent)
+            .iter()
+            .any(|s| s.name == "jarvis_emit_event" && s.skip_permission));
+        let mut specialist = jarvis_agent.clone();
+        specialist.meta.id = "watcher".to_string();
+        specialist.meta.tools.clear();
+        assert!(harness_specs_for_agent(&specialist)
+            .iter()
+            .any(|s| s.name == "jarvis_emit_event"));
+
+        // Register downstream subscriber + disabled subscriber
+        let _ = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_upsert_automation",
+            &json!({
+                "id": "oncall-responder",
+                "name": "OnCall Responder",
+                "description": "Handles prod alerts",
+                "instructions": "Investigate prod alerts",
+                "triggers": [{ "type": "event", "topic": "alert.prod.*" }],
+                "enabled": true
+            }),
+        )
+        .await
+        .expect("create oncall-responder");
+
+        let _ = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_upsert_automation",
+            &json!({
+                "id": "paused-responder",
+                "name": "Paused Responder",
+                "description": "Disabled subscriber",
+                "instructions": "Should not match",
+                "triggers": [{ "type": "event", "topic": "alert.**" }],
+                "enabled": false
+            }),
+        )
+        .await
+        .expect("create paused-responder");
+
+        // Valid custom event emits and returns matched_agents
+        let emitted = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_emit_event",
+            &json!({
+                "topic": " Alert.Prod.Anomaly ",
+                "summary": "p99 latency spiked above 2s",
+                "external_id": "inc-404",
+                "payload": { "severity": "sev1" }
+            }),
+        )
+        .await
+        .expect("emit custom event");
+        assert_eq!(emitted["emitted"], true);
+        assert_eq!(emitted["topic"], "alert.prod.anomaly");
+        assert_eq!(emitted["matched_agents"], json!(["oncall-responder"]));
+        let event_id = emitted["event_id"].as_str().expect("event_id");
+
+        let stored = rt
+            .db
+            .list_events(20)
+            .expect("list events")
+            .into_iter()
+            .find(|e| e.id == event_id)
+            .expect("persisted event");
+        assert_eq!(stored.topic, "alert.prod.anomaly");
+        assert_eq!(stored.payload["severity"], "sev1");
+        assert_eq!(stored.payload["external_id"], "inc-404");
+        assert_eq!(stored.payload["summary"], "p99 latency spiked above 2s");
+
+        // Reject reserved internal prefixes
+        for bad_topic in [
+            "control_plane.foo",
+            "swarm.x",
+            "task.created",
+            "agent.coder.completed",
+            "thread.updated",
+            "approval.requested",
+            "clarification.asked",
+            "bad topic!",
+            "..leading",
+        ] {
+            let err = execute_app_tool(
+                &rt,
+                &ctx,
+                "jarvis_emit_event",
+                &json!({ "topic": bad_topic }),
+            )
+            .await
+            .expect_err(&format!("expected error for `{bad_topic}`"));
+            assert!(
+                !err.to_string().is_empty(),
+                "error message should not be empty for `{bad_topic}`"
+            );
+        }
+
+        // Enforce max_event_hops guardrail
+        let mut hop_ctx = ctx.clone();
+        hop_ctx.correlation.hop_count = rt.guardrails_config().max_event_hops;
+        let hop_err = execute_app_tool(
+            &rt,
+            &hop_ctx,
+            "jarvis_emit_event",
+            &json!({ "topic": "alert.prod.loop" }),
+        )
+        .await
+        .expect_err("hop limit must be enforced");
+        assert!(hop_err.to_string().contains("max_event_hops"));
     }
 }

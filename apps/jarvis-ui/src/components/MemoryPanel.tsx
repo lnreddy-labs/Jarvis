@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
+import { emitToast } from "../lib/toast";
 import type {
   AgentSummary,
   MemoryRecord,
@@ -160,6 +161,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   // Lint report
   const [lintReport, setLintReport] = useState<WikiLintReport | null>(null);
   const [linting, setLinting] = useState(false);
+  const [runningLibrarian, setRunningLibrarian] = useState(false);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -533,6 +535,39 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     }
   };
 
+  const uncompiledRawCount = useMemo(() => {
+    if (lintReport) return lintReport.uncompiled_raw_sources.length;
+    if (!overview) return 0;
+    return overview.raw_sources.filter((r) => r.backlink_count === 0).length;
+  }, [lintReport, overview]);
+
+  const handleRunLibrarian = async () => {
+    if (runningLibrarian) return;
+    setRunningLibrarian(true);
+    setFeedback(null);
+    try {
+      const res = await jarvisClient.runWikiLibrarian();
+      emitToast({
+        kind: res.triggered ? "ok" : "info",
+        title: res.triggered ? "Wiki Librarian started" : "Wiki Librarian",
+        detail: res.message,
+      });
+      setFeedback({
+        kind: "ok",
+        text: res.message,
+        threadId: res.thread_id ?? undefined,
+      });
+      await loadOverview();
+      await onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      emitToast({ kind: "err", title: "Wiki Librarian failed", detail: msg });
+      setFeedback({ kind: "err", text: msg });
+    } finally {
+      setRunningLibrarian(false);
+    }
+  };
+
   const isCoreFile =
     selectedPath === "index.md" || selectedPath === "log.md" || selectedPath === "SCHEMA.md";
 
@@ -566,6 +601,20 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             onClick={() => setActiveModal(activeModal === "ask" ? null : "ask")}
           >
             Ask Wiki
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={runningLibrarian}
+            title="Compile uncompiled raw sources into interlinked wiki pages"
+            onClick={() => void handleRunLibrarian()}
+          >
+            {runningLibrarian ? "Running Librarian..." : "Run Wiki Librarian"}
+            {!runningLibrarian && uncompiledRawCount > 0 && (
+              <span className="kb-lint-dot" title={`${uncompiledRawCount} uncompiled raw source(s)`}>
+                {uncompiledRawCount}
+              </span>
+            )}
           </button>
           <button
             type="button"

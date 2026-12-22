@@ -19,6 +19,8 @@ pub struct JarvisConfig {
     #[serde(default)]
     pub scheduler: SchedulerConfig,
     #[serde(default)]
+    pub memory: MemoryConfig,
+    #[serde(default)]
     pub voice: VoiceConfig,
     #[serde(default)]
     pub providers: ProvidersConfig,
@@ -35,6 +37,7 @@ impl Default for JarvisConfig {
             security: SecurityConfig::default(),
             secrets: SecretsConfig::default(),
             scheduler: SchedulerConfig::default(),
+            memory: MemoryConfig::default(),
             voice: VoiceConfig::default(),
             providers: ProvidersConfig::default(),
             mcp_servers: Vec::new(),
@@ -785,6 +788,33 @@ fn default_failure_backoff_base_secs() -> u64 {
 
 fn default_failure_backoff_max_secs() -> u64 {
     1800
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    /// Automatically inject relevant compiled Wiki pages into each turn's system context.
+    #[serde(default = "default_true")]
+    pub proactive_wiki_recall: bool,
+    /// Periodically compile uncompiled `raw/` sources into `wiki/` pages via the Wiki Librarian.
+    #[serde(default = "default_true")]
+    pub auto_librarian_enabled: bool,
+    /// Local hour (0..=23, default 2 -> 02:00 local) for the nightly Wiki Librarian sweep.
+    #[serde(default = "default_librarian_hour")]
+    pub librarian_hour_local: u8,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            proactive_wiki_recall: true,
+            auto_librarian_enabled: true,
+            librarian_hour_local: default_librarian_hour(),
+        }
+    }
+}
+
+fn default_librarian_hour() -> u8 {
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

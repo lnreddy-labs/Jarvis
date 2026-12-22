@@ -1315,6 +1315,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 </div>
+
+                <div className="settings-group">
+                  <div className="settings-group-label">Memory &amp; Recall</div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">Proactive Wiki Recall</div>
+                      <div className="settings-row-desc">
+                        Automatically surface relevant Knowledge Base pages &amp; preferences during
+                        chat turns
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <Switch
+                        checked={settings?.memory?.proactive_wiki_recall ?? true}
+                        disabled={!connected || loading}
+                        label="Proactive Wiki Recall"
+                        onChange={(next) =>
+                          void patchSettings(
+                            { memory: { proactive_wiki_recall: next } },
+                            "Memory settings saved"
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">Automatic Wiki Librarian</div>
+                      <div className="settings-row-desc">
+                        Automatically compile uncompiled raw notes into your Wiki in the background
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <Switch
+                        checked={settings?.memory?.auto_librarian_enabled ?? false}
+                        disabled={!connected || loading}
+                        label="Automatic Wiki Librarian"
+                        onChange={(next) =>
+                          void patchSettings(
+                            { memory: { auto_librarian_enabled: next } },
+                            "Memory settings saved"
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
               </>
             )}
 

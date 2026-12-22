@@ -84,8 +84,16 @@ pub enum TriggerSpec {
         every_secs: u64,
     },
     Event {
-        /// Subscribe to an internal event bus topic (e.g. "agent.completed")
+        /// Subscribe to an internal event bus topic (e.g. "agent.completed" or "inbox.outlook.*")
         topic: String,
+    },
+    /// Watch a local directory for new or modified files (debounced).
+    WatchFolder {
+        path: String,
+        #[serde(default)]
+        patterns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        debounce_secs: Option<u64>,
     },
     /// Fire exactly once at an absolute RFC3339 timestamp (e.g. `2026-12-22T22:00:00+05:30`).
     /// One-time automations are automatically archived after they fire.
@@ -96,11 +104,14 @@ pub enum TriggerSpec {
 }
 
 impl TriggerSpec {
-    /// Returns `true` for triggers that fire repeatedly (`cron`, `interval`, `event`).
+    /// Returns `true` for triggers that fire repeatedly (`cron`, `interval`, `event`, `watch-folder`).
     pub fn is_recurring(&self) -> bool {
         matches!(
             self,
-            TriggerSpec::Cron { .. } | TriggerSpec::Interval { .. } | TriggerSpec::Event { .. }
+            TriggerSpec::Cron { .. }
+                | TriggerSpec::Interval { .. }
+                | TriggerSpec::Event { .. }
+                | TriggerSpec::WatchFolder { .. }
         )
     }
 }

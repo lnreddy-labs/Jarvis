@@ -766,6 +766,132 @@ impl KnowledgeBase {
         )
     }
 
+    /// Zero-latency per-turn proactive recall of relevant compiled `wiki/` pages.
+    /// Returns an empty string when the query is too short or no compiled wiki pages match cleanly.
+    pub fn proactive_recall_block(&self, query: &str, max_pages: usize, max_chars: usize) -> String {
+        if query.trim().len() < 4 || max_pages == 0 || max_chars == 0 {
+            return String::new();
+        }
+        let hits = match self.search(query, max_pages.saturating_mul(3).max(6)) {
+            Ok(h) => h,
+            Err(_) => return String::new(),
+        };
+
+        let mut selected: Vec<(String, String, String)> = Vec::new(); // (path, slug, title)
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        for hit in hits {
+            if selected.len() >= max_pages {
+                break;
+            }
+            if hit.layer == "wiki" && hit.score >= 1.5 && seen_paths.insert(hit.path.clone()) {
+                selected.push((hit.path.clone(), slug_for_path(&hit.path), hit.title));
+            }
+        }
+
+        if selected.is_empty() {
+            return String::new();
+        }
+
+        // Also include up to 1 concise `wiki/preferences/` page if not already matched.
+        let mut pref_candidate: Option<(String, String, String)> = None;
+        if !selected.iter().any(|(p, _, _)| p.starts_with("wiki/preferences/")) {
+            let pref_files = collect_md_files(&self.root_dir.join("wiki").join("preferences"));
+            if let Some(first_pref) = pref_files.into_iter().next() {
+                let rel = normalize_slash(first_pref.strip_prefix(&self.root_dir).unwrap_or(&first_pref));
+                if seen_paths.insert(rel.clone()) {
+                    let content = fs::read_to_string(&first_pref).unwrap_or_default();
+                    let parsed = parse_markdown_meta(&rel, &content);
+                    pref_candidate = Some((rel.clone(), slug_for_path(&rel), parsed.title));
+                }
+            }
+        }
+
+        let header = "\n\n## Proactive Knowledge Recall (Auto-Matched from Your Wiki)\n";
+        let header_len = header.chars().count();
+        if max_chars <= header_len + 16 {
+            return String::new();
+        }
+
+        let mut out = String::from(header);
+        let mut remaining = max_chars - header_len;
+        let total_entries = selected.len() + usize::from(pref_candidate.is_some());
+        let per_page_budget = (remaining / total_entries.max(1)).max(200);
+
+        for (idx, (path, slug, title)) in selected.into_iter().enumerate() {
+            if remaining < 40 {
+                break;
+            }
+            let raw_content = fs::read_to_string(self.root_dir.join(&path)).unwrap_or_default();
+            let body = strip_frontmatter(&raw_content).trim();
+            if body.is_empty() {
+                continue;
+            }
+            let prefix = if idx == 0 {
+                format!("- **[[{slug}]] — {title}**\n")
+            } else {
+                format!("\n- **[[{slug}]] — {title}**\n")
+            };
+            let prefix_len = prefix.chars().count();
+            if prefix_len + 16 >= remaining {
+                break;
+            }
+            let avail_for_body = (remaining - prefix_len).min(per_page_budget.saturating_sub(prefix_len).max(160));
+            let excerpt = truncate_chars_clean(body, avail_for_body);
+            out.push_str(&prefix);
+            out.push_str(&excerpt);
+            out.push('\n');
+            remaining = max_chars.saturating_sub(out.chars().count());
+        }
+
+        if let Some((path, slug, title)) = pref_candidate {
+            if remaining >= 80 {
+                let raw_content = fs::read_to_string(self.root_dir.join(&path)).unwrap_or_default();
+                let body = strip_frontmatter(&raw_content).trim();
+                if !body.is_empty() {
+                    let prefix = format!("\n- **[[{slug}]] — {title}**\n");
+                    let prefix_len = prefix.chars().count();
+                    if prefix_len + 20 < remaining {
+                        let budget = (remaining - prefix_len).min(800);
+                        let excerpt = truncate_chars_clean(body, budget);
+                        out.push_str(&prefix);
+                        out.push_str(&excerpt);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+
+        if out.chars().count() > max_chars {
+            out = truncate_chars_clean(&out, max_chars);
+        }
+        out
+    }
+
+    /// Build a focused runbook prompt for the Automatic Wiki Librarian to compile uncompiled `raw/` sources.
+    pub fn build_librarian_prompt(&self, uncompiled_paths: &[String]) -> String {
+        let root_str = self.root_dir_display();
+        let list = if uncompiled_paths.is_empty() {
+            "- (none)".to_string()
+        } else {
+            uncompiled_paths
+                .iter()
+                .map(|p| format!("- `{p}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        format!(
+            "You are the **Jarvis Wiki Librarian** maintaining the Personal Knowledge Base at `{root_str}`.\n\n\
+             ## Uncompiled Raw Sources (`raw/`)\n\
+             {list}\n\n\
+             ## Librarian Runbook\n\
+             1. Read each uncompiled `raw/` file listed above with `jarvis_kb_read` (never edit or delete files in `raw/`).\n\
+             2. Compile durable facts, concepts, decisions, entities, and project notes into clean, interlinked `wiki/` pages using `jarvis_kb_write` with concise YAML frontmatter (`title`, `summary`, `tags`, `updated`) and `[[wikilinks]]`.\n\
+             3. Reference each compiled `raw/` filename in the corresponding `wiki/` page(s) so `jarvis_kb_lint` marks it compiled.\n\
+             4. Run `jarvis_kb_lint` to verify broken `[[wikilinks]]` and orphan pages, fix any broken links you find, and refresh `index.md`.\n\
+             5. Log a concise `librarian` summary of what was compiled and fixed, then report a brief bulleted summary to the user."
+        )
+    }
+
     fn scan_all(
         &self,
     ) -> Result<(
@@ -1214,6 +1340,41 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+fn strip_frontmatter(content: &str) -> &str {
+    let trimmed = content.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+    {
+        if let Some(end) = rest.find("\n---\r\n") {
+            return &rest[end + 6..];
+        }
+        if let Some(end) = rest.find("\n---\n") {
+            return &rest[end + 5..];
+        }
+        if let Some(end) = rest.find("\r\n---\r\n") {
+            return &rest[end + 7..];
+        }
+    }
+    trimmed
+}
+
+fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 fn extract_best_excerpt(content: &str, terms: &[String]) -> String {
     for line in content.lines() {
         let trimmed = line.trim();
@@ -1334,6 +1495,60 @@ mod tests {
         // Empty content is rejected; archived page is readonly raw
         assert!(kb.archive_digest_to_raw("empty", "Empty", "", "   ").is_err());
         assert!(kb.read_page(&rel).unwrap().readonly);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proactive_recall_block_matches_wiki_excludes_raw_and_respects_budget() {
+        let dir = std::env::temp_dir().join(format!("jarvis-kb-recall-{}", uuid::Uuid::new_v4()));
+        let kb = KnowledgeBase::open(dir.clone()).unwrap();
+
+        // Raw source with unique keyword — must NOT be surfaced by proactive_recall_block
+        kb.ingest_raw_source(
+            "Raw Quantum Notes",
+            Some("notes"),
+            "Secret raw quantumflux benchmark details.",
+        )
+        .unwrap();
+
+        // Compiled wiki page
+        kb.write_wiki_page(
+            "wiki/projects/apollo.md",
+            "---\ntitle: Project Apollo Architecture\nsummary: Distributed scheduler and telemetry.\ntags: [apollo, scheduler, rust]\n---\n\n# Project Apollo\n\nApollo uses a lock-free ring buffer and exponential backoff for telemetry ingestion.\n",
+            None,
+        )
+        .unwrap();
+
+        // Preferences page
+        kb.write_wiki_page(
+            "wiki/preferences/work-style.md",
+            "---\ntitle: Work Style\nsummary: Concise bullets.\ntags: [preferences]\n---\n\nAlways reply with crisp bullet points.\n",
+            None,
+        )
+        .unwrap();
+
+        // 1. Matching query returns wiki excerpt + preferences, excludes raw
+        let block = kb.proactive_recall_block("apollo telemetry scheduler", 3, 4500);
+        assert!(block.contains("## Proactive Knowledge Recall (Auto-Matched from Your Wiki)"));
+        assert!(block.contains("[[projects/apollo]]"));
+        assert!(block.contains("lock-free ring buffer"));
+        assert!(block.contains("[[preferences/work-style]]"));
+        assert!(!block.contains("quantumflux"));
+
+        // 2. Query matching ONLY raw/ returns empty
+        assert!(kb.proactive_recall_block("quantumflux", 3, 4500).is_empty());
+
+        // 3. Unrelated query returns empty
+        assert!(kb.proactive_recall_block("zzz_nonexistent_topic_xyz", 3, 4500).is_empty());
+
+        // 4. Short query (< 4 chars) returns empty
+        assert!(kb.proactive_recall_block("abc", 3, 4500).is_empty());
+
+        // 5. Respects max_chars strictly
+        let tight = kb.proactive_recall_block("apollo telemetry scheduler", 3, 180);
+        assert!(!tight.is_empty());
+        assert!(tight.chars().count() <= 180);
 
         let _ = fs::remove_dir_all(&dir);
     }

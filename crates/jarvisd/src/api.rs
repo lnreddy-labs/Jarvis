@@ -4,7 +4,7 @@ use crate::mcp_store::probe_mcp_server_with_secrets;
 use crate::providers::copilot_sidecar::CopilotSidecarProvider;
 use crate::providers::ChatMessage;
 use crate::runtime::AgentRuntime;
-use crate::scheduler::validate_triggers;
+use crate::scheduler::{event_topic_matches, validate_triggers};
 use crate::secrets::{
     collect_configured_secret_names, default_description_for_key, infer_scope_for_key,
     normalize_scope, validate_secret_name, KnownSecretSlot,
@@ -24,17 +24,18 @@ use jarvis_core::config::{
     default_voice_gemini_base_url, default_voice_gemini_stt_model,
     default_voice_openai_api_key_env, default_voice_openai_base_url,
     default_voice_openai_stt_model, CopilotByokConfig, GuardrailsConfig, McpServerConfig,
-    NotificationsConfig, SchedulerConfig,
+    MemoryConfig, NotificationsConfig, SchedulerConfig,
 };
 use jarvis_core::{
     AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, AgentPermissions,
-    ApprovalDecisionRequest, ApprovalStatus, ArchiveAutomationRequest, BusEvent, CaptureToWikiRequest,
-    CaptureToWikiResponse, CorrelationContext, CreateMessageRequest, CreateSwarmRequest,
-    CreateTasksRequest, EventKind, HealthResponse, InboxEventRequest, MergeSwarmWorktreeRequest,
-    PostSwarmMessageRequest, RunRecord, RunStatus, TodayAutomationRunItem, TodayBriefingDigest,
+    ApprovalDecisionRequest, ApprovalStatus, ArchiveAutomationRequest, BusEvent,
+    CaptureToWikiRequest, CaptureToWikiResponse, CorrelationContext, CreateMessageRequest,
+    CreateSwarmRequest, CreateTasksRequest, EventKind, EventRecipesResponse, HealthResponse,
+    InboxEventRequest, MergeSwarmWorktreeRequest, PostSwarmMessageRequest, RunRecord, RunStatus,
+    TestEventRequest, TestEventResponse, TodayAutomationRunItem, TodayBriefingDigest,
     TodayBriefingResponse, TodayUpcomingItem, TodayWikiPulseItem, ToggleAutomationRequest,
     TriggerAgentRequest, TriggerSpec, UpdateSwarmStatusRequest, UpdateSwarmWorkerModelRequest,
-    UpdateTaskRequest, UpdateThreadRequest, UpsertAutomationRequest,
+    UpdateTaskRequest, UpdateThreadRequest, UpsertAutomationRequest, WebhookRecipeItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -313,6 +314,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         )
         .route("/api/automations/:id/toggle", patch(toggle_automation))
         .route("/api/automations/:id/archive", post(archive_automation))
+        .route("/api/automations/:id/events", get(list_automation_events))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/:id", patch(update_thread).delete(delete_thread))
         .route("/api/threads/:id/messages", get(list_messages).post(post_message))
@@ -334,6 +336,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/kb/query", post(kb_query))
         .route("/api/kb/rebuild-index", post(kb_rebuild_index))
         .route("/api/kb/capture", post(capture_to_wiki))
+        .route("/api/kb/librarian/run", post(kb_run_librarian))
         .route("/api/today", get(get_today_briefing))
         .route("/api/today/briefing", post(generate_today_briefing))
         .route("/api/tasks", get(list_tasks).post(create_tasks))
@@ -362,6 +365,8 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/usage/summary", get(get_global_usage))
         .route("/api/usage/quota", get(get_usage_quota))
         .route("/api/events", get(list_events))
+        .route("/api/events/recipes", get(get_event_recipes))
+        .route("/api/events/test", post(publish_test_event))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/:id/replay", post(replay_run))
         .route("/api/runs/:id/cancel", post(cancel_run))
@@ -563,6 +568,7 @@ struct SettingsResponse {
     voice: VoiceSettingsInfo,
     notifications: NotificationsConfig,
     scheduler: SchedulerConfig,
+    memory: MemoryConfig,
     guardrails: GuardrailsConfig,
     security: SettingsSecurityInfo,
     providers_env_status: Vec<ProviderEnvStatus>,
@@ -610,6 +616,16 @@ struct SchedulerPatch {
     failure_backoff_base_secs: Option<u64>,
     #[serde(default)]
     failure_backoff_max_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MemoryPatch {
+    #[serde(default)]
+    proactive_wiki_recall: Option<bool>,
+    #[serde(default)]
+    auto_librarian_enabled: Option<bool>,
+    #[serde(default)]
+    librarian_hour_local: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -717,12 +733,15 @@ struct UpdateSettingsRequest {
     #[serde(default)]
     scheduler: Option<SchedulerPatch>,
     #[serde(default)]
+    memory: Option<MemoryPatch>,
+    #[serde(default)]
     guardrails: Option<GuardrailsPatch>,
 }
 
 fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
     let notifications = rt.notifications_config();
     let scheduler = rt.scheduler_config();
+    let memory = rt.memory_config();
     let guardrails = rt.guardrails_config();
     let redact = rt.redact_secrets_enabled();
     let copilot_cfg = rt.copilot_config();
@@ -899,6 +918,7 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
         },
         notifications,
         scheduler,
+        memory,
         guardrails,
         providers_env_status,
     }
@@ -1026,6 +1046,20 @@ async fn update_settings(
             }
             if let Some(v) = patch.failure_backoff_max_secs {
                 guard.failure_backoff_max_secs = v.clamp(30, 86_400);
+            }
+        }
+    }
+
+    if let Some(patch) = req.memory {
+        if let Ok(mut guard) = rt.live_memory.write() {
+            if let Some(v) = patch.proactive_wiki_recall {
+                guard.proactive_wiki_recall = v;
+            }
+            if let Some(v) = patch.auto_librarian_enabled {
+                guard.auto_librarian_enabled = v;
+            }
+            if let Some(h) = patch.librarian_hour_local {
+                guard.librarian_hour_local = h.min(23);
             }
         }
     }
@@ -2955,6 +2989,17 @@ fn clip_preview(s: &str, max_chars: usize) -> String {
     }
 }
 
+async fn kb_run_librarian(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.trigger_wiki_librarian("manual_librarian").await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 fn trigger_schedule_label(triggers: &[TriggerSpec]) -> String {
     let parts: Vec<String> = triggers
         .iter()
@@ -2971,6 +3016,15 @@ fn trigger_schedule_label(triggers: &[TriggerSpec]) -> String {
                 })
             }
             TriggerSpec::Event { topic } => Some(format!("on {topic}")),
+            TriggerSpec::WatchFolder { path, .. } => {
+                let trimmed = path.trim();
+                let folder = std::path::Path::new(trimmed)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed);
+                Some(format!("watch · {folder}"))
+            }
             TriggerSpec::Once { run_at } => {
                 let formatted = chrono::DateTime::parse_from_rfc3339(run_at.trim())
                     .map(|dt| {
@@ -4204,6 +4258,242 @@ async fn list_events(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
         )
             .into_response(),
     }
+}
+
+async fn list_automation_events(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let agent = match rt.get_agent(&id) {
+        Ok(agent) => agent,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("automation `{id}` not found") })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut patterns: Vec<String> = Vec::new();
+    let mut has_watch_folder = false;
+    for trigger in &agent.meta.triggers {
+        match trigger {
+            TriggerSpec::Event { topic } => {
+                let trimmed = topic.trim();
+                if !trimmed.is_empty() {
+                    patterns.push(trimmed.to_string());
+                }
+            }
+            TriggerSpec::WatchFolder { .. } => {
+                has_watch_folder = true;
+            }
+            _ => {}
+        }
+    }
+    if has_watch_folder {
+        patterns.push(format!("watch.{}", agent.meta.id));
+    }
+
+    if patterns.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({ "events": Vec::<BusEvent>::new() })),
+        )
+            .into_response();
+    }
+
+    match rt.db.list_events(250) {
+        Ok(events) => {
+            let matched: Vec<BusEvent> = events
+                .into_iter()
+                .filter(|ev| patterns.iter().any(|pat| event_topic_matches(pat, &ev.topic)))
+                .take(10)
+                .collect();
+            (StatusCode::OK, Json(json!({ "events": matched }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_event_recipes(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let bind_addr = rt.cfg.daemon.bind_addr.clone();
+    let base = format!("http://{bind_addr}");
+    let inbox_secret_required = rt.secrets.is_configured(&rt.cfg.security.inbox_secret_env);
+
+    let recipes = vec![
+        WebhookRecipeItem {
+            id: "power-automate-outlook".to_string(),
+            label: "Power Automate · Outlook Email".to_string(),
+            source: "outlook".to_string(),
+            topic_pattern: "inbox.outlook.*".to_string(),
+            url: format!("{base}/api/inbox/outlook"),
+            sample_payload: json!({
+                "event_type": "email_received",
+                "sender": "alice@contoso.com",
+                "title": "Q4 Launch Plan",
+                "message": "Please review the attached launch checklist before 4pm.",
+                "metadata": { "importance": "high" }
+            }),
+        },
+        WebhookRecipeItem {
+            id: "jira-webhook".to_string(),
+            label: "Jira · Issue Assigned / Commented".to_string(),
+            source: "jira".to_string(),
+            topic_pattern: "inbox.jira.*".to_string(),
+            url: format!("{base}/api/inbox/jira"),
+            sample_payload: json!({
+                "external_id": "PROJ-142",
+                "event_type": "issue_assigned",
+                "sender": "jira-bot",
+                "title": "PROJ-142: Fix retry backoff",
+                "message": "Issue PROJ-142 was assigned to you."
+            }),
+        },
+        WebhookRecipeItem {
+            id: "github-webhook".to_string(),
+            label: "GitHub · PR Review / Mention".to_string(),
+            source: "github".to_string(),
+            topic_pattern: "inbox.github.*".to_string(),
+            url: format!("{base}/api/inbox/github"),
+            sample_payload: json!({
+                "external_id": "org/repo#42",
+                "event_type": "pr_review_requested",
+                "sender": "octocat",
+                "title": "PR #42: Add watch-folder trigger",
+                "message": "Review requested on org/repo#42."
+            }),
+        },
+        WebhookRecipeItem {
+            id: "custom-webhook".to_string(),
+            label: "Custom Webhook · Any External System".to_string(),
+            source: "custom".to_string(),
+            topic_pattern: "inbox.custom.*".to_string(),
+            url: format!("{base}/api/inbox/custom"),
+            sample_payload: json!({
+                "event_type": "alert",
+                "sender": "monitoring",
+                "title": "Build Pipeline Alert",
+                "message": "Nightly build finished with 0 warnings."
+            }),
+        },
+    ];
+
+    let mut active_event_agents: Vec<String> = Vec::new();
+    let mut active_watch_agents: Vec<String> = Vec::new();
+    if let Ok(guard) = rt.agents.read() {
+        for agent in guard.values() {
+            if !agent.meta.enabled || agent.meta.archived {
+                continue;
+            }
+            if agent
+                .meta
+                .triggers
+                .iter()
+                .any(|t| matches!(t, TriggerSpec::Event { .. }))
+            {
+                active_event_agents.push(agent.meta.id.clone());
+            }
+            if agent
+                .meta
+                .triggers
+                .iter()
+                .any(|t| matches!(t, TriggerSpec::WatchFolder { .. }))
+            {
+                active_watch_agents.push(agent.meta.id.clone());
+            }
+        }
+    }
+    active_event_agents.sort();
+    active_watch_agents.sort();
+
+    Json(EventRecipesResponse {
+        bind_addr,
+        inbox_secret_required,
+        inbox_secret_header: "X-Jarvis-Inbox-Secret".to_string(),
+        recipes,
+        active_event_agents,
+        active_watch_agents,
+    })
+}
+
+async fn publish_test_event(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<TestEventRequest>,
+) -> impl IntoResponse {
+    let topic = req.topic.trim().to_string();
+    if topic.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "event topic cannot be empty" })),
+        )
+            .into_response();
+    }
+
+    let mut matched_agents: Vec<String> = Vec::new();
+    if let Ok(guard) = rt.agents.read() {
+        for agent in guard.values() {
+            if !agent.meta.enabled || agent.meta.archived {
+                continue;
+            }
+            let matched = agent.meta.triggers.iter().any(|t| match t {
+                TriggerSpec::Event { topic: pat } => event_topic_matches(pat, &topic),
+                _ => false,
+            });
+            if matched {
+                matched_agents.push(agent.meta.id.clone());
+            }
+        }
+    }
+    matched_agents.sort();
+
+    let payload = if req.payload.is_null() {
+        json!({
+            "synthetic": true,
+            "source": req.source.unwrap_or_else(|| "test_event".to_string()),
+        })
+    } else if let Some(source) = req.source.filter(|s| !s.trim().is_empty()) {
+        json!({
+            "synthetic": true,
+            "source": source,
+            "data": req.payload,
+        })
+    } else {
+        req.payload
+    };
+
+    let event = BusEvent::new(
+        topic.clone(),
+        EventKind::InboxEventReceived,
+        None,
+        None,
+        None,
+        CorrelationContext::root(),
+        payload,
+    );
+    let event_id = event.id.clone();
+    if let Err(err) = rt.bus.publish(event) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!(TestEventResponse {
+            published: true,
+            event_id,
+            topic,
+            matched_agents,
+        })),
+    )
+        .into_response()
 }
 
 async fn list_runs(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
@@ -7749,6 +8039,358 @@ mod tests {
             .unwrap();
         let del_json: serde_json::Value = serde_json::from_slice(&del_body).unwrap();
         assert_eq!(del_json["deleted"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn event_recipes_and_test_event_matched_agent_detection() {
+        let (app, rt, dir) = build_test_router(None);
+
+        // Register an enabled wildcard event agent, an enabled watch-folder agent, and a disabled event agent
+        {
+            let mut guard = rt.agents.write().unwrap();
+            guard.insert(
+                "outlook-triage".to_string(),
+                AgentDefinition {
+                    meta: AgentFrontmatter {
+                        id: "outlook-triage".to_string(),
+                        name: "Outlook Triage".to_string(),
+                        version: "1.0.0".to_string(),
+                        description: "Triages incoming Outlook emails".to_string(),
+                        enabled: true,
+                        provider: None,
+                        model: None,
+                        working_directory: None,
+                        permission_mode: None,
+                        agent_mode: None,
+                        fresh_thread_per_run: Some(true),
+                        max_steps: 5,
+                        triggers: vec![TriggerSpec::Event {
+                            topic: "inbox.outlook.*".to_string(),
+                        }],
+                        mcp_servers: Vec::new(),
+                        tools: Vec::new(),
+                        permissions: AgentPermissions::default(),
+                        archived: false,
+                        archived_at: None,
+                    },
+                    instructions: "Triage emails".to_string(),
+                    source_path: dir.join("agents/outlook-triage/AGENT.md"),
+                },
+            );
+            guard.insert(
+                "downloads-sorter".to_string(),
+                AgentDefinition {
+                    meta: AgentFrontmatter {
+                        id: "downloads-sorter".to_string(),
+                        name: "Downloads Sorter".to_string(),
+                        version: "1.0.0".to_string(),
+                        description: "Processes new PDFs".to_string(),
+                        enabled: true,
+                        provider: None,
+                        model: None,
+                        working_directory: None,
+                        permission_mode: None,
+                        agent_mode: None,
+                        fresh_thread_per_run: Some(true),
+                        max_steps: 5,
+                        triggers: vec![TriggerSpec::WatchFolder {
+                            path: dir.to_string_lossy().to_string(),
+                            patterns: vec!["*.pdf".to_string()],
+                            debounce_secs: Some(5),
+                        }],
+                        mcp_servers: Vec::new(),
+                        tools: Vec::new(),
+                        permissions: AgentPermissions::default(),
+                        archived: false,
+                        archived_at: None,
+                    },
+                    instructions: "Process PDFs".to_string(),
+                    source_path: dir.join("agents/downloads-sorter/AGENT.md"),
+                },
+            );
+            guard.insert(
+                "paused-listener".to_string(),
+                AgentDefinition {
+                    meta: AgentFrontmatter {
+                        id: "paused-listener".to_string(),
+                        name: "Paused Listener".to_string(),
+                        version: "1.0.0".to_string(),
+                        description: "Disabled".to_string(),
+                        enabled: false,
+                        provider: None,
+                        model: None,
+                        working_directory: None,
+                        permission_mode: None,
+                        agent_mode: None,
+                        fresh_thread_per_run: Some(true),
+                        max_steps: 5,
+                        triggers: vec![TriggerSpec::Event {
+                            topic: "inbox.**".to_string(),
+                        }],
+                        mcp_servers: Vec::new(),
+                        tools: Vec::new(),
+                        permissions: AgentPermissions::default(),
+                        archived: false,
+                        archived_at: None,
+                    },
+                    instructions: "Paused".to_string(),
+                    source_path: dir.join("agents/paused-listener/AGENT.md"),
+                },
+            );
+        }
+
+        // 1. GET /api/events/recipes
+        let recipes_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/events/recipes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recipes_resp.status(), StatusCode::OK);
+        let recipes: EventRecipesResponse =
+            serde_json::from_str(&read_body_string(recipes_resp).await).unwrap();
+        assert_eq!(recipes.inbox_secret_header, "X-Jarvis-Inbox-Secret");
+        assert!(recipes.recipes.len() >= 4);
+        assert_eq!(recipes.active_event_agents, vec!["outlook-triage"]);
+        assert_eq!(recipes.active_watch_agents, vec!["downloads-sorter"]);
+
+        // 2. POST /api/events/test matching wildcard agent
+        let test_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/events/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "topic": "inbox.outlook.email_received",
+                            "source": "outlook",
+                            "payload": { "subject": "Hello" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        let test_out: TestEventResponse =
+            serde_json::from_str(&read_body_string(test_resp).await).unwrap();
+        assert!(test_out.published);
+        assert!(!test_out.event_id.is_empty());
+        assert_eq!(test_out.topic, "inbox.outlook.email_received");
+        assert_eq!(test_out.matched_agents, vec!["outlook-triage"]);
+
+        // 3. POST /api/events/test non-matching topic
+        let miss_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/events/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "topic": "inbox.jira.created" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss_resp.status(), StatusCode::OK);
+        let miss_out: TestEventResponse =
+            serde_json::from_str(&read_body_string(miss_resp).await).unwrap();
+        assert!(miss_out.matched_agents.is_empty());
+
+        // 4. POST /api/kb/librarian/run when no uncompiled raw sources exist
+        let lib_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/kb/librarian/run")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lib_resp.status(), StatusCode::OK);
+        let lib_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(lib_resp).await).unwrap();
+        assert_eq!(lib_json["triggered"], false);
+        assert_eq!(lib_json["uncompiled_count"], 0);
+
+        // 5. GET & PATCH /api/settings memory config
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "memory": {
+                                "proactive_wiki_recall": false,
+                                "auto_librarian_enabled": true,
+                                "librarian_hour_local": 4
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patched: serde_json::Value =
+            serde_json::from_str(&read_body_string(patch_resp).await).unwrap();
+        assert_eq!(patched["memory"]["proactive_wiki_recall"], false);
+        assert_eq!(patched["memory"]["auto_librarian_enabled"], true);
+        assert_eq!(patched["memory"]["librarian_hour_local"], 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn automation_events_endpoint_filters_wildcard_and_watch_folder_triggers() {
+        let (app, rt, dir) = build_test_router(None);
+
+        let make_agent = |id: &str, triggers: Vec<TriggerSpec>| AgentDefinition {
+            meta: AgentFrontmatter {
+                id: id.to_string(),
+                name: id.to_string(),
+                version: "1.0.0".to_string(),
+                description: "Test automation".to_string(),
+                enabled: true,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: Some(true),
+                max_steps: 5,
+                triggers,
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
+            },
+            instructions: "Handle event".to_string(),
+            source_path: dir.join(format!("{id}.md")),
+        };
+
+        {
+            let mut guard = rt.agents.write().unwrap();
+            guard.insert(
+                "hybrid-bot".to_string(),
+                make_agent(
+                    "hybrid-bot",
+                    vec![
+                        TriggerSpec::Event {
+                            topic: "inbox.jira.*".to_string(),
+                        },
+                        TriggerSpec::WatchFolder {
+                            path: dir.to_string_lossy().to_string(),
+                            patterns: vec!["*.pdf".to_string()],
+                            debounce_secs: Some(5),
+                        },
+                    ],
+                ),
+            );
+        }
+
+        // Publish matching jira events, a watch event for hybrid-bot, and unrelated noise
+        for i in 0..12 {
+            rt.bus
+                .publish(BusEvent::new(
+                    format!("inbox.jira.issue_{i}"),
+                    EventKind::InboxEventReceived,
+                    None,
+                    None,
+                    None,
+                    CorrelationContext::root(),
+                    json!({ "idx": i }),
+                ))
+                .unwrap();
+        }
+        rt.bus
+            .publish(BusEvent::new(
+                "watch.hybrid-bot",
+                EventKind::InboxEventReceived,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "filename": "invoice.pdf" }),
+            ))
+            .unwrap();
+        rt.bus
+            .publish(BusEvent::new(
+                "inbox.outlook.email",
+                EventKind::InboxEventReceived,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "ignored": true }),
+            ))
+            .unwrap();
+        rt.bus
+            .publish(BusEvent::new(
+                "watch.other-bot",
+                EventKind::InboxEventReceived,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "ignored": true }),
+            ))
+            .unwrap();
+
+        // 1. GET /api/automations/hybrid-bot/events returns newest 10 matching events
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/automations/hybrid-bot/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&read_body_string(resp).await).unwrap();
+        let events = body["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 10);
+        assert!(events.iter().any(|e| e["topic"] == "watch.hybrid-bot"));
+        assert!(events
+            .iter()
+            .all(|e| {
+                let t = e["topic"].as_str().unwrap_or("");
+                t == "watch.hybrid-bot" || t.starts_with("inbox.jira.")
+            }));
+
+        // 2. Unknown automation returns 404
+        let not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/automations/does-not-exist/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
 
         let _ = fs::remove_dir_all(&dir);
     }
