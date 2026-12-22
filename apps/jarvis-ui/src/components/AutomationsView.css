@@ -673,3 +673,131 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* ------------------------------------------------------------------ */
+/* One-time reminders + Archived view                                  */
+/* ------------------------------------------------------------------ */
+
+.auto-view-tabs {
+  margin-bottom: 10px;
+}
+
+.auto-view-tabs .auto-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.auto-onetime-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-text-muted);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  padding: 1px 7px;
+}
+
+.automation-card.archived {
+  opacity: 0.94;
+}
+
+.auto-archived-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.auto-archived-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.auto-archived-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.auto-archived-when {
+  font-size: 11px;
+}
+
+.auto-archived-result {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.auto-archived-error {
+  color: var(--err-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auto-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.auto-card-btn {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-1);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.auto-card-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.auto-card-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.auto-card-btn.primary {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.auto-card-btn.danger {
+  color: var(--err-text);
+  border-color: var(--err-border);
+}
+
+.auto-card-btn.subtle {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-2);
+}
+
+.auto-card-btn.subtle:hover:not(:disabled) {
+  border-color: var(--border);
+}
+
+.auto-once-controls .auto-once-note {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 12px;
+}

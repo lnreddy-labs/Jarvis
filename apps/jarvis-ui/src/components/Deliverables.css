@@ -1,0 +1,251 @@
+/* Pillar 5 — Rich Output Deliverables (Mermaid, Plan/Draft cards, export bar) */
+
+/* ---------- Export / Save bar ---------- */
+.deliv-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  position: relative;
+}
+.deliv-menu-wrap {
+  position: relative;
+  display: inline-block;
+}
+.deliv-btn {
+  white-space: nowrap;
+}
+.deliv-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 60;
+  min-width: 230px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow-md);
+}
+.deliv-menu button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-0);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.deliv-menu button:hover,
+.deliv-menu button:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+.deliv-menu button small {
+  color: var(--text-2);
+  font-size: 10.5px;
+}
+
+/* ---------- Mermaid block ---------- */
+.mermaid-block {
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-code-block);
+  overflow: hidden;
+}
+.mermaid-toolbar,
+.deliv-card-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.mermaid-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-1);
+  margin-right: auto;
+}
+.mermaid-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.mermaid-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: 11px;
+  padding: 2px 9px;
+  cursor: pointer;
+}
+.mermaid-seg button.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.mermaid-canvas {
+  padding: 14px;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+}
+.mermaid-canvas svg {
+  max-width: 100%;
+  height: auto;
+}
+.mermaid-loading {
+  padding: 18px;
+  text-align: center;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.mermaid-note {
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--text-2);
+  border-top: 1px dashed var(--border);
+  background: var(--bg-surface);
+}
+.mermaid-block pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-code);
+}
+
+.mermaid-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-backdrop-strong);
+}
+.mermaid-modal-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  background: var(--bg-chrome-glass);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-0);
+  font-size: 12px;
+}
+.mermaid-modal-bar .spacer {
+  flex: 1;
+}
+.mermaid-modal-body {
+  flex: 1;
+  overflow: auto;
+  padding: 24px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+.mermaid-modal-inner {
+  transform-origin: top center;
+  background: var(--bg-surface);
+  border-radius: 10px;
+  padding: 20px;
+  box-shadow: var(--shadow-modal);
+}
+.mermaid-modal-inner svg {
+  max-width: none;
+  height: auto;
+}
+
+/* ---------- Plan / Draft cards ---------- */
+.deliv-card {
+  margin: 12px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-card-translucent);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+.deliv-card.plan {
+  border-color: var(--accent-border);
+}
+.deliv-card.draft {
+  border-color: var(--ok-border);
+}
+.deliv-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: auto;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.deliv-card.plan .deliv-badge {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.deliv-card.draft .deliv-badge {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+.deliv-card-body {
+  padding: 4px 16px 10px;
+}
+.deliv-approve {
+  border: 1px solid var(--accent-border-strong);
+  background: var(--accent-strong);
+  color: #fff;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.deliv-approve:hover:not(:disabled) {
+  background: var(--accent);
+}
+.deliv-approve:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ---------- Wiki links & table export ---------- */
+.md-wikilink {
+  display: inline;
+  padding: 0 7px;
+  margin: 0 1px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 0.92em;
+  cursor: pointer;
+}
+.md-wikilink:hover {
+  background: var(--accent-soft-hover);
+}
+.md-table-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding-bottom: 2px;
+}

@@ -11,8 +11,9 @@ pub use config::{JarvisConfig, NotificationsConfig, SchedulerConfig, SecurityCon
 pub use events::{BusEvent, CorrelationContext, EventKind};
 pub use protocol::{
     AccountQuotaResponse, AccountQuotaSnapshotRecord, AddSwarmWorkerRequest, AgentSummary,
-    AgentUsageBreakdown, ApprovalDecisionRequest, ApprovalRecord, ApprovalStatus,
-    AttachmentRecord, AutomationRecord, AutomationRunSummary, ClarificationRecord,
+    AgentUsageBreakdown, ApprovalDecisionRequest, ArchiveAutomationRequest, ApprovalRecord, ApprovalStatus,
+    AttachmentRecord, AutomationRecord, AutomationRunSummary, CaptureToWikiRequest,
+    CaptureToWikiResponse, ClarificationRecord,
     ContextUsageSnapshot, CreateMessageRequest, CreateSwarmRequest, DailyUsageBucket,
     ExternalThreadRecord, GlobalUsageResponse, HarnessCapabilities, HarnessStatusResponse,
     HarnessToolSummary, HealthResponse, InboxEventRequest, InboxEventResponse,
@@ -20,6 +21,7 @@ pub use protocol::{
     PostSwarmMessageRequest, RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord,
     SubagentToolCallRecord, SwarmDetailResponse, SwarmMessageRecord, SwarmRecord,
     SwarmWorkerRecord, SwarmWorktreeDiffResponse, ThreadRecord, ThreadUsageRankItem,
-    ThreadUsageResponse, ToggleAutomationRequest, TriggerAgentRequest, UpdateSwarmStatusRequest,
+    ThreadUsageResponse, TodayAutomationRunItem, TodayBriefingDigest, TodayBriefingResponse,
+    TodayUpcomingItem, TodayWikiPulseItem, ToggleAutomationRequest, TriggerAgentRequest, UpdateSwarmStatusRequest,
     UpdateSwarmWorkerModelRequest, UpdateThreadRequest, UpsertAutomationRequest, UsageSummary,
 };

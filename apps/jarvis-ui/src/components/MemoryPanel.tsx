@@ -17,11 +17,64 @@ interface MemoryPanelProps {
   kbRevision?: number;
   onRefresh: () => Promise<void>;
   onOpenThread?: (threadId: string) => void;
+  /** Open this exact wiki/raw page (e.g. jumped from Today View). */
+  initialPath?: string | null;
+  /** Bump to re-open `initialPath` even if the value is unchanged. */
+  pathNonce?: number;
 }
 
 type ActiveModal = null | "new-page" | "ingest" | "ask" | "lint";
 
 const CATEGORIES = ["concepts", "entities", "projects", "preferences", "syntheses", "general"];
+
+type CategoryFilter = "all" | "projects" | "entities" | "concepts" | "syntheses" | "preferences" | "raw";
+
+const FILTER_PILLS: Array<{ id: CategoryFilter; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "projects", label: "Projects" },
+  { id: "entities", label: "Entities" },
+  { id: "concepts", label: "Concepts" },
+  { id: "syntheses", label: "Syntheses" },
+  { id: "preferences", label: "Preferences" },
+  { id: "raw", label: "Raw Inbox" },
+];
+
+function normalizeWikiKey(input: string): string {
+  return input
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/\.md$/i, "")
+    .toLowerCase();
+}
+
+/** Resolve a `[[wikilink]]` target to a page path by exact path, slug, or basename (case-insensitive). */
+export function resolveWikiTarget(target: string, overview: WikiOverview): string | null {
+  const key = normalizeWikiKey(target.split("|")[0].split("#")[0]);
+  if (!key) return null;
+  const pages = [...overview.wiki_pages, ...overview.raw_sources];
+  const withoutWikiPrefix = key.replace(/^wiki\//, "");
+  for (const p of pages) {
+    const pathKey = normalizeWikiKey(p.path);
+    if (pathKey === key || pathKey.replace(/^wiki\//, "") === withoutWikiPrefix) return p.path;
+  }
+  for (const p of pages) {
+    if (p.slug && p.slug.toLowerCase() === key) return p.path;
+  }
+  const base = key.split("/").pop() ?? key;
+  for (const p of pages) {
+    const pathBase = normalizeWikiKey(p.path).split("/").pop();
+    if (pathBase === base || (p.slug && p.slug.toLowerCase() === base)) return p.path;
+  }
+  return null;
+}
+
+function deriveCaptureTitle(text: string): string {
+  const first = text.trim().split(/\r?\n/)[0] ?? "";
+  const clean = first.replace(/^#+\s*/, "").trim();
+  const base = clean.length > 64 ? `${clean.slice(0, 61).trimEnd()}…` : clean;
+  return base || `Quick capture ${new Date().toLocaleString()}`;
+}
 
 function slugifyTitle(input: string): string {
   return (
@@ -46,10 +99,27 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   kbRevision = 0,
   onRefresh,
   onOpenThread,
+  initialPath = null,
+  pathNonce = 0,
 }) => {
   const [overview, setOverview] = useState<WikiOverview | null>(null);
   const [loading, setLoading] = useState(true);
-  const [selectedPath, setSelectedPath] = useState<string>("wiki/overview.md");
+  // `initialPath` may be a full path ("wiki/projects/jarvis.md") or a raw [[wikilink]] target
+  // ("projects/jarvis"); bare targets are resolved against the overview before opening.
+  const initialIsFullPath = !!initialPath && /\.md$/i.test(initialPath);
+  const [selectedPath, setSelectedPath] = useState<string>(
+    initialIsFullPath ? (initialPath as string) : "wiki/overview.md"
+  );
+  const requestedPathRef = useRef<string | null>(initialIsFullPath ? initialPath : null);
+  const pendingTargetRef = useRef<string | null>(initialIsFullPath ? null : initialPath);
+  const [resolveTick, setResolveTick] = useState(0);
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
+
+  // Quick capture strip
+  const [captureText, setCaptureText] = useState("");
+  const [captureCompile, setCaptureCompile] = useState(true);
+  const [capturing, setCapturing] = useState(false);
+  const [captureNote, setCaptureNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [pageDetail, setPageDetail] = useState<WikiPageDetail | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
 
@@ -97,6 +167,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       setOverview(ov);
       setSelectedPath((prev) => {
         if (prev === "index.md" || prev === "log.md" || prev === "SCHEMA.md") return prev;
+        if (requestedPathRef.current && prev === requestedPathRef.current) return prev;
         const allPaths = [...ov.wiki_pages, ...ov.raw_sources].map((p) => p.path);
         if (allPaths.includes(prev)) return prev;
         return ov.wiki_pages[0]?.path ?? "index.md";
@@ -135,21 +206,115 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   }, [loadOverview, kbRevision]);
 
   useEffect(() => {
+    if (!initialPath) return;
+    setEditing(false);
+    setSearchHits(null);
+    if (/\.md$/i.test(initialPath)) {
+      pendingTargetRef.current = null;
+      requestedPathRef.current = initialPath;
+      setSelectedPath(initialPath);
+    } else {
+      pendingTargetRef.current = initialPath;
+      setResolveTick((n) => n + 1);
+    }
+  }, [initialPath, pathNonce]);
+
+  useEffect(() => {
+    const target = pendingTargetRef.current;
+    if (!target || !overview) return;
+    pendingTargetRef.current = null;
+    const resolved = resolveWikiTarget(target, overview);
+    if (resolved) {
+      requestedPathRef.current = resolved;
+      setSelectedPath(resolved);
+    } else {
+      setFeedback({ kind: "err", text: `No page found for [[${target}]].` });
+    }
+  }, [overview, resolveTick]);
+
+  useEffect(() => {
     if (selectedPath && !editingRef.current) {
       void loadPage(selectedPath);
     }
   }, [selectedPath, loadPage, kbRevision]);
 
+  const filterCounts = useMemo(() => {
+    const counts: Record<CategoryFilter, number> = {
+      all: (overview?.wiki_pages.length ?? 0) + (overview?.raw_sources.length ?? 0),
+      projects: 0,
+      entities: 0,
+      concepts: 0,
+      syntheses: 0,
+      preferences: 0,
+      raw: overview?.raw_sources.length ?? 0,
+    };
+    for (const p of overview?.wiki_pages ?? []) {
+      const cat = (p.category || "general").toLowerCase() as CategoryFilter;
+      if (cat in counts && cat !== "all" && cat !== "raw") counts[cat] += 1;
+    }
+    return counts;
+  }, [overview]);
+
+  const visibleRawSources = useMemo(
+    () => (categoryFilter === "all" || categoryFilter === "raw" ? (overview?.raw_sources ?? []) : []),
+    [overview, categoryFilter]
+  );
+
   const groupedWikiPages = useMemo(() => {
     const map = new Map<string, WikiPageSummary[]>();
+    if (categoryFilter === "raw") return [];
     for (const p of overview?.wiki_pages ?? []) {
       const cat = p.category || "general";
+      if (categoryFilter !== "all" && cat.toLowerCase() !== categoryFilter) continue;
       const list = map.get(cat) ?? [];
       list.push(p);
       map.set(cat, list);
     }
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-  }, [overview]);
+  }, [overview, categoryFilter]);
+
+  const handleOpenWikiLink = useCallback(
+    (target: string) => {
+      if (!overview) return;
+      const resolved = resolveWikiTarget(target, overview);
+      if (resolved) {
+        setSelectedPath(resolved);
+      } else {
+        setFeedback({ kind: "err", text: `No page found for [[${target}]].` });
+      }
+    },
+    [overview]
+  );
+
+  const handleQuickCapture = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = captureText.trim();
+    if (!text || capturing) return;
+    setCapturing(true);
+    setCaptureNote(null);
+    try {
+      const res = await jarvisClient.ingestKbRaw({
+        title: deriveCaptureTitle(text),
+        content: text,
+        source: "quick-capture",
+        compile_with_jarvis: captureCompile,
+      });
+      setCaptureText("");
+      await loadOverview();
+      await onRefresh();
+      setCaptureNote({
+        kind: "ok",
+        text: res.run
+          ? `Captured to ${res.page.path} — Jarvis is compiling it into the wiki.`
+          : `Captured to ${res.page.path}.`,
+      });
+      window.setTimeout(() => setCaptureNote(null), 6000);
+    } catch (err) {
+      setCaptureNote({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setCapturing(false);
+    }
+  };
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -441,6 +606,58 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* Quick Capture Strip */}
+      <form
+        className="studio-generator"
+        style={{ alignItems: "center", gap: 8 }}
+        onSubmit={handleQuickCapture}
+      >
+        <input
+          type="text"
+          aria-label="Quick capture"
+          placeholder="Quick capture a decision, meeting note, or fact into your Knowledge Base…"
+          value={captureText}
+          onChange={(e) => setCaptureText(e.target.value)}
+          disabled={capturing}
+        />
+        <label className="kb-checkbox-label" style={{ whiteSpace: "nowrap" }}>
+          <input
+            type="checkbox"
+            checked={captureCompile}
+            onChange={(e) => setCaptureCompile(e.target.checked)}
+          />
+          <span>Compile</span>
+        </label>
+        <button type="submit" className="btn-primary" disabled={capturing || !captureText.trim()}>
+          {capturing ? "Saving..." : "Save"}
+        </button>
+      </form>
+      {captureNote && (
+        <div
+          className={`feedback-banner ${captureNote.kind === "ok" ? "feedback-ok" : "feedback-err"}`}
+          role="status"
+        >
+          {captureNote.text}
+        </div>
+      )}
+
+      {/* Category Filter Pills */}
+      <div className="kb-link-pills" role="tablist" aria-label="Filter knowledge base" style={{ margin: "6px 0" }}>
+        {FILTER_PILLS.map((pill) => (
+          <button
+            key={pill.id}
+            type="button"
+            role="tab"
+            aria-selected={categoryFilter === pill.id}
+            className={`kb-link-pill exists ${categoryFilter === pill.id ? "active" : ""}`}
+            style={categoryFilter === pill.id ? { fontWeight: 600, outline: "1px solid currentColor" } : undefined}
+            onClick={() => setCategoryFilter(pill.id)}
+          >
+            {pill.label} <span className="muted">{filterCounts[pill.id]}</span>
+          </button>
+        ))}
+      </div>
 
       {/* Search Bar */}
       <form className="studio-generator" onSubmit={handleSearch}>
@@ -859,8 +1076,13 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
             <div className="kb-nav-section">
               <div className="section-label">
-                LIVING WIKI ({overview?.wiki_pages.length ?? 0})
+                LIVING WIKI ({groupedWikiPages.reduce((n, [, pages]) => n + pages.length, 0)})
               </div>
+              {groupedWikiPages.length === 0 && (
+                <div className="muted" style={{ fontSize: 11.5, padding: "4px 6px" }}>
+                  No wiki pages in this category.
+                </div>
+              )}
               {groupedWikiPages.map(([cat, pages]) => (
                 <div key={cat} className="kb-cat-group">
                   <div className="kb-cat-label">{cat}</div>
@@ -886,14 +1108,16 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
             <div className="kb-nav-section">
               <div className="section-label">
-                RAW SOURCES ({overview?.raw_sources.length ?? 0})
+                RAW SOURCES ({visibleRawSources.length})
               </div>
-              {(overview?.raw_sources ?? []).length === 0 ? (
+              {visibleRawSources.length === 0 ? (
                 <div className="muted" style={{ fontSize: 11.5, padding: "4px 6px" }}>
-                  No raw sources yet. Use <strong>+ Ingest Source</strong> to drop notes or articles.
+                  {categoryFilter === "all" || categoryFilter === "raw"
+                    ? <>No raw sources yet. Use <strong>+ Ingest Source</strong> or Quick Capture to drop notes or articles.</>
+                    : "Raw sources are hidden by the current filter."}
                 </div>
               ) : (
-                overview?.raw_sources.map((r) => (
+                visibleRawSources.map((r) => (
                   <button
                     key={r.path}
                     type="button"
@@ -1038,7 +1262,10 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                       spellCheck={false}
                     />
                   ) : (
-                    <MarkdownBody content={stripFrontmatterForDisplay(pageDetail.content)} />
+                    <MarkdownBody
+                      content={stripFrontmatterForDisplay(pageDetail.content)}
+                      onOpenWikiLink={handleOpenWikiLink}
+                    />
                   )}
                 </div>
 

@@ -1,4 +1,5 @@
 export type WorkspaceTab =
+  | "today"
   | "chat"
   | "automations"
   | "subagents"
@@ -43,6 +44,7 @@ export type TriggerSpec =
   | { type: "cron"; expression: string }
   | { type: "interval"; every_secs: number }
   | { type: "event"; topic: string }
+  | { type: "once"; run_at: string }
   | { type: "manual" };
 
 export interface AgentSummary {
@@ -55,6 +57,9 @@ export interface AgentSummary {
   triggers: TriggerSpec[];
   tools: string[];
   mcp_servers: string[];
+  archived?: boolean;
+  archived_at?: string | null;
+  is_one_time?: boolean;
 }
 
 export interface AgentRawResponse {
@@ -712,6 +717,9 @@ export interface AutomationRecord {
   total_runs: number;
   failed_runs: number;
   active_run_id: string | null;
+  archived?: boolean;
+  archived_at?: string | null;
+  is_one_time?: boolean;
 }
 
 export interface UpsertAutomationRequest {
@@ -728,6 +736,7 @@ export interface UpsertAutomationRequest {
   model?: string | null;
   mcp_servers: string[];
   max_steps?: number;
+  archived?: boolean;
 }
 
 export type RightPanelTab = "files" | "browser" | "tasks";
@@ -1218,4 +1227,72 @@ export interface MergeSwarmWorktreeResponse {
 export interface UpdateSwarmWorkerModelRequest {
   model: string;
   reason?: string | null;
+}
+
+
+// ---------------------------------------------------------------------------
+// Today command center + Quick Capture (mirrors chief-backend)
+// ---------------------------------------------------------------------------
+
+export interface TodayAutomationRunItem {
+  run_id: string;
+  agent_id: string;
+  agent_name: string;
+  thread_id: string;
+  status: string;
+  summary: string;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface TodayUpcomingItem {
+  agent_id: string;
+  agent_name: string;
+  description: string;
+  next_run_at?: string | null;
+  schedule_label: string;
+}
+
+export interface TodayWikiPulseItem {
+  path: string;
+  title: string;
+  category: string;
+  summary: string;
+  updated_at: string;
+}
+
+export interface TodayBriefingDigest {
+  available: boolean;
+  thread_id?: string | null;
+  run_id?: string | null;
+  generated_at?: string | null;
+  content?: string | null;
+}
+
+export interface TodayBriefingResponse {
+  generated_at: string;
+  pending_approvals: ApprovalRecord[];
+  pending_clarifications: ClarificationRecord[];
+  recent_runs: TodayAutomationRunItem[];
+  upcoming_automations: TodayUpcomingItem[];
+  active_swarms: SwarmRecord[];
+  recent_wiki_pages: TodayWikiPulseItem[];
+  uncompiled_raw_count: number;
+  latest_briefing: TodayBriefingDigest;
+}
+
+export interface CaptureToWikiRequest {
+  title: string;
+  content: string;
+  source?: string | null;
+  category?: string | null;
+  thread_id?: string | null;
+  compile?: boolean;
+}
+
+export interface CaptureToWikiResponse {
+  saved_path: string;
+  compiled: boolean;
+  compile_thread_id?: string | null;
+  compile_run_id?: string | null;
 }

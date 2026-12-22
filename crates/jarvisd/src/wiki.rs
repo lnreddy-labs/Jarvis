@@ -428,6 +428,73 @@ impl KnowledgeBase {
         self.read_page(&candidate)
     }
 
+    /// Idempotently archive an automation/swarm digest into `raw/YYYY-MM-DD-<slug>.md` so Jarvis
+    /// compounds daily briefings and completed swarm outcomes into long-term memory.
+    ///
+    /// The slug is derived from `slug_prefix`; if a file with the identical dated slug already
+    /// exists, nothing is written and the existing relative path is returned.
+    pub fn archive_digest_to_raw(
+        &self,
+        slug_prefix: &str,
+        title: &str,
+        source_label: &str,
+        content: &str,
+    ) -> Result<String> {
+        let body = content.trim();
+        if body.is_empty() {
+            return Err(anyhow!("archive digest content is required"));
+        }
+        let clean_title = {
+            let t = title.trim();
+            if t.is_empty() {
+                slug_prefix.trim()
+            } else {
+                t
+            }
+        };
+        let date_prefix = Utc::now().format("%Y-%m-%d").to_string();
+        let slug = slugify(slug_prefix);
+        let rel = format!("raw/{date_prefix}-{slug}.md");
+        let abs = self.resolve_safe(&rel)?;
+        if abs.exists() {
+            return Ok(rel);
+        }
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let now_iso = Utc::now().to_rfc3339();
+        let source_clean = source_label.trim().replace('"', "'");
+        let src_line = if source_clean.is_empty() {
+            String::new()
+        } else {
+            format!("source: \"{source_clean}\"\n")
+        };
+        let full_md = format!(
+            "---\ntitle: \"{}\"\n{}tags: [archive, {}]\narchived_at: \"{}\"\n---\n\n# {}\n\n{}\n",
+            clean_title.replace('"', "'"),
+            src_line,
+            slug,
+            now_iso,
+            clean_title,
+            body
+        );
+        fs::write(&abs, &full_md)?;
+
+        let _ = self.rebuild_index();
+        let src_detail = if source_clean.is_empty() {
+            String::new()
+        } else {
+            format!(" (source: {source_clean})")
+        };
+        let _ = self.append_log(
+            "archive",
+            clean_title,
+            &format!("Archived digest into immutable raw source `{rel}`{src_detail}."),
+        );
+        Ok(rel)
+    }
+
     pub fn delete_page(&self, rel_path: &str) -> Result<bool> {
         let clean = normalize_rel_path(rel_path)?;
         if matches!(clean.as_str(), "SCHEMA.md" | "index.md" | "log.md") {
@@ -1223,6 +1290,50 @@ mod tests {
         let hits = kb.search("mcp json", 10).unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].path, "wiki/concepts/mcp-config.md");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_digest_to_raw_is_idempotent_and_logged() {
+        let dir = std::env::temp_dir().join(format!("jarvis-kb-archive-{}", uuid::Uuid::new_v4()));
+        let kb = KnowledgeBase::open(dir.clone()).unwrap();
+
+        let rel = kb
+            .archive_digest_to_raw(
+                "daily-briefing",
+                "Daily Briefing \"Mon\"",
+                "automation:daily-briefing",
+                "## Focus\n- Ship Today view\n",
+            )
+            .unwrap();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        assert_eq!(rel, format!("raw/{today}-daily-briefing.md"));
+
+        let written = fs::read_to_string(dir.join(&rel)).unwrap();
+        assert!(written.starts_with("---\ntitle: \"Daily Briefing 'Mon'\"\n"));
+        assert!(written.contains("source: \"automation:daily-briefing\""));
+        assert!(written.contains("tags: [archive, daily-briefing]"));
+        assert!(written.contains("- Ship Today view"));
+
+        // Identical slug on the same day is ignored (no overwrite, no duplicate file)
+        let again = kb
+            .archive_digest_to_raw("daily-briefing", "Other", "x", "different body")
+            .unwrap();
+        assert_eq!(again, rel);
+        assert_eq!(fs::read_to_string(dir.join(&rel)).unwrap(), written);
+        let ov = kb.overview().unwrap();
+        assert_eq!(ov.raw_sources.len(), 1);
+        assert_eq!(ov.raw_sources[0].path, rel);
+        assert!(ov.raw_sources[0].tags.contains(&"archive".to_string()));
+
+        let log = fs::read_to_string(dir.join("log.md")).unwrap();
+        assert_eq!(log.matches("] archive | ").count(), 1);
+        assert!(ov.index_md.contains(&rel));
+
+        // Empty content is rejected; archived page is readonly raw
+        assert!(kb.archive_digest_to_raw("empty", "Empty", "", "   ").is_err());
+        assert!(kb.read_page(&rel).unwrap().readonly);
 
         let _ = fs::remove_dir_all(&dir);
     }

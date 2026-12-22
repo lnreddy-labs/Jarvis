@@ -26,7 +26,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["msi", "nsis"],
+    "publisher": "Jarvis Personal Harness",
+    "category": "Productivity",
+    "shortDescription": "Jarvis — Personal AI Chief of Staff",
+    "longDescription": "Jarvis is a local-first personal AI Chief of Staff: a background daemon plus a desktop control plane with a global quick-command hotkey and system tray.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

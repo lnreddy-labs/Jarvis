@@ -7,6 +7,9 @@ import type {
   ApprovalRecord,
   AttachmentRecord,
   AutomationRecord,
+  CaptureToWikiRequest,
+  CaptureToWikiResponse,
+  TodayBriefingResponse,
   BrowserStatus,
   BrowserTabInfo,
   BusEvent,
@@ -235,6 +238,13 @@ export class JarvisClient {
     });
   }
 
+  archiveAutomation(agentId: string, archived: boolean): Promise<AutomationRecord> {
+    return this.request(`/api/automations/${encodeURIComponent(agentId)}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ archived }),
+    });
+  }
+
   deleteAutomation(automationId: string): Promise<{ deleted: boolean; id: string }> {
     return this.request(`/api/automations/${encodeURIComponent(automationId)}`, {
       method: "DELETE",
@@ -366,6 +376,21 @@ export class JarvisClient {
         attachments,
         ...(trimmedTarget ? { target_agent_id: trimmedTarget } : {}),
       }),
+    });
+  }
+
+  getTodayBriefing(): Promise<TodayBriefingResponse> {
+    return this.request("/api/today");
+  }
+
+  generateTodayBriefing(): Promise<{ run: RunRecord; thread_id: string }> {
+    return this.request("/api/today/briefing", { method: "POST", body: JSON.stringify({}) });
+  }
+
+  captureToWiki(payload: CaptureToWikiRequest): Promise<CaptureToWikiResponse> {
+    return this.request("/api/kb/capture", {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   }
 

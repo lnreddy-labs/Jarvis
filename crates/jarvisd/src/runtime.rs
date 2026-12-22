@@ -14,7 +14,7 @@ use crate::scheduler::SchedulerManager;
 use crate::secrets::SecretStore;
 use crate::wiki::KnowledgeBase;
 use anyhow::{anyhow, Result};
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use jarvis_core::agent::load_agents_from_dir;
 use jarvis_core::config::{
     CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, NotificationsConfig, SchedulerConfig,
@@ -24,8 +24,8 @@ use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, ApprovalRecord, AutomationRecord,
     AutomationRunSummary, BusEvent, ClarificationRecord, ContextUsageSnapshot, CorrelationContext,
     CreateSwarmRequest, EventKind, HarnessStatusResponse, InboxEventRequest, InboxEventResponse,
-    JarvisConfig, RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord, SubagentToolCallRecord,
-    ThreadRecord,
+    JarvisConfig, MessageRecord, RunAuditBundle, RunRecord, RunStatus, SubagentRunRecord,
+    SubagentToolCallRecord, ThreadRecord,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -579,6 +579,9 @@ impl AgentRuntime {
                 triggers: a.meta.triggers.clone(),
                 tools: a.meta.tools.clone(),
                 mcp_servers: a.meta.mcp_servers.clone(),
+                archived: a.meta.archived,
+                archived_at: a.meta.archived_at.clone(),
+                is_one_time: a.is_one_time(),
             })
             .collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
@@ -617,6 +620,52 @@ impl AgentRuntime {
         self.scheduler.reconcile();
         info!(count, dir = %self.cfg.daemon.agents_dir, "Reloaded AGENT.md definitions and reconciled scheduler");
         Ok(count)
+    }
+
+    /// Deterministically archive or unarchive an automation on disk (`AGENT.md`), reload
+    /// agents (reconciling the live scheduler), and publish a live UI refresh event.
+    pub fn archive_automation_on_disk(
+        &self,
+        agent_id: &str,
+        archived: bool,
+    ) -> Result<AgentDefinition> {
+        if agent_id.trim().is_empty() || agent_id == "jarvis" {
+            return Err(anyhow!("cannot archive primary assistant `jarvis`"));
+        }
+        let mut def = self.get_agent(agent_id)?;
+        def.meta.archived = archived;
+        def.meta.archived_at = if archived {
+            Some(Utc::now().to_rfc3339())
+        } else {
+            None
+        };
+        def.meta.enabled = !archived;
+
+        let dir = PathBuf::from(&self.cfg.daemon.agents_dir).join(&def.meta.id);
+        let path = dir.join("AGENT.md");
+        def.source_path = path.clone();
+
+        let markdown = def.to_markdown_string()?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&path, markdown)?;
+        self.reload_agents()?;
+
+        self.bus.publish_ephemeral(BusEvent::new(
+            "control_plane.automation_updated",
+            EventKind::CustomTopic,
+            Some(def.meta.id.clone()),
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({
+                "id": def.meta.id,
+                "action": if archived { "archived" } else { "unarchived" },
+                "archived": def.meta.archived,
+                "enabled": def.meta.enabled,
+            }),
+        ));
+
+        self.get_agent(&def.meta.id)
     }
 
     pub fn build_automation_record(
@@ -703,6 +752,9 @@ impl AgentRuntime {
             total_runs,
             failed_runs,
             active_run_id,
+            archived: agent.meta.archived,
+            archived_at: agent.meta.archived_at.clone(),
+            is_one_time: agent.is_one_time(),
         }
     }
 
@@ -732,6 +784,66 @@ impl AgentRuntime {
         let agent = self.get_agent(agent_id)?;
         let all_runs = self.db.list_runs(500).unwrap_or_default();
         Ok(self.build_automation_record(&agent, &all_runs))
+    }
+
+    /// Latest non-empty assistant message in `thread_id`, optionally restricted to messages
+    /// created at/after `since` (e.g. a run's `started_at`).
+    pub fn latest_assistant_message_since(
+        &self,
+        thread_id: &str,
+        since: Option<DateTime<Utc>>,
+    ) -> Option<MessageRecord> {
+        let msgs = self.db.list_messages(thread_id, 5000).ok()?;
+        msgs.into_iter().rev().find(|m| {
+            m.role == "assistant"
+                && m.tool_name.is_none()
+                && !m.content.trim().is_empty()
+                && since.map(|s| m.created_at >= s).unwrap_or(true)
+        })
+    }
+
+    /// When a `daily-briefing` (or Today-triggered briefing) run completes with substantive output,
+    /// archive it into the Personal Knowledge Base `raw/` layer so daily history compounds.
+    /// Never fails the run: all errors are logged and swallowed.
+    pub fn maybe_archive_daily_briefing(&self, run: &RunRecord) {
+        let is_briefing =
+            run.agent_id == "daily-briefing" || run.trigger_source == "today_briefing";
+        if !is_briefing || run.dry_run {
+            return;
+        }
+        let Some(msg) = self.latest_assistant_message_since(&run.thread_id, Some(run.started_at))
+        else {
+            return;
+        };
+        let content = msg.content.trim();
+        if content.chars().count() <= 80 {
+            return;
+        }
+        let date = Utc::now().format("%Y-%m-%d");
+        let title = format!("Daily Briefing — {date}");
+        let source = format!(
+            "automation:{} · thread {} · run {}",
+            run.agent_id, run.thread_id, run.id
+        );
+        match self
+            .kb
+            .archive_digest_to_raw("daily-briefing", &title, &source, content)
+        {
+            Ok(path) => {
+                self.bus.publish_ephemeral(BusEvent::new(
+                    "control_plane.kb_updated",
+                    EventKind::CustomTopic,
+                    Some(run.agent_id.clone()),
+                    Some(run.thread_id.clone()),
+                    Some(run.id.clone()),
+                    CorrelationContext::root(),
+                    json!({ "path": path, "title": title, "source": "daily_briefing_archive" }),
+                ));
+            }
+            Err(err) => {
+                warn!(run_id = %run.id, %err, "Failed to archive daily briefing into knowledge base");
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3213,6 +3325,8 @@ impl AgentRuntime {
                 ));
                 run.status = RunStatus::Completed;
                 run.steps_taken = total_steps;
+                // Best-effort compounding memory: archive completed daily briefings into `raw/`.
+                self.maybe_archive_daily_briefing(&run);
             }
             Some(Err(err)) => {
                 if *cancel_rx.borrow() {
@@ -3312,7 +3426,7 @@ impl AgentRuntime {
                 let guard = self.agents.read().expect("agents rwlock poisoned");
                 let mut list: Vec<&AgentDefinition> = guard
                     .values()
-                    .filter(|a| a.meta.id != "jarvis" && a.meta.enabled)
+                    .filter(|a| a.meta.id != "jarvis" && a.meta.enabled && !a.meta.archived)
                     .collect();
                 list.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
                 list.into_iter()
@@ -3409,7 +3523,7 @@ impl AgentRuntime {
             let guard = self.agents.read().expect("agents rwlock poisoned");
             let mut list: Vec<AgentDefinition> = guard
                 .values()
-                .filter(|a| a.meta.id != "jarvis" && a.meta.enabled)
+                .filter(|a| a.meta.id != "jarvis" && a.meta.enabled && !a.meta.archived)
                 .cloned()
                 .collect();
             list.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
@@ -3836,6 +3950,8 @@ mod tests {
                 mcp_servers: Vec::new(),
                 tools: Vec::new(),
                 permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
             },
             instructions: format!("Instructions for {id}"),
             source_path: dir.join(format!("{id}/AGENT.md")),
@@ -3866,6 +3982,81 @@ mod tests {
         assert_eq!(custom[1].model.as_deref(), Some("claude-sonnet-4.5"));
         assert_eq!(custom[1].prompt, "Instructions for github-reviewer");
         assert!(custom[1].infer);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn archive_automation_on_disk_round_trips_and_unarchives() {
+        let dir = std::env::temp_dir().join(format!("jarvis-archive-disk-{}", uuid::Uuid::new_v4()));
+        let agents_dir = dir.join("agents");
+        let reminder_dir = agents_dir.join("brush-teeth");
+        std::fs::create_dir_all(&reminder_dir).unwrap();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 8));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+
+        let initial_def = AgentDefinition {
+            meta: AgentFrontmatter {
+                id: "brush-teeth".to_string(),
+                name: "Brush Teeth".to_string(),
+                version: "1.0.0".to_string(),
+                description: "One-time reminder".to_string(),
+                enabled: true,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: Some(true),
+                max_steps: 5,
+                triggers: vec![jarvis_core::TriggerSpec::Once {
+                    run_at: "2030-01-01T10:00:00Z".to_string(),
+                }],
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
+            },
+            instructions: "Remind the user to brush teeth.".to_string(),
+            source_path: reminder_dir.join("AGENT.md"),
+        };
+        std::fs::write(&initial_def.source_path, initial_def.to_markdown_string().unwrap()).unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.agents_dir = agents_dir.to_string_lossy().to_string();
+        let rt = AgentRuntime::new(cfg, db, bus, harness, mcp_store, kb, vec![initial_def]);
+
+        // Archive it on disk
+        let archived = rt
+            .archive_automation_on_disk("brush-teeth", true)
+            .expect("archive");
+        assert!(archived.meta.archived);
+        assert!(!archived.meta.enabled);
+        assert!(archived.meta.archived_at.is_some());
+        assert!(archived.is_one_time());
+
+        // Reloaded from disk directly verifies persistence
+        let on_disk = AgentDefinition::from_markdown_file(&reminder_dir.join("AGENT.md")).unwrap();
+        assert!(on_disk.meta.archived);
+        assert!(!on_disk.meta.enabled);
+        assert!(on_disk.meta.archived_at.is_some());
+
+        // Archived agent is skipped by build_custom_agents_for_session
+        let custom = rt.build_custom_agents_for_session().await;
+        assert!(custom.is_empty());
+
+        // Unarchive restores enabled=true and clears archived_at
+        let unarchived = rt
+            .archive_automation_on_disk("brush-teeth", false)
+            .expect("unarchive");
+        assert!(!unarchived.meta.archived);
+        assert!(unarchived.meta.enabled);
+        assert!(unarchived.meta.archived_at.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -87,7 +87,22 @@ pub enum TriggerSpec {
         /// Subscribe to an internal event bus topic (e.g. "agent.completed")
         topic: String,
     },
+    /// Fire exactly once at an absolute RFC3339 timestamp (e.g. `2026-12-22T22:00:00+05:30`).
+    /// One-time automations are automatically archived after they fire.
+    Once {
+        run_at: String,
+    },
     Manual,
+}
+
+impl TriggerSpec {
+    /// Returns `true` for triggers that fire repeatedly (`cron`, `interval`, `event`).
+    pub fn is_recurring(&self) -> bool {
+        matches!(
+            self,
+            TriggerSpec::Cron { .. } | TriggerSpec::Interval { .. } | TriggerSpec::Event { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +144,12 @@ pub struct AgentFrontmatter {
     pub tools: Vec<String>,
     #[serde(default)]
     pub permissions: AgentPermissions,
+    /// Archived automations are hidden from active scheduling (e.g. one-time runs that already fired).
+    #[serde(default)]
+    pub archived: bool,
+    /// RFC3339 timestamp of when the automation was archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 fn default_version() -> String {
@@ -151,6 +172,17 @@ pub struct AgentDefinition {
 }
 
 impl AgentDefinition {
+    /// `true` when the agent has at least one `once` trigger and no recurring triggers
+    /// (`cron`, `interval`, `event`). `manual` triggers are allowed alongside.
+    pub fn is_one_time(&self) -> bool {
+        let has_once = self
+            .meta
+            .triggers
+            .iter()
+            .any(|t| matches!(t, TriggerSpec::Once { .. }));
+        has_once && !self.meta.triggers.iter().any(TriggerSpec::is_recurring)
+    }
+
     /// Parse an `AGENT.md` file formatted with YAML frontmatter delimited by `---`.
     pub fn from_markdown_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
@@ -232,4 +264,68 @@ pub fn load_agents_from_dir(agents_dir: &Path) -> Result<Vec<AgentDefinition>> {
 
     agents.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
     Ok(agents)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONCE_AGENT: &str = "---\nid: brush-teeth\nname: Brush Teeth\ntriggers:\n- type: once\n  run_at: 2026-12-22T22:00:00+05:30\n- type: manual\n---\n\nRemind the user to brush their teeth.\n";
+
+    #[test]
+    fn once_trigger_parses_and_serializes_kebab_case() {
+        let def = AgentDefinition::from_markdown_str(ONCE_AGENT, PathBuf::from("AGENT.md")).unwrap();
+        assert!(matches!(
+            &def.meta.triggers[0],
+            TriggerSpec::Once { run_at } if run_at == "2026-12-22T22:00:00+05:30"
+        ));
+        assert!(!def.meta.archived);
+        assert!(def.meta.archived_at.is_none());
+        assert!(def.is_one_time());
+
+        let json = serde_json::to_value(&def.meta.triggers[0]).unwrap();
+        assert_eq!(json["type"], "once");
+        assert_eq!(json["run_at"], "2026-12-22T22:00:00+05:30");
+    }
+
+    #[test]
+    fn is_one_time_requires_once_and_no_recurring_triggers() {
+        let mut def =
+            AgentDefinition::from_markdown_str(ONCE_AGENT, PathBuf::from("AGENT.md")).unwrap();
+        def.meta.triggers.push(TriggerSpec::Cron {
+            expression: "0 9 * * *".into(),
+        });
+        assert!(!def.is_one_time());
+
+        def.meta.triggers = vec![TriggerSpec::Manual];
+        assert!(!def.is_one_time());
+
+        def.meta.triggers = vec![TriggerSpec::Once {
+            run_at: "2030-01-01T00:00:00Z".into(),
+        }];
+        assert!(def.is_one_time());
+    }
+
+    #[test]
+    fn archived_fields_round_trip_through_markdown() {
+        let mut def =
+            AgentDefinition::from_markdown_str(ONCE_AGENT, PathBuf::from("AGENT.md")).unwrap();
+        let plain = def.to_markdown_string().unwrap();
+        assert!(plain.contains("archived: false"));
+        assert!(!plain.contains("archived_at"));
+
+        def.meta.archived = true;
+        def.meta.enabled = false;
+        def.meta.archived_at = Some("2026-12-22T16:30:00+00:00".into());
+        let md = def.to_markdown_string().unwrap();
+        let parsed = AgentDefinition::from_markdown_str(&md, PathBuf::from("AGENT.md")).unwrap();
+        assert!(parsed.meta.archived);
+        assert!(!parsed.meta.enabled);
+        assert_eq!(
+            parsed.meta.archived_at.as_deref(),
+            Some("2026-12-22T16:30:00+00:00")
+        );
+        assert_eq!(parsed.instructions, "Remind the user to brush their teeth.");
+    }
 }

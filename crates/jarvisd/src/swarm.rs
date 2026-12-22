@@ -1391,6 +1391,7 @@ pub async fn update_swarm_status(
     status: &str,
 ) -> Result<Option<SwarmRecord>> {
     let normalized = normalize_swarm_status(status)?;
+    let previous_status = rt.db.get_swarm(swarm_id).ok().flatten().map(|s| s.status);
     let updated = rt.db.update_swarm_status(swarm_id, normalized)?;
     if let Some(ref swarm) = updated {
         let _ = rt.bus.publish(BusEvent::new(
@@ -1402,8 +1403,127 @@ pub async fn update_swarm_status(
             CorrelationContext::root(),
             json!({ "swarm": swarm }),
         ));
+        if normalized == "completed" && previous_status.as_deref() != Some("completed") {
+            // Best-effort compounding memory: never fail the status update.
+            let _ = archive_completed_swarm(rt, swarm);
+        }
     }
     Ok(updated)
+}
+
+/// Build a concise Markdown digest of a swarm's goal, workers, and final board summaries.
+pub fn build_swarm_digest_markdown(swarm: &SwarmRecord, messages: &[SwarmMessageRecord]) -> String {
+    fn clip(s: &str, max: usize) -> String {
+        let t = s.trim();
+        if t.chars().count() <= max {
+            t.to_string()
+        } else {
+            let mut out: String = t.chars().take(max).collect();
+            out.push('…');
+            out
+        }
+    }
+
+    let mut md = String::new();
+    md.push_str(&format!("**Swarm ID:** `{}`  \n", swarm.id));
+    md.push_str(&format!("**Status:** {}  \n", swarm.status));
+    if let Some(ref wd) = swarm.working_directory {
+        md.push_str(&format!("**Working directory:** `{wd}`  \n"));
+    }
+    md.push_str(&format!(
+        "**Started:** {} · **Finished:** {}\n\n",
+        swarm.created_at.format("%Y-%m-%d %H:%M UTC"),
+        swarm.updated_at.format("%Y-%m-%d %H:%M UTC")
+    ));
+
+    md.push_str("## Goal\n\n");
+    md.push_str(&clip(&swarm.goal, 2000));
+    md.push_str("\n\n");
+
+    md.push_str("## Workers\n\n");
+    if swarm.workers.is_empty() {
+        md.push_str("_No workers were added._\n");
+    }
+    for w in &swarm.workers {
+        let model = w
+            .model
+            .as_deref()
+            .map(|m| format!(", model `{m}`"))
+            .unwrap_or_default();
+        md.push_str(&format!(
+            "- **{}** (`{}`, {}{}) — {}",
+            w.roster_name, w.agent_id, w.role, model, w.status
+        ));
+        if let Some(ref summary) = w.last_summary {
+            if !summary.trim().is_empty() {
+                md.push_str(&format!(": {}", clip(summary, 300).replace('\n', " ")));
+            }
+        }
+        md.push('\n');
+    }
+    md.push('\n');
+
+    let done: Vec<&SwarmMessageRecord> = messages
+        .iter()
+        .filter(|m| m.kind == "done" || m.content.contains("[done]"))
+        .collect();
+    let selected: Vec<&SwarmMessageRecord> = if done.is_empty() {
+        let skip = messages.len().saturating_sub(5);
+        messages.iter().skip(skip).collect()
+    } else {
+        let skip = done.len().saturating_sub(10);
+        done.into_iter().skip(skip).collect()
+    };
+    md.push_str("## Final Board Summaries\n\n");
+    if selected.is_empty() {
+        md.push_str("_No board messages were posted._\n");
+    }
+    for m in selected {
+        md.push_str(&format!(
+            "- **#{} {}** ({}): {}\n",
+            m.seq,
+            m.sender,
+            m.kind,
+            clip(&m.content, 600).replace('\n', " ")
+        ));
+    }
+    md
+}
+
+fn archive_completed_swarm(rt: &Arc<AgentRuntime>, swarm: &SwarmRecord) -> Result<String> {
+    let messages = rt
+        .db
+        .list_swarm_messages(&swarm.id, None, 500)
+        .unwrap_or_default();
+    let digest = build_swarm_digest_markdown(swarm, &messages);
+    let short_id: String = swarm.id.chars().take(8).collect();
+    let title_part = if swarm.title.trim().is_empty() {
+        "swarm".to_string()
+    } else {
+        swarm.title.trim().to_string()
+    };
+    let title_slug: String = title_part.chars().take(32).collect();
+    let slug_prefix = format!("swarm-{title_slug}-{short_id}");
+    let title = format!("Swarm Outcome: {title_part}");
+    let source = format!("swarm:{}", swarm.id);
+    match rt.kb.archive_digest_to_raw(&slug_prefix, &title, &source, &digest) {
+        Ok(path) => {
+            rt.bus.publish_ephemeral(BusEvent::new(
+                "control_plane.kb_updated",
+                EventKind::CustomTopic,
+                None,
+                swarm.coordinator_thread_id.clone(),
+                None,
+                CorrelationContext::root(),
+                json!({ "path": path, "title": title, "source": "swarm_archive" }),
+            ));
+            Ok(path)
+        }
+        Err(err) => {
+            warn!(swarm_id = %swarm.id, %err, "Failed to archive completed swarm digest");
+            Err(err)
+        }
+    }
 }
 
 pub async fn delete_swarm(
@@ -2269,6 +2389,66 @@ pub async fn set_worker_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_digest_markdown_prefers_done_posts_and_falls_back_to_recent() {
+        let now = Utc::now();
+        let mk_msg = |seq: i64, kind: &str, content: &str| SwarmMessageRecord {
+            id: format!("m{seq}"),
+            swarm_id: "sw".into(),
+            seq,
+            sender: "backend".into(),
+            mentions: vec![],
+            content: content.into(),
+            kind: kind.into(),
+            created_at: now,
+        };
+        let swarm = SwarmRecord {
+            id: "sw".into(),
+            title: "Digest".into(),
+            goal: "Ship digest".into(),
+            status: "completed".into(),
+            coordinator_thread_id: None,
+            working_directory: Some("/repo".into()),
+            workers: vec![SwarmWorkerRecord {
+                id: "w1".into(),
+                swarm_id: "sw".into(),
+                roster_name: "backend".into(),
+                agent_id: "jarvis".into(),
+                role: "Backend".into(),
+                model: Some("gpt-5".into()),
+                workspace_mode: "inherit".into(),
+                worktree_path: None,
+                status: "done".into(),
+                thread_id: "t1".into(),
+                active_run_id: None,
+                last_seen_seq: 0,
+                last_summary: Some("Landed API\nwith tests".into()),
+                created_at: now,
+                updated_at: now,
+            }],
+            message_count: 3,
+            created_at: now,
+            updated_at: now,
+        };
+        let msgs = vec![
+            mk_msg(1, "brief", "@backend build it"),
+            mk_msg(2, "update", "working"),
+            mk_msg(3, "done", "@coordinator [done] shipped"),
+        ];
+        let md = build_swarm_digest_markdown(&swarm, &msgs);
+        assert!(md.contains("## Goal\n\nShip digest"));
+        assert!(md.contains("- **backend** (`jarvis`, Backend, model `gpt-5`) — done: Landed API with tests"));
+        assert!(md.contains("**#3 backend** (done): @coordinator [done] shipped"));
+        assert!(!md.contains("build it"));
+
+        let fallback = build_swarm_digest_markdown(&swarm, &msgs[..2]);
+        assert!(fallback.contains("**#1 backend** (brief): @backend build it"));
+        assert!(fallback.contains("**#2 backend** (update): working"));
+
+        let empty = build_swarm_digest_markdown(&swarm, &[]);
+        assert!(empty.contains("_No board messages were posted._"));
+    }
 
     #[test]
     fn parse_swarm_mentions_extracts_valid_tokens_and_ignores_emails_and_paths() {

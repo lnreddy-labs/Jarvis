@@ -1603,6 +1603,22 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
                       </span>
                     );
                   }
+                  if (trig.type === "once") {
+                    return (
+                      <span key={`once-${idx}-${trig.run_at}`} className="studio-trigger-chip kind-cron">
+                        <span>once</span>
+                        <code>{trig.run_at}</code>
+                        <button
+                          type="button"
+                          className="studio-chip-remove"
+                          aria-label={`Remove one-time trigger ${trig.run_at}`}
+                          onClick={() => handleRemoveTriggerAt(idx)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  }
                   return (
                     <span key={`event-${idx}-${trig.topic}`} className="studio-trigger-chip kind-event">
                       <span>event</span>

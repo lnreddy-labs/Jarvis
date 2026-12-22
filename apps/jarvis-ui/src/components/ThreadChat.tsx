@@ -52,6 +52,7 @@ import { LiveActivityCard } from "./LiveActivityCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { ProviderSwitcher } from "./ProviderSwitcher";
 import { SpeakButton } from "./SpeakButton";
+import { DeliverableActions } from "./DeliverableActions";
 import { InlineSubagentStrip } from "./SubagentMonitor";
 import { ThemeToggleButton } from "./ThemeToggleButton";
 import { ThreadUsagePill } from "./ThreadUsagePill";
@@ -126,6 +127,8 @@ interface ThreadChatProps {
   preferredName?: string | null;
   onSavePreferredName?: (name: string) => Promise<void> | void;
   voiceRevision?: number;
+  onSaveToWiki?: (content: string, title: string, threadId?: string) => Promise<void> | void;
+  onOpenWikiLink?: (target: string) => void;
 }
 
 const MAX_ATTACHMENTS = 10;
@@ -487,6 +490,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   preferredName = null,
   onSavePreferredName,
   voiceRevision = 0,
+  onSaveToWiki,
+  onOpenWikiLink,
 }) => {
   const [draft, setDraft] = useState("");
   const [dryRunMode, setDryRunMode] = useState(false);
@@ -1830,6 +1835,15 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                         }}
                       >
                         <SpeakButton messageId={m.id} content={m.content} />
+                        <DeliverableActions
+                          content={m.content}
+                          title={thread?.title || "Jarvis Deliverable"}
+                          onSaveToWiki={
+                            onSaveToWiki
+                              ? (c, t) => onSaveToWiki(c, t, thread?.id)
+                              : undefined
+                          }
+                        />
                         <button
                           type="button"
                           className="mc-copy-btn"
@@ -1856,7 +1870,20 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                     )}
 
                     <div className="mc-assistant-body">
-                      <MarkdownBody content={m.content} />
+                      <MarkdownBody
+                        content={m.content}
+                        onApprovePlan={
+                          thread
+                            ? () => {
+                                void onSendMessage(
+                                  thread.id,
+                                  "Approved — please proceed with executing this plan."
+                                );
+                              }
+                            : undefined
+                        }
+                        onOpenWikiLink={onOpenWikiLink}
+                      />
                     </div>
                   </article>
                 );

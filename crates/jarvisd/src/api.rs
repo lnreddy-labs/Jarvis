@@ -28,11 +28,13 @@ use jarvis_core::config::{
 };
 use jarvis_core::{
     AddSwarmWorkerRequest, AgentDefinition, AgentFrontmatter, AgentPermissions,
-    ApprovalDecisionRequest, ApprovalStatus, BusEvent, CorrelationContext, CreateMessageRequest,
-    CreateSwarmRequest, EventKind, HealthResponse, InboxEventRequest, MergeSwarmWorktreeRequest,
-    PostSwarmMessageRequest, RunRecord, RunStatus, ToggleAutomationRequest, TriggerAgentRequest,
-    TriggerSpec, UpdateSwarmStatusRequest, UpdateSwarmWorkerModelRequest, UpdateThreadRequest,
-    UpsertAutomationRequest,
+    ApprovalDecisionRequest, ApprovalStatus, ArchiveAutomationRequest, BusEvent, CaptureToWikiRequest,
+    CaptureToWikiResponse, CorrelationContext, CreateMessageRequest, CreateSwarmRequest,
+    EventKind, HealthResponse, InboxEventRequest, MergeSwarmWorktreeRequest,
+    PostSwarmMessageRequest, RunRecord, RunStatus, TodayAutomationRunItem, TodayBriefingDigest,
+    TodayBriefingResponse, TodayUpcomingItem, TodayWikiPulseItem, ToggleAutomationRequest,
+    TriggerAgentRequest, TriggerSpec, UpdateSwarmStatusRequest, UpdateSwarmWorkerModelRequest,
+    UpdateThreadRequest, UpsertAutomationRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -310,6 +312,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
                 .delete(delete_automation),
         )
         .route("/api/automations/:id/toggle", patch(toggle_automation))
+        .route("/api/automations/:id/archive", post(archive_automation))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/:id", patch(update_thread).delete(delete_thread))
         .route("/api/threads/:id/messages", get(list_messages).post(post_message))
@@ -330,6 +333,9 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/kb/lint", post(kb_lint))
         .route("/api/kb/query", post(kb_query))
         .route("/api/kb/rebuild-index", post(kb_rebuild_index))
+        .route("/api/kb/capture", post(capture_to_wiki))
+        .route("/api/today", get(get_today_briefing))
+        .route("/api/today/briefing", post(generate_today_briefing))
         .route("/api/integrations", get(list_integrations))
         .route("/api/mcp", get(list_integrations).post(create_mcp_integration))
         .route(
@@ -1845,13 +1851,21 @@ async fn create_automation(
             .into_response();
     }
 
+    let archived = req.archived.unwrap_or(false);
+    let enabled = if archived { false } else { req.enabled };
+    let archived_at = if archived {
+        Some(chrono::Utc::now().to_rfc3339())
+    } else {
+        None
+    };
+
     let def = AgentDefinition {
         meta: AgentFrontmatter {
             id: candidate_id.clone(),
             name: name.to_string(),
             version: "1.0.0".to_string(),
             description: req.description.trim().to_string(),
-            enabled: req.enabled,
+            enabled,
             provider: None,
             model: normalize_opt_string(req.model),
             working_directory: normalize_opt_string(req.working_directory),
@@ -1869,6 +1883,8 @@ async fn create_automation(
                 .collect(),
             tools: Vec::new(),
             permissions: AgentPermissions::default(),
+            archived,
+            archived_at,
         },
         instructions: req.instructions.trim().to_string(),
         source_path: path.clone(),
@@ -1960,6 +1976,36 @@ async fn update_automation(
     let dir = PathBuf::from(&rt.cfg.daemon.agents_dir).join(&sanitized);
     let path = dir.join("AGENT.md");
     let existing = rt.get_agent(&sanitized).ok();
+    let now_utc = chrono::Utc::now();
+    let has_future_once = triggers.iter().any(|t| match t {
+        TriggerSpec::Once { run_at } => chrono::DateTime::parse_from_rfc3339(run_at.trim())
+            .map(|dt| dt.with_timezone(&chrono::Utc) > now_utc)
+            .unwrap_or(false),
+        _ => false,
+    });
+    let (archived, archived_at, enabled) = match req.archived {
+        Some(true) => (
+            true,
+            existing
+                .as_ref()
+                .and_then(|a| a.meta.archived_at.clone())
+                .or_else(|| Some(now_utc.to_rfc3339())),
+            false,
+        ),
+        Some(false) => (false, None, req.enabled),
+        None => {
+            let was_archived = existing.as_ref().map(|a| a.meta.archived).unwrap_or(false);
+            if was_archived && req.enabled && has_future_once {
+                (false, None, true)
+            } else {
+                (
+                    was_archived,
+                    existing.as_ref().and_then(|a| a.meta.archived_at.clone()),
+                    if was_archived { false } else { req.enabled },
+                )
+            }
+        }
+    };
 
     let def = AgentDefinition {
         meta: AgentFrontmatter {
@@ -1970,7 +2016,7 @@ async fn update_automation(
                 .map(|a| a.meta.version.clone())
                 .unwrap_or_else(|| "1.0.0".to_string()),
             description: req.description.trim().to_string(),
-            enabled: req.enabled,
+            enabled,
             provider: existing.as_ref().and_then(|a| a.meta.provider.clone()),
             model: normalize_opt_string(req.model),
             working_directory: normalize_opt_string(req.working_directory),
@@ -1998,6 +2044,8 @@ async fn update_automation(
                 .as_ref()
                 .map(|a| a.meta.permissions.clone())
                 .unwrap_or_default(),
+            archived,
+            archived_at,
         },
         instructions: req.instructions.trim().to_string(),
         source_path: path.clone(),
@@ -2073,6 +2121,10 @@ async fn toggle_automation(
     };
 
     def.meta.enabled = req.enabled;
+    if req.enabled {
+        def.meta.archived = false;
+        def.meta.archived_at = None;
+    }
     let markdown = match def.to_markdown_string() {
         Ok(s) => s,
         Err(err) => {
@@ -2099,6 +2151,46 @@ async fn toggle_automation(
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("failed to reload agents: {err}") })),
+        )
+            .into_response();
+    }
+
+    match rt.get_automation(&sanitized) {
+        Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn archive_automation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(automation_id): Path<String>,
+    Json(req): Json<ArchiveAutomationRequest>,
+) -> impl IntoResponse {
+    let sanitized = sanitize_agent_id(&automation_id);
+    if sanitized.is_empty() || sanitized == "jarvis" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid automation id" })),
+        )
+            .into_response();
+    }
+
+    if rt.get_agent(&sanitized).is_err() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("agent `{sanitized}` not found") })),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = rt.archive_automation_on_disk(&sanitized, req.archived) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
         )
             .into_response();
     }
@@ -2540,17 +2632,7 @@ async fn kb_ingest_raw(
     let mut run_info: Option<RunRecord> = None;
     if req.compile_with_jarvis {
         let root_dir = rt.kb.root_dir_display();
-        let prompt = format!(
-            "Ingest and compile the newly added raw source `{}` into my Personal Knowledge Base at `{}`.\n\
-             Follow `{}/SCHEMA.md`:\n\
-             1. Read `{}/{}` (do NOT modify files in `raw/`).\n\
-             2. Read `{}/index.md` to see existing wiki pages.\n\
-             3. Create or update relevant concept/entity/project/preference Markdown pages under `{}/wiki/` with concise frontmatter (`title`, `summary`, `tags`) and Obsidian-style `[[wikilinks]]`.\n\
-             4. Note any contradictions with existing knowledge.\n\
-             5. Update `{}/index.md` and append a dated ingest summary entry to `{}/log.md`.\n\
-             6. Reply with a concise summary of the pages created or updated.",
-            page.path, root_dir, root_dir, root_dir, page.path, root_dir, root_dir, root_dir, root_dir
-        );
+        let prompt = kb_compile_prompt(&root_dir, &page.path);
         if let Ok(run) = rt
             .trigger_agent_with_fresh_thread(
                 "jarvis",
@@ -2720,6 +2802,397 @@ async fn kb_query(
 async fn kb_rebuild_index(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     match rt.kb.rebuild_index() {
         Ok(index_md) => (StatusCode::OK, Json(json!({ "index_md": index_md }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Shared Jarvis prompt for compiling a freshly ingested `raw/` source into `wiki/` pages.
+fn kb_compile_prompt(root_dir: &str, page_path: &str) -> String {
+    format!(
+        "Ingest and compile the newly added raw source `{page_path}` into my Personal Knowledge Base at `{root_dir}`.\n\
+         Follow `{root_dir}/SCHEMA.md`:\n\
+         1. Read `{root_dir}/{page_path}` (do NOT modify files in `raw/`).\n\
+         2. Read `{root_dir}/index.md` to see existing wiki pages.\n\
+         3. Create or update relevant concept/entity/project/preference Markdown pages under `{root_dir}/wiki/` with concise frontmatter (`title`, `summary`, `tags`) and Obsidian-style `[[wikilinks]]`.\n\
+         4. Note any contradictions with existing knowledge.\n\
+         5. Update `{root_dir}/index.md` and append a dated ingest summary entry to `{root_dir}/log.md`.\n\
+         6. Reply with a concise summary of the pages created or updated."
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Compounding Memory: 1-click capture into the Personal Knowledge Base
+// ---------------------------------------------------------------------------
+
+async fn capture_to_wiki(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<CaptureToWikiRequest>,
+) -> impl IntoResponse {
+    let title = req.title.trim();
+    if title.is_empty() || req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "title and content are required" })),
+        )
+            .into_response();
+    }
+
+    let source = normalize_opt_string(req.source.clone())
+        .or_else(|| {
+            req.thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tid| format!("jarvis-thread:{tid}"))
+        })
+        .unwrap_or_else(|| "quick-capture".to_string());
+    let body = build_capture_body(&req);
+
+    let page = match rt.kb.ingest_raw_source(title, Some(&source), &body) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    rt.bus.publish_ephemeral(BusEvent::new(
+        "control_plane.kb_updated",
+        EventKind::CustomTopic,
+        None,
+        req.thread_id.clone(),
+        None,
+        CorrelationContext::root(),
+        json!({ "path": page.path, "title": page.title, "source": "capture" }),
+    ));
+
+    let mut resp = CaptureToWikiResponse {
+        saved_path: page.path.clone(),
+        compiled: false,
+        compile_thread_id: None,
+        compile_run_id: None,
+    };
+
+    if req.compile {
+        let root_dir = rt.kb.root_dir_display();
+        let prompt = kb_compile_prompt(&root_dir, &page.path);
+        if let Ok(run) = rt
+            .trigger_agent_with_fresh_thread(
+                "jarvis",
+                Some(prompt),
+                None,
+                Some(true),
+                "kb_capture",
+                CorrelationContext::root(),
+                false,
+                Vec::new(),
+            )
+            .await
+        {
+            let _ = rt.db.update_thread_title_preserve_time(
+                &run.thread_id,
+                &format!("KB Capture: {}", page.title),
+            );
+            resp.compiled = true;
+            resp.compile_thread_id = Some(run.thread_id.clone());
+            resp.compile_run_id = Some(run.id.clone());
+        }
+    }
+
+    (StatusCode::CREATED, Json(json!(resp))).into_response()
+}
+
+/// Markdown body for a captured note: optional category/thread provenance followed by the content.
+fn build_capture_body(req: &CaptureToWikiRequest) -> String {
+    let mut meta_lines: Vec<String> = Vec::new();
+    if let Some(cat) = req
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        meta_lines.push(format!("> **Suggested category:** `{cat}`"));
+    }
+    if let Some(tid) = req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        meta_lines.push(format!("> **Captured from Jarvis thread:** `{tid}`"));
+    }
+    meta_lines.push(format!(
+        "> **Captured at:** {}",
+        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
+    ));
+    format!("{}\n\n{}", meta_lines.join("  \n"), req.content.trim())
+}
+
+// ---------------------------------------------------------------------------
+// Today Command Center
+// ---------------------------------------------------------------------------
+
+const TODAY_BRIEFING_AGENT_ID: &str = "daily-briefing";
+const TODAY_BRIEFING_TRIGGER: &str = "today_briefing";
+
+fn clip_preview(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn trigger_schedule_label(triggers: &[TriggerSpec]) -> String {
+    let parts: Vec<String> = triggers
+        .iter()
+        .filter_map(|t| match t {
+            TriggerSpec::Cron { expression } => Some(format!("cron {}", expression.trim())),
+            TriggerSpec::Interval { every_secs } => {
+                let secs = *every_secs;
+                Some(if secs >= 3600 && secs % 3600 == 0 {
+                    format!("every {}h", secs / 3600)
+                } else if secs >= 60 && secs % 60 == 0 {
+                    format!("every {}m", secs / 60)
+                } else {
+                    format!("every {secs}s")
+                })
+            }
+            TriggerSpec::Event { topic } => Some(format!("on {topic}")),
+            TriggerSpec::Once { run_at } => {
+                let formatted = chrono::DateTime::parse_from_rfc3339(run_at.trim())
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Local)
+                            .format("%b %d, %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| run_at.trim().to_string());
+                Some(format!("once · {formatted}"))
+            }
+            TriggerSpec::Manual => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        "manual".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn run_is_today_briefing(run: &RunRecord) -> bool {
+    run.agent_id == TODAY_BRIEFING_AGENT_ID || run.trigger_source == TODAY_BRIEFING_TRIGGER
+}
+
+/// Aggregate the Today Command Center snapshot in a single pass over local state.
+fn build_today_briefing(rt: &AgentRuntime) -> TodayBriefingResponse {
+    let now = chrono::Utc::now();
+
+    let pending_approvals = rt.db.list_approvals(true).unwrap_or_default();
+    let pending_clarifications = rt.db.list_clarifications(true).unwrap_or_default();
+
+    let agent_names: HashMap<String, String> = rt
+        .agents
+        .read()
+        .map(|g| {
+            g.values()
+                .map(|a| (a.meta.id.clone(), a.meta.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let name_for = |agent_id: &str| -> String {
+        agent_names.get(agent_id).cloned().unwrap_or_else(|| {
+            if agent_id == "jarvis" {
+                "Jarvis".to_string()
+            } else {
+                agent_id.to_string()
+            }
+        })
+    };
+
+    let all_runs = rt.db.list_runs(500).unwrap_or_default();
+    let cutoff_48h = now - chrono::Duration::hours(48);
+    let recent_runs: Vec<TodayAutomationRunItem> = all_runs
+        .iter()
+        .filter(|r| r.started_at >= cutoff_48h)
+        .filter(|r| r.agent_id != "jarvis" || r.status == RunStatus::Failed)
+        .take(12)
+        .map(|r| {
+            let raw_summary = if r.status == RunStatus::Failed {
+                r.error.clone().unwrap_or_else(|| "Run failed.".to_string())
+            } else {
+                rt.latest_assistant_message_since(&r.thread_id, Some(r.started_at))
+                    .map(|m| m.content)
+                    .or_else(|| r.error.clone())
+                    .unwrap_or_default()
+            };
+            TodayAutomationRunItem {
+                run_id: r.id.clone(),
+                agent_id: r.agent_id.clone(),
+                agent_name: name_for(&r.agent_id),
+                thread_id: r.thread_id.clone(),
+                status: r.status.as_str().to_string(),
+                summary: clip_preview(&raw_summary, 240),
+                started_at: r.started_at,
+                finished_at: r.finished_at,
+            }
+        })
+        .collect();
+
+    let mut upcoming_automations: Vec<TodayUpcomingItem> = rt
+        .list_automations()
+        .into_iter()
+        .filter(|a| a.enabled && !a.archived && a.next_run_at.is_some())
+        .map(|a| TodayUpcomingItem {
+            schedule_label: trigger_schedule_label(&a.triggers),
+            agent_id: a.id,
+            agent_name: a.name,
+            description: a.description,
+            next_run_at: a.next_run_at,
+        })
+        .collect();
+    upcoming_automations.sort_by_key(|u| u.next_run_at);
+    upcoming_automations.truncate(8);
+
+    let cutoff_24h = now - chrono::Duration::hours(24);
+    let active_swarms: Vec<jarvis_core::SwarmRecord> = rt
+        .db
+        .list_swarms()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.status == "active" || s.updated_at >= cutoff_24h)
+        .take(6)
+        .collect();
+
+    let overview = rt.kb.overview().ok();
+    let recent_wiki_pages: Vec<TodayWikiPulseItem> = overview
+        .as_ref()
+        .map(|ov| {
+            ov.wiki_pages
+                .iter()
+                .take(6)
+                .map(|p| TodayWikiPulseItem {
+                    path: p.path.clone(),
+                    title: p.title.clone(),
+                    category: p.category.clone(),
+                    summary: p.summary.clone(),
+                    updated_at: p.updated_at.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let uncompiled_raw_count = rt
+        .kb
+        .lint()
+        .map(|r| r.uncompiled_raw_sources.len())
+        .unwrap_or(0);
+
+    let mut latest_briefing = all_runs
+        .iter()
+        .filter(|r| run_is_today_briefing(r) && r.status == RunStatus::Completed)
+        .find_map(|r| {
+            rt.latest_assistant_message_since(&r.thread_id, Some(r.started_at))
+                .map(|m| TodayBriefingDigest {
+                    available: true,
+                    thread_id: Some(r.thread_id.clone()),
+                    run_id: Some(r.id.clone()),
+                    generated_at: r.finished_at.or(Some(m.created_at)),
+                    content: Some(m.content),
+                })
+        })
+        .unwrap_or_default();
+
+    if !latest_briefing.available {
+        // Fall back to the most recent archived briefing in `raw/`.
+        if let Some(raw) = overview.as_ref().and_then(|ov| {
+            ov.raw_sources
+                .iter()
+                .find(|r| r.path.contains(TODAY_BRIEFING_AGENT_ID))
+        }) {
+            if let Ok(detail) = rt.kb.read_page(&raw.path) {
+                latest_briefing = TodayBriefingDigest {
+                    available: true,
+                    thread_id: None,
+                    run_id: None,
+                    generated_at: chrono::DateTime::parse_from_rfc3339(&detail.updated_at)
+                        .ok()
+                        .map(|d| d.with_timezone(&chrono::Utc)),
+                    content: Some(detail.content),
+                };
+            }
+        }
+    }
+
+    TodayBriefingResponse {
+        generated_at: now,
+        pending_approvals,
+        pending_clarifications,
+        recent_runs,
+        upcoming_automations,
+        active_swarms,
+        recent_wiki_pages,
+        uncompiled_raw_count,
+        latest_briefing,
+    }
+}
+
+async fn get_today_briefing(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let snapshot = build_today_briefing(&rt);
+    (StatusCode::OK, Json(json!(snapshot))).into_response()
+}
+
+async fn generate_today_briefing(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    let has_briefing_agent = rt.get_agent(TODAY_BRIEFING_AGENT_ID).is_ok();
+    let (agent_id, prompt) = if has_briefing_agent {
+        (TODAY_BRIEFING_AGENT_ID, None)
+    } else {
+        let root_dir = rt.kb.root_dir_display();
+        (
+            "jarvis",
+            Some(format!(
+                "Prepare my concise morning briefing for today.\n\
+                 1. Read `{root_dir}/index.md` and skim the most relevant/recent pages in my Personal Knowledge Base (`{root_dir}/wiki/`, recent `{root_dir}/raw/` notes).\n\
+                 2. Use `jarvis_review_traces` / `jarvis_list_threads` (if available) to review automation runs from the last 24–48h, highlighting failures.\n\
+                 3. Use `jarvis_list_pending_gates` to surface pending approvals or questions waiting on me.\n\
+                 Reply in Markdown with sections: **Top Priorities**, **Automation Activity**, **Needs Your Attention**, **From Your Knowledge Base**. Keep it under 300 words."
+            )),
+        )
+    };
+
+    match rt
+        .trigger_agent_with_fresh_thread(
+            agent_id,
+            prompt,
+            None,
+            Some(true),
+            TODAY_BRIEFING_TRIGGER,
+            CorrelationContext::root(),
+            false,
+            Vec::new(),
+        )
+        .await
+    {
+        Ok(run) => {
+            let stamp = chrono::Local::now().format("%b %d");
+            let _ = rt
+                .db
+                .update_thread_title_preserve_time(&run.thread_id, &format!("Today Briefing · {stamp}"));
+            let thread_id = run.thread_id.clone();
+            (
+                StatusCode::OK,
+                Json(json!({ "run": run, "thread_id": thread_id })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -6713,6 +7186,239 @@ mod tests {
         assert_eq!(final_settings["voice"]["azure_api_key_configured"], true);
 
         crate::redact::set_runtime_secrets(Vec::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn today_briefing_aggregates_runs_swarms_wiki_and_latest_briefing() {
+        let (app, rt, dir) = build_test_router(None);
+        let briefing_text = "# Morning Briefing\n\n## Top Priorities\n- Ship the Today Command Center\n- Review the Personal Knowledge Base compile backlog\n";
+
+        // Completed daily-briefing run with assistant output
+        let t1 = rt.db.create_thread("daily-briefing", "Briefing").unwrap();
+        let run1 = rt
+            .db
+            .create_run("daily-briefing", &t1.id, "corr-1", "schedule")
+            .unwrap();
+        rt.db
+            .append_message(&t1.id, "assistant", briefing_text, None, None)
+            .unwrap();
+        rt.db
+            .update_run(&run1.id, RunStatus::Completed, 1, None)
+            .unwrap();
+
+        // Completed jarvis run (excluded) + failed jarvis run (included with error preview)
+        let t2 = rt.db.create_thread("jarvis", "Chat").unwrap();
+        let ok_jarvis = rt.db.create_run("jarvis", &t2.id, "corr-2", "manual").unwrap();
+        rt.db
+            .update_run(&ok_jarvis.id, RunStatus::Completed, 1, None)
+            .unwrap();
+        let failed_jarvis = rt.db.create_run("jarvis", &t2.id, "corr-3", "manual").unwrap();
+        rt.db
+            .update_run(
+                &failed_jarvis.id,
+                RunStatus::Failed,
+                1,
+                Some("boom: provider unavailable".to_string()),
+            )
+            .unwrap();
+
+        let swarm = rt
+            .db
+            .create_swarm("Ship Today", "Build Today view", None, None)
+            .unwrap();
+
+        rt.kb
+            .write_wiki_page(
+                "wiki/projects/today.md",
+                "---\ntitle: Today Command Center\nsummary: Proactive daily cockpit.\n---\n\n# Today\n\nSee [[overview]].\n",
+                None,
+            )
+            .unwrap();
+        rt.kb
+            .ingest_raw_source("Loose Zebra Note", None, "unreferenced zebra content")
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/today")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_body_string(resp).await;
+        let today: TodayBriefingResponse = serde_json::from_str(&body).unwrap();
+
+        assert!(today.pending_approvals.is_empty());
+        assert!(today.pending_clarifications.is_empty());
+        assert_eq!(today.recent_runs.len(), 2);
+        let briefing_item = today
+            .recent_runs
+            .iter()
+            .find(|r| r.run_id == run1.id)
+            .expect("daily-briefing run listed");
+        assert_eq!(briefing_item.status, "completed");
+        assert!(briefing_item.summary.starts_with("# Morning Briefing ## Top Priorities"));
+        assert!(briefing_item.summary.chars().count() <= 240);
+        let failed_item = today
+            .recent_runs
+            .iter()
+            .find(|r| r.run_id == failed_jarvis.id)
+            .expect("failed jarvis run listed");
+        assert_eq!(failed_item.agent_name, "Jarvis");
+        assert_eq!(failed_item.summary, "boom: provider unavailable");
+        assert!(!today.recent_runs.iter().any(|r| r.run_id == ok_jarvis.id));
+
+        assert!(today.upcoming_automations.is_empty());
+        assert_eq!(today.active_swarms.len(), 1);
+        assert_eq!(today.active_swarms[0].id, swarm.id);
+        assert!(today
+            .recent_wiki_pages
+            .iter()
+            .any(|p| p.path == "wiki/projects/today.md" && p.category == "projects"));
+        assert!(today.recent_wiki_pages.len() <= 6);
+        assert!(today.uncompiled_raw_count >= 1);
+
+        assert!(today.latest_briefing.available);
+        assert_eq!(today.latest_briefing.run_id.as_deref(), Some(run1.id.as_str()));
+        assert_eq!(today.latest_briefing.thread_id.as_deref(), Some(t1.id.as_str()));
+        assert!(today.latest_briefing.generated_at.is_some());
+        assert_eq!(
+            today.latest_briefing.content.as_deref(),
+            Some(briefing_text)
+        );
+
+        // Auto-archive: substantive briefing is archived once into raw/, short output is skipped
+        let completed_run = rt.db.get_run(&run1.id).unwrap().unwrap();
+        rt.maybe_archive_daily_briefing(&completed_run);
+        rt.maybe_archive_daily_briefing(&completed_run);
+        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let archived_rel = format!("raw/{date}-daily-briefing.md");
+        let archived = fs::read_to_string(dir.join("knowledge").join(&archived_rel)).unwrap();
+        assert!(archived.contains("Ship the Today Command Center"));
+        assert!(archived.contains(&format!("run {}", run1.id)));
+        let log_md = fs::read_to_string(dir.join("knowledge").join("log.md")).unwrap();
+        assert_eq!(log_md.matches("] archive | Daily Briefing").count(), 1);
+
+        let t3 = rt.db.create_thread("daily-briefing", "Short").unwrap();
+        let short_run = rt
+            .db
+            .create_run("daily-briefing", &t3.id, "corr-4", "schedule")
+            .unwrap();
+        rt.db
+            .append_message(&t3.id, "assistant", "Nothing new today.", None, None)
+            .unwrap();
+        let short_rec = rt.db.get_run(&short_run.id).unwrap().unwrap();
+        fs::remove_file(dir.join("knowledge").join(&archived_rel)).unwrap();
+        rt.maybe_archive_daily_briefing(&short_rec);
+        assert!(!dir.join("knowledge").join(&archived_rel).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kb_capture_saves_raw_source_with_provenance() {
+        let (app, rt, dir) = build_test_router(None);
+        let mut events = rt.bus.subscribe();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/kb/capture")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Deploy Checklist Idea",
+                            "content": "Always run cargo check before shipping.",
+                            "category": "projects",
+                            "thread_id": "thread-abc"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let cap: CaptureToWikiResponse =
+            serde_json::from_str(&read_body_string(resp).await).unwrap();
+        assert!(cap.saved_path.starts_with("raw/"));
+        assert!(cap.saved_path.ends_with("deploy-checklist-idea.md"));
+        assert!(!cap.compiled);
+        assert_eq!(cap.compile_run_id, None);
+        assert_eq!(cap.compile_thread_id, None);
+
+        let saved = fs::read_to_string(dir.join("knowledge").join(&cap.saved_path)).unwrap();
+        assert!(saved.contains("source: \"jarvis-thread:thread-abc\""));
+        assert!(saved.contains("**Suggested category:** `projects`"));
+        assert!(saved.contains("Always run cargo check before shipping."));
+
+        let evt = events.try_recv().expect("kb_updated event broadcast");
+        assert_eq!(evt.topic, "control_plane.kb_updated");
+        assert_eq!(evt.payload["path"], cap.saved_path);
+
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/kb/capture")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "x", "content": "  " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn completing_swarm_archives_digest_into_raw_once() {
+        let (_app, rt, dir) = build_test_router(None);
+        let swarm = rt
+            .db
+            .create_swarm("Wave One", "Build Today + Wiki backend", None, None)
+            .unwrap();
+        rt.db
+            .post_swarm_message(
+                &swarm.id,
+                "chief-backend",
+                &["coordinator".to_string()],
+                "@coordinator [done] Landed /api/today and /api/kb/capture",
+                "done",
+            )
+            .unwrap();
+
+        crate::swarm::update_swarm_status(&rt, &swarm.id, "completed")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::swarm::update_swarm_status(&rt, &swarm.id, "completed")
+            .await
+            .unwrap();
+
+        let ov = rt.kb.overview().unwrap();
+        let archived: Vec<_> = ov
+            .raw_sources
+            .iter()
+            .filter(|r| r.path.contains("swarm-wave-one"))
+            .collect();
+        assert_eq!(archived.len(), 1);
+        let content = fs::read_to_string(dir.join("knowledge").join(&archived[0].path)).unwrap();
+        assert!(content.contains("Swarm Outcome: Wave One"));
+        assert!(content.contains("Build Today + Wiki backend"));
+        assert!(content.contains("Landed /api/today and /api/kb/capture"));
+        assert!(content.contains(&format!("source: \"swarm:{}\"", swarm.id)));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

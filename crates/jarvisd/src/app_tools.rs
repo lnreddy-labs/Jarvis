@@ -470,7 +470,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_upsert_automation",
             "Create or Update Automation",
-            "Create a new Jarvis automation/agent or update an existing one by writing its AGENT.md, validating all cron/interval/event triggers, reloading agents, and reconciling the live background scheduler immediately. On update, omitted fields preserve existing values.",
+            "Create a new Jarvis automation/agent or update an existing one by writing its AGENT.md, validating all cron/interval/event/once triggers, reloading agents, and reconciling the live background scheduler immediately. On update, omitted fields preserve existing values. For one-time reminders or single-run tasks, ALWAYS use `{ \"type\": \"once\", \"run_at\": \"<RFC3339 timestamp with local offset>\" }` — Jarvis runs it once at that exact time and automatically archives it so the user can inspect what happened. NEVER use cron or ask the automation to disable itself.",
             json!({
                 "type": "object",
                 "properties": {
@@ -492,12 +492,13 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                     },
                     "triggers": {
                         "type": "array",
-                        "description": "One or more triggers. Supports cron (5-field 'min hour dom month dow' or 6-field 'sec min hour dom month dow' in UTC), interval (every_secs >= 15), event (topic), and manual.",
+                        "description": "One or more triggers. Supports once (`run_at` RFC3339 timestamp with local timezone offset, e.g. `2026-12-22T22:00:00+05:30` — auto-archives after running once), cron (5-field 'min hour dom month dow' or 6-field 'sec min hour dom month dow' in UTC), interval (every_secs >= 15), event (topic), and manual.",
                         "items": {
                             "type": "object",
                             "required": ["type"],
                             "properties": {
-                                "type": { "type": "string", "enum": ["cron", "interval", "event", "manual"] },
+                                "type": { "type": "string", "enum": ["once", "cron", "interval", "event", "manual"] },
+                                "run_at": { "type": "string", "description": "RFC3339 timestamp with local timezone offset (e.g. '2026-12-22T22:00:00+05:30') when type='once'." },
                                 "expression": { "type": "string", "description": "Cron expression when type='cron'." },
                                 "every_secs": { "type": "integer", "description": "Polling interval in seconds (>= 15) when type='interval'." },
                                 "topic": { "type": "string", "description": "Event bus topic when type='event'." }
@@ -505,6 +506,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                         }
                     },
                     "enabled": { "type": "boolean", "description": "Whether the automation is active (default true on create)." },
+                    "archived": { "type": "boolean", "description": "Optional archive flag. Archived automations are paused and kept for history." },
                     "permission_mode": { "type": "string", "enum": ["manual", "assisted", "allow-all"] },
                     "agent_mode": { "type": "string", "enum": ["interactive", "plan", "autopilot"] },
                     "fresh_thread_per_run": { "type": "boolean", "description": "Create a fresh thread per run (default true)." },
@@ -531,6 +533,21 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
                 "properties": {
                     "id": { "type": "string", "description": "Automation/agent ID." },
                     "enabled": { "type": "boolean", "description": "Set true to enable, false to pause/disable." }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_archive_automation",
+            "Archive or Unarchive Automation",
+            "Archive or unarchive an existing Jarvis automation on disk, reconciling the live scheduler immediately. Archiving disables scheduling while preserving run history; unarchiving re-enables it.",
+            json!({
+                "type": "object",
+                "required": ["agent_id", "archived"],
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Automation/agent ID to archive or unarchive." },
+                    "archived": { "type": "boolean", "description": "Set true to archive (pause & keep history), false to unarchive & re-enable." }
                 }
             }),
             true,
@@ -1212,6 +1229,7 @@ pub async fn execute_app_tool(
         "jarvis_get_automation" => tool_get_automation(rt, args),
         "jarvis_upsert_automation" => tool_upsert_automation(rt, ctx, args),
         "jarvis_toggle_automation" => tool_toggle_automation(rt, ctx, args),
+        "jarvis_archive_automation" => tool_archive_automation(rt, args),
         "jarvis_trigger_agent" => tool_trigger_agent(rt, ctx, args).await,
         "jarvis_delete_automation" => tool_delete_automation(rt, ctx, args),
         "jarvis_list_subagents" => tool_list_subagents(rt, args),
@@ -1823,6 +1841,9 @@ fn tool_list_agents(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
             "name": summary.name,
             "description": summary.description,
             "enabled": summary.enabled,
+            "archived": summary.archived,
+            "archived_at": summary.archived_at,
+            "is_one_time": summary.is_one_time,
             "is_primary_assistant": summary.id == "jarvis",
             "provider": summary.provider,
             "model": rec.as_ref().and_then(|r| r.model.clone()),
@@ -1940,9 +1961,39 @@ fn tool_upsert_automation(
         return Err(anyhow!("{err}"));
     }
 
-    let enabled = opt_bool(args, "enabled")
+    let requested_enabled = opt_bool(args, "enabled")
         .or_else(|| existing.as_ref().map(|a| a.meta.enabled))
         .unwrap_or(true);
+    let now_utc = chrono::Utc::now();
+    let has_future_once = triggers.iter().any(|t| match t {
+        TriggerSpec::Once { run_at } => chrono::DateTime::parse_from_rfc3339(run_at.trim())
+            .map(|dt| dt.with_timezone(&chrono::Utc) > now_utc)
+            .unwrap_or(false),
+        _ => false,
+    });
+    let (archived, archived_at, enabled) = match opt_bool(args, "archived") {
+        Some(true) => (
+            true,
+            existing
+                .as_ref()
+                .and_then(|a| a.meta.archived_at.clone())
+                .or_else(|| Some(now_utc.to_rfc3339())),
+            false,
+        ),
+        Some(false) => (false, None, requested_enabled),
+        None => {
+            let was_archived = existing.as_ref().map(|a| a.meta.archived).unwrap_or(false);
+            if was_archived && requested_enabled && has_future_once {
+                (false, None, true)
+            } else {
+                (
+                    was_archived,
+                    existing.as_ref().and_then(|a| a.meta.archived_at.clone()),
+                    if was_archived { false } else { requested_enabled },
+                )
+            }
+        }
+    };
 
     let permission_mode = opt_str(args, "permission_mode")
         .map(normalize_permission_mode)
@@ -2011,6 +2062,8 @@ fn tool_upsert_automation(
                 .as_ref()
                 .map(|a| a.meta.permissions.clone())
                 .unwrap_or_default(),
+            archived,
+            archived_at,
         },
         instructions,
         source_path: path.clone(),
@@ -2059,6 +2112,10 @@ fn tool_toggle_automation(
 
     let mut def = rt.get_agent(&id)?;
     def.meta.enabled = enabled;
+    if enabled {
+        def.meta.archived = false;
+        def.meta.archived_at = None;
+    }
     let markdown = def.to_markdown_string()?;
     let path = PathBuf::from(&rt.cfg.daemon.agents_dir)
         .join(&id)
@@ -2079,6 +2136,30 @@ fn tool_toggle_automation(
         "summary": format!(
             "{} automation `{}`",
             if enabled { "Enabled" } else { "Disabled" },
+            record.name
+        ),
+    }))
+}
+
+fn tool_archive_automation(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let raw_id = opt_str(args, "agent_id")
+        .or_else(|| opt_str(args, "id"))
+        .ok_or_else(|| anyhow!("`agent_id` is required"))?;
+    let id = sanitize_agent_id(raw_id);
+    if id.is_empty() || id == "jarvis" {
+        return Err(anyhow!("invalid automation id `{raw_id}`"));
+    }
+    let archived = opt_bool(args, "archived")
+        .ok_or_else(|| anyhow!("`archived` boolean is required"))?;
+
+    rt.archive_automation_on_disk(&id, archived)?;
+    let record = rt.get_automation(&id)?;
+    Ok(json!({
+        "archived": record.archived,
+        "automation": record,
+        "summary": format!(
+            "{} automation `{}`",
+            if archived { "Archived" } else { "Unarchived" },
             record.name
         ),
     }))

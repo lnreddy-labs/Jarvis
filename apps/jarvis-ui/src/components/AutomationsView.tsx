@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
+import { emitToast } from "../lib/toast";
 import type {
   AutomationRecord,
   AutomationRunSummary,
@@ -26,6 +27,7 @@ interface AutomationsViewProps {
 
 type FilterMode = "all" | "active" | "paused" | "scheduled" | "event" | "manual";
 type TopViewMode = "automations" | "history";
+type ViewTab = "active" | "onetime" | "archived";
 type RunHistoryStatusFilter = "all" | "completed" | "running" | "waiting" | "failed";
 type DetailTab = "history" | "overview";
 
@@ -43,6 +45,7 @@ type ScheduleKind =
   | "weekdays"
   | "weekly"
   | "interval"
+  | "once"
   | "event"
   | "manual"
   | "custom_cron";
@@ -324,6 +327,67 @@ function format12Hour(hhmm: string): string {
   return `${h12}:${pad2(m)} ${suffix}`;
 }
 
+type OnceTrigger = { type: "once"; run_at: string };
+
+function findOnceTrigger(triggers: TriggerSpec[]): OnceTrigger | undefined {
+  return triggers.find((t): t is OnceTrigger => t.type === "once");
+}
+
+function isOnceAutomation(auto: { triggers: TriggerSpec[]; is_one_time?: boolean }): boolean {
+  return !!auto.is_one_time || !!findOnceTrigger(auto.triggers);
+}
+
+function toDateInputValue(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function toTimeInputValue(d: Date): string {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** Today + next full hour (local). */
+function defaultOnceParts(): { date: string; time: string } {
+  const d = new Date();
+  d.setMinutes(0, 0, 0);
+  d.setHours(d.getHours() + 1);
+  return { date: toDateInputValue(d), time: toTimeInputValue(d) };
+}
+
+/** Convert a local date + time into an RFC-3339 timestamp including the local UTC offset. */
+function onceToRfc3339(date: string, time: string): string | null {
+  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
+  const tm = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
+  if (!dm || !tm) return null;
+  const dt = new Date(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(tm[1]), Number(tm[2]), 0, 0);
+  if (Number.isNaN(dt.getTime())) return null;
+  const offsetMins = -dt.getTimezoneOffset();
+  const sign = offsetMins >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMins);
+  return (
+    `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}` +
+    `T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}:00` +
+    `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`
+  );
+}
+
+function parseOnceParts(runAt: string): { date: string; time: string } | null {
+  const d = new Date(runAt);
+  if (Number.isNaN(d.getTime())) return null;
+  return { date: toDateInputValue(d), time: toTimeInputValue(d) };
+}
+
+function describeOnce(runAt: string): string {
+  const d = new Date(runAt);
+  if (Number.isNaN(d.getTime())) return `Once · ${runAt}`;
+  const label = d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return `Once · ${label}`;
+}
+
 function describeTrigger(trigger: TriggerSpec): string {
   switch (trigger.type) {
     case "cron": {
@@ -353,6 +417,8 @@ function describeTrigger(trigger: TriggerSpec): string {
       }
       return `Every ${s}s`;
     }
+    case "once":
+      return describeOnce(trigger.run_at);
     case "event":
       return `On event: ${trigger.topic}`;
     case "manual":
@@ -382,7 +448,8 @@ function primaryScheduleSummary(triggers: TriggerSpec[]): string {
 }
 
 function primaryTriggerCategory(triggers: TriggerSpec[]): "scheduled" | "event" | "manual" {
-  if (triggers.some((t) => t.type === "cron" || t.type === "interval")) return "scheduled";
+  if (triggers.some((t) => t.type === "cron" || t.type === "interval" || t.type === "once"))
+    return "scheduled";
   if (triggers.some((t) => t.type === "event")) return "event";
   return "manual";
 }
@@ -484,6 +551,12 @@ interface EditorDraft {
   model: string;
   mcpServers: string[];
   maxSteps: number;
+  onceDate: string;
+  onceTime: string;
+  /** Automation being edited is currently archived. */
+  archivedOnEdit: boolean;
+  /** Save should also restore (un-archive) the automation. */
+  unarchive: boolean;
 }
 
 function createEmptyDraft(defaultWorkdir: string): EditorDraft {
@@ -509,6 +582,10 @@ function createEmptyDraft(defaultWorkdir: string): EditorDraft {
     model: "",
     mcpServers: [],
     maxSteps: 10,
+    onceDate: defaultOnceParts().date,
+    onceTime: defaultOnceParts().time,
+    archivedOnEdit: false,
+    unarchive: false,
   };
 }
 
@@ -522,6 +599,9 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
   let intervalUnit: "minutes" | "hours" = "minutes";
   let eventTopic = "agent.completed";
   let customCron = "0 0 9 * * *";
+  const onceDefaults = defaultOnceParts();
+  let onceDate = onceDefaults.date;
+  let onceTime = onceDefaults.time;
 
   const cronTriggers = nonManualList.filter(
     (t): t is { type: "cron"; expression: string } => t.type === "cron"
@@ -556,6 +636,13 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
       } else {
         intervalUnit = "minutes";
         intervalValue = Math.max(1, Math.round(nonManual.every_secs / 60));
+      }
+    } else if (nonManual.type === "once") {
+      scheduleKind = "once";
+      const parts = parseOnceParts(nonManual.run_at);
+      if (parts) {
+        onceDate = parts.date;
+        onceTime = parts.time;
       }
     } else if (nonManual.type === "event") {
       scheduleKind = "event";
@@ -599,6 +686,10 @@ function draftFromAutomation(auto: AutomationRecord): EditorDraft {
     model: auto.model ?? "",
     mcpServers: [...auto.mcp_servers],
     maxSteps: auto.max_steps || 10,
+    onceDate,
+    onceTime,
+    archivedOnEdit: !!auto.archived,
+    unarchive: false,
   };
 }
 
@@ -626,6 +717,10 @@ function buildTriggersFromDraft(draft: EditorDraft): TriggerSpec[] {
       const secs = Math.max(15, Math.round((draft.intervalValue || 1) * multiplier));
       return [{ type: "interval", every_secs: secs }, { type: "manual" }];
     }
+    case "once": {
+      const runAt = onceToRfc3339(draft.onceDate, draft.onceTime);
+      return runAt ? [{ type: "once", run_at: runAt }, { type: "manual" }] : [{ type: "manual" }];
+    }
     case "event":
       return [{ type: "event", topic: draft.eventTopic.trim() }, { type: "manual" }];
     case "custom_cron":
@@ -647,6 +742,8 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
 }) => {
   const [viewMode, setViewMode] = useState<TopViewMode>("automations");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
+  const [viewTab, setViewTab] = useState<ViewTab>("active");
+  const [archivingId, setArchivingId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
@@ -678,6 +775,8 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return automations.filter((a) => {
+      if (viewTab === "archived" ? !a.archived : !!a.archived) return false;
+      if (viewTab === "onetime" && !isOnceAutomation(a)) return false;
       if (filterMode === "active" && !a.enabled) return false;
       if (filterMode === "paused" && a.enabled) return false;
       if (filterMode === "scheduled" && primaryTriggerCategory(a.triggers) !== "scheduled")
@@ -693,11 +792,26 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
         primaryScheduleSummary(a.triggers).toLowerCase().includes(q)
       );
     });
-  }, [automations, filterMode, search]);
+  }, [automations, filterMode, search, viewTab]);
+
+  const tabCounts = useMemo(() => {
+    let active = 0;
+    let onetime = 0;
+    let archived = 0;
+    for (const a of automations) {
+      if (a.archived) {
+        archived += 1;
+      } else {
+        active += 1;
+        if (isOnceAutomation(a)) onetime += 1;
+      }
+    }
+    return { active, onetime, archived };
+  }, [automations]);
 
   useEffect(() => {
-    if (selectedId && automations.some((a) => a.id === selectedId)) return;
-    setSelectedId(filtered[0]?.id ?? automations[0]?.id ?? null);
+    if (selectedId && filtered.some((a) => a.id === selectedId)) return;
+    setSelectedId(filtered[0]?.id ?? null);
   }, [automations, filtered, selectedId]);
 
   const selected = useMemo(
@@ -814,7 +928,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     let totalRuns = 0;
     let failedRuns = 0;
     for (const a of automations) {
-      if (a.enabled) active += 1;
+      if (a.enabled && !a.archived) active += 1;
       if (a.active_run_id) running += 1;
       totalRuns += a.total_runs;
       failedRuns += a.failed_runs;
@@ -898,6 +1012,52 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     } finally {
       setDeletingId(null);
     }
+  };
+
+  const handleArchive = async (auto: AutomationRecord, archived: boolean) => {
+    if (archivingId) return;
+    setArchivingId(auto.id);
+    setBanner(null);
+    try {
+      await jarvisClient.archiveAutomation(auto.id, archived);
+      await onRefresh();
+      emitToast({
+        kind: "info",
+        title: archived ? "Archived automation" : "Restored automation",
+        detail: auto.name,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBanner({ kind: "err", text: msg });
+      emitToast({
+        kind: "err",
+        title: archived ? "Could not archive automation" : "Could not restore automation",
+        detail: msg,
+      });
+    } finally {
+      setArchivingId(null);
+    }
+  };
+
+  /** Restore: recurring -> un-archive; past one-time -> open editor on a fresh future time. */
+  const handleRestore = (auto: AutomationRecord) => {
+    const once = findOnceTrigger(auto.triggers);
+    const isPastOnce = !!once && !(Date.parse(once.run_at) > Date.now());
+    if (isPastOnce) {
+      const fresh = defaultOnceParts();
+      setEditorError(null);
+      setAiDraftPrompt("");
+      setEditorDraft({
+        ...draftFromAutomation(auto),
+        scheduleKind: "once",
+        onceDate: fresh.date,
+        onceTime: fresh.time,
+        enabled: true,
+        unarchive: true,
+      });
+      return;
+    }
+    void handleArchive(auto, false);
   };
 
   const handleDryRunReplay = async (runId: string, automationName: string) => {
@@ -1029,6 +1189,13 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                 ? nonManual.every_secs / 3600
                 : Math.max(1, Math.round(nonManual.every_secs / 60)),
           };
+        } else if (nonManual.type === "once") {
+          const parts = parseOnceParts(nonManual.run_at);
+          patch = {
+            ...patch,
+            scheduleKind: "once",
+            ...(parts ? { onceDate: parts.date, onceTime: parts.time } : {}),
+          };
         } else if (nonManual.type === "event") {
           patch = {
             ...patch,
@@ -1063,6 +1230,18 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
       setEditorError("Please enter a cron expression.");
       return;
     }
+    if (editorDraft.scheduleKind === "once") {
+      const runAt = onceToRfc3339(editorDraft.onceDate, editorDraft.onceTime);
+      if (!runAt) {
+        setEditorError("Please pick a date and time for this one-time reminder.");
+        return;
+      }
+      const staysArchived = editorDraft.archivedOnEdit && !editorDraft.unarchive;
+      if (!staysArchived && !(Date.parse(runAt) > Date.now())) {
+        setEditorError("Please pick a date and time in the future.");
+        return;
+      }
+    }
 
     const triggers = buildTriggersFromDraft(editorDraft);
     const payload: UpsertAutomationRequest = {
@@ -1079,6 +1258,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
       model: editorDraft.model.trim() || null,
       mcp_servers: editorDraft.mcpServers,
       max_steps: editorDraft.maxSteps,
+      archived: editorDraft.unarchive ? false : undefined,
     };
 
     setSaving(true);
@@ -1495,12 +1675,38 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
         </div>
       ) : (
         <>
+          <div
+            className="automations-filter-pills auto-view-tabs"
+            role="tablist"
+            aria-label="Automation views"
+          >
+            {(
+              [
+                ["active", "Active", tabCounts.active],
+                ["onetime", "One-Time", tabCounts.onetime],
+                ["archived", "Archived", tabCounts.archived],
+              ] as Array<[ViewTab, string, number]>
+            ).map(([key, label, count]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={viewTab === key}
+                className={`auto-filter-pill ${viewTab === key ? "active" : ""}`}
+                onClick={() => setViewTab(key)}
+              >
+                <span>{label}</span>
+                <span className="auto-pill-count">{count}</span>
+              </button>
+            ))}
+          </div>
+
           <div className="automations-toolbar">
             <div className="automations-filter-pills" role="tablist" aria-label="Filter automations">
               {(
                 [
                   ["all", "All"],
-                  ["active", "Active"],
+                  ["active", "Enabled"],
                   ["paused", "Paused"],
                   ["scheduled", "Scheduled"],
                   ["event", "Event-Driven"],
@@ -1534,24 +1740,35 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                   <p className="muted">
                     {automations.length === 0
                       ? "No automations configured yet."
-                      : "No automations match the current filter."}
+                      : viewTab === "archived" && tabCounts.archived === 0
+                        ? "Nothing archived yet. One-time reminders move here automatically after they run."
+                        : viewTab === "onetime" && tabCounts.onetime === 0
+                          ? "No upcoming one-time reminders. Create one with the Once (One-Time) schedule."
+                          : "No automations match the current filter."}
                   </p>
-                  <button type="button" className="btn-primary" onClick={openCreateModal}>
-                    + Create Your First Automation
-                  </button>
+                  {automations.length === 0 && (
+                    <button type="button" className="btn-primary" onClick={openCreateModal}>
+                      + Create Your First Automation
+                    </button>
+                  )}
                 </div>
               ) : (
                 filtered.map((auto) => {
                   const isSelected = auto.id === selected?.id;
                   const pill = statusPillMeta(auto.last_run?.status);
-                  const countdown = auto.enabled ? formatCountdown(auto.next_run_at, nowMs) : null;
+                  const isArchivedCard = !!auto.archived;
+                  const isOnce = isOnceAutomation(auto);
+                  const countdown =
+                    auto.enabled && !isArchivedCard ? formatCountdown(auto.next_run_at, nowMs) : null;
+                  const archivedWhen =
+                    auto.archived_at ?? auto.last_run?.finished_at ?? auto.last_run?.started_at ?? null;
                   return (
                     <div
                       key={auto.id}
                       role="button"
                       tabIndex={0}
                       className={`automation-card ${isSelected ? "selected" : ""} ${
-                        !auto.enabled ? "paused" : ""
+                        !auto.enabled ? "paused" : ""} ${isArchivedCard ? "archived" : ""
                       }`}
                       onClick={() => setSelectedId(auto.id)}
                       onKeyDown={(e) => {
@@ -1566,6 +1783,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                           <span className="automation-card-title truncate">{auto.name}</span>
                           <span className="automation-id-chip">{auto.id}</span>
                         </div>
+                        {!isArchivedCard && (
                         <label
                           className="auto-switch"
                           title={auto.enabled ? "Pause automation" : "Enable automation"}
@@ -1579,6 +1797,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                           />
                           <span className="auto-switch-slider" />
                         </label>
+                        )}
                       </div>
 
                       {auto.description && (
@@ -1589,12 +1808,15 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                         <span className="auto-schedule-chip">
                           {primaryScheduleSummary(auto.triggers)}
                         </span>
+                        {isOnce && <span className="auto-onetime-badge">One-Time</span>}
                         {countdown && (
                           <span className="auto-next-chip" title={formatDateTime(auto.next_run_at)}>
                             Next {countdown}
                           </span>
                         )}
-                        {!auto.enabled && <span className="auto-paused-chip">Paused</span>}
+                        {!auto.enabled && !isArchivedCard && (
+                          <span className="auto-paused-chip">Paused</span>
+                        )}
                       </div>
 
                       <div className="automation-card-footer">
@@ -1618,6 +1840,105 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                           )}
                         </span>
                       </div>
+
+                      {isArchivedCard ? (
+                        <div className="auto-archived-block">
+                          <div className="auto-archived-head">
+                            <span className="auto-archived-pill">
+                              {auto.last_run?.status === "completed" ? "Completed · Archived" : "Archived"}
+                            </span>
+                            {archivedWhen && (
+                              <span className="muted auto-archived-when">
+                                {formatDateTime(archivedWhen)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="auto-archived-result">
+                            {auto.last_run ? (
+                              <>
+                                <span>
+                                  {statusPillMeta(auto.last_run.status).label} ·{" "}
+                                  {formatDurationMs(auto.last_run.duration_ms)} · {auto.last_run.steps_taken}{" "}
+                                  {auto.last_run.steps_taken === 1 ? "step" : "steps"}
+                                </span>
+                                {auto.last_run.error && (
+                                  <span className="auto-archived-error" title={auto.last_run.error}>
+                                    {auto.last_run.error}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span>No run recorded yet.</span>
+                            )}
+                          </div>
+                          <div className="auto-card-actions" onClick={(e) => e.stopPropagation()}>
+                            {auto.last_run?.thread_id && (
+                              <button
+                                type="button"
+                                className="auto-card-btn primary"
+                                onClick={() => onOpenThread(auto.last_run!.thread_id)}
+                              >
+                                View Result ↗
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="auto-card-btn"
+                              disabled={runningId === auto.id}
+                              onClick={() => void handleRunNow(auto, false)}
+                            >
+                              {runningId === auto.id ? "Starting..." : "Run Again"}
+                            </button>
+                            <button
+                              type="button"
+                              className="auto-card-btn"
+                              disabled={archivingId === auto.id}
+                              onClick={() => handleRestore(auto)}
+                            >
+                              Restore
+                            </button>
+                            {confirmDeleteId === auto.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="auto-card-btn danger"
+                                  disabled={deletingId === auto.id}
+                                  onClick={() => void handleDelete(auto)}
+                                >
+                                  {deletingId === auto.id ? "Deleting..." : "Confirm Delete"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="auto-card-btn"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="auto-card-btn danger"
+                                onClick={() => setConfirmDeleteId(auto.id)}
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="auto-card-actions" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="auto-card-btn subtle"
+                            title="Move to Archived (keeps run history)"
+                            disabled={archivingId === auto.id}
+                            onClick={() => void handleArchive(auto, true)}
+                          >
+                            Archive
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -1638,9 +1959,9 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                       <div className="automation-detail-title-row">
                         <h3>{selected.name}</h3>
                         <span
-                          className={`auto-status-pill tone-${selected.enabled ? "ok" : "idle"}`}
+                          className={`auto-status-pill tone-${selected.enabled && !selected.archived ? "ok" : "idle"}`}
                         >
-                          {selected.enabled ? "Active" : "Paused"}
+                          {selected.archived ? "Archived" : selected.enabled ? "Active" : "Paused"}
                         </span>
                       </div>
                       <p className="muted" style={{ margin: "4px 0 0" }}>
@@ -1672,6 +1993,26 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                       >
                         Edit
                       </button>
+                      {selected.archived ? (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={archivingId === selected.id}
+                          onClick={() => handleRestore(selected)}
+                        >
+                          Restore
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title="Move to Archived (keeps run history)"
+                          disabled={archivingId === selected.id}
+                          onClick={() => void handleArchive(selected, true)}
+                        >
+                          Archive
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn-ghost"
@@ -2067,6 +2408,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                       ["daily", "Daily"],
                       ["weekdays", "Weekdays"],
                       ["weekly", "Weekly"],
+                      ["once", "Once (One-Time)"],
                       ["interval", "Interval"],
                       ["event", "Event"],
                       ["manual", "Manual Only"],
@@ -2190,6 +2532,45 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                         </div>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {editorDraft.scheduleKind === "once" && (
+                  <div className="auto-schedule-controls auto-once-controls">
+                    <div className="auto-field">
+                      <label className="field-label" htmlFor="auto-once-date">
+                        Date
+                      </label>
+                      <input
+                        id="auto-once-date"
+                        type="date"
+                        value={editorDraft.onceDate}
+                        onChange={(e) =>
+                          setEditorDraft((prev) =>
+                            prev ? { ...prev, onceDate: e.target.value } : prev
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="auto-field">
+                      <label className="field-label" htmlFor="auto-once-time">
+                        Time (your local time)
+                      </label>
+                      <input
+                        id="auto-once-time"
+                        type="time"
+                        value={editorDraft.onceTime}
+                        onChange={(e) =>
+                          setEditorDraft((prev) =>
+                            prev ? { ...prev, onceTime: e.target.value } : prev
+                          )
+                        }
+                      />
+                    </div>
+                    <p className="muted auto-once-note">
+                      Runs once at this date &amp; time, then automatically moves to Archived so you can
+                      inspect the result anytime.
+                    </p>
                   </div>
                 )}
 

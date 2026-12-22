@@ -8,7 +8,10 @@ import { MemoryPanel } from "./components/MemoryPanel";
 import { RightPanel } from "./components/RightPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
+import { QuickCommandBar } from "./components/QuickCommandBar";
 import { SubagentMonitor } from "./components/SubagentMonitor";
+import { TodayView } from "./components/TodayView";
+import { ToastHost } from "./components/ToastHost";
 import { ThreadChat } from "./components/ThreadChat";
 import { ThemeToggleButton } from "./components/ThemeToggleButton";
 import { TraceGraph } from "./components/TraceGraph";
@@ -91,6 +94,7 @@ function isLegacyOrphanedSwarmWorkerThread(thread: ThreadRecord): boolean {
 }
 
 const TAB_LABELS: Record<WorkspaceTab, string> = {
+  today: "Today",
   chat: "Sessions",
   automations: "Automations",
   subagents: "Swarm",
@@ -103,6 +107,7 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
 };
 
 const VALID_WORKSPACE_TABS = new Set<WorkspaceTab>([
+  "today",
   "chat",
   "automations",
   "subagents",
@@ -296,6 +301,11 @@ export const App: React.FC = () => {
     readStoredPreferredName()
   );
   const [kbRevision, setKbRevision] = useState(0);
+  const [quickCmdOpen, setQuickCmdOpen] = useState(false);
+  const [quickCmdMode, setQuickCmdMode] = useState<"ask" | "capture">("ask");
+  const [todayRevision, setTodayRevision] = useState(0);
+  const [memoryInitialPath, setMemoryInitialPath] = useState<string | null>(null);
+  const [memoryPathNonce, setMemoryPathNonce] = useState(0);
   const [voiceRevision, setVoiceRevision] = useState(0);
   const [swarmRevision, setSwarmRevision] = useState(0);
   const [swarms, setSwarms] = useState<SwarmRecord[]>([]);
@@ -325,6 +335,54 @@ export const App: React.FC = () => {
   useEffect(() => {
     splitModeRef.current = splitMode;
   }, [splitMode]);
+
+  // Desktop (Tauri) global hotkey / tray events. Browser-safe: failures are ignored.
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const offQuick = await listen("jarvis:quick-command", () => {
+          setQuickCmdMode("ask");
+          setQuickCmdOpen(true);
+        });
+        const offNav = await listen<string>("jarvis:navigate", (event) => {
+          const target = String(event.payload ?? "").trim().toLowerCase();
+          if (VALID_WORKSPACE_TABS.has(target as WorkspaceTab)) {
+            setActiveTab(target as WorkspaceTab);
+          }
+        });
+        if (disposed) {
+          offQuick();
+          offNav();
+        } else {
+          unlisteners.push(offQuick, offNav);
+        }
+      } catch {
+        // not running inside Tauri
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisteners.forEach((off) => off());
+    };
+  }, []);
+
+  // In-window quick command hotkeys (Alt+Space, Ctrl/Cmd+Shift+J).
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const altSpace = e.altKey && !e.ctrlKey && !e.metaKey && e.code === "Space";
+      const ctrlShiftJ =
+        (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "j";
+      if (!altSpace && !ctrlShiftJ) return;
+      e.preventDefault();
+      setQuickCmdMode("ask");
+      setQuickCmdOpen((prev) => !prev);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     threadsRef.current = threads;
@@ -718,6 +776,26 @@ export const App: React.FC = () => {
     const disconnect = jarvisClient.connectEventStream(
       (evt) => {
         const tid = evt.thread_id;
+
+        if (
+          evt.kind === "approval_requested" ||
+          evt.kind === "approval_decided" ||
+          evt.kind === "clarification_requested" ||
+          evt.kind === "clarification_answered" ||
+          evt.kind === "agent_run_started" ||
+          evt.kind === "agent_run_completed" ||
+          evt.kind === "agent_run_failed" ||
+          evt.kind === "agent_run_canceled" ||
+          evt.kind === "swarm_created" ||
+          evt.kind === "swarm_updated" ||
+          evt.kind === "swarm_worker_updated" ||
+          evt.kind === "swarm_message_posted" ||
+          (evt.kind === "custom_topic" &&
+            (evt.topic === "control_plane.kb_updated" ||
+              evt.topic === "control_plane.memory_updated"))
+        ) {
+          setTodayRevision((n) => n + 1);
+        }
 
         if (evt.kind === "message_delta") {
           const payload = evt.payload as {
@@ -1550,6 +1628,60 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleQuickAskNewThread = async (
+    prompt: string,
+    targetAgentId?: string | null,
+    asSwarm?: boolean
+  ) => {
+    const resolvedAgentId = targetAgentId?.trim() || "jarvis";
+    const currentThread = threads.find((t) => t.id === selectedThreadId);
+    const created = await jarvisClient.createThread(resolvedAgentId, {
+      title: resolvedAgentId === "jarvis" ? "New thread" : undefined,
+      working_directory:
+        harnessStatus?.default_working_directory ??
+        currentThread?.working_directory ??
+        undefined,
+      permission_mode: newThreadDefaults.permission_mode,
+      agent_mode: newThreadDefaults.agent_mode,
+    });
+    setRightPanelMaximized(false);
+    setThreads((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
+    setSelectedThreadId(created.id);
+    setMessages([]);
+    setActiveTab("chat");
+    if (isMobile) setSidebarOpen(false);
+    const content =
+      asSwarm && !prompt.trim().toLowerCase().startsWith("/swarm ")
+        ? "/swarm " + prompt
+        : prompt;
+    await handleSendMessage(
+      created.id,
+      content,
+      false,
+      undefined,
+      asSwarm ? null : targetAgentId
+    );
+  };
+
+  const handleOpenMemoryPage = (targetPath?: string) => {
+    if (targetPath) {
+      setMemoryInitialPath(targetPath);
+      setMemoryPathNonce((n) => n + 1);
+    }
+    handleSelectTab("memory");
+  };
+
+  const handleSaveToWiki = async (content: string, title: string, threadId?: string) => {
+    await jarvisClient.captureToWiki({
+      title,
+      content,
+      thread_id: threadId ?? null,
+      compile: true,
+    });
+    setKbRevision((n) => n + 1);
+    setTodayRevision((n) => n + 1);
+  };
+
   const handleCancelRun = async (runId: string, threadId?: string) => {
     const cancelKey = runId || threadId || "active";
     setCancellingRunId(cancelKey);
@@ -1893,6 +2025,7 @@ export const App: React.FC = () => {
           todayUsage={todayUsage}
           accountQuota={accountQuota}
           onSelectTab={handleSelectTab}
+          onOpenToday={() => handleSelectTab("today")}
           onSelectThread={handleSelectThread}
           onNewSession={handleNewSession}
           onNewChat={handleNewChat}
@@ -2040,6 +2173,8 @@ export const App: React.FC = () => {
                 preferredName={preferredName}
                 onSavePreferredName={handleSavePreferredName}
                 voiceRevision={voiceRevision}
+                onSaveToWiki={handleSaveToWiki}
+                onOpenWikiLink={handleOpenMemoryPage}
               />
               {splitMode && !isMobile && (
                 <ThreadChat
@@ -2094,9 +2229,28 @@ export const App: React.FC = () => {
                   preferredName={preferredName}
                   onSavePreferredName={handleSavePreferredName}
                   voiceRevision={voiceRevision}
+                  onSaveToWiki={handleSaveToWiki}
+                  onOpenWikiLink={handleOpenMemoryPage}
                 />
               )}
             </div>
+          )}
+
+          {activeTab === "today" && (
+            <TodayView
+              preferredName={preferredName}
+              todayRevision={todayRevision}
+              onOpenThread={handleSelectThread}
+              onOpenSwarmBoard={handleOpenSwarmBoard}
+              onOpenMemoryPage={handleOpenMemoryPage}
+              onOpenAutomations={() => handleSelectTab("automations")}
+              onOpenQuickCommand={(mode) => {
+                setQuickCmdMode(mode ?? "ask");
+                setQuickCmdOpen(true);
+              }}
+              onDecideApproval={handleDecideApproval}
+              onTriggerAgent={handleTriggerAgent}
+            />
           )}
 
           {activeTab === "automations" && (
@@ -2180,6 +2334,8 @@ export const App: React.FC = () => {
               kbRevision={kbRevision}
               onRefresh={refreshAll}
               onOpenThread={handleSelectThread}
+              initialPath={memoryInitialPath}
+              pathNonce={memoryPathNonce}
             />
           )}
 
@@ -2269,6 +2425,25 @@ export const App: React.FC = () => {
         onToggleTheme={handleToggleTheme}
       />
 
+      <QuickCommandBar
+        open={quickCmdOpen}
+        initialMode={quickCmdMode}
+        agents={agents}
+        activeThreadId={selectedThread?.id}
+        voiceRevision={voiceRevision}
+        onClose={() => setQuickCmdOpen(false)}
+        onAskNewThread={handleQuickAskNewThread}
+        onNavigate={(tab) => {
+          if (tab === "settings") setSettingsOpen(true);
+          else handleSelectTab(tab);
+        }}
+        onTriggerAgent={handleTriggerAgent}
+        onCapturedToWiki={() => {
+          setKbRevision((n) => n + 1);
+          setTodayRevision((n) => n + 1);
+        }}
+      />
+
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -2287,6 +2462,7 @@ export const App: React.FC = () => {
           void refreshAll();
         }}
       />
+      <ToastHost />
     </div>
   );
 };

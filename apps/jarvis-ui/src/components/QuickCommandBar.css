@@ -1,0 +1,233 @@
+.qcb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 14vh;
+  background: var(--bg-backdrop);
+  backdrop-filter: blur(6px);
+}
+
+.qcb-panel {
+  width: min(680px, calc(100vw - 32px));
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+  animation: qcb-in 0.14s ease-out;
+}
+
+@keyframes qcb-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+.qcb-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 12px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.qcb-tab {
+  padding: 7px 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.qcb-tab:hover { color: var(--text-0); }
+
+.qcb-tab.active {
+  color: var(--text-0);
+  border-bottom-color: var(--accent);
+}
+
+.qcb-tabs-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.qcb-body {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qcb-ask-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.qcb-input,
+.qcb-textarea,
+.qcb-select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-composer);
+  color: var(--text-0);
+  font: inherit;
+  font-size: 15px;
+  outline: none;
+}
+
+.qcb-input:focus,
+.qcb-textarea:focus,
+.qcb-select:focus {
+  border-color: var(--accent-border-strong);
+}
+
+.qcb-input-sm {
+  font-size: 13.5px;
+  padding: 9px 12px;
+}
+
+.qcb-textarea {
+  font-size: 13.5px;
+  line-height: 1.5;
+  resize: vertical;
+  min-height: 120px;
+}
+
+.qcb-select {
+  width: auto;
+  font-size: 12.5px;
+  padding: 6px 10px;
+}
+
+.qcb-pill {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.qcb-pill.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.qcb-meta,
+.qcb-capture-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qcb-spacer { flex: 1; }
+
+.qcb-hint {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.qcb-hint kbd {
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-tint-2);
+}
+
+.qcb-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-tint-3);
+  color: var(--text-1);
+  font-size: 11.5px;
+  border: 1px solid transparent;
+  font-family: inherit;
+}
+
+.qcb-chip-btn { cursor: pointer; }
+.qcb-chip-btn:hover { border-color: var(--accent-border); color: var(--accent-text); }
+
+.qcb-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-1);
+  cursor: pointer;
+}
+
+.qcb-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 340px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.qcb-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-0);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.qcb-item.active { background: var(--accent-soft); }
+
+.qcb-item-hint {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.qcb-empty {
+  padding: 12px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.qcb-flash,
+.qcb-error {
+  padding: 9px 16px;
+  font-size: 12.5px;
+}
+
+.qcb-flash {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  border-top: 1px solid var(--ok-border);
+}
+
+.qcb-error {
+  background: var(--err-soft);
+  color: var(--err-text);
+  border-top: 1px solid var(--err-border);
+}

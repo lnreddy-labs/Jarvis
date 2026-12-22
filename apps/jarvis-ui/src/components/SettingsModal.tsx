@@ -331,6 +331,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }, 1800);
   }, []);
 
+  // Desktop (Tauri) status — safely probed; browser dev mode stays desktop=false
+  const [desktopStatus, setDesktopStatus] = useState<{
+    hotkey: string;
+    autostart: boolean;
+    is_desktop: boolean;
+  } | null>(null);
+  const [desktopBusy, setDesktopBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const status = await invoke<{ hotkey: string; autostart: boolean; is_desktop: boolean }>(
+          "get_desktop_status"
+        );
+        if (!cancelled) setDesktopStatus({ ...status, is_desktop: status.is_desktop !== false });
+      } catch {
+        if (!cancelled) setDesktopStatus(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  const handleToggleAutostart = useCallback(
+    async (enabled: boolean) => {
+      setDesktopBusy(true);
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const applied = await invoke<boolean>("set_autostart", { enabled });
+        setDesktopStatus((prev) => (prev ? { ...prev, autostart: applied } : prev));
+        flashSaved("Startup preference updated");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not update startup preference");
+      } finally {
+        setDesktopBusy(false);
+      }
+    },
+    [flashSaved]
+  );
+
+  const isDesktop = desktopStatus?.is_desktop === true;
+
   const syncCopilotDraft = useCallback((data: SettingsResponse) => {
     const cp = data.copilot;
     if (!cp) return;
@@ -1102,6 +1148,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </button>
                         ))}
                       </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="settings-group">
+                  <div className="settings-group-label">Desktop &amp; Always-On</div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">Start Jarvis on Windows Login</div>
+                      <div className="settings-row-desc">
+                        Launch quietly in the background so automations and hotkeys are ready
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      {isDesktop ? (
+                        <Switch
+                          checked={desktopStatus?.autostart ?? false}
+                          disabled={desktopBusy}
+                          label="Start Jarvis on Windows Login"
+                          onChange={(next) => void handleToggleAutostart(next)}
+                        />
+                      ) : (
+                        <>
+                          <span className="muted" style={{ fontSize: 11.5, marginRight: 8 }}>
+                            Desktop app only
+                          </span>
+                          <Switch
+                            checked={false}
+                            disabled
+                            label="Start Jarvis on Windows Login"
+                            onChange={() => undefined}
+                          />
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">Global Quick-Command Hotkey</div>
+                      <div className="settings-row-desc">
+                        Summon Jarvis from any app to ask, dictate, or capture a note
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <span className="kb-mini-tag mono-id">
+                        {isDesktop && desktopStatus?.hotkey
+                          ? desktopStatus.hotkey.replace(/\+/g, " + ")
+                          : "Alt + Space / Ctrl + Shift + J"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">System Tray Mode</div>
+                      <div className="settings-row-desc">
+                        Closing the window minimizes Jarvis to the Windows System Tray so automations
+                        and hotkeys stay active
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <span className="kb-mini-tag">{isDesktop ? "Active" : "Desktop app only"}</span>
                     </div>
                   </div>
                 </div>

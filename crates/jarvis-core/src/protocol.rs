@@ -24,6 +24,12 @@ pub struct AgentSummary {
     pub triggers: Vec<TriggerSpec>,
     pub tools: Vec<String>,
     pub mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub is_one_time: bool,
 }
 
 fn default_harness() -> String {
@@ -589,6 +595,12 @@ pub struct AutomationRecord {
     pub total_runs: usize,
     pub failed_runs: usize,
     pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub is_one_time: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,6 +629,10 @@ pub struct UpsertAutomationRequest {
     pub mcp_servers: Vec<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,
+    /// Optional explicit archive flag. When omitted, an archived automation that is
+    /// re-enabled with a new future `once` trigger is automatically un-archived.
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 fn default_automation_enabled() -> bool {
@@ -626,6 +642,11 @@ fn default_automation_enabled() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToggleAutomationRequest {
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveAutomationRequest {
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -852,6 +873,104 @@ pub struct UpdateSwarmWorkerModelRequest {
     pub reason: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Today Command Center (Pillar 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodayAutomationRunItem {
+    pub run_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub thread_id: String,
+    pub status: String,
+    pub summary: String,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodayUpcomingItem {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub description: String,
+    #[serde(default)]
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub schedule_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodayWikiPulseItem {
+    pub path: String,
+    pub title: String,
+    pub category: String,
+    pub summary: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TodayBriefingDigest {
+    pub available: bool,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub generated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodayBriefingResponse {
+    pub generated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub pending_approvals: Vec<ApprovalRecord>,
+    #[serde(default)]
+    pub pending_clarifications: Vec<ClarificationRecord>,
+    #[serde(default)]
+    pub recent_runs: Vec<TodayAutomationRunItem>,
+    #[serde(default)]
+    pub upcoming_automations: Vec<TodayUpcomingItem>,
+    #[serde(default)]
+    pub active_swarms: Vec<SwarmRecord>,
+    #[serde(default)]
+    pub recent_wiki_pages: Vec<TodayWikiPulseItem>,
+    #[serde(default)]
+    pub uncompiled_raw_count: usize,
+    #[serde(default)]
+    pub latest_briefing: TodayBriefingDigest,
+}
+
+// ---------------------------------------------------------------------------
+// Compounding Personal & Work Memory (Pillar 4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureToWikiRequest {
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub compile: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureToWikiResponse {
+    pub saved_path: String,
+    pub compiled: bool,
+    #[serde(default)]
+    pub compile_thread_id: Option<String>,
+    #[serde(default)]
+    pub compile_run_id: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,5 +1127,85 @@ mod tests {
         .expect("deserialize UpdateSwarmWorkerModelRequest");
         assert_eq!(model_req.model, "claude-sonnet-4.5");
         assert_eq!(model_req.reason, None);
+    }
+
+    #[test]
+    fn today_briefing_and_capture_protocol_round_trip() {
+        let now = Utc::now();
+        let resp = TodayBriefingResponse {
+            generated_at: now,
+            pending_approvals: vec![],
+            pending_clarifications: vec![],
+            recent_runs: vec![TodayAutomationRunItem {
+                run_id: "r-1".into(),
+                agent_id: "daily-briefing".into(),
+                agent_name: "Daily Briefing".into(),
+                thread_id: "t-1".into(),
+                status: "completed".into(),
+                summary: "All good".into(),
+                started_at: now,
+                finished_at: Some(now),
+            }],
+            upcoming_automations: vec![TodayUpcomingItem {
+                agent_id: "daily-briefing".into(),
+                agent_name: "Daily Briefing".into(),
+                description: "Morning digest".into(),
+                next_run_at: Some(now),
+                schedule_label: "cron 0 0 8 * * *".into(),
+            }],
+            active_swarms: vec![],
+            recent_wiki_pages: vec![TodayWikiPulseItem {
+                path: "wiki/projects/jarvis.md".into(),
+                title: "Jarvis".into(),
+                category: "projects".into(),
+                summary: "Control plane".into(),
+                updated_at: now.to_rfc3339(),
+            }],
+            uncompiled_raw_count: 2,
+            latest_briefing: TodayBriefingDigest {
+                available: true,
+                thread_id: Some("t-1".into()),
+                run_id: Some("r-1".into()),
+                generated_at: Some(now),
+                content: Some("# Briefing".into()),
+            },
+        };
+        let val = serde_json::to_value(&resp).expect("serialize TodayBriefingResponse");
+        assert_eq!(val["uncompiled_raw_count"], 2);
+        assert_eq!(val["latest_briefing"]["available"], true);
+        assert_eq!(val["recent_runs"][0]["agent_name"], "Daily Briefing");
+        let parsed: TodayBriefingResponse =
+            serde_json::from_value(val).expect("deserialize TodayBriefingResponse");
+        assert_eq!(parsed.recent_runs.len(), 1);
+        assert_eq!(parsed.upcoming_automations[0].schedule_label, "cron 0 0 8 * * *");
+        assert_eq!(parsed.latest_briefing.content.as_deref(), Some("# Briefing"));
+
+        // Minimal payload falls back to defaults
+        let minimal: TodayBriefingResponse =
+            serde_json::from_value(json!({ "generated_at": "2026-01-01T00:00:00Z" }))
+                .expect("deserialize minimal TodayBriefingResponse");
+        assert!(minimal.recent_runs.is_empty());
+        assert!(!minimal.latest_briefing.available);
+        assert_eq!(minimal.uncompiled_raw_count, 0);
+
+        let cap: CaptureToWikiRequest =
+            serde_json::from_value(json!({ "title": "Idea", "content": "Body" }))
+                .expect("deserialize CaptureToWikiRequest");
+        assert_eq!(cap.title, "Idea");
+        assert!(!cap.compile);
+        assert_eq!(cap.source, None);
+        assert_eq!(cap.category, None);
+        assert_eq!(cap.thread_id, None);
+
+        let cap_resp = CaptureToWikiResponse {
+            saved_path: "raw/2026-01-01-idea.md".into(),
+            compiled: true,
+            compile_thread_id: Some("t-2".into()),
+            compile_run_id: Some("r-2".into()),
+        };
+        let cap_parsed: CaptureToWikiResponse =
+            serde_json::from_value(serde_json::to_value(&cap_resp).unwrap()).unwrap();
+        assert!(cap_parsed.compiled);
+        assert_eq!(cap_parsed.compile_run_id.as_deref(), Some("r-2"));
     }
 }

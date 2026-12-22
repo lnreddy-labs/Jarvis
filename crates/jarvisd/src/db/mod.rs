@@ -236,7 +236,7 @@ impl Database {
                         working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
                         created_at, updated_at
                  FROM threads
-                 WHERE agent_id = ?1
+                 WHERE agent_id = ?1 AND status != 'deleted'
                  ORDER BY updated_at DESC
                  LIMIT 1",
             )?;
@@ -256,7 +256,24 @@ impl Database {
         )
     }
 
+    /// Fetch a visible (non-deleted) thread. Soft-deleted threads return `None`.
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, status, harness, harness_session_id,
+                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                    created_at, updated_at
+             FROM threads WHERE id = ?1 AND status != 'deleted'",
+        )?;
+        let res = stmt
+            .query_row(params![thread_id], row_to_thread)
+            .optional()?;
+        Ok(res)
+    }
+
+    /// Fetch a thread regardless of status (including soft-deleted threads), for audit/usage.
+    #[allow(dead_code)]
+    pub fn get_thread_any_status(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, title, status, harness, harness_session_id,
@@ -277,6 +294,7 @@ impl Database {
                     working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
                     created_at, updated_at
              FROM threads
+             WHERE status != 'deleted'
              ORDER BY updated_at DESC
              LIMIT 100",
         )?;
@@ -357,20 +375,39 @@ impl Database {
         Ok(Some(current))
     }
 
+    /// Soft-delete a thread: it disappears from all thread listings/lookups, but the row (and
+    /// therefore its `usage_records`, runs, and messages) is preserved so usage/billing history
+    /// never disappears. Returns the thread as it was before deletion (including its harness
+    /// session id so callers can tear the session down).
     pub fn delete_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
         let existing = self.get_thread(thread_id)?;
         if existing.is_none() {
             return Ok(None);
         }
+        let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute("DELETE FROM events WHERE thread_id = ?1", params![thread_id])?;
-        conn.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        let changed = conn.execute(
+            "UPDATE threads
+             SET status = 'deleted', harness_session_id = NULL, updated_at = ?1
+             WHERE id = ?2 AND status != 'deleted'",
+            params![now, thread_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
         Ok(existing)
     }
 
+    /// Thread id -> display title for every thread (all statuses). Soft-deleted threads are
+    /// suffixed with ` (deleted)` so historical traces/usage stay readable.
     pub fn list_thread_titles_map(&self) -> Result<std::collections::HashMap<String, String>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare("SELECT id, title FROM threads")?;
+        let mut stmt = conn.prepare(
+            "SELECT id,
+                    CASE WHEN status = 'deleted' THEN title || ' (deleted)' ELSE title END
+             FROM threads",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -754,6 +791,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count
              FROM runs
+             WHERE thread_id NOT IN (SELECT id FROM threads WHERE status = 'deleted')
              ORDER BY started_at DESC
              LIMIT ?1",
         )?;
@@ -1510,6 +1548,22 @@ impl Database {
         Ok(res)
     }
 
+    pub fn has_run_for_agent_since(
+        &self,
+        agent_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(1)
+             FROM runs
+             WHERE agent_id = ?1 AND started_at >= ?2",
+            params![agent_id, since.to_rfc3339()],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     /// Startup crash recovery: mark orphaned `running` runs and subagents as failed/interrupted
     /// so single-flight scheduler locks and UI badges do not get stuck after a daemon restart.
     pub fn recover_orphaned_runs(&self) -> Result<usize> {
@@ -1854,7 +1908,9 @@ impl Database {
 
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = if since_utc.is_some() {
-            "SELECT u.thread_id, COALESCE(t.title, u.thread_id), u.run_id, u.agent_id,
+            "SELECT u.thread_id,
+                    COALESCE(CASE WHEN t.status = 'deleted' THEN t.title || ' (deleted)' ELSE t.title END, u.thread_id),
+                    u.run_id, u.agent_id,
                     u.subagent_id, u.model, u.is_byok, u.input_tokens, u.output_tokens,
                     u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
                     u.premium_cost, u.nano_aiu, u.ai_credits_status, u.created_at
@@ -1863,7 +1919,9 @@ impl Database {
              WHERE u.created_at >= ?1
              ORDER BY u.created_at ASC"
         } else {
-            "SELECT u.thread_id, COALESCE(t.title, u.thread_id), u.run_id, u.agent_id,
+            "SELECT u.thread_id,
+                    COALESCE(CASE WHEN t.status = 'deleted' THEN t.title || ' (deleted)' ELSE t.title END, u.thread_id),
+                    u.run_id, u.agent_id,
                     u.subagent_id, u.model, u.is_byok, u.input_tokens, u.output_tokens,
                     u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
                     u.premium_cost, u.nano_aiu, u.ai_credits_status, u.created_at
@@ -4310,6 +4368,127 @@ mod tests {
             .update_swarm_worker_model("nonexistent-worker", "gpt-5")
             .expect("update missing")
             .is_none());
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn soft_delete_thread_hides_thread_and_preserves_global_usage() {
+        let path = temp_db_path("soft-delete-usage");
+        let db = Database::open(&path).expect("open db");
+
+        let active_thread = db
+            .create_thread("jarvis", "Keep Me")
+            .expect("create active thread");
+        let deleted_thread = db
+            .create_thread("jarvis", "Delete Me")
+            .expect("create deleted thread");
+        db.set_thread_harness_session_id(&deleted_thread.id, Some("sess-123"))
+            .expect("set session");
+
+        let run_active = db
+            .create_run("jarvis", &active_thread.id, "corr-a", "user_reply")
+            .expect("create active run");
+        let run_deleted = db
+            .create_run("jarvis", &deleted_thread.id, "corr-d", "user_reply")
+            .expect("create deleted run");
+
+        db.insert_usage_record(&UsageRecordInput {
+            thread_id: active_thread.id.clone(),
+            run_id: run_active.id.clone(),
+            agent_id: "jarvis".to_string(),
+            subagent_id: None,
+            model: "gpt-5".to_string(),
+            is_byok: false,
+            interaction_type: None,
+            initiator: Some("user".to_string()),
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cache_read_tokens: 200,
+            cache_write_tokens: 0,
+            reasoning_tokens: 100,
+            premium_cost: Some(1.0),
+            nano_aiu: Some(500_000_000.0),
+            ai_credits_status: Some("ok".to_string()),
+            duration_ms: Some(400),
+            api_call_id: None,
+        })
+        .expect("insert active usage");
+
+        db.insert_usage_record(&UsageRecordInput {
+            thread_id: deleted_thread.id.clone(),
+            run_id: run_deleted.id.clone(),
+            agent_id: "jarvis".to_string(),
+            subagent_id: None,
+            model: "claude-sonnet-4.5".to_string(),
+            is_byok: false,
+            interaction_type: None,
+            initiator: Some("user".to_string()),
+            input_tokens: 4_000,
+            output_tokens: 2_000,
+            cache_read_tokens: 800,
+            cache_write_tokens: 0,
+            reasoning_tokens: 300,
+            premium_cost: Some(2.5),
+            nano_aiu: Some(1_500_000_000.0),
+            ai_credits_status: Some("ok".to_string()),
+            duration_ms: Some(900),
+            api_call_id: None,
+        })
+        .expect("insert deleted usage");
+
+        // Soft-delete returns the pre-delete record (including harness_session_id for cleanup)
+        let removed = db
+            .delete_thread(&deleted_thread.id)
+            .expect("soft delete")
+            .expect("thread existed");
+        assert_eq!(removed.id, deleted_thread.id);
+        assert_eq!(removed.harness_session_id.as_deref(), Some("sess-123"));
+
+        // Second delete is a clean no-op
+        assert!(db.delete_thread(&deleted_thread.id).unwrap().is_none());
+
+        // Hidden from get_thread and list_threads
+        assert!(db.get_thread(&deleted_thread.id).unwrap().is_none());
+        let listed = db.list_threads().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, active_thread.id);
+
+        // Still inspectable via get_thread_any_status with status='deleted' and cleared session
+        let raw = db
+            .get_thread_any_status(&deleted_thread.id)
+            .unwrap()
+            .expect("row preserved");
+        assert_eq!(raw.status, "deleted");
+        assert!(raw.harness_session_id.is_none());
+
+        // Default thread lookup never resurrects a soft-deleted thread
+        let _ = db.delete_thread(&active_thread.id).unwrap();
+        let fresh_default = db
+            .get_or_create_default_thread("jarvis", "New thread")
+            .expect("create new default thread");
+        assert_ne!(fresh_default.id, active_thread.id);
+        assert_ne!(fresh_default.id, deleted_thread.id);
+
+        // Global usage preserves 100% of tokens, premium requests, AI credits, and top_threads
+        let mut names = HashMap::new();
+        names.insert("jarvis".to_string(), "Jarvis".to_string());
+        let usage = db.get_global_usage("all", &names).expect("global usage");
+        assert_eq!(usage.summary.calls, 2);
+        assert_eq!(usage.summary.input_tokens, 5_000);
+        assert_eq!(usage.summary.output_tokens, 2_500);
+        assert_eq!(usage.summary.total_tokens, 7_500);
+        assert_eq!(usage.summary.cache_read_tokens, 1_000);
+        assert_eq!(usage.summary.reasoning_tokens, 400);
+        assert_eq!(usage.summary.premium_requests, Some(3.5));
+        assert!((usage.summary.ai_credits.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(usage.top_threads.len(), 2);
+        assert_eq!(usage.top_threads[0].thread_id, deleted_thread.id);
+        assert_eq!(usage.top_threads[0].title, "Delete Me (deleted)");
+        assert_eq!(usage.top_threads[0].total_tokens, 6_000);
 
         drop(db);
         let _ = fs::remove_file(&path);

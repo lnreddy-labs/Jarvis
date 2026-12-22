@@ -79,7 +79,7 @@ impl SchedulerManager {
 
         let mut active_triggers = 0usize;
         for agent in agents {
-            if !agent.meta.enabled {
+            if !agent.meta.enabled || agent.meta.archived {
                 continue;
             }
             for (idx, trigger) in agent.meta.triggers.iter().enumerate() {
@@ -118,6 +118,16 @@ impl SchedulerManager {
                             gen_rx.clone(),
                         );
                     }
+                    TriggerSpec::Once { run_at } => {
+                        active_triggers += 1;
+                        spawn_once_trigger(
+                            agent.meta.id.clone(),
+                            run_at.clone(),
+                            runtime.clone(),
+                            shutdown_rx.clone(),
+                            gen_rx.clone(),
+                        );
+                    }
                     TriggerSpec::Manual => {}
                 }
             }
@@ -130,10 +140,10 @@ impl SchedulerManager {
         );
     }
 
-    /// Compute the earliest upcoming execution timestamp for an enabled agent across
-    /// all of its active cron and interval triggers.
+    /// Compute the earliest upcoming execution timestamp for an enabled, non-archived agent
+    /// across all of its active cron, interval, and one-time triggers.
     pub fn next_run_for_agent(&self, agent: &AgentDefinition) -> Option<DateTime<Utc>> {
-        if !agent.meta.enabled {
+        if !agent.meta.enabled || agent.meta.archived {
             return None;
         }
         let now = Utc::now();
@@ -154,6 +164,10 @@ impl SchedulerManager {
                             Some(now + ChronoDuration::seconds((*every_secs).max(15) as i64))
                         })
                 }
+                TriggerSpec::Once { run_at } => DateTime::parse_from_rfc3339(run_at.trim())
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .filter(|dt| *dt > now),
                 TriggerSpec::Event { .. } | TriggerSpec::Manual => None,
             };
 
@@ -201,6 +215,17 @@ pub fn validate_triggers(triggers: &[TriggerSpec]) -> Result<(), String> {
                 if topic.trim().is_empty() {
                     return Err("event trigger topic cannot be empty".to_string());
                 }
+            }
+            TriggerSpec::Once { run_at } => {
+                let trimmed = run_at.trim();
+                if trimmed.is_empty() {
+                    return Err("once trigger `run_at` cannot be empty".to_string());
+                }
+                DateTime::parse_from_rfc3339(trimmed).map_err(|err| {
+                    format!(
+                        "invalid once trigger `run_at` timestamp `{run_at}` (expected RFC3339, e.g. 2026-12-22T22:00:00+05:30): {err}"
+                    )
+                })?;
             }
             TriggerSpec::Manual => {}
         }
@@ -502,6 +527,117 @@ fn spawn_event_trigger(
     });
 }
 
+fn spawn_once_trigger(
+    agent_id: String,
+    run_at: String,
+    runtime: Arc<AgentRuntime>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut gen_rx: watch::Receiver<bool>,
+) {
+    let target_utc = match DateTime::parse_from_rfc3339(run_at.trim()) {
+        Ok(dt) => dt.with_timezone(&Utc),
+        Err(err) => {
+            error!(agent_id = %agent_id, run_at = %run_at, %err, "Invalid `once` trigger timestamp");
+            return;
+        }
+    };
+
+    tokio::spawn(async move {
+        info!(agent_id = %agent_id, run_at = %target_utc.to_rfc3339(), "One-time trigger scheduled");
+
+        // Bounded sleep loop (max 1h chunks) so OS sleep/clock adjustments never drift
+        loop {
+            if *shutdown_rx.borrow() || *gen_rx.borrow() {
+                return;
+            }
+            let now = Utc::now();
+            if now >= target_utc {
+                break;
+            }
+            let remaining_ms = (target_utc - now).num_milliseconds().max(1) as u64;
+            let chunk_ms = remaining_ms.min(3_600_000);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(chunk_ms)) => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = gen_rx.changed() => {
+                    if *gen_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if *shutdown_rx.borrow() || *gen_rx.borrow() {
+            return;
+        }
+
+        let is_one_time = runtime
+            .get_agent(&agent_id)
+            .map(|a| a.is_one_time())
+            .unwrap_or(false);
+
+        let now = Utc::now();
+        let overdue_secs = (now - target_utc).num_seconds();
+        if overdue_secs > 900 {
+            warn!(
+                agent_id = %agent_id,
+                run_at = %target_utc.to_rfc3339(),
+                overdue_secs,
+                "Skipping stale past-due one-time trigger (>15m overdue)"
+            );
+            if is_one_time {
+                let _ = runtime.archive_automation_on_disk(&agent_id, true);
+            }
+            return;
+        }
+
+        // Within grace window: guard against double-firing if a run already happened near target_utc
+        let dedup_since = target_utc - ChronoDuration::seconds(60);
+        if runtime
+            .db
+            .has_run_for_agent_since(&agent_id, dedup_since)
+            .unwrap_or(false)
+        {
+            info!(
+                agent_id = %agent_id,
+                run_at = %target_utc.to_rfc3339(),
+                "One-time trigger already fired within dedup window; archiving without re-firing"
+            );
+            if is_one_time {
+                let _ = runtime.archive_automation_on_disk(&agent_id, true);
+            }
+            return;
+        }
+
+        info!(agent_id = %agent_id, run_at = %target_utc.to_rfc3339(), "Firing one-time trigger");
+        if let Err(err) = runtime
+            .trigger_agent_with_fresh_thread(
+                &agent_id,
+                None,
+                None,
+                Some(true),
+                "once",
+                CorrelationContext::root(),
+                false,
+                Vec::new(),
+            )
+            .await
+        {
+            error!(agent_id = %agent_id, %err, "One-time agent run failed");
+        }
+
+        if is_one_time {
+            if let Err(err) = runtime.archive_automation_on_disk(&agent_id, true) {
+                warn!(agent_id = %agent_id, %err, "Failed to auto-archive one-time automation after firing");
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +757,75 @@ mod tests {
         assert_eq!(compute_backoff_secs(2, 0, 1800), 0);
         assert_eq!(compute_backoff_secs(2, 60, 0), 0);
         assert_eq!(compute_backoff_secs(1, 500, 100), 100);
+    }
+
+    #[test]
+    fn validate_triggers_accepts_rfc3339_once_and_rejects_invalid() {
+        assert!(validate_triggers(&[TriggerSpec::Once {
+            run_at: "2026-12-22T22:00:00+05:30".to_string(),
+        }])
+        .is_ok());
+        assert!(validate_triggers(&[TriggerSpec::Once {
+            run_at: "2026-12-22T16:30:00Z".to_string(),
+        }])
+        .is_ok());
+        assert!(validate_triggers(&[TriggerSpec::Once {
+            run_at: "not-a-timestamp".to_string(),
+        }])
+        .is_err());
+        assert!(validate_triggers(&[TriggerSpec::Once {
+            run_at: "   ".to_string(),
+        }])
+        .is_err());
+    }
+
+    #[test]
+    fn next_run_for_agent_handles_once_and_archived() {
+        let sched = SchedulerManager::new();
+        let future = Utc::now() + ChronoDuration::hours(2);
+        let past = Utc::now() - ChronoDuration::hours(2);
+
+        let make_def = |enabled: bool, archived: bool, run_at: DateTime<Utc>| AgentDefinition {
+            meta: jarvis_core::AgentFrontmatter {
+                id: "one-shot".to_string(),
+                name: "One Shot".to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                enabled,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: Some(true),
+                max_steps: 5,
+                triggers: vec![TriggerSpec::Once {
+                    run_at: run_at.to_rfc3339(),
+                }],
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                permissions: jarvis_core::AgentPermissions::default(),
+                archived,
+                archived_at: archived.then(|| Utc::now().to_rfc3339()),
+            },
+            instructions: "Remind me".to_string(),
+            source_path: std::path::PathBuf::from("AGENT.md"),
+        };
+
+        let active_future = make_def(true, false, future);
+        let next = sched.next_run_for_agent(&active_future).expect("future once has next_run");
+        assert_eq!(next.timestamp(), future.timestamp());
+
+        // Past once has no next_run
+        let active_past = make_def(true, false, past);
+        assert!(sched.next_run_for_agent(&active_past).is_none());
+
+        // Archived agent always has None even if enabled & future
+        let archived_future = make_def(true, true, future);
+        assert!(sched.next_run_for_agent(&archived_future).is_none());
+
+        // Disabled agent always has None
+        let disabled_future = make_def(false, false, future);
+        assert!(sched.next_run_for_agent(&disabled_future).is_none());
     }
 }
