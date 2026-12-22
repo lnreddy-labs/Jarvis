@@ -14,8 +14,41 @@ if (-not (Test-Path "jarvis.toml")) {
     Copy-Item "jarvis.toml.example" "jarvis.toml"
 }
 
-if (-not (Test-Path "$RepoRoot\node_modules")) {
+$depsStamp = "$RepoRoot\node_modules\.jarvis-deps.stamp"
+$depManifests = @(
+    "$RepoRoot\package.json",
+    "$RepoRoot\package-lock.json",
+    "$RepoRoot\apps\jarvis-ui\package.json",
+    "$RepoRoot\apps\jarvis-ui\package-lock.json",
+    "$RepoRoot\sidecars\copilot-bridge\package.json"
+)
+$needsNpmInstall = (-not (Test-Path "$RepoRoot\node_modules")) -or (-not (Test-Path $depsStamp))
+if (-not $needsNpmInstall) {
+    $stampTime = (Get-Item $depsStamp).LastWriteTimeUtc
+    foreach ($manifest in $depManifests) {
+        if ((Test-Path $manifest) -and ((Get-Item $manifest).LastWriteTimeUtc -gt $stampTime)) {
+            $needsNpmInstall = $true
+            break
+        }
+    }
+}
+if ($needsNpmInstall) {
+    Write-Host "Syncing npm dependencies..."
     npm install
+    if ($LASTEXITCODE -ne 0) {
+        throw "npm install failed with exit code $LASTEXITCODE"
+    }
+    if ((Test-Path "$RepoRoot\apps\jarvis-ui\package-lock.json") -and (-not (Test-Path "$RepoRoot\node_modules\mermaid")) -and (-not (Test-Path "$RepoRoot\apps\jarvis-ui\node_modules\mermaid"))) {
+        npm --prefix apps\jarvis-ui install
+        if ($LASTEXITCODE -ne 0) {
+            throw "npm --prefix apps\jarvis-ui install failed with exit code $LASTEXITCODE"
+        }
+    }
+    $stampDir = Split-Path -Parent $depsStamp
+    if (-not (Test-Path $stampDir)) {
+        New-Item -ItemType Directory -Path $stampDir -Force | Out-Null
+    }
+    Set-Content -Path $depsStamp -Value ([DateTime]::UtcNow.ToString("o")) -Encoding Ascii
 }
 $sidecarSrc = "$RepoRoot\sidecars\copilot-bridge\src\index.ts"
 $sidecarDist = "$RepoRoot\sidecars\copilot-bridge\dist\index.js"

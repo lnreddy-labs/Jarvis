@@ -2388,20 +2388,47 @@ impl AgentRuntime {
                                 }),
                             ));
                         } else {
-                            if let Ok(mut buf) = consumer_reasoning_buf.lock() {
-                                if buf.len() < 65_536 {
-                                    buf.push_str(&delta);
-                                }
+                            let emit_delta: Option<String> =
+                                if let Ok(mut buf) = consumer_reasoning_buf.lock() {
+                                    let cur_trim = buf.trim();
+                                    let delta_trim = delta.trim();
+                                    if delta_trim.len() >= 16
+                                        && (cur_trim == delta_trim
+                                            || cur_trim.ends_with(delta_trim))
+                                    {
+                                        None
+                                    } else if cur_trim.len() >= 16
+                                        && delta.starts_with(buf.as_str())
+                                    {
+                                        let suffix = &delta[buf.len()..];
+                                        if suffix.is_empty() {
+                                            None
+                                        } else {
+                                            if buf.len() < 65_536 {
+                                                buf.push_str(suffix);
+                                            }
+                                            Some(suffix.to_string())
+                                        }
+                                    } else {
+                                        if buf.len() < 65_536 {
+                                            buf.push_str(&delta);
+                                        }
+                                        Some(delta)
+                                    }
+                                } else {
+                                    Some(delta)
+                                };
+                            if let Some(emit_delta) = emit_delta {
+                                consumer_bus.publish_ephemeral(BusEvent::new(
+                                    format!("thread.{c_thread_id}.reasoning"),
+                                    EventKind::ReasoningDelta,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({ "delta": emit_delta }),
+                                ));
                             }
-                            consumer_bus.publish_ephemeral(BusEvent::new(
-                                format!("thread.{c_thread_id}.reasoning"),
-                                EventKind::ReasoningDelta,
-                                Some(c_agent_id.clone()),
-                                Some(c_thread_id.clone()),
-                                Some(c_run_id.clone()),
-                                c_corr.clone(),
-                                json!({ "delta": delta }),
-                            ));
                         }
                     }
                     HarnessEvent::AssistantMessage {
@@ -3805,22 +3832,88 @@ fn derive_memory_slug(question: &str) -> String {
     }
 }
 
-fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Option<String> {
-    let a = buffered.trim();
-    let b = explicit.map(str::trim).unwrap_or("");
-    match (a.is_empty(), b.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(a.to_string()),
-        (true, false) => Some(b.to_string()),
-        (false, false) => {
-            if a == b || a.ends_with(b) {
-                Some(a.to_string())
-            } else if b.contains(a) || b.len() >= a.len() {
-                Some(b.to_string())
-            } else {
-                Some(format!("{a}\n\n{b}"))
+fn dedupe_repeated_reasoning(raw: &str) -> String {
+    let mut current = raw.trim().to_string();
+    if current.is_empty() {
+        return current;
+    }
+
+    for _ in 0..4 {
+        if current.len() < 32 {
+            break;
+        }
+
+        let half = current.len() / 2;
+        if current.len() % 2 == 0
+            && current.is_char_boundary(half)
+            && current[..half] == current[half..]
+        {
+            current = current[..half].trim().to_string();
+            continue;
+        }
+
+        let mut mid = half;
+        while mid > 0 && !current.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if current[mid..].chars().next().is_some_and(char::is_whitespace) {
+            let ws_start = current[..mid].trim_end().len();
+            let ws_end = current.len() - current[mid..].trim_start().len();
+            if ws_start >= 16
+                && ws_start == current.len() - ws_end
+                && current[..ws_start] == current[ws_end..]
+            {
+                current = current[..ws_start].trim().to_string();
+                continue;
             }
         }
+
+        break;
+    }
+
+    if current.contains("\n\n") {
+        let mut deduped_paragraphs: Vec<&str> = Vec::new();
+        for para in current.split("\n\n") {
+            let trimmed = para.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if deduped_paragraphs
+                .last()
+                .is_some_and(|prev| prev.trim() == trimmed)
+            {
+                continue;
+            }
+            deduped_paragraphs.push(para);
+        }
+        current = deduped_paragraphs.join("\n\n").trim().to_string();
+    }
+
+    current
+}
+
+fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Option<String> {
+    let a = dedupe_repeated_reasoning(buffered);
+    let b = explicit.map(dedupe_repeated_reasoning).unwrap_or_default();
+    let merged = match (a.is_empty(), b.is_empty()) {
+        (true, true) => return None,
+        (false, true) => a,
+        (true, false) => b,
+        (false, false) => {
+            if a == b || a.ends_with(&b) {
+                a
+            } else if b.contains(&a) || b.len() >= a.len() {
+                b
+            } else {
+                format!("{a}\n\n{b}")
+            }
+        }
+    };
+    let deduped = dedupe_repeated_reasoning(&merged);
+    if deduped.is_empty() {
+        None
+    } else {
+        Some(deduped)
     }
 }
 
@@ -3981,6 +4074,24 @@ mod tests {
         assert_eq!(
             parse_leading_agent_mention("@unknown-agent hello", &agents),
             None
+        );
+    }
+
+    #[test]
+    fn dedupe_repeated_reasoning_collapses_exact_back_to_back_and_preserves_normal_text() {
+        let single = "**Checking**\nI need to call the tool to inspect recent posts.";
+        let glued = format!("{single}{single}");
+        assert_eq!(dedupe_repeated_reasoning(&glued), single);
+
+        let spaced = format!("{single}\n\n{single}");
+        assert_eq!(dedupe_repeated_reasoning(&spaced), single);
+
+        let normal = "**Checking**\nI need to call the tool.\n\n**Summarizing**\nNow I will summarize the findings.";
+        assert_eq!(dedupe_repeated_reasoning(normal), normal);
+
+        assert_eq!(
+            merge_reasoning_text(&glued, Some(single)),
+            Some(single.to_string())
         );
     }
 
