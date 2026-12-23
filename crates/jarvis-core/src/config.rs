@@ -1,6 +1,7 @@
+use crate::missions::MissionBudget;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -283,6 +284,21 @@ pub struct GuardrailsConfig {
     pub default_max_steps: usize,
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
+    /// Global active background run cap (Phase 0 Decision 1 default: 6).
+    #[serde(default = "default_max_concurrent_runs")]
+    pub max_concurrent_runs: usize,
+    /// Per-mission concurrent worker cap in swarm mode (Phase 0 Decision 1 default: 3).
+    #[serde(default = "default_max_workers_per_mission")]
+    pub max_concurrent_workers_per_mission: u32,
+    /// Retention TTL (seconds) for SQLite `idempotency_records` entries (default: 86,400 = 24h).
+    #[serde(default = "default_idempotency_ttl_secs")]
+    pub idempotency_ttl_secs: u64,
+    /// Default hard budget applied to Missions when neither request nor specialist specifies one.
+    #[serde(default)]
+    pub default_mission_budget: MissionBudget,
+    /// Live-configurable named Mission budget presets (`quick`, `standard`, `deep`).
+    #[serde(default = "default_budget_presets")]
+    pub budget_presets: BTreeMap<String, MissionBudget>,
 }
 
 impl Default for GuardrailsConfig {
@@ -291,7 +307,24 @@ impl Default for GuardrailsConfig {
             max_event_hops: default_max_hops(),
             default_max_steps: default_max_steps(),
             approval_timeout_secs: default_approval_timeout(),
+            max_concurrent_runs: default_max_concurrent_runs(),
+            max_concurrent_workers_per_mission: default_max_workers_per_mission(),
+            idempotency_ttl_secs: default_idempotency_ttl_secs(),
+            default_mission_budget: MissionBudget::standard(),
+            budget_presets: default_budget_presets(),
         }
+    }
+}
+
+impl GuardrailsConfig {
+    /// Resolve a named budget preset from live config (`budget_presets`), falling back to built-in
+    /// defaults and finally `default_mission_budget`.
+    pub fn resolve_budget_preset(&self, profile: &str) -> MissionBudget {
+        let key = profile.trim().to_ascii_lowercase();
+        if let Some(configured) = self.budget_presets.get(&key) {
+            return configured.clone();
+        }
+        MissionBudget::preset(&key).unwrap_or_else(|| self.default_mission_budget.clone())
     }
 }
 
@@ -305,6 +338,22 @@ fn default_max_steps() -> usize {
 
 fn default_approval_timeout() -> u64 {
     86_400
+}
+
+fn default_max_concurrent_runs() -> usize {
+    6
+}
+
+fn default_max_workers_per_mission() -> u32 {
+    3
+}
+
+fn default_idempotency_ttl_secs() -> u64 {
+    86_400
+}
+
+fn default_budget_presets() -> BTreeMap<String, MissionBudget> {
+    MissionBudget::default_presets_map()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1144,5 +1193,74 @@ mod tests {
         cfg.mode = Some("byok".to_string());
         assert_eq!(cfg.effective_mode(), "byok");
         assert!(cfg.active_byok().is_some());
+    }
+
+    #[test]
+    fn guardrails_mission_budget_and_presets_toml_round_trip() {
+        let default_cfg: JarvisConfig = toml::from_str("").expect("parse empty toml");
+        assert_eq!(default_cfg.guardrails.max_concurrent_runs, 6);
+        assert_eq!(default_cfg.guardrails.max_concurrent_workers_per_mission, 3);
+        assert_eq!(default_cfg.guardrails.idempotency_ttl_secs, 86_400);
+        assert_eq!(
+            default_cfg.guardrails.default_mission_budget.max_tokens,
+            Some(500_000)
+        );
+        assert_eq!(
+            default_cfg.guardrails.default_mission_budget.max_tool_calls,
+            Some(60)
+        );
+        assert_eq!(
+            default_cfg
+                .guardrails
+                .default_mission_budget
+                .max_wall_clock_secs,
+            Some(900)
+        );
+        assert_eq!(
+            default_cfg.guardrails.default_mission_budget.max_workers,
+            Some(3)
+        );
+        assert_eq!(
+            default_cfg.guardrails.default_mission_budget.warn_threshold_pct,
+            80
+        );
+        assert!(default_cfg.guardrails.budget_presets.contains_key("quick"));
+        assert!(default_cfg.guardrails.budget_presets.contains_key("standard"));
+        assert!(default_cfg.guardrails.budget_presets.contains_key("deep"));
+
+        let custom: JarvisConfig = toml::from_str(
+            r#"
+            [guardrails]
+            max_concurrent_runs = 8
+            max_concurrent_workers_per_mission = 4
+
+            [guardrails.default_mission_budget]
+            profile = "custom"
+            max_tokens = 750000
+            max_tool_calls = 90
+            max_wall_clock_secs = 1200
+            max_workers = 4
+            warn_threshold_pct = 85
+
+            [guardrails.budget_presets.quick]
+            profile = "quick"
+            max_tokens = 100000
+            max_tool_calls = 15
+            max_wall_clock_secs = 180
+            max_workers = 1
+            warn_threshold_pct = 75
+            "#,
+        )
+        .expect("parse custom guardrails toml");
+        assert_eq!(custom.guardrails.max_concurrent_runs, 8);
+        assert_eq!(custom.guardrails.max_concurrent_workers_per_mission, 4);
+        assert_eq!(
+            custom.guardrails.resolve_budget_preset("quick").max_tokens,
+            Some(100_000)
+        );
+        assert_eq!(
+            custom.guardrails.resolve_budget_preset("deep").max_tokens,
+            Some(1_500_000)
+        );
     }
 }

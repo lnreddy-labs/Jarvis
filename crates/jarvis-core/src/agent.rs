@@ -1,3 +1,5 @@
+use crate::policy::AutonomyTier;
+use crate::workforce::{ArchetypeId, MemoryScopeConfig, SpecialistBudgetDefaults};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -58,6 +60,9 @@ pub struct AgentPermissions {
     /// Tools that always pause for explicit human approval.
     #[serde(default)]
     pub require_approval_tools: Vec<String>,
+    /// Hard-blocked tool names or globs (e.g. `"jarvis_delete_*"`), evaluated before all allow rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_tools: Vec<String>,
 }
 
 impl Default for AgentPermissions {
@@ -68,6 +73,7 @@ impl Default for AgentPermissions {
             execution: ExecutionMode::SandboxOnly,
             auto_approve_tools: Vec::new(),
             require_approval_tools: Vec::new(),
+            denied_tools: Vec::new(),
         }
     }
 }
@@ -161,6 +167,35 @@ pub struct AgentFrontmatter {
     /// RFC3339 timestamp of when the automation was archived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// Optional starter archetype (`engineer` | `researcher` | `sentinel` | `analyst` | `custom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archetype: Option<ArchetypeId>,
+    /// Canonical autonomy tier (`observe` | `recommend` | `execute`).
+    /// Takes precedence over legacy `permission_mode` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_tier: Option<AutonomyTier>,
+    /// Default Mission budget preset / overrides for runs initiated by this specialist.
+    #[serde(default, alias = "budget", skip_serializing_if = "Option::is_none")]
+    pub default_budget: Option<SpecialistBudgetDefaults>,
+    /// 3-layer memory scoping rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<MemoryScopeConfig>,
+    /// Categorization tags for the Workforce surface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Draft specialists are never scheduled until promoted via dry-run + activation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draft: bool,
+    /// RFC3339 timestamp of the last guided dry-run verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_at: Option<String>,
+    /// Outcome of the most recent guided dry-run verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_passed: Option<bool>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_version() -> String {
@@ -183,6 +218,23 @@ pub struct AgentDefinition {
 }
 
 impl AgentDefinition {
+    /// Resolve the effective `AutonomyTier` using the Phase 0 precedence chain:
+    /// explicit `autonomy_tier` -> legacy `permission_mode` -> archetype default -> `Recommend`.
+    pub fn resolved_autonomy_tier(&self) -> AutonomyTier {
+        if let Some(tier) = self.meta.autonomy_tier {
+            return tier;
+        }
+        if let Some(ref pm) = self.meta.permission_mode {
+            if !pm.trim().is_empty() {
+                return AutonomyTier::from_legacy_permission_mode(pm);
+            }
+        }
+        if let Some(archetype) = self.meta.archetype {
+            return archetype.default_autonomy_tier();
+        }
+        AutonomyTier::Recommend
+    }
+
     /// `true` when the agent has at least one `once` trigger and no recurring triggers
     /// (`cron`, `interval`, `event`). `manual` triggers are allowed alongside.
     pub fn is_one_time(&self) -> bool {
@@ -338,5 +390,93 @@ mod tests {
             Some("2026-12-22T16:30:00+00:00")
         );
         assert_eq!(parsed.instructions, "Remind the user to brush their teeth.");
+    }
+
+    #[test]
+    fn workforce_and_autonomy_frontmatter_fields_round_trip_and_preserve_legacy_agents() {
+        let legacy = "---\nid: github-reviewer\nname: GitHub Reviewer\npermission_mode: manual\ntriggers:\n- type: manual\n---\n\nReview PRs carefully.\n";
+        let legacy_def =
+            AgentDefinition::from_markdown_str(legacy, PathBuf::from("AGENT.md")).unwrap();
+        assert_eq!(legacy_def.meta.archetype, None);
+        assert_eq!(legacy_def.meta.autonomy_tier, None);
+        assert!(!legacy_def.meta.draft);
+        assert!(legacy_def.meta.permissions.denied_tools.is_empty());
+        assert_eq!(legacy_def.resolved_autonomy_tier(), AutonomyTier::Recommend);
+
+        // Legacy round-trip omits unset optional fields cleanly
+        let legacy_md = legacy_def.to_markdown_string().unwrap();
+        assert!(!legacy_md.contains("archetype:"));
+        assert!(!legacy_md.contains("draft:"));
+        assert!(!legacy_md.contains("denied_tools:"));
+
+        // Extended AGENT.md with archetype, autonomy_tier, default_budget, memory_scope, denied_tools
+        let extended = "---\nid: vuln-triage\nname: Vulnerability Triage\narchetype: sentinel\nautonomy_tier: observe\ndefault_budget:\n  profile: quick\n  max_tool_calls: 25\nmemory_scope:\n  wiki_read: true\n  wiki_write_prefixes: []\n  playbook_enabled: true\ntags: [security, sla]\ndraft: true\nlast_dry_run_at: 2026-12-23T10:00:00Z\nlast_dry_run_passed: true\npermissions:\n  denied_tools: [jarvis_delete_*]\n---\n\nTriage security alerts.\n";
+        let ext_def =
+            AgentDefinition::from_markdown_str(extended, PathBuf::from("AGENT.md")).unwrap();
+        assert_eq!(ext_def.meta.archetype, Some(ArchetypeId::Sentinel));
+        assert_eq!(ext_def.meta.autonomy_tier, Some(AutonomyTier::Observe));
+        assert_eq!(ext_def.resolved_autonomy_tier(), AutonomyTier::Observe);
+        assert_eq!(
+            ext_def
+                .meta
+                .default_budget
+                .as_ref()
+                .and_then(|b| b.profile.as_deref()),
+            Some("quick")
+        );
+        assert_eq!(
+            ext_def
+                .meta
+                .default_budget
+                .as_ref()
+                .and_then(|b| b.max_tool_calls),
+            Some(25)
+        );
+        assert!(ext_def.meta.memory_scope.as_ref().unwrap().playbook_enabled);
+        assert_eq!(ext_def.meta.tags, vec!["security", "sla"]);
+        assert!(ext_def.meta.draft);
+        assert_eq!(ext_def.meta.last_dry_run_passed, Some(true));
+        assert_eq!(ext_def.meta.permissions.denied_tools, vec!["jarvis_delete_*"]);
+
+        let round_tripped = ext_def.to_markdown_string().unwrap();
+        let reparsed =
+            AgentDefinition::from_markdown_str(&round_tripped, PathBuf::from("AGENT.md")).unwrap();
+        assert_eq!(reparsed.meta.archetype, Some(ArchetypeId::Sentinel));
+        assert_eq!(reparsed.meta.autonomy_tier, Some(AutonomyTier::Observe));
+        assert!(reparsed.meta.draft);
+        assert_eq!(
+            reparsed.meta.permissions.denied_tools,
+            vec!["jarvis_delete_*"]
+        );
+    }
+
+    #[test]
+    fn existing_repo_agent_markdown_files_parse_and_round_trip() {
+        let agents_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("agents");
+        if !agents_dir.exists() {
+            return;
+        }
+        let loaded = load_agents_from_dir(&agents_dir).expect("load repo agents");
+        let tracked: Vec<_> = loaded
+            .into_iter()
+            .filter(|a| !a.meta.id.starts_with("brush-teeth-reminder"))
+            .collect();
+        assert!(!tracked.is_empty(), "expected tracked agents in repo");
+        for def in tracked {
+            let md = def
+                .to_markdown_string()
+                .unwrap_or_else(|e| panic!("failed to serialize {}: {e}", def.meta.id));
+            let reparsed = AgentDefinition::from_markdown_str(&md, def.source_path.clone())
+                .unwrap_or_else(|e| panic!("failed to reparse {}: {e}", def.meta.id));
+            assert_eq!(reparsed.meta.id, def.meta.id);
+            assert_eq!(reparsed.meta.name, def.meta.name);
+            assert_eq!(reparsed.meta.enabled, def.meta.enabled);
+            assert_eq!(reparsed.meta.mcp_servers, def.meta.mcp_servers);
+            assert_eq!(reparsed.meta.tools, def.meta.tools);
+            assert_eq!(reparsed.instructions, def.instructions);
+        }
     }
 }

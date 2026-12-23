@@ -57,6 +57,17 @@ pub enum EventKind {
     InboxEventReceived,
     TaskUpdated,
     TaskReminderDue,
+    MissionCreated,
+    MissionUpdated,
+    MissionStepUpdated,
+    MissionDeliverableCreated,
+    MissionDeliverableUpdated,
+    MissionUsageUpdated,
+    MissionBudgetWarning,
+    MissionBudgetExceeded,
+    MissionRecovered,
+    SpecialistUpdated,
+    PolicyDecisionRecorded,
     CustomTopic,
 }
 
@@ -68,6 +79,8 @@ pub struct BusEvent {
     pub agent_id: Option<String>,
     pub thread_id: Option<String>,
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
     pub correlation: CorrelationContext,
     pub payload: Value,
     pub created_at: DateTime<Utc>,
@@ -90,9 +103,58 @@ impl BusEvent {
             agent_id,
             thread_id,
             run_id,
+            mission_id: None,
             correlation,
             payload,
             created_at: Utc::now(),
         }
+    }
+
+    pub fn with_mission_id(mut self, mission_id: Option<String>) -> Self {
+        self.mission_id = mission_id;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn event_kinds_and_bus_event_mission_id_serialize_compatibly() {
+        for (kind, expected) in [
+            (EventKind::MissionCreated, "mission_created"),
+            (EventKind::MissionUpdated, "mission_updated"),
+            (EventKind::MissionStepUpdated, "mission_step_updated"),
+            (EventKind::MissionDeliverableCreated, "mission_deliverable_created"),
+            (EventKind::MissionDeliverableUpdated, "mission_deliverable_updated"),
+            (EventKind::MissionUsageUpdated, "mission_usage_updated"),
+            (EventKind::MissionBudgetWarning, "mission_budget_warning"),
+            (EventKind::MissionBudgetExceeded, "mission_budget_exceeded"),
+            (EventKind::MissionRecovered, "mission_recovered"),
+            (EventKind::SpecialistUpdated, "specialist_updated"),
+            (EventKind::PolicyDecisionRecorded, "policy_decision_recorded"),
+        ] {
+            assert_eq!(serde_json::to_value(&kind).unwrap(), json!(expected));
+            let parsed: EventKind = serde_json::from_value(json!(expected)).unwrap();
+            assert_eq!(parsed, kind);
+        }
+
+        let plain = BusEvent::new(
+            "test.topic",
+            EventKind::CustomTopic,
+            None,
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({}),
+        );
+        let plain_val = serde_json::to_value(&plain).unwrap();
+        assert!(plain_val.get("mission_id").is_none());
+
+        let with_m = plain.with_mission_id(Some("m-1".into()));
+        let with_m_val = serde_json::to_value(&with_m).unwrap();
+        assert_eq!(with_m_val["mission_id"], json!("m-1"));
     }
 }

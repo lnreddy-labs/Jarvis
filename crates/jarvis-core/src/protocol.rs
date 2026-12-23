@@ -1,4 +1,7 @@
 use crate::agent::TriggerSpec;
+use crate::missions::{MissionDeliverable, MissionRecord, MissionUsageBreakdown};
+use crate::policy::{ActionCategory, AutonomyTier, RiskLevel};
+use crate::workforce::{ArchetypeId, MemoryScopeConfig, SpecialistBudgetDefaults};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +33,26 @@ pub struct AgentSummary {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub is_one_time: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archetype: Option<ArchetypeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_tier: Option<AutonomyTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_budget: Option<SpecialistBudgetDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<MemoryScopeConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub active_mission_count: usize,
 }
 
 fn default_harness() -> String {
@@ -64,6 +87,8 @@ pub struct ThreadRecord {
     pub enabled_mcp_servers: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -146,11 +171,17 @@ pub struct ApprovalRecord {
     pub id: String,
     pub run_id: String,
     pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
     pub agent_id: String,
     pub tool_name: String,
     pub tool_args: Value,
     pub reason: String,
     pub status: ApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<ActionCategory>,
     pub decision_note: Option<String>,
     pub created_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
@@ -163,6 +194,7 @@ pub enum RunStatus {
     WaitingApproval,
     WaitingInput,
     WaitingAuth,
+    Interrupted,
     Completed,
     Failed,
     Canceled,
@@ -175,6 +207,7 @@ impl RunStatus {
             Self::WaitingApproval => "waiting_approval",
             Self::WaitingInput => "waiting_input",
             Self::WaitingAuth => "waiting_auth",
+            Self::Interrupted => "interrupted",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Canceled => "canceled",
@@ -186,6 +219,7 @@ impl RunStatus {
             "waiting_approval" => Self::WaitingApproval,
             "waiting_input" => Self::WaitingInput,
             "waiting_auth" => Self::WaitingAuth,
+            "interrupted" => Self::Interrupted,
             "completed" => Self::Completed,
             "failed" => Self::Failed,
             "canceled" => Self::Canceled,
@@ -199,6 +233,10 @@ pub struct RunRecord {
     pub id: String,
     pub agent_id: String,
     pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_step_id: Option<String>,
     pub correlation_id: String,
     pub trigger_source: String,
     #[serde(default)]
@@ -370,6 +408,8 @@ pub struct GlobalUsageResponse {
     pub by_day: Vec<DailyUsageBucket>,
     #[serde(default)]
     pub top_threads: Vec<ThreadUsageRankItem>,
+    #[serde(default)]
+    pub by_mission: Vec<MissionUsageBreakdown>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +417,8 @@ pub struct ClarificationRecord {
     pub id: String,
     pub run_id: String,
     pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
     pub parent_thread_id: Option<String>,
     pub parent_run_id: Option<String>,
     pub correlation_id: String,
@@ -601,6 +643,26 @@ pub struct AutomationRecord {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub is_one_time: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archetype: Option<ArchetypeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_tier: Option<AutonomyTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_budget: Option<SpecialistBudgetDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<MemoryScopeConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub active_mission_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -699,6 +761,12 @@ pub struct InboxEventRequest {
     pub metadata: Value,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(default)]
+    pub create_mission: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -711,6 +779,10 @@ pub struct InboxEventResponse {
     pub run_id: Option<String>,
     pub agent_id: Option<String>,
     pub external_thread: Option<ExternalThreadRecord>,
+    #[serde(default)]
+    pub deduplicated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,6 +803,8 @@ pub struct SwarmWorkerRecord {
     pub swarm_id: String,
     pub roster_name: String,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archetype: Option<ArchetypeId>,
     pub role: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -774,6 +848,8 @@ pub struct SwarmRecord {
     pub status: String,
     #[serde(default)]
     pub coordinator_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
     #[serde(default)]
     pub working_directory: Option<String>,
     #[serde(default)]
@@ -796,6 +872,8 @@ pub struct AddSwarmWorkerRequest {
     pub roster_name: String,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archetype: Option<ArchetypeId>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
@@ -950,6 +1028,10 @@ pub struct TodayBriefingResponse {
     #[serde(default)]
     pub active_swarms: Vec<SwarmRecord>,
     #[serde(default)]
+    pub active_missions: Vec<MissionRecord>,
+    #[serde(default)]
+    pub recent_deliverables: Vec<MissionDeliverable>,
+    #[serde(default)]
     pub recent_wiki_pages: Vec<TodayWikiPulseItem>,
     #[serde(default)]
     pub uncompiled_raw_count: usize,
@@ -989,6 +1071,8 @@ pub struct TaskRecord {
     pub notify_teams: bool,
     #[serde(default)]
     pub source_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
@@ -1027,6 +1111,8 @@ pub struct CreateTaskItem {
     pub notify_teams: Option<bool>,
     #[serde(default)]
     pub source_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1069,6 +1155,9 @@ pub struct UpdateTaskRequest {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub notify_teams: Option<bool>,
+    /// Empty string clears `mission_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,12 +1301,14 @@ mod tests {
                 goal: "Goal".into(),
                 status: "active".into(),
                 coordinator_thread_id: Some("t-coord".into()),
+                mission_id: Some("m-1".into()),
                 working_directory: Some("/repo".into()),
                 workers: vec![SwarmWorkerRecord {
                     id: "w-1".into(),
                     swarm_id: "sw-1".into(),
                     roster_name: "coder-1".into(),
                     agent_id: "coder".into(),
+                    archetype: Some(ArchetypeId::Engineer),
                     role: "implementer".into(),
                     model: None,
                     workspace_mode: "worktree".into(),
@@ -1334,6 +1425,8 @@ mod tests {
                 schedule_label: "cron 0 0 8 * * *".into(),
             }],
             active_swarms: vec![],
+            active_missions: vec![],
+            recent_deliverables: vec![],
             recent_wiki_pages: vec![TodayWikiPulseItem {
                 path: "wiki/projects/jarvis.md".into(),
                 title: "Jarvis".into(),
