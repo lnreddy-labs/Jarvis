@@ -10,17 +10,21 @@ import type {
   NewThreadDefaults,
   ProvidersStatusResponse,
   SettingsResponse,
+  SettingsSection,
   ThreadAgentMode,
   ThreadPermissionMode,
   UpdateSettingsRequest,
 } from "../types/jarvis";
 import { SecretsSettingsSection } from "./SecretsSettingsSection";
 
-type SettingsSection = "general" | "models" | "voice" | "secrets" | "notifications" | "system";
-
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
+  embedded?: boolean;
+  activeSection?: SettingsSection;
+  onSectionChange?: (section: SettingsSection) => void;
+  renderCustomSection?: (section: SettingsSection) => React.ReactNode;
+  backLabel?: string;
   connected: boolean;
   preferredName: string | null;
   onSavePreferredName: (name: string) => Promise<void> | void;
@@ -235,6 +239,11 @@ const Switch: React.FC<{
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
+  embedded = false,
+  activeSection,
+  onSectionChange,
+  renderCustomSection,
+  backLabel,
   connected,
   preferredName,
   onSavePreferredName,
@@ -247,7 +256,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshProviders,
   onSettingsMutated,
 }) => {
-  const [section, setSection] = useState<SettingsSection>("general");
+  const [internalSection, setInternalSection] = useState<SettingsSection>(
+    activeSection ?? "general"
+  );
+  const section = activeSection ?? internalSection;
+  const setSection = useCallback(
+    (next: SettingsSection) => {
+      setInternalSection(next);
+      onSectionChange?.(next);
+    },
+    [onSectionChange]
+  );
   const [focusedSecretName, setFocusedSecretName] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -909,14 +928,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     sched?.quiet_hours_end !== null &&
     sched?.quiet_hours_end !== undefined;
 
-  const navItems: Array<{ id: SettingsSection; label: string }> = [
-    { id: "general", label: "General" },
-    { id: "models", label: "Models" },
-    { id: "voice", label: "Voice" },
-    { id: "secrets", label: "Secrets" },
-    { id: "notifications", label: "Notifications & Schedule" },
-    { id: "system", label: "System & Privacy" },
-  ];
+  const navItems: Array<{ id: SettingsSection; label: string }> = embedded
+    ? [
+        { id: "general", label: "General & Desktop" },
+        { id: "models", label: "Models & Providers" },
+        { id: "voice", label: "Voice" },
+        { id: "mcp", label: "MCP Servers" },
+        { id: "secrets", label: "Secrets Vault" },
+        { id: "guardrails", label: "Guardrails & Budgets" },
+        { id: "autonomy", label: "Autonomy & Rules" },
+        { id: "notifications", label: "Notifications & Schedule" },
+        { id: "system", label: "System & Maintenance" },
+      ]
+    : [
+        { id: "general", label: "General" },
+        { id: "models", label: "Models" },
+        { id: "voice", label: "Voice" },
+        { id: "secrets", label: "Secrets" },
+        { id: "notifications", label: "Notifications & Schedule" },
+        { id: "system", label: "System & Privacy" },
+      ];
 
   const effectiveVoiceSttAvailable = Boolean(
     voiceStatus?.stt_available ?? settings?.voice?.stt_available
@@ -1001,80 +1032,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  return (
-    <div
-      className="settings-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Settings"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="settings-modal">
-        <aside className="settings-nav" aria-label="Settings sections">
-          <div className="settings-nav-title">Settings</div>
-          <div className="settings-nav-list">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`settings-nav-item ${section === item.id ? "is-active" : ""}`}
-                onClick={() => setSection(item.id)}
-              >
-                {item.id === "voice" && (
-                  <svg
-                    className="settings-nav-icon"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                    <line x1="12" y1="19" x2="12" y2="23" />
-                    <line x1="8" y1="23" x2="16" y2="23" />
-                  </svg>
-                )}
-                {item.id === "secrets" && (
-                  <svg
-                    className="settings-nav-icon"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                    <circle cx="12" cy="11" r="2" />
-                    <path d="M12 13v3" />
-                  </svg>
-                )}
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </div>
-          <div className="settings-nav-foot">
-            <span className={`settings-conn-dot ${connected ? "is-on" : ""}`} />
-            <span>{connected ? "jarvisd online" : "jarvisd offline"}</span>
-          </div>
-        </aside>
+  const innerContent = (
+    <div className={embedded ? "settings-modal settings-surface-embedded" : "settings-modal"}>
+      <aside className="settings-nav" aria-label="Settings sections">
+        <div className="settings-nav-title">Settings</div>
+        <div className="settings-nav-list">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`settings-nav-item ${section === item.id ? "is-active" : ""}`}
+              onClick={() => setSection(item.id)}
+            >
+              {item.id === "voice" && (
+                <svg
+                  className="settings-nav-icon"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" y1="19" x2="12" y2="23" />
+                  <line x1="8" y1="23" x2="16" y2="23" />
+                </svg>
+              )}
+              {item.id === "secrets" && (
+                <svg
+                  className="settings-nav-icon"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  <circle cx="12" cy="11" r="2" />
+                  <path d="M12 13v3" />
+                </svg>
+              )}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </div>
+        <div className="settings-nav-foot">
+          <span className={`settings-conn-dot ${connected ? "is-on" : ""}`} />
+          <span>{connected ? "jarvisd online" : "jarvisd offline"}</span>
+        </div>
+      </aside>
 
-        <div className="settings-content-wrap">
-          <header className="settings-head">
-            <div className="settings-head-left">
-              <h2>{navItems.find((n) => n.id === section)?.label}</h2>
-              {savingHint && <span className="settings-saved-pill">{savingHint}</span>}
-            </div>
+      <div className="settings-content-wrap">
+        <header className="settings-head">
+          <div className="settings-head-left">
+            <h2>{navItems.find((n) => n.id === section)?.label}</h2>
+            {savingHint && <span className="settings-saved-pill">{savingHint}</span>}
+          </div>
+          {embedded ? (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={onClose}
+              title="Return to previous surface (Esc)"
+            >
+              ← Back{backLabel ? ` to ${backLabel}` : ""}
+            </button>
+          ) : (
             <button
               type="button"
               className="settings-close-btn"
@@ -1084,18 +1116,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               ×
             </button>
-          </header>
-
-          {error && (
-            <div className="settings-error-bar" role="alert">
-              <span>{error}</span>
-              <button type="button" onClick={() => setError(null)} aria-label="Dismiss">
-                ×
-              </button>
-            </div>
           )}
+        </header>
 
-          <div className="settings-body">
+        {error && (
+          <div className="settings-error-bar" role="alert">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError(null)} aria-label="Dismiss">
+              ×
+            </button>
+          </div>
+        )}
+
+        <div className="settings-body">
+          {(section === "mcp" || section === "guardrails" || section === "autonomy") &&
+            renderCustomSection?.(section)}
             {section === "general" && (
               <>
                 <div className="settings-group">
@@ -2750,6 +2785,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
+  );
+
+  if (embedded) {
+    return innerContent;
+  }
+
+  return (
+    <div
+      className="settings-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Settings"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      {innerContent}
     </div>
   );
 };

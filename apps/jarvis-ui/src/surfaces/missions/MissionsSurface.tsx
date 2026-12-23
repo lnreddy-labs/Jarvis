@@ -1,0 +1,997 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { ApprovalCard } from "../../components/ApprovalCard";
+import { AutomationsView } from "../../components/AutomationsView";
+import { ClarificationCard } from "../../components/ClarificationCard";
+import { SwarmBoard } from "../../components/SwarmBoard";
+import { emitToast } from "../../lib/toast";
+import { activityActions, useActivityStore } from "../../state/activityStore";
+import { chatActions, chatStore } from "../../state/chatStore";
+import { selectAvailableModels, useConnectionStore } from "../../state/connectionStore";
+import {
+  isActiveMissionStatus,
+  isAttentionMissionStatus,
+  missionsActions,
+  useMissionsStore,
+} from "../../state/missionsStore";
+import { navigationActions, useNavigationStore } from "../../state/navigationStore";
+import { useWorkforceStore } from "../../state/workforceStore";
+import type {
+  BudgetProfile,
+  MissionBudget,
+  MissionMode,
+  MissionRecord,
+  MissionsSubTab,
+} from "../../types/jarvis";
+import { DeliverablesGallery } from "./DeliverablesGallery";
+import { MissionBudgetMeter, MissionStatusBadge } from "./MissionBudgetMeter";
+
+type MissionFilter = "all" | "active" | "attention" | "completed" | "failed";
+type MissionDetailTab = "overview" | "board" | "deliverables";
+
+const PRESET_BUDGETS: Record<Exclude<BudgetProfile, "custom">, MissionBudget> = {
+  quick: {
+    profile: "quick",
+    max_tokens: 150_000,
+    max_tool_calls: 20,
+    max_wall_clock_secs: 300,
+    max_workers: 1,
+    warn_threshold_pct: 80,
+  },
+  standard: {
+    profile: "standard",
+    max_tokens: 500_000,
+    max_tool_calls: 60,
+    max_wall_clock_secs: 900,
+    max_workers: 3,
+    warn_threshold_pct: 80,
+  },
+  deep: {
+    profile: "deep",
+    max_tokens: 1_500_000,
+    max_tool_calls: 150,
+    max_wall_clock_secs: 2400,
+    max_workers: 4,
+    warn_threshold_pct: 80,
+  },
+};
+
+function computeExtendedBudget(mission: MissionRecord): MissionBudget {
+  const b = mission.budget;
+  const u = mission.usage;
+  return {
+    ...b,
+    profile: "custom",
+    max_tokens: b.max_tokens
+      ? Math.max(Math.round(b.max_tokens * 1.5), u.total_tokens + 150_000)
+      : undefined,
+    max_tool_calls: b.max_tool_calls
+      ? Math.max(Math.round(b.max_tool_calls * 1.5), u.tool_calls + 25)
+      : undefined,
+    max_wall_clock_secs: b.max_wall_clock_secs
+      ? Math.max(
+          Math.round(b.max_wall_clock_secs * 1.5),
+          Math.ceil(u.elapsed_active_ms / 1000) + 300
+        )
+      : undefined,
+  };
+}
+
+export const MissionsSurface: React.FC = () => {
+  const subTab = useNavigationStore((s) => s.missionsSubTab);
+  const {
+    missions,
+    missionDetailById,
+    selectedMissionId,
+    deliverables,
+    swarms,
+    selectedSwarmId,
+    swarmRevision,
+    automations,
+    loadingDeliverables,
+  } = useMissionsStore();
+  const agents = useWorkforceStore((s) => s.agents);
+  const integrations = useWorkforceStore((s) => s.integrations);
+  const { providersStatus, harnessStatus } = useConnectionStore();
+  const approvals = useActivityStore((s) => s.approvals);
+
+  const [filter, setFilter] = useState<MissionFilter>("all");
+  const [search, setSearch] = useState("");
+  const [detailTab, setDetailTab] = useState<MissionDetailTab>("overview");
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  // New Mission modal state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newGoal, setNewGoal] = useState("");
+  const [newMode, setNewMode] = useState<MissionMode>("single");
+  const [newOwner, setNewOwner] = useState("jarvis");
+  const [newPreset, setNewPreset] = useState<BudgetProfile>("standard");
+  const [customTokens, setCustomTokens] = useState("500000");
+  const [customTools, setCustomTools] = useState("60");
+  const [customWall, setCustomWall] = useState("900");
+  const [creating, setCreating] = useState(false);
+
+  // Inline budget override state
+  const [editingBudget, setEditingBudget] = useState(false);
+  const [editTokens, setEditTokens] = useState("");
+  const [editTools, setEditTools] = useState("");
+  const [editWall, setEditWall] = useState("");
+
+  const availableModels = useMemo(
+    () => selectAvailableModels(providersStatus),
+    [providersStatus]
+  );
+  const defaultWorkingDirectory = harnessStatus?.default_working_directory ?? "";
+
+  useEffect(() => {
+    void missionsActions.refreshMissions();
+    void missionsActions.refreshSwarms();
+    void missionsActions.refreshAutomations();
+  }, []);
+
+  useEffect(() => {
+    if (subTab === "deliverables") {
+      void missionsActions.refreshDeliverables();
+    }
+  }, [subTab]);
+
+  useEffect(() => {
+    if (selectedMissionId && !missionDetailById[selectedMissionId]) {
+      void missionsActions.loadMissionDetail(selectedMissionId);
+    }
+  }, [selectedMissionId, missionDetailById]);
+
+  const filteredMissions = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return missions.filter((m) => {
+      if (filter === "active" && !isActiveMissionStatus(m.status)) return false;
+      if (filter === "attention" && !isAttentionMissionStatus(m.status)) return false;
+      if (filter === "completed" && m.status !== "completed") return false;
+      if (filter === "failed" && m.status !== "failed" && m.status !== "canceled") return false;
+      if (!q) return true;
+      return (
+        m.title.toLowerCase().includes(q) ||
+        m.goal.toLowerCase().includes(q) ||
+        m.owner_agent_id.toLowerCase().includes(q)
+      );
+    });
+  }, [missions, filter, search]);
+
+  const activeMission =
+    filteredMissions.find((m) => m.id === selectedMissionId) ??
+    filteredMissions[0] ??
+    null;
+  const activeDetail = activeMission ? missionDetailById[activeMission.id] ?? null : null;
+
+  useEffect(() => {
+    if (!activeMission) return;
+    setEditingBudget(false);
+    setEditTokens(String(activeMission.budget.max_tokens ?? 500_000));
+    setEditTools(String(activeMission.budget.max_tool_calls ?? 60));
+    setEditWall(String(activeMission.budget.max_wall_clock_secs ?? 900));
+    if (activeMission.mode === "swarm" && activeMission.swarm_id) {
+      missionsActions.setSelectedSwarmId(activeMission.swarm_id);
+      setDetailTab("board");
+    } else {
+      setDetailTab("overview");
+    }
+  }, [activeMission?.id]);
+
+  const handleSetSubTab = (next: MissionsSubTab) => {
+    navigationActions.openSurface("missions", { subTab: next });
+  };
+
+  const handleCreateMission = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newGoal.trim() || creating) return;
+    setCreating(true);
+    try {
+      const budget: MissionBudget =
+        newPreset === "custom"
+          ? {
+              profile: "custom",
+              max_tokens: Number(customTokens) || 500_000,
+              max_tool_calls: Number(customTools) || 60,
+              max_wall_clock_secs: Number(customWall) || 900,
+              max_workers: newMode === "swarm" ? 3 : 1,
+              warn_threshold_pct: 80,
+            }
+          : PRESET_BUDGETS[newPreset];
+      const res = await missionsActions.createMission({
+        title: newTitle.trim() || undefined,
+        goal: newGoal.trim(),
+        mode: newMode,
+        owner_agent_id: newOwner || "jarvis",
+        working_directory: defaultWorkingDirectory || undefined,
+        budget,
+        auto_start: true,
+      });
+      setCreateOpen(false);
+      setNewTitle("");
+      setNewGoal("");
+      emitToast({
+        kind: "ok",
+        title: "Mission launched",
+        detail: res.mission.title,
+      });
+    } catch (err) {
+      emitToast({
+        kind: "err",
+        title: "Failed to launch mission",
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const runMissionAction = async (key: string, fn: () => Promise<void>, okMsg?: string) => {
+    setBusyAction(key);
+    try {
+      await fn();
+      if (okMsg) emitToast({ kind: "ok", title: okMsg });
+    } catch (err) {
+      emitToast({
+        kind: "err",
+        title: "Mission action failed",
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSwarmsLoaded = (nextSwarms: typeof swarms) => {
+    missionsActions.setSwarms(nextSwarms);
+    chatActions.syncThreadsWithSelectionFallback(chatStore.getState().threads, nextSwarms);
+  };
+
+  const showLegacySwarmFallback = missions.length === 0 && swarms.length > 0;
+
+  return (
+    <div className="sf-surface">
+      <div className="sf-subbar">
+        <div className="sf-subtabs" role="tablist" aria-label="Missions views">
+          {(
+            [
+              ["active", `Active & History (${missions.length || swarms.length})`],
+              ["deliverables", `Deliverables (${deliverables.length})`],
+              ["schedules", `Schedules (${automations.length})`],
+            ] as Array<[MissionsSubTab, string]>
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={subTab === id}
+              className={`sf-subtab ${subTab === id ? "active" : ""}`}
+              onClick={() => handleSetSubTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="sf-btn-group">
+          {subTab === "active" && (
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              onClick={() => setCreateOpen(true)}
+            >
+              + New Mission
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="sf-body">
+        {subTab === "schedules" && (
+          <AutomationsView
+            automations={automations}
+            integrations={integrations}
+            harnessStatus={harnessStatus}
+            providersStatus={providersStatus}
+            onRefresh={async () => {
+              await Promise.all([
+                missionsActions.refreshAutomations(),
+                missionsActions.refreshMissions(),
+              ]);
+            }}
+            onOpenThread={(tid) => chatActions.selectThread(tid, true)}
+            onOpenInStudio={(agentId) =>
+              navigationActions.openSurface("workforce", {
+                subTab: "specialists",
+                agentId,
+              })
+            }
+          />
+        )}
+
+        {subTab === "deliverables" && (
+          <DeliverablesGallery
+            deliverables={deliverables}
+            loading={loadingDeliverables}
+            onRefresh={() => void missionsActions.refreshDeliverables()}
+            onOpenMission={(mid) => {
+              missionsActions.setSelectedMissionId(mid);
+              handleSetSubTab("active");
+            }}
+          />
+        )}
+
+        {subTab === "active" && showLegacySwarmFallback && (
+          <SwarmBoard
+            agents={agents}
+            availableModels={availableModels}
+            defaultWorkingDirectory={defaultWorkingDirectory}
+            swarmRevision={swarmRevision}
+            initialSwarmId={selectedSwarmId}
+            onOpenThread={(tid) => chatActions.selectThread(tid, true)}
+            onSwarmsLoaded={handleSwarmsLoaded}
+            approvals={approvals}
+            onDecideApproval={activityActions.decideApproval}
+          />
+        )}
+
+        {subTab === "active" && !showLegacySwarmFallback && (
+          <div className="sf-master-detail">
+            <aside className="sf-list-pane">
+              <div className="sf-filter-row">
+                <input
+                  type="text"
+                  className="sf-input"
+                  placeholder="Search missions…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+
+              <div className="sf-pill-row">
+                {(
+                  [
+                    ["all", "All"],
+                    ["active", "Active"],
+                    ["attention", "Needs Action"],
+                    ["completed", "Done"],
+                    ["failed", "Failed"],
+                  ] as Array<[MissionFilter, string]>
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`sf-chip-btn ${filter === id ? "active" : ""}`}
+                    onClick={() => setFilter(id)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="sf-list-scroll">
+                {filteredMissions.length === 0 ? (
+                  <div className="sf-empty-state">
+                    No missions yet. Click <strong>+ New Mission</strong> or promote any Chat
+                    thread to launch bounded async work.
+                  </div>
+                ) : (
+                  filteredMissions.map((m) => {
+                    const selected = activeMission?.id === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`sf-list-card ${selected ? "active" : ""}`}
+                        onClick={() => missionsActions.setSelectedMissionId(m.id)}
+                      >
+                        <div className="sf-list-card-top">
+                          <span className="sf-list-card-title truncate">{m.title}</span>
+                          <span className="sf-mini-tag">
+                            {m.mode === "swarm" ? "Swarm" : "Single"}
+                          </span>
+                        </div>
+                        <div className="sf-list-card-row">
+                          <MissionStatusBadge status={m.status} />
+                          <span className="sf-list-card-meta">
+                            {m.deliverable_count > 0
+                              ? `${m.deliverable_count} deliv · `
+                              : ""}
+                            {m.owner_agent_id}
+                          </span>
+                        </div>
+                        <MissionBudgetMeter
+                          budget={m.budget}
+                          usage={m.usage}
+                          breach={m.budget_breach}
+                          compact
+                        />
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </aside>
+
+            <section className="sf-detail-pane">
+              {!activeMission ? (
+                <div className="sf-empty-state">
+                  Select a mission to inspect progress, live safety budgets, workers, and
+                  deliverables.
+                </div>
+              ) : (
+                <div className="sf-detail-inner">
+                  <header className="sf-detail-head">
+                    <div className="sf-detail-head-main">
+                      <div className="sf-title-row">
+                        <h3>{activeMission.title}</h3>
+                        <MissionStatusBadge status={activeMission.status} />
+                        <span className="sf-mini-tag">
+                          {activeMission.mode === "swarm" ? "Multi-Worker Swarm" : "Single Specialist"}
+                        </span>
+                        <span className="sf-mini-tag">{activeMission.autonomy_tier}</span>
+                      </div>
+                      <p className="sf-goal-text">{activeMission.goal}</p>
+                    </div>
+
+                    <div className="sf-btn-group">
+                      {activeMission.coordinator_thread_id && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() =>
+                            chatActions.selectThread(activeMission.coordinator_thread_id!, true)
+                          }
+                        >
+                          Open Chat ↗
+                        </button>
+                      )}
+                      {isActiveMissionStatus(activeMission.status) && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runMissionAction(
+                              "cancel",
+                              () =>
+                                missionsActions
+                                  .cancelMission(activeMission.id, { reason: "Stopped by user" })
+                                  .then(() => undefined),
+                              "Mission canceled"
+                            )
+                          }
+                        >
+                          Stop
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runMissionAction(
+                            "delete",
+                            () => missionsActions.deleteMission(activeMission.id),
+                            "Mission deleted"
+                          )
+                        }
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </header>
+
+                  {/* Budget-Paused Recovery Banner */}
+                  {activeMission.status === "paused_budget" && (
+                    <div className="sf-alert-banner sf-alert-warn" role="alert">
+                      <div>
+                        <strong>Budget cap reached</strong>
+                        <p>
+                          {activeMission.budget_breach
+                            ? `${activeMission.budget_breach.dimension.replace(/_/g, " ")}: ${Math.round(
+                                activeMission.budget_breach.observed
+                              ).toLocaleString()} / ${Math.round(
+                                activeMission.budget_breach.limit
+                              ).toLocaleString()}.`
+                            : activeMission.pause_reason || "Mission paused cleanly by safety watchdog."}
+                        </p>
+                      </div>
+                      <div className="sf-btn-group">
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runMissionAction(
+                              "extend",
+                              () =>
+                                missionsActions
+                                  .resumeMission(activeMission.id, {
+                                    budget_override: computeExtendedBudget(activeMission),
+                                    retry_interrupted_steps: true,
+                                  })
+                                  .then(() => undefined),
+                              "Budget extended (+50%) and mission resumed"
+                            )
+                          }
+                        >
+                          +50% Budget &amp; Resume
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runMissionAction(
+                              "complete",
+                              () =>
+                                missionsActions
+                                  .completeMission(activeMission.id, { accept_partial: true })
+                                  .then(() => undefined),
+                              "Mission completed with partial output"
+                            )
+                          }
+                        >
+                          Complete Partial
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runMissionAction(
+                              "fail",
+                              () =>
+                                missionsActions
+                                  .failMission(activeMission.id, {
+                                    reason: "Stopped after budget pause",
+                                  })
+                                  .then(() => undefined),
+                              "Mission marked failed"
+                            )
+                          }
+                        >
+                          Mark Failed
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Interrupted Recovery Banner (daemon restart) */}
+                  {activeMission.status === "interrupted" && (
+                    <div className="sf-alert-banner sf-alert-warn" role="alert">
+                      <div>
+                        <strong>Mission interrupted by daemon restart</strong>
+                        <p>
+                          {activeMission.pause_reason ||
+                            "In-flight work was safely halted when jarvisd restarted. Resume to continue or mark failed."}
+                        </p>
+                      </div>
+                      <div className="sf-btn-group">
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runMissionAction(
+                              "resume",
+                              () =>
+                                missionsActions
+                                  .resumeMission(activeMission.id, {
+                                    retry_interrupted_steps: true,
+                                  })
+                                  .then(() => undefined),
+                              "Mission resumed"
+                            )
+                          }
+                        >
+                          Resume Mission
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runMissionAction(
+                              "fail",
+                              () =>
+                                missionsActions
+                                  .failMission(activeMission.id, {
+                                    reason: "Marked failed after restart",
+                                  })
+                                  .then(() => undefined),
+                              "Mission marked failed"
+                            )
+                          }
+                        >
+                          Mark Failed
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Live Safety Budget Strip */}
+                  <div className="sf-budget-section">
+                    <div className="sf-section-row">
+                      <span className="section-label" style={{ marginBottom: 0 }}>
+                        SAFETY BUDGET ({activeMission.budget.profile || "custom"})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => setEditingBudget((v) => !v)}
+                      >
+                        {editingBudget ? "Close" : "Adjust Budget"}
+                      </button>
+                    </div>
+                    <MissionBudgetMeter
+                      budget={activeMission.budget}
+                      usage={activeMission.usage}
+                      breach={activeMission.budget_breach}
+                    />
+                    {editingBudget && (
+                      <div className="sf-inline-form">
+                        <label>
+                          Max tokens
+                          <input
+                            type="number"
+                            className="sf-input"
+                            value={editTokens}
+                            onChange={(e) => setEditTokens(e.target.value)}
+                          />
+                        </label>
+                        <label>
+                          Max tool calls
+                          <input
+                            type="number"
+                            className="sf-input"
+                            value={editTools}
+                            onChange={(e) => setEditTools(e.target.value)}
+                          />
+                        </label>
+                        <label>
+                          Max active secs
+                          <input
+                            type="number"
+                            className="sf-input"
+                            value={editWall}
+                            onChange={(e) => setEditWall(e.target.value)}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runMissionAction(
+                              "budget",
+                              async () => {
+                                await missionsActions.updateMissionBudget(activeMission.id, {
+                                  ...activeMission.budget,
+                                  profile: "custom",
+                                  max_tokens: Number(editTokens) || undefined,
+                                  max_tool_calls: Number(editTools) || undefined,
+                                  max_wall_clock_secs: Number(editWall) || undefined,
+                                });
+                                setEditingBudget(false);
+                              },
+                              "Mission budget updated"
+                            )
+                          }
+                        >
+                          Save Budget
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Detail View Switcher */}
+                  <div className="sf-detail-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === "overview"}
+                      className={`sf-subtab ${detailTab === "overview" ? "active" : ""}`}
+                      onClick={() => setDetailTab("overview")}
+                    >
+                      Overview &amp; Steps ({activeDetail?.steps.length ?? activeMission.step_count})
+                    </button>
+                    {activeMission.mode === "swarm" && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={detailTab === "board"}
+                        className={`sf-subtab ${detailTab === "board" ? "active" : ""}`}
+                        onClick={() => setDetailTab("board")}
+                      >
+                        Swarm Board
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === "deliverables"}
+                      className={`sf-subtab ${detailTab === "deliverables" ? "active" : ""}`}
+                      onClick={() => setDetailTab("deliverables")}
+                    >
+                      Deliverables (
+                      {activeDetail?.deliverables.length ?? activeMission.deliverable_count})
+                    </button>
+                  </div>
+
+                  <div className="sf-detail-stage">
+                    {detailTab === "board" && activeMission.mode === "swarm" && (
+                      <SwarmBoard
+                        agents={agents}
+                        availableModels={availableModels}
+                        defaultWorkingDirectory={
+                          activeMission.working_directory || defaultWorkingDirectory
+                        }
+                        swarmRevision={swarmRevision}
+                        initialSwarmId={activeMission.swarm_id ?? selectedSwarmId}
+                        onOpenThread={(tid) => chatActions.selectThread(tid, true)}
+                        onSwarmsLoaded={handleSwarmsLoaded}
+                        approvals={approvals}
+                        onDecideApproval={activityActions.decideApproval}
+                      />
+                    )}
+
+                    {detailTab === "deliverables" && (
+                      <DeliverablesGallery
+                        deliverables={activeDetail?.deliverables ?? []}
+                        onRefresh={() => void missionsActions.loadMissionDetail(activeMission.id)}
+                      />
+                    )}
+
+                    {detailTab === "overview" && (
+                      <div className="sf-overview-stack">
+                        {activeDetail && activeDetail.pending_approvals.length > 0 && (
+                          <div className="sf-card-block">
+                            <div className="section-label">PENDING APPROVALS</div>
+                            <div className="stack">
+                              {activeDetail.pending_approvals.map((a) => (
+                                <ApprovalCard
+                                  key={a.id}
+                                  item={a}
+                                  variant="inline"
+                                  onDecide={activityActions.decideApproval}
+                                  onJumpToThread={(tid) => chatActions.selectThread(tid, true)}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {activeDetail && activeDetail.pending_clarifications.length > 0 && (
+                          <div className="sf-card-block">
+                            <div className="section-label">WAITING FOR INPUT</div>
+                            <div className="stack">
+                              {activeDetail.pending_clarifications.map((c) => (
+                                <ClarificationCard
+                                  key={c.id}
+                                  item={c}
+                                  onAnswer={async (id, payload) => {
+                                    await activityActions.answerClarification(id, payload);
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="sf-card-block">
+                          <div className="section-label">
+                            STEPS ({activeDetail?.steps.length ?? 0})
+                          </div>
+                          {!activeDetail || activeDetail.steps.length === 0 ? (
+                            <div className="empty-hint">No recorded mission steps yet.</div>
+                          ) : (
+                            <div className="sf-step-list">
+                              {activeDetail.steps.map((step) => (
+                                <div key={step.id} className="sf-step-row">
+                                  <div className="sf-step-main">
+                                    <div className="sf-title-row">
+                                      <strong>{step.title}</strong>
+                                      <MissionStatusBadge status={step.status} />
+                                      <span className="sf-mini-tag">{step.step_kind}</span>
+                                      {step.archetype && (
+                                        <span className="sf-mini-tag">{step.archetype}</span>
+                                      )}
+                                    </div>
+                                    <div className="sf-list-card-meta">
+                                      <span>{step.roster_name || step.agent_id}</span>
+                                      <span>·</span>
+                                      <span>{step.tool_calls_count} tools</span>
+                                      {step.summary && (
+                                        <>
+                                          <span>·</span>
+                                          <span>{step.summary}</span>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {step.thread_id && (
+                                    <button
+                                      type="button"
+                                      className="btn-ghost btn-xs"
+                                      onClick={() =>
+                                        chatActions.selectThread(step.thread_id!, true)
+                                      }
+                                    >
+                                      Thread ↗
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {activeDetail && activeDetail.events.length > 0 && (
+                          <div className="sf-card-block">
+                            <div className="section-label">
+                              LIFECYCLE TIMELINE ({activeDetail.events.length})
+                            </div>
+                            <div className="sf-event-timeline">
+                              {activeDetail.events.slice(-20).reverse().map((ev) => (
+                                <div key={ev.id} className="sf-event-row">
+                                  <span className="sf-mini-tag">{ev.kind}</span>
+                                  <span>{ev.summary}</span>
+                                  <span className="muted" style={{ marginLeft: "auto" }}>
+                                    {new Date(ev.created_at).toLocaleTimeString()}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </div>
+
+      {/* Create Mission Modal */}
+      {createOpen && (
+        <div
+          className="sf-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="New Mission"
+          onClick={(e) => e.target === e.currentTarget && setCreateOpen(false)}
+        >
+          <form className="sf-modal-card" onSubmit={(e) => void handleCreateMission(e)}>
+            <div className="sf-modal-head">
+              <h3>Launch New Mission</h3>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setCreateOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <label className="sf-field">
+              <span>Goal</span>
+              <textarea
+                className="sf-textarea"
+                rows={3}
+                required
+                placeholder="Describe the objective, expected deliverable, and any constraints…"
+                value={newGoal}
+                onChange={(e) => setNewGoal(e.target.value)}
+              />
+            </label>
+
+            <div className="sf-field-grid">
+              <label className="sf-field">
+                <span>Title (optional)</span>
+                <input
+                  type="text"
+                  className="sf-input"
+                  placeholder="Auto-derived from goal if blank"
+                  value={newTitle}
+                  onChange={(e) => setNewTitle(e.target.value)}
+                />
+              </label>
+
+              <label className="sf-field">
+                <span>Execution Mode</span>
+                <select
+                  className="sf-select"
+                  value={newMode}
+                  onChange={(e) => setNewMode(e.target.value as MissionMode)}
+                >
+                  <option value="single">Single Specialist</option>
+                  <option value="swarm">Multi-Worker Swarm</option>
+                </select>
+              </label>
+
+              <label className="sf-field">
+                <span>Owner Specialist</span>
+                <select
+                  className="sf-select"
+                  value={newOwner}
+                  onChange={(e) => setNewOwner(e.target.value)}
+                >
+                  <option value="jarvis">Jarvis (Coordinator)</option>
+                  {agents
+                    .filter((a) => a.id !== "jarvis" && !a.archived)
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} (@{a.id})
+                      </option>
+                    ))}
+                </select>
+              </label>
+
+              <label className="sf-field">
+                <span>Budget Profile</span>
+                <select
+                  className="sf-select"
+                  value={newPreset}
+                  onChange={(e) => setNewPreset(e.target.value as BudgetProfile)}
+                >
+                  <option value="quick">Quick (150k tok · 20 tools · 5m)</option>
+                  <option value="standard">Standard (500k tok · 60 tools · 15m)</option>
+                  <option value="deep">Deep (1.5M tok · 150 tools · 40m)</option>
+                  <option value="custom">Custom limits…</option>
+                </select>
+              </label>
+            </div>
+
+            {newPreset === "custom" && (
+              <div className="sf-field-grid">
+                <label className="sf-field">
+                  <span>Max Tokens</span>
+                  <input
+                    type="number"
+                    className="sf-input"
+                    value={customTokens}
+                    onChange={(e) => setCustomTokens(e.target.value)}
+                  />
+                </label>
+                <label className="sf-field">
+                  <span>Max Tool Calls</span>
+                  <input
+                    type="number"
+                    className="sf-input"
+                    value={customTools}
+                    onChange={(e) => setCustomTools(e.target.value)}
+                  />
+                </label>
+                <label className="sf-field">
+                  <span>Max Active Wall-Clock (secs)</span>
+                  <input
+                    type="number"
+                    className="sf-input"
+                    value={customWall}
+                    onChange={(e) => setCustomWall(e.target.value)}
+                  />
+                </label>
+              </div>
+            )}
+
+            <div className="sf-modal-foot">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setCreateOpen(false)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn-primary" disabled={creating || !newGoal.trim()}>
+                {creating ? "Launching…" : "Launch Mission"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

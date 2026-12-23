@@ -26,9 +26,9 @@ interface MemoryPanelProps {
 
 type ActiveModal = null | "new-page" | "ingest" | "ask" | "lint";
 
-const CATEGORIES = ["concepts", "entities", "projects", "preferences", "syntheses", "general"];
+const CATEGORIES = ["concepts", "entities", "projects", "preferences", "syntheses", "playbooks", "general"];
 
-type CategoryFilter = "all" | "projects" | "entities" | "concepts" | "syntheses" | "preferences" | "raw";
+type CategoryFilter = "all" | "projects" | "entities" | "concepts" | "syntheses" | "preferences" | "playbooks" | "raw";
 
 const FILTER_PILLS: Array<{ id: CategoryFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -37,6 +37,7 @@ const FILTER_PILLS: Array<{ id: CategoryFilter; label: string }> = [
   { id: "concepts", label: "Concepts" },
   { id: "syntheses", label: "Syntheses" },
   { id: "preferences", label: "Preferences" },
+  { id: "playbooks", label: "Playbooks" },
   { id: "raw", label: "Raw Inbox" },
 ];
 
@@ -248,6 +249,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       concepts: 0,
       syntheses: 0,
       preferences: 0,
+      playbooks: 0,
       raw: overview?.raw_sources.length ?? 0,
     };
     for (const p of overview?.wiki_pages ?? []) {
