@@ -4,19 +4,24 @@ mod attachments;
 mod browser;
 mod bus;
 mod db;
+mod execution;
 mod harness;
 mod mcp_store;
+mod missions;
 mod notifications;
+mod policy;
 mod providers;
 mod redact;
 mod runtime;
 mod scheduler;
 mod secrets;
+mod state;
 mod swarm;
 mod teams_webhook;
 mod voice;
 mod wiki;
 mod windows_service;
+mod workforce;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -172,6 +177,20 @@ pub async fn run_daemon(
         )
         .with_config_path(config_path),
     );
+    runtime.register_tool_executor(Arc::new(app_tools::AppToolRegistry::new(Arc::clone(
+        &runtime,
+    ))));
+
+    if let Ok(report) = missions::MissionService::new(Arc::clone(&runtime)).recover_interrupted_on_boot() {
+        if !report.recovered_missions.is_empty() || report.recovered_runs > 0 {
+            info!(
+                recovered_missions = report.recovered_missions.len(),
+                recovered_runs = report.recovered_runs,
+                expired_approvals = report.expired_approvals,
+                "Recovered interrupted missions and runs from previous daemon session"
+            );
+        }
+    }
 
     notifications::NotificationRouter::spawn(
         Arc::clone(&runtime.live_notifications),

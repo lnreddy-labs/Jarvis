@@ -26,6 +26,68 @@ pub struct AppToolContext {
     pub correlation: CorrelationContext,
 }
 
+impl From<&AppToolContext> for crate::execution::ports::AppToolCallContext {
+    fn from(ctx: &AppToolContext) -> Self {
+        Self {
+            agent_id: ctx.agent_id.clone(),
+            thread_id: ctx.thread_id.clone(),
+            run_id: ctx.run_id.clone(),
+            mission_id: None,
+            correlation: ctx.correlation.clone(),
+        }
+    }
+}
+
+/// Concrete `ToolExecutor` implementation wired into `AgentRuntime` at startup, breaking the
+/// `execution <-> app_tools` dependency cycle.
+pub struct AppToolRegistry {
+    rt: Arc<AgentRuntime>,
+}
+
+impl AppToolRegistry {
+    pub fn new(rt: Arc<AgentRuntime>) -> Self {
+        Self { rt }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::execution::ports::ToolExecutor for AppToolRegistry {
+    fn specs_for_spec(
+        &self,
+        spec: &crate::workforce::EffectiveCapabilitySpec,
+    ) -> Vec<HarnessCustomToolSpec> {
+        let all = all_app_tool_specs();
+        if spec.allowed_app_tools.contains("*") {
+            return all;
+        }
+        all.into_iter()
+            .filter(|t| {
+                spec.allowed_app_tools.contains(&t.name)
+                    && !spec
+                        .permissions
+                        .denied_tools
+                        .iter()
+                        .any(|p| crate::policy::glob_matches(p, &t.name))
+            })
+            .collect()
+    }
+
+    async fn execute(
+        &self,
+        ctx: &crate::execution::ports::AppToolCallContext,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> Result<Value> {
+        let legacy_ctx = AppToolContext {
+            agent_id: ctx.agent_id.clone(),
+            thread_id: ctx.thread_id.clone(),
+            run_id: ctx.run_id.clone(),
+            correlation: ctx.correlation.clone(),
+        };
+        execute_app_tool(&self.rt, &legacy_ctx, tool_name, arguments).await
+    }
+}
+
 const READ_AND_MEMORY_TOOLS: &[&str] = &[
     "jarvis_system_status",
     "jarvis_list_threads",
@@ -2023,7 +2085,6 @@ async fn tool_delete_thread(
 
 fn tool_list_agents(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
     let include_disabled = opt_bool(args, "include_disabled").unwrap_or(true);
-    let all_runs = rt.db.list_runs(500).unwrap_or_default();
     let summaries = rt.list_agent_summaries();
     let mut items = Vec::new();
     let mut enabled_count = 0usize;
@@ -2038,7 +2099,7 @@ fn tool_list_agents(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
         let rec = rt
             .get_agent(&summary.id)
             .ok()
-            .map(|def| rt.build_automation_record(&def, &all_runs));
+            .map(|def| rt.build_automation_record(&def));
         items.push(json!({
             "id": summary.id,
             "name": summary.name,
@@ -2267,6 +2328,19 @@ fn tool_upsert_automation(
                 .unwrap_or_default(),
             archived,
             archived_at,
+            archetype: existing.as_ref().and_then(|a| a.meta.archetype),
+            autonomy_tier: existing.as_ref().and_then(|a| a.meta.autonomy_tier),
+            default_budget: existing.as_ref().and_then(|a| a.meta.default_budget.clone()),
+            memory_scope: existing.as_ref().and_then(|a| a.meta.memory_scope.clone()),
+            tags: existing
+                .as_ref()
+                .map(|a| a.meta.tags.clone())
+                .unwrap_or_default(),
+            draft: existing.as_ref().map(|a| a.meta.draft).unwrap_or(false),
+            last_dry_run_at: existing
+                .as_ref()
+                .and_then(|a| a.meta.last_dry_run_at.clone()),
+            last_dry_run_passed: existing.as_ref().and_then(|a| a.meta.last_dry_run_passed),
         },
         instructions,
         source_path: path.clone(),
@@ -3679,6 +3753,7 @@ async fn tool_swarm_add_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<V
         AddSwarmWorkerRequest {
             roster_name,
             agent_id: opt_str(args, "agent_id").map(|s| s.to_string()),
+            archetype: opt_str(args, "archetype").and_then(jarvis_core::ArchetypeId::from_db),
             role: opt_str(args, "role").map(|s| s.to_string()),
             model: opt_str(args, "model").map(|s| s.to_string()),
             workspace_mode: opt_str(args, "workspace_mode").map(|s| s.to_string()),
@@ -4283,6 +4358,7 @@ mod tests {
         let agents = jarvis_core::agent::load_agents_from_dir(&dir.path().join("agents")).unwrap();
         let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
         let rt = Arc::new(AgentRuntime::new(cfg, db.clone(), bus, harness, mcp_store, kb, agents));
+        rt.register_tool_executor(Arc::new(AppToolRegistry::new(Arc::clone(&rt))));
         let thread = db.create_thread("jarvis", "Main Thread").unwrap();
         let run = db.create_run("jarvis", &thread.id, "corr-1", "test").unwrap();
         let ctx = AppToolContext {
@@ -4622,7 +4698,7 @@ mod tests {
 
         // 1. Rejection leaves `time` disabled and returns explicit rejection error to LLM
         let rt_call = Arc::clone(&rt);
-        let ctx_call = ctx.clone();
+        let ctx_call = crate::execution::ports::AppToolCallContext::from(&ctx);
         let reject_task = tokio::spawn(async move {
             rt_call
                 .execute_harness_app_tool(
@@ -4666,7 +4742,7 @@ mod tests {
 
         // 2. Approval enables `time` and attaches it to the thread
         let rt_call2 = Arc::clone(&rt);
-        let ctx_call2 = ctx.clone();
+        let ctx_call2 = crate::execution::ports::AppToolCallContext::from(&ctx);
         let approve_task = tokio::spawn(async move {
             rt_call2
                 .execute_harness_app_tool(

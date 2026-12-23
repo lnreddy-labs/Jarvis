@@ -2889,12 +2889,14 @@ mod tests {
             goal: "Ship digest".into(),
             status: "completed".into(),
             coordinator_thread_id: None,
+            mission_id: None,
             working_directory: Some("/repo".into()),
             workers: vec![SwarmWorkerRecord {
                 id: "w1".into(),
                 swarm_id: "sw".into(),
                 roster_name: "backend".into(),
                 agent_id: "jarvis".into(),
+                archetype: None,
                 role: "Backend".into(),
                 model: Some("gpt-5".into()),
                 workspace_mode: "inherit".into(),
@@ -3167,6 +3169,7 @@ mod tests {
             AddSwarmWorkerRequest {
                 roster_name: "backend".to_string(),
                 agent_id: Some("jarvis".to_string()),
+                archetype: None,
                 role: Some("Backend".to_string()),
                 model: None,
                 workspace_mode: Some("inherit".to_string()),
@@ -3181,6 +3184,7 @@ mod tests {
             AddSwarmWorkerRequest {
                 roster_name: "frontend".to_string(),
                 agent_id: Some("jarvis".to_string()),
+                archetype: None,
                 role: Some("Frontend".to_string()),
                 model: None,
                 workspace_mode: Some("inherit".to_string()),
@@ -3441,6 +3445,7 @@ mod tests {
             AddSwarmWorkerRequest {
                 roster_name: "coder".to_string(),
                 agent_id: Some("jarvis".to_string()),
+                archetype: None,
                 role: Some("Coder".to_string()),
                 model: Some("gpt-4.1".to_string()),
                 workspace_mode: Some("worktree".to_string()),
@@ -3699,6 +3704,7 @@ mod tests {
             AddSwarmWorkerRequest {
                 roster_name: "backend".to_string(),
                 agent_id: Some("jarvis".to_string()),
+                archetype: None,
                 role: Some("Backend".to_string()),
                 model: None,
                 workspace_mode: Some("inherit".to_string()),
@@ -3713,6 +3719,7 @@ mod tests {
             AddSwarmWorkerRequest {
                 roster_name: "frontend".to_string(),
                 agent_id: Some("jarvis".to_string()),
+                archetype: None,
                 role: Some("Frontend".to_string()),
                 model: None,
                 workspace_mode: Some("inherit".to_string()),

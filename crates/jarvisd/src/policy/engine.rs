@@ -1,0 +1,470 @@
+use crate::db::Database;
+use crate::mcp_store::McpStore;
+use crate::policy::control_plane::evaluate_control_plane_gate;
+use crate::policy::standing_rules::{find_matching_standing_rule, glob_matches};
+use crate::policy::{PolicyCallSource, PolicyEngine, PolicyEvalContext, PolicyRequest};
+use crate::workforce::EffectiveCapabilitySpec;
+use anyhow::Result;
+use async_trait::async_trait;
+use jarvis_core::{
+    ActionCategory, ApprovalDecisionRequest, ApprovalRecord, ApprovalScopeKind, AutonomyTier,
+    CreateStandingRuleRequest, ExecutionMode, FilesystemScope, NetworkScope, PolicyAllowSource,
+    PolicyDecision, PolicyDenyCode, RiskLevel, StandingRuleRecord,
+};
+use std::sync::Arc;
+
+pub struct DefaultPolicyEngine {
+    db: Arc<Database>,
+    mcp_store: Arc<McpStore>,
+}
+
+impl DefaultPolicyEngine {
+    pub fn new(db: Arc<Database>, mcp_store: Arc<McpStore>) -> Self {
+        Self { db, mcp_store }
+    }
+}
+
+#[async_trait]
+impl PolicyEngine for DefaultPolicyEngine {
+    /// 5-stage deterministic policy evaluation pipeline (`02-workforce-modules.md` §2.4):
+    /// 1. Hard Invariants (denied_tools, disabled MCPs, dry-run mutation block, control-plane gates, memory scope)
+    /// 2. Capability Scope Clamps (`AgentPermissions`: filesystem, execution, network)
+    /// 3. Explicit Per-Agent Tool Overrides (`require_approval_tools` > `auto_approve_tools`)
+    /// 4. Standing Trust Rules (`standing_rules` SQLite table)
+    /// 5. `AutonomyTier` Default Matrix (`Observe` -> Deny, `Recommend` -> RequireApproval, `Execute` -> Allow)
+    async fn evaluate(
+        &self,
+        subject: &EffectiveCapabilitySpec,
+        ctx: &PolicyEvalContext,
+        req: &PolicyRequest,
+    ) -> PolicyDecision {
+        // =====================================================================
+        // Stage 1: Hard Invariants (never bypassable by allow-all or standing rules)
+        // =====================================================================
+        if subject
+            .permissions
+            .denied_tools
+            .iter()
+            .any(|pat| glob_matches(pat, &req.tool_name))
+        {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "Tool `{}` is explicitly blocked by `permissions.denied_tools`",
+                    req.tool_name
+                ),
+                code: PolicyDenyCode::ToolExplicitlyDenied,
+            };
+        }
+
+        // Disabled MCP boundary for direct MCP calls
+        if matches!(req.category, ActionCategory::McpRead | ActionCategory::McpWrite) {
+            if let Some(server_name) = extract_mcp_server_name(&req.tool_name, req.target_resource.as_deref()) {
+                if let Some(srv) = self.mcp_store.get(&server_name) {
+                    if !srv.enabled {
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "MCP server `{server_name}` is disabled globally; ask the user before enabling it."
+                            ),
+                            code: PolicyDenyCode::DisabledMcpBoundary,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Hard dry-run guarantee: never allow mutating actions in dry_run mode
+        if subject.dry_run && !req.category.is_read_only() {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "Dry-run mode enforces read-only Observe tier; mutating tool `{}` is blocked.",
+                    req.tool_name
+                ),
+                code: PolicyDenyCode::DryRunMutationBlocked,
+            };
+        }
+
+        // 3-layer memory scope enforcement on memory/KB write tools
+        if req.tool_name == "jarvis_memory_save" || req.tool_name == "jarvis_memory_delete" {
+            let target_scope = req
+                .arguments
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&subject.memory_scope.default_write_scope);
+            if !subject.memory_scope.can_write_kv_scope(target_scope) {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "Agent `{}` is not permitted to write to memory scope `{target_scope}` (allowed: [{}])",
+                        subject.agent_id,
+                        subject.memory_scope.allowed_write_scopes.join(", ")
+                    ),
+                    code: PolicyDenyCode::MemoryScopeViolation,
+                };
+            }
+        } else if req.tool_name == "jarvis_kb_write" {
+            if let Some(rel_path) = req.arguments.get("path").and_then(|v| v.as_str()) {
+                if !subject.memory_scope.can_write_wiki_path(rel_path) {
+                    return PolicyDecision::Deny {
+                        reason: format!(
+                            "Agent `{}` is not permitted to write Knowledge Base page `{rel_path}`",
+                            subject.agent_id
+                        ),
+                        code: PolicyDenyCode::MemoryScopeViolation,
+                    };
+                }
+            }
+        }
+
+        // Control-plane destructive & privilege-escalation invariants
+        if matches!(req.source, PolicyCallSource::ControlPlaneAppTool) {
+            if let Some((reason, risk, category)) = evaluate_control_plane_gate(
+                &self.db,
+                &self.mcp_store,
+                subject,
+                ctx,
+                &req.tool_name,
+                &req.arguments,
+            ) {
+                // In Observe tier, destructive/external mutations are denied rather than queued
+                if subject.autonomy_tier == AutonomyTier::Observe
+                    && !matches!(req.tool_name.as_str(), "jarvis_manage_mcp" | "jarvis_manage_thread")
+                {
+                    return PolicyDecision::Deny {
+                        reason: format!("Observe tier blocks `{}`: {reason}", req.tool_name),
+                        code: PolicyDenyCode::ObserveTierViolation,
+                    };
+                }
+                return PolicyDecision::RequireApproval {
+                    reason,
+                    risk,
+                    category,
+                    suggested_scopes: vec![ApprovalScopeKind::Once],
+                };
+            }
+        }
+
+        // =====================================================================
+        // Stage 2: Capability Scope Clamps (`AgentPermissions`)
+        // =====================================================================
+        let outside_workspace = matches!(
+            req.source,
+            PolicyCallSource::HarnessPermissionRpc {
+                outside_workspace: true,
+                ..
+            }
+        );
+        match req.category {
+            ActionCategory::WorkspaceWrite | ActionCategory::HostWrite => {
+                if subject.permissions.filesystem == FilesystemScope::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: format!(
+                            "Agent `{}` has `filesystem: read-only` and cannot write files via `{}`",
+                            subject.agent_id, req.tool_name
+                        ),
+                        code: PolicyDenyCode::FilesystemScopeViolation,
+                    };
+                }
+                if subject.permissions.filesystem == FilesystemScope::IsolatedWrite
+                    && (req.category == ActionCategory::HostWrite || outside_workspace)
+                {
+                    if subject.autonomy_tier == AutonomyTier::Observe {
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "Observe tier + isolated-write blocks host write `{}`",
+                                req.tool_name
+                            ),
+                            code: PolicyDenyCode::FilesystemScopeViolation,
+                        };
+                    }
+                    return PolicyDecision::RequireApproval {
+                        reason: req.harness_reason.clone().unwrap_or_else(|| {
+                            format!("Write outside isolated workspace via `{}`", req.tool_name)
+                        }),
+                        risk: RiskLevel::High,
+                        category: ActionCategory::HostWrite,
+                        suggested_scopes: vec![ApprovalScopeKind::Once, ApprovalScopeKind::Session],
+                    };
+                }
+            }
+            ActionCategory::ShellExec => {
+                if subject.permissions.execution == ExecutionMode::SandboxOnly {
+                    if subject.autonomy_tier == AutonomyTier::Observe {
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "Observe tier + sandbox-only blocks shell execution `{}`",
+                                req.tool_name
+                            ),
+                            code: PolicyDenyCode::ExecutionScopeViolation,
+                        };
+                    }
+                    // Continue to Stage 3/4/5 or require approval if not explicitly auto-approved
+                    if !matches_tool_list(&subject.permissions.auto_approve_tools, &req.tool_name) {
+                        return PolicyDecision::RequireApproval {
+                            reason: req.harness_reason.clone().unwrap_or_else(|| {
+                                format!("Execute shell command via `{}` (sandbox-only agent)", req.tool_name)
+                            }),
+                            risk: RiskLevel::High,
+                            category: ActionCategory::ShellExec,
+                            suggested_scopes: vec![
+                                ApprovalScopeKind::Once,
+                                ApprovalScopeKind::Session,
+                                ApprovalScopeKind::Standing,
+                            ],
+                        };
+                    }
+                }
+            }
+            ActionCategory::NetworkFetch => {
+                if subject.permissions.network == NetworkScope::None {
+                    return PolicyDecision::Deny {
+                        reason: format!(
+                            "Agent `{}` has `network: none` and cannot fetch `{}`",
+                            subject.agent_id, req.tool_name
+                        ),
+                        code: PolicyDenyCode::NetworkScopeViolation,
+                    };
+                }
+            }
+            _ => {}
+        }
+
+        // =====================================================================
+        // Stage 3: Explicit Per-Agent Tool Overrides (require > auto)
+        // =====================================================================
+        if matches_tool_list(&subject.permissions.require_approval_tools, &req.tool_name) {
+            return PolicyDecision::RequireApproval {
+                reason: req.harness_reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "Tool `{}` is listed in `permissions.require_approval_tools` for `{}`",
+                        req.tool_name, subject.agent_id
+                    )
+                }),
+                risk: req.risk,
+                category: req.category,
+                suggested_scopes: vec![ApprovalScopeKind::Once, ApprovalScopeKind::Session],
+            };
+        }
+
+        if matches_tool_list(&subject.permissions.auto_approve_tools, &req.tool_name) {
+            return PolicyDecision::Allow {
+                source: PolicyAllowSource::AgentAutoApprove,
+                audit_note: Some(format!("Matched `{}` auto_approve_tools", subject.agent_id)),
+            };
+        }
+
+        // =====================================================================
+        // Stage 4: Standing Trust Rules (Phase 3 SQLite-backed matcher)
+        // =====================================================================
+        if let Some(rule) = find_matching_standing_rule(
+            &self.db,
+            &subject.agent_id,
+            &req.tool_name,
+            req.category,
+            req.risk,
+            req.target_resource.as_deref(),
+        ) {
+            return PolicyDecision::Allow {
+                source: PolicyAllowSource::StandingRule {
+                    rule_id: rule.id.clone(),
+                },
+                audit_note: Some(format!("Matched standing rule `{}`", rule.tool_pattern)),
+            };
+        }
+
+        // =====================================================================
+        // Stage 5: AutonomyTier Default Matrix
+        // =====================================================================
+        if req.category.is_read_only() {
+            return PolicyDecision::Allow {
+                source: PolicyAllowSource::ReadOnly,
+                audit_note: None,
+            };
+        }
+
+        // Scoped Memory/Playbook/Wiki writes (already validated by Stage 1 scope guard!)
+        if matches!(
+            req.category,
+            ActionCategory::MemoryWrite | ActionCategory::PlaybookWrite | ActionCategory::WikiWrite
+        ) {
+            return match subject.autonomy_tier {
+                AutonomyTier::Observe => PolicyDecision::Deny {
+                    reason: format!(
+                        "Observe tier blocks `{}` unless explicitly listed in `auto_approve_tools`",
+                        req.tool_name
+                    ),
+                    code: PolicyDenyCode::ObserveTierViolation,
+                },
+                AutonomyTier::Recommend | AutonomyTier::Execute => PolicyDecision::Allow {
+                    source: PolicyAllowSource::TierDefault,
+                    audit_note: Some("Within declared memory/wiki scope".to_string()),
+                },
+            };
+        }
+
+        // Control-plane non-destructive app tools (already passed Stage 1 hard gates!)
+        if matches!(req.source, PolicyCallSource::ControlPlaneAppTool) {
+            return match subject.autonomy_tier {
+                AutonomyTier::Observe => {
+                    // Allow mission board posts & deliverable recording even in Observe so read-only
+                    // researchers/sentinels can report findings back to coordinator!
+                    if matches!(
+                        req.tool_name.as_str(),
+                        "jarvis_swarm_post" | "jarvis_mission_add_deliverable" | "jarvis_emit_event"
+                    ) {
+                        PolicyDecision::Allow {
+                            source: PolicyAllowSource::TierDefault,
+                            audit_note: Some("Read-only reporting tool allowed in Observe tier".to_string()),
+                        }
+                    } else {
+                        PolicyDecision::Deny {
+                            reason: format!(
+                                "Observe tier blocks control-plane mutation `{}`",
+                                req.tool_name
+                            ),
+                            code: PolicyDenyCode::ObserveTierViolation,
+                        }
+                    }
+                }
+                AutonomyTier::Recommend | AutonomyTier::Execute => PolicyDecision::Allow {
+                    source: PolicyAllowSource::TierDefault,
+                    audit_note: None,
+                },
+            };
+        }
+
+        // Harness RPC actions (Write, Shell, Network, MCP Write)
+        match subject.autonomy_tier {
+            AutonomyTier::Observe => PolicyDecision::Deny {
+                reason: format!(
+                    "Observe tier forbids mutating/executing tool `{}`",
+                    req.tool_name
+                ),
+                code: PolicyDenyCode::ObserveTierViolation,
+            },
+            AutonomyTier::Recommend => PolicyDecision::RequireApproval {
+                reason: req
+                    .harness_reason
+                    .clone()
+                    .unwrap_or_else(|| format!("Approve `{}` ({:?})", req.tool_name, req.category)),
+                risk: req.risk,
+                category: req.category,
+                suggested_scopes: vec![
+                    ApprovalScopeKind::Once,
+                    ApprovalScopeKind::Session,
+                    ApprovalScopeKind::Standing,
+                ],
+            },
+            AutonomyTier::Execute => PolicyDecision::Allow {
+                source: PolicyAllowSource::TierDefault,
+                audit_note: Some("Allowed by Execute autonomy tier within declared scope".to_string()),
+            },
+        }
+    }
+
+    fn effective_harness_permission_mode(&self, subject: &EffectiveCapabilitySpec) -> &'static str {
+        if subject.dry_run || subject.autonomy_tier == AutonomyTier::Observe {
+            return "manual";
+        }
+
+        let has_strict_daemon_guards = !subject.permissions.require_approval_tools.is_empty()
+            || !subject.permissions.denied_tools.is_empty()
+            || subject.permissions.filesystem == FilesystemScope::ReadOnly
+            || (!subject.is_orchestrator()
+                && subject.permissions.execution == ExecutionMode::SandboxOnly);
+
+        if has_strict_daemon_guards {
+            return "manual";
+        }
+
+        match subject.autonomy_tier {
+            AutonomyTier::Observe => "manual",
+            AutonomyTier::Recommend => {
+                if subject.use_assisted_judge {
+                    "assisted"
+                } else {
+                    "manual"
+                }
+            }
+            AutonomyTier::Execute => "allow-all",
+        }
+    }
+
+    async fn record_approval_grant(
+        &self,
+        approval: &ApprovalRecord,
+        decision: &ApprovalDecisionRequest,
+    ) -> Result<Option<StandingRuleRecord>> {
+        let want_standing = decision
+            .scope
+            .as_deref()
+            .or_else(|| decision.grant_rule.as_ref().and_then(|g| g.scope.as_deref()))
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("standing"));
+        let ttl_hours = decision.grant_rule.as_ref().and_then(|g| g.ttl_hours);
+
+        if !decision.approved || (!want_standing && ttl_hours.is_none()) {
+            return Ok(None);
+        }
+
+        let rule = self.db.create_standing_rule(&CreateStandingRuleRequest {
+            agent_id: Some(approval.agent_id.clone()),
+            tool_pattern: approval.tool_name.clone(),
+            category: approval.category,
+            resource_pattern: None,
+            max_risk: approval.risk.unwrap_or(RiskLevel::Medium),
+            enabled: true,
+            note: decision
+                .note
+                .clone()
+                .or_else(|| Some(format!("Granted from approval {}", approval.id))),
+            ttl_hours,
+            expires_at: None,
+        })?;
+        Ok(Some(rule))
+    }
+
+    async fn list_standing_rules(
+        &self,
+        agent_id: Option<&str>,
+    ) -> Result<Vec<StandingRuleRecord>> {
+        self.db.list_standing_rules(agent_id, false)
+    }
+}
+
+fn matches_tool_list(patterns: &[String], tool_name: &str) -> bool {
+    patterns.iter().any(|p| {
+        glob_matches(p, tool_name)
+            || (tool_name == "jarvis_send_teams_notification"
+                && p.eq_ignore_ascii_case("teams_post_message"))
+            || (tool_name == "teams_post_message"
+                && p.eq_ignore_ascii_case("jarvis_send_teams_notification"))
+    })
+}
+
+fn extract_mcp_server_name(tool_name: &str, target_resource: Option<&str>) -> Option<String> {
+    if let Some(res) = target_resource.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = res.strip_prefix("mcp:") {
+            return rest.split(':').next().map(str::to_string);
+        }
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp:") {
+        return rest.split(':').next().map(str::to_string);
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        let server = rest.split("__").next().unwrap_or_default();
+        if !server.is_empty() {
+            return Some(server.to_string());
+        }
+    }
+    if let Some((prefix, _)) = tool_name.split_once("__") {
+        if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("mcp") {
+            return Some(prefix.to_string());
+        }
+    }
+    if let Some(res) = target_resource.map(str::trim).filter(|s| !s.is_empty()) {
+        if !res.contains('/') && !res.contains('\\') && !res.contains(' ') {
+            return Some(res.to_string());
+        }
+    }
+    None
+}
