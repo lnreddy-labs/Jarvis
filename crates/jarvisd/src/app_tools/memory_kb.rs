@@ -1,0 +1,525 @@
+use super::{emit_ui_refresh, opt_bool, opt_str, opt_usize, spec, truncate_str, AppToolContext};
+use crate::harness::HarnessCustomToolSpec;
+use crate::runtime::AgentRuntime;
+use crate::workforce::resolve_for_agent;
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
+    vec![
+        spec(
+            "jarvis_memory_search",
+            "Search Memory & Knowledge Base",
+            "Fast unified recall across both atomic SQLite memories (user preferences, facts, conventions, and Layer-3 specialist state `agent:<id>`) AND the Personal Knowledge Base (LLM Wiki pages including `wiki/playbooks/` & raw sources). Call this before answering questions about the user's preferences, projects, people, or past decisions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search keywords or phrase. Omit or leave empty to list recent atomic memories."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "Optional memory scope filter (e.g. 'global', 'jarvis', 'agent:<id>', or a specific agent ID)."
+                    },
+                    "include_kb": {
+                        "type": "boolean",
+                        "description": "Also search Personal Knowledge Base wiki/raw pages (default true)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max results per source (default 12, max 50)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_memory_save",
+            "Save Atomic Memory",
+            "Persist a concise, durable user preference, personal fact, convention, or specialist operational cursor in SQLite memory (global/user facts are automatically mirrored into `wiki/preferences/remembered-facts.md` and `index.md`). Specialists default to their own `agent:<id>` scope. Use clean namespaced keys and update existing keys instead of duplicating. Never store secrets or one-off noise.",
+            json!({
+                "type": "object",
+                "required": ["key", "value"],
+                "properties": {
+                    "key": { "type": "string", "description": "Stable concise key (e.g. 'pref.code_style', 'user.timezone')." },
+                    "value": { "type": "string", "description": "Concise, self-contained factual statement." },
+                    "scope": {
+                        "type": "string",
+                        "description": "Memory scope (default 'global' for Jarvis, or 'agent:<id>' for specialists)."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_memory_delete",
+            "Delete Atomic Memory",
+            "Delete an obsolete or retracted atomic memory by `id` or by `key` (+ optional `scope`, default 'global' for Jarvis or 'agent:<id>' for specialists).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Memory record UUID." },
+                    "key": { "type": "string", "description": "Memory key to delete when id is not provided." },
+                    "scope": { "type": "string", "description": "Memory scope when deleting by key." }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_kb_overview",
+            "Knowledge Base Overview",
+            "Inspect the Personal Knowledge Base (LLM Wiki) catalog, graph statistics (wiki/raw counts, playbooks count, links, orphans, broken links), `index.md`, and optionally filter by `category` (including Layer-3 `playbooks`) or include recent `log.md` entries / `SCHEMA.md`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Optional category filter (e.g. 'playbooks', 'projects', 'preferences', 'concepts', 'entities', 'syntheses')."
+                    },
+                    "include_index": { "type": "boolean", "description": "Include index.md contents (default true)." },
+                    "include_log_tail": { "type": "boolean", "description": "Include recent log.md entries (default false)." },
+                    "include_schema": { "type": "boolean", "description": "Include SCHEMA.md conventions (default false)." }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_kb_read",
+            "Read Knowledge Base Page",
+            "Read a Markdown page from the Personal Knowledge Base (e.g. `wiki/projects/jarvis.md`, `wiki/preferences/work-style.md`, `wiki/playbooks/<agent_id>.md`, `raw/...`, `index.md`, `SCHEMA.md`) along with its metadata, outbound `[[wikilinks]]`, and backlinks.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path inside the Knowledge Base." }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_kb_write",
+            "Write Knowledge Base Wiki Page",
+            "Create or update a structured Markdown wiki page under `wiki/` (categories: `wiki/preferences/`, `wiki/projects/`, `wiki/entities/`, `wiki/concepts/`, `wiki/syntheses/`, and Layer-3 specialist playbooks `wiki/playbooks/<agent_id>.md`). Automatically validates `raw/` immutability, enforces specialist memory write scopes, rebuilds `index.md`, appends to `log.md`, and reports any broken `[[wikilinks]]`. Always include YAML frontmatter (`title`, `summary`, `tags`, `updated`) and cross-link related pages with `[[wikilinks]]`.",
+            json!({
+                "type": "object",
+                "required": ["path", "content"],
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative wiki path (e.g. 'wiki/projects/jarvis.md', 'wiki/preferences/work-style.md', or 'wiki/playbooks/<agent_id>.md')."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full Markdown content starting with YAML frontmatter (`title`, `summary`, `tags`, `updated`)."
+                    },
+                    "log_note": {
+                        "type": "string",
+                        "description": "Short reason for this creation/update recorded in log.md."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_kb_ingest",
+            "Ingest Raw Source into Knowledge Base",
+            "Save a long-form user note, article, meeting transcript, or spec as an immutable raw source under `raw/YYYY-MM-DD-slug.md` (rebuilds `index.md` and logs to `log.md`). After ingesting, compile the key takeaways into interlinked `wiki/` pages with `jarvis_kb_write`.",
+            json!({
+                "type": "object",
+                "required": ["title", "content"],
+                "properties": {
+                    "title": { "type": "string", "description": "Clear title for the raw source." },
+                    "content": { "type": "string", "description": "Verbatim source text/notes to preserve." },
+                    "source": { "type": "string", "description": "Optional URL, filename, or origin label." }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_kb_lint",
+            "Lint Knowledge Base Health",
+            "Run a structural health audit on the Personal Knowledge Base (including Layer-3 `wiki/playbooks/`) to detect broken `[[wikilinks]]`, orphan pages, stub pages, and uncompiled `raw/` sources.",
+            json!({ "type": "object", "properties": {} }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_kb_delete",
+            "Delete Knowledge Base Page",
+            "Delete an obsolete page from the Personal Knowledge Base (protects `SCHEMA.md`, `index.md`, and `log.md`), rebuilds `index.md`, and logs the removal. Always requires explicit user approval.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path of the page to delete." }
+                }
+            }),
+            true,
+            false,
+        ),
+    ]
+}
+
+fn default_write_scope_for_ctx(rt: &AgentRuntime, ctx: &AppToolContext) -> String {
+    if ctx.agent_id == "jarvis" {
+        return "global".to_string();
+    }
+    if let Ok(agent) = rt.get_agent(&ctx.agent_id) {
+        if let Some(ws) = agent
+            .meta
+            .memory_scope
+            .as_ref()
+            .and_then(|m| m.write_scope.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ws.to_string();
+        }
+    }
+    format!("agent:{}", ctx.agent_id)
+}
+
+pub(crate) fn tool_memory_search(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let query = opt_str(args, "query").unwrap_or("");
+    let scope = opt_str(args, "scope");
+    let include_kb = opt_bool(args, "include_kb").unwrap_or(true);
+    let limit = opt_usize(args, "limit").unwrap_or(12).clamp(1, 50);
+
+    let memories = rt.db.search_memories(query, scope, limit)?;
+    let kb_hits = if include_kb && !query.is_empty() {
+        rt.kb.search(query, limit).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let total = memories.len() + kb_hits.len();
+    Ok(json!({
+        "query": query,
+        "count": total,
+        "memories": memories,
+        "kb_hits": kb_hits,
+        "summary": format!("Found {} memory + {} wiki match(es)", memories.len(), kb_hits.len()),
+    }))
+}
+
+pub(crate) fn tool_memory_save(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let key = opt_str(args, "key").ok_or_else(|| anyhow!("`key` is required"))?;
+    let value = opt_str(args, "value").ok_or_else(|| anyhow!("`value` is required"))?;
+    let default_scope = default_write_scope_for_ctx(rt, ctx);
+    let scope = opt_str(args, "scope").unwrap_or(&default_scope);
+
+    let record = rt.db.upsert_memory_record(scope, key, value)?;
+    // Mirror global/user/workspace memories into Layer 2 remembered-facts; keep specialist
+    // Layer-3 operational keys (`agent:<id>`) isolated in SQLite without polluting user prefs.
+    let mirrored = if scope.starts_with("agent:") || scope.starts_with("mission:") {
+        None
+    } else {
+        let _ = rt.kb.upsert_remembered_fact(scope, key, value);
+        Some("wiki/preferences/remembered-facts.md")
+    };
+    emit_ui_refresh(
+        rt,
+        ctx,
+        "control_plane.memory_updated",
+        json!({ "scope": scope, "key": key }),
+    );
+    Ok(json!({
+        "saved": true,
+        "key": record.key,
+        "scope": record.scope,
+        "record": record,
+        "mirrored_to": mirrored,
+        "summary": format!("Saved memory `{key}` ({scope})"),
+    }))
+}
+
+pub(crate) fn tool_memory_delete(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let deleted = if let Some(id) = opt_str(args, "id") {
+        rt.db.delete_memory(id)?
+    } else if let Some(key) = opt_str(args, "key") {
+        let default_scope = default_write_scope_for_ctx(rt, ctx);
+        let scope = opt_str(args, "scope").unwrap_or(&default_scope);
+        rt.db.delete_memory_by_key(scope, key)?
+    } else {
+        return Err(anyhow!("provide either `id` or `key` to delete a memory"));
+    };
+
+    if deleted {
+        emit_ui_refresh(
+            rt,
+            ctx,
+            "control_plane.memory_updated",
+            json!({ "deleted": true }),
+        );
+    }
+
+    Ok(json!({
+        "deleted": deleted,
+        "summary": if deleted { "Deleted memory entry" } else { "Memory entry not found" },
+    }))
+}
+
+pub(crate) fn tool_kb_overview(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let category_filter = opt_str(args, "category").map(|c| c.to_ascii_lowercase());
+    let include_index = opt_bool(args, "include_index").unwrap_or(true);
+    let include_log_tail = opt_bool(args, "include_log_tail").unwrap_or(false);
+    let include_schema = opt_bool(args, "include_schema").unwrap_or(false);
+
+    let ov = rt.kb.overview()?;
+    let playbooks_count = ov
+        .wiki_pages
+        .iter()
+        .filter(|p| p.category.eq_ignore_ascii_case("playbooks"))
+        .count();
+
+    let wiki_pages: Vec<Value> = ov
+        .wiki_pages
+        .iter()
+        .filter(|p| {
+            category_filter
+                .as_deref()
+                .map(|cat| p.category.eq_ignore_ascii_case(cat))
+                .unwrap_or(true)
+        })
+        .map(|p| {
+            json!({
+                "path": p.path,
+                "slug": p.slug,
+                "title": p.title,
+                "category": p.category,
+                "summary": p.summary,
+                "tags": p.tags,
+                "backlink_count": p.backlink_count,
+                "word_count": p.word_count,
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect();
+    let raw_sources: Vec<Value> = ov
+        .raw_sources
+        .iter()
+        .map(|p| {
+            json!({
+                "path": p.path,
+                "title": p.title,
+                "source": p.source,
+                "word_count": p.word_count,
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect();
+
+    let mut resp = json!({
+        "root_dir": ov.root_dir,
+        "stats": ov.stats,
+        "playbooks_count": playbooks_count,
+        "category_filter": category_filter,
+        "wiki_pages": wiki_pages,
+        "raw_sources": raw_sources,
+        "summary": format!(
+            "{} wiki pages ({} playbooks), {} raw sources, {} links ({} broken)",
+            ov.stats.wiki_count,
+            playbooks_count,
+            ov.stats.raw_count,
+            ov.stats.link_count,
+            ov.stats.broken_link_count
+        ),
+    });
+
+    if include_index {
+        resp["index_md"] = json!(truncate_str(&ov.index_md, 6000));
+    }
+    if include_log_tail {
+        let tail: String = ov
+            .log_md
+            .lines()
+            .rev()
+            .take(50)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        resp["log_tail"] = json!(tail);
+    }
+    if include_schema {
+        resp["schema_md"] = json!(ov.schema_md);
+    }
+    Ok(resp)
+}
+
+pub(crate) fn tool_kb_read(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let path = opt_str(args, "path").ok_or_else(|| anyhow!("`path` is required"))?;
+    let page = rt.kb.read_page(path)?;
+    Ok(json!({
+        "page": page,
+        "summary": format!("Read `{}` ({} words)", page.path, page.word_count),
+    }))
+}
+
+pub(crate) fn tool_kb_write(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let path = opt_str(args, "path").ok_or_else(|| anyhow!("`path` is required"))?;
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("`content` is required"))?;
+    let log_note = opt_str(args, "log_note");
+
+    // Defense-in-depth Layer-2/Layer-3 wiki write scope enforcement for specialists
+    // (mirrors PolicyEngine Stage 1 when tools are executed directly or via tests).
+    if ctx.agent_id != "jarvis" {
+        if let Ok(agent) = rt.get_agent(&ctx.agent_id) {
+            let guardrails = rt.guardrails_config();
+            let spec = resolve_for_agent(
+                &agent,
+                None,
+                None,
+                &[],
+                &[],
+                PathBuf::from(rt.current_default_working_directory()),
+                &guardrails.default_mission_budget,
+                rt.memory_config().proactive_wiki_recall,
+                false,
+            );
+            let normalized = {
+                let p = path.trim().replace('\\', "/");
+                let mut out = if p == "SCHEMA.md" || p.starts_with("wiki/") {
+                    p
+                } else {
+                    format!("wiki/{p}")
+                };
+                if out != "SCHEMA.md" && !out.ends_with(".md") {
+                    out.push_str(".md");
+                }
+                out
+            };
+            if !spec.memory_scope.can_write_wiki_path(&normalized) {
+                return Err(anyhow!(
+                    "memory_scope_violation: specialist `{}` is only permitted to write its own Layer-3 playbook ({:?}) or declared `memory_scope.wiki_write_prefixes`",
+                    ctx.agent_id,
+                    spec.memory_scope.playbook_path
+                ));
+            }
+        }
+    }
+
+    let page = rt.kb.write_wiki_page(path, content, log_note)?;
+    let broken_targets: Vec<&str> = page
+        .outbound_links
+        .iter()
+        .filter(|l| !l.exists)
+        .map(|l| l.raw_target.as_str())
+        .collect();
+
+    emit_ui_refresh(
+        rt,
+        ctx,
+        "control_plane.kb_updated",
+        json!({ "path": page.path, "title": page.title, "category": page.category }),
+    );
+
+    Ok(json!({
+        "saved": true,
+        "path": page.path,
+        "slug": page.slug,
+        "title": page.title,
+        "category": page.category,
+        "word_count": page.word_count,
+        "outbound_links_count": page.outbound_links.len(),
+        "broken_outbound_links": broken_targets,
+        "backlinks": page.backlinks,
+        "summary": format!("Saved KB page `{}` ({} words)", page.path, page.word_count),
+    }))
+}
+
+pub(crate) fn tool_kb_ingest(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let title = opt_str(args, "title").ok_or_else(|| anyhow!("`title` is required"))?;
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("`content` is required"))?;
+    let source = opt_str(args, "source");
+
+    let page = rt.kb.ingest_raw_source(title, source, content)?;
+    emit_ui_refresh(
+        rt,
+        ctx,
+        "control_plane.kb_updated",
+        json!({ "path": page.path, "title": page.title, "layer": "raw" }),
+    );
+    Ok(json!({
+        "ingested": true,
+        "path": page.path,
+        "title": page.title,
+        "word_count": page.word_count,
+        "summary": format!("Ingested raw source `{}`", page.path),
+    }))
+}
+
+pub(crate) fn tool_kb_lint(rt: &Arc<AgentRuntime>) -> Result<Value> {
+    let report = rt.kb.lint()?;
+    Ok(json!({
+        "report": report,
+        "summary": if report.healthy {
+            format!("KB healthy ({} wiki pages)", report.total_wiki_pages)
+        } else {
+            format!(
+                "KB lint: {} broken link(s), {} orphan(s), {} uncompiled raw source(s)",
+                report.broken_links.len(),
+                report.orphan_pages.len(),
+                report.uncompiled_raw_sources.len()
+            )
+        },
+    }))
+}
+
+pub(crate) fn tool_kb_delete(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let path = opt_str(args, "path").ok_or_else(|| anyhow!("`path` is required"))?;
+    let deleted = rt.kb.delete_page(path)?;
+    if !deleted {
+        return Err(anyhow!("knowledge base page `{path}` not found"));
+    }
+    emit_ui_refresh(
+        rt,
+        ctx,
+        "control_plane.kb_updated",
+        json!({ "deleted": path }),
+    );
+    Ok(json!({
+        "deleted": true,
+        "path": path,
+        "summary": format!("Deleted KB page `{path}`"),
+    }))
+}

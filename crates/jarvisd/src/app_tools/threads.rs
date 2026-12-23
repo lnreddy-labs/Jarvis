@@ -1,0 +1,1007 @@
+use super::{
+    emit_ui_refresh, is_active_run_status, normalize_agent_mode, normalize_permission_mode,
+    opt_bool, opt_str, opt_string_vec, opt_usize, spec, truncate_str, AppToolContext,
+};
+use crate::db::CreateThreadOptions;
+use crate::harness::HarnessCustomToolSpec;
+use crate::runtime::AgentRuntime;
+use anyhow::{anyhow, Result};
+use jarvis_core::{BusEvent, EventKind, RunRecord, RunStatus, UpdateThreadRequest};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
+    vec![
+        spec(
+            "jarvis_list_threads",
+            "List Jarvis Threads",
+            "List Jarvis conversation threads with live activity status (which threads currently have active/running/waiting runs, last run status, message count, working directory, permission_mode, agent_mode, enabled MCP servers, and model). Use this to answer what other threads are active.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "active_only": {
+                        "type": "boolean",
+                        "description": "If true, only return threads that currently have an active or waiting run."
+                    },
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Optional agent id filter (e.g. 'jarvis', 'daily-briefing')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of threads to return (default 30, max 100)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_get_thread_messages",
+            "Read Thread Messages",
+            "Read recent messages and tool steps from a specific Jarvis thread so you can review or summarize activity in another thread.",
+            json!({
+                "type": "object",
+                "required": ["thread_id"],
+                "properties": {
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Target thread ID."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Number of most recent messages to return (default 25, max 100)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_manage_thread",
+            "Manage Jarvis Thread",
+            "Create a new thread, update thread settings (title, working_directory, permission_mode, agent_mode, enabled_mcp_servers, model), send a message to wake/instruct another thread, or cancel active runs on a thread. Changing `enabled_mcp_servers` or `permission_mode` requires explicit user approval — never attach disabled/unattached MCP servers or escalate permission modes proactively without the user asking.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "update", "send_message", "cancel"],
+                        "description": "Operation to perform."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Target thread ID. Required for send_message and cancel; defaults to the current thread for update."
+                    },
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Owner agent ID for action='create' (default 'jarvis')."
+                    },
+                    "title": { "type": "string" },
+                    "working_directory": { "type": "string" },
+                    "permission_mode": {
+                        "type": "string",
+                        "enum": ["manual", "assisted", "allow-all"]
+                    },
+                    "agent_mode": {
+                        "type": "string",
+                        "enum": ["interactive", "plan", "autopilot"]
+                    },
+                    "enabled_mcp_servers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of MCP server names enabled for this thread."
+                    },
+                    "model": { "type": "string" },
+                    "message": {
+                        "type": "string",
+                        "description": "Message prompt to post for action='send_message'."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Dry-run flag for action='send_message'."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional reason for action='cancel'."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_delete_thread",
+            "Delete Jarvis Thread",
+            "Permanently delete a Jarvis thread (canceling any active runs and deleting its harness session). Cannot delete the currently executing thread. Always requires explicit user approval.",
+            json!({
+                "type": "object",
+                "required": ["thread_id"],
+                "properties": {
+                    "thread_id": { "type": "string", "description": "Thread ID to delete." }
+                }
+            }),
+            true,
+            false,
+        ),
+    ]
+}
+
+pub(crate) fn observability_specs() -> Vec<HarnessCustomToolSpec> {
+    vec![
+        spec(
+            "jarvis_list_subagents",
+            "Inspect Subagents & Active Runs",
+            "List running or historical subagents (with status, model, tool calls, duration, tokens) plus currently active top-level agent runs across all threads. Pass `subagent_id` to inspect a specific subagent's full prompt, tool calls, and output.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": {
+                        "type": "string",
+                        "description": "Optional subagent record ID to inspect in full detail."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["running", "completed", "failed", "canceled"],
+                        "description": "Optional status filter."
+                    },
+                    "thread_id": { "type": "string", "description": "Optional thread ID filter." },
+                    "run_id": { "type": "string", "description": "Optional parent run ID filter." },
+                    "limit": { "type": "integer", "description": "Max subagent records to return (default 30, max 100)." }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_review_traces",
+            "Review Workflow Traces & Run Audits",
+            "Review recent Jarvis workflow traces (correlated runs, statuses, durations, errors, tool-call summaries) OR pass `run_id` to inspect the full secret-redacted audit bundle for a single run (messages, tool steps, approvals, clarifications, subagents, events).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "If provided, returns the full redacted audit bundle for this specific run ID."
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "Optional trace status filter (e.g. 'failed', 'running', 'completed', 'waiting_approval', 'canceled')."
+                    },
+                    "agent_id": { "type": "string", "description": "Optional agent ID filter." },
+                    "thread_id": { "type": "string", "description": "Optional thread ID filter." },
+                    "limit": { "type": "integer", "description": "Max traces to return when run_id is omitted (default 15, max 50)." }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_manage_run",
+            "Manage Run / Traces",
+            "Cancel an active run, replay a historical run (defaults to dry_run=true), or clean up orphaned trace events.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["cancel", "replay", "cleanup_orphaned_traces"]
+                    },
+                    "run_id": {
+                        "type": "string",
+                        "description": "Target run ID (required for cancel and replay)."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "For replay: whether to replay in safe dry-run mode (default true)."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional cancellation reason for action='cancel'."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_list_pending_gates",
+            "List Pending Approvals & Clarifications",
+            "Inspect human-in-the-loop permission approvals and clarification questions across all Jarvis threads.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pending_only": {
+                        "type": "boolean",
+                        "description": "If true (default), return only pending items; if false, include recent history."
+                    },
+                    "limit": { "type": "integer", "description": "Max items per category (default 30)." }
+                }
+            }),
+            true,
+            true,
+        ),
+    ]
+}
+
+pub(crate) fn tool_list_threads(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let active_only = opt_bool(args, "active_only").unwrap_or(false);
+    let agent_filter = opt_str(args, "agent_id");
+    let limit = opt_usize(args, "limit").unwrap_or(30).clamp(1, 100);
+
+    let threads = rt.db.list_threads()?;
+    let runs = rt.db.list_runs(300).unwrap_or_default();
+    let msg_counts = rt.db.count_messages_by_thread().unwrap_or_default();
+
+    let mut active_run_by_thread: HashMap<String, &RunRecord> = HashMap::new();
+    let mut last_run_by_thread: HashMap<String, &RunRecord> = HashMap::new();
+    for run in &runs {
+        last_run_by_thread.entry(run.thread_id.clone()).or_insert(run);
+        if is_active_run_status(&run.status) {
+            active_run_by_thread
+                .entry(run.thread_id.clone())
+                .or_insert(run);
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut active_other_count = 0usize;
+
+    for t in threads {
+        if let Some(af) = agent_filter {
+            if t.agent_id != af {
+                continue;
+            }
+        }
+        let is_current = t.id == ctx.thread_id;
+        let active_run = active_run_by_thread.get(&t.id).copied();
+        let is_active = active_run.is_some();
+        if is_active && !is_current {
+            active_other_count += 1;
+        }
+        if active_only && !is_active {
+            continue;
+        }
+        let last_run = last_run_by_thread.get(&t.id).copied();
+        items.push(json!({
+            "id": t.id,
+            "title": t.title,
+            "agent_id": t.agent_id,
+            "mission_id": t.mission_id,
+            "is_current_thread": is_current,
+            "is_active": is_active,
+            "message_count": msg_counts.get(&t.id).copied().unwrap_or(0),
+            "working_directory": t.working_directory,
+            "permission_mode": t.permission_mode,
+            "agent_mode": t.agent_mode,
+            "enabled_mcp_servers": t.enabled_mcp_servers,
+            "model": t.model,
+            "updated_at": t.updated_at,
+            "active_run": active_run.map(|r| json!({
+                "id": r.id,
+                "status": r.status.as_str(),
+                "steps_taken": r.steps_taken,
+                "trigger_source": r.trigger_source,
+                "started_at": r.started_at,
+            })),
+            "last_run": last_run.map(|r| json!({
+                "id": r.id,
+                "status": r.status.as_str(),
+                "steps_taken": r.steps_taken,
+                "error": r.error,
+                "started_at": r.started_at,
+                "finished_at": r.finished_at,
+            })),
+        }));
+        if items.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(json!({
+        "current_thread_id": ctx.thread_id,
+        "returned_count": items.len(),
+        "other_active_threads_count": active_other_count,
+        "threads": items,
+        "summary": format!(
+            "{} threads ({} other active)",
+            items.len(),
+            active_other_count
+        ),
+    }))
+}
+
+pub(crate) fn tool_get_thread_messages(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let thread_id = opt_str(args, "thread_id").ok_or_else(|| anyhow!("`thread_id` is required"))?;
+    let limit = opt_usize(args, "limit").unwrap_or(25).clamp(1, 100);
+    let thread = rt
+        .db
+        .get_thread(thread_id)?
+        .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
+    let all_msgs = rt.db.list_messages(thread_id, 200)?;
+    let total = all_msgs.len();
+    let skip = total.saturating_sub(limit);
+    let redact = rt.cfg.security.redact_secrets_in_logs;
+    let messages: Vec<Value> = all_msgs
+        .into_iter()
+        .skip(skip)
+        .map(|m| {
+            let content = if redact {
+                crate::redact::redact_str(&m.content)
+            } else {
+                m.content
+            };
+            json!({
+                "id": m.id,
+                "role": m.role,
+                "tool_name": m.tool_name,
+                "content": truncate_str(&content, 2000),
+                "created_at": m.created_at,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "thread": {
+            "id": thread.id,
+            "title": thread.title,
+            "agent_id": thread.agent_id,
+            "working_directory": thread.working_directory,
+            "permission_mode": thread.permission_mode,
+            "agent_mode": thread.agent_mode,
+            "enabled_mcp_servers": thread.enabled_mcp_servers,
+            "model": thread.model,
+        },
+        "total_messages": total,
+        "messages": messages,
+        "summary": format!("Read {} of {} messages from `{}`", messages.len(), total, thread.title),
+    }))
+}
+
+pub(crate) async fn tool_manage_thread(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let action = opt_str(args, "action").ok_or_else(|| anyhow!("`action` is required"))?;
+
+    match action {
+        "create" => {
+            let agent_id = opt_str(args, "agent_id").unwrap_or("jarvis");
+            let _ = rt.get_agent(agent_id)?;
+            let title = opt_str(args, "title")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "New thread".to_string());
+            let opts = CreateThreadOptions {
+                harness: None,
+                working_directory: opt_str(args, "working_directory").map(|s| s.to_string()),
+                permission_mode: opt_str(args, "permission_mode").map(normalize_permission_mode),
+                agent_mode: opt_str(args, "agent_mode").map(normalize_agent_mode),
+                enabled_mcp_servers: opt_string_vec(args, "enabled_mcp_servers"),
+                model: opt_str(args, "model").map(|s| s.to_string()),
+            };
+            let default_mcp = rt.default_enabled_mcp_names();
+            let thread = rt.db.create_thread_with_options(
+                agent_id,
+                &title,
+                opts,
+                Some(&rt.default_working_directory),
+                &default_mcp,
+            )?;
+            emit_ui_refresh(
+                rt,
+                ctx,
+                "control_plane.thread_created",
+                json!({ "thread_id": thread.id, "title": thread.title }),
+            );
+            Ok(json!({
+                "action": "create",
+                "thread": thread,
+                "summary": format!("Created thread `{}`", title),
+            }))
+        }
+        "update" => {
+            let thread_id = opt_str(args, "thread_id").unwrap_or(&ctx.thread_id);
+            let patch = UpdateThreadRequest {
+                title: opt_str(args, "title").map(|s| s.to_string()),
+                working_directory: opt_str(args, "working_directory").map(|s| s.to_string()),
+                permission_mode: opt_str(args, "permission_mode").map(normalize_permission_mode),
+                agent_mode: opt_str(args, "agent_mode").map(normalize_agent_mode),
+                enabled_mcp_servers: opt_string_vec(args, "enabled_mcp_servers"),
+                model: opt_str(args, "model").map(|s| s.to_string()),
+            };
+            let mode_changed = patch.permission_mode.is_some() || patch.agent_mode.is_some();
+            let updated = rt
+                .db
+                .update_thread(thread_id, &patch)?
+                .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
+            if mode_changed {
+                if let Some(sid) = updated.harness_session_id.as_deref() {
+                    let _ = rt
+                        .harness
+                        .configure_session(
+                            sid,
+                            Some(&updated.permission_mode),
+                            Some(&updated.agent_mode),
+                        )
+                        .await;
+                }
+            }
+            emit_ui_refresh(
+                rt,
+                ctx,
+                "control_plane.thread_updated",
+                json!({ "thread_id": updated.id }),
+            );
+            Ok(json!({
+                "action": "update",
+                "thread": updated,
+                "summary": format!("Updated thread `{}`", updated.title),
+            }))
+        }
+        "send_message" => {
+            let thread_id = opt_str(args, "thread_id")
+                .ok_or_else(|| anyhow!("`thread_id` is required for action='send_message'"))?;
+            if thread_id == ctx.thread_id {
+                return Err(anyhow!(
+                    "cannot recursively send_message to the currently executing thread"
+                ));
+            }
+            let message = opt_str(args, "message")
+                .ok_or_else(|| anyhow!("`message` is required for action='send_message'"))?;
+            let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
+            let run = rt
+                .handle_user_reply_with_correlation(
+                    thread_id,
+                    message,
+                    dry_run,
+                    Vec::new(),
+                    ctx.correlation.next_hop(&ctx.run_id),
+                )
+                .await?;
+            Ok(json!({
+                "action": "send_message",
+                "thread_id": thread_id,
+                "run": run,
+                "summary": format!("Posted message to thread `{thread_id}` (run `{}`)", run.id),
+            }))
+        }
+        "cancel" => {
+            let thread_id = opt_str(args, "thread_id")
+                .ok_or_else(|| anyhow!("`thread_id` is required for action='cancel'"))?;
+            let reason = opt_str(args, "reason").map(|s| s.to_string());
+            let canceled = rt.cancel_thread_runs(thread_id, reason);
+            emit_ui_refresh(
+                rt,
+                ctx,
+                "control_plane.thread_canceled",
+                json!({ "thread_id": thread_id, "canceled_run_ids": canceled }),
+            );
+            Ok(json!({
+                "action": "cancel",
+                "thread_id": thread_id,
+                "canceled_run_ids": canceled,
+                "summary": format!("Canceled {} active run(s) on thread `{thread_id}`", canceled.len()),
+            }))
+        }
+        other => Err(anyhow!("unsupported thread action `{other}`")),
+    }
+}
+
+pub(crate) async fn tool_delete_thread(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let thread_id = opt_str(args, "thread_id").ok_or_else(|| anyhow!("`thread_id` is required"))?;
+    if thread_id == ctx.thread_id {
+        return Err(anyhow!("cannot delete the currently active thread"));
+    }
+    let deleted = rt
+        .delete_thread(thread_id)
+        .await?
+        .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
+    emit_ui_refresh(
+        rt,
+        ctx,
+        "control_plane.thread_deleted",
+        json!({ "thread_id": deleted.id }),
+    );
+    Ok(json!({
+        "deleted": true,
+        "id": deleted.id,
+        "title": deleted.title,
+        "summary": format!("Deleted thread `{}`", deleted.title),
+    }))
+}
+
+pub(crate) fn tool_list_subagents(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    if let Some(sub_id) = opt_str(args, "subagent_id") {
+        let rec = rt
+            .db
+            .get_subagent_run(sub_id)?
+            .ok_or_else(|| anyhow!("subagent `{sub_id}` not found"))?;
+        let tool_calls: Vec<Value> = rec
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                json!({
+                    "tool_call_id": tc.tool_call_id,
+                    "tool_name": tc.tool_name,
+                    "status": tc.status,
+                    "result_preview": tc.result_preview.as_deref().map(|s| truncate_str(s, 500)),
+                    "error": tc.error,
+                    "started_at": tc.started_at,
+                    "finished_at": tc.finished_at,
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "subagent": {
+                "id": rec.id,
+                "subagent_id": rec.subagent_id,
+                "run_id": rec.run_id,
+                "thread_id": rec.thread_id,
+                "name": rec.name,
+                "display_name": rec.display_name,
+                "agent_type": rec.agent_type,
+                "execution_mode": rec.execution_mode,
+                "model": rec.model,
+                "description": rec.description,
+                "prompt": rec.prompt.as_deref().map(|s| truncate_str(s, 2000)),
+                "status": rec.status,
+                "total_tool_calls": rec.total_tool_calls,
+                "total_tokens": rec.total_tokens,
+                "duration_ms": rec.duration_ms,
+                "error": rec.error,
+                "output_text": rec.output_text.as_deref().map(|s| truncate_str(s, 3000)),
+                "tool_calls": tool_calls,
+                "started_at": rec.started_at,
+                "finished_at": rec.finished_at,
+            },
+            "summary": format!("Subagent `{}` ({})", rec.display_name, rec.status),
+        }));
+    }
+
+    let status_filter = opt_str(args, "status");
+    let thread_filter = opt_str(args, "thread_id");
+    let run_filter = opt_str(args, "run_id");
+    let limit = opt_usize(args, "limit").unwrap_or(30).clamp(1, 100);
+
+    let all = rt.db.list_subagent_runs(thread_filter, 120)?;
+    let thread_titles = rt.db.list_thread_titles_map().unwrap_or_default();
+    let mut running_count = 0usize;
+    let mut items = Vec::new();
+    for s in all {
+        if s.status == "running" {
+            running_count += 1;
+        }
+        if let Some(st) = status_filter {
+            if !s.status.eq_ignore_ascii_case(st) {
+                continue;
+            }
+        }
+        if let Some(rid) = run_filter {
+            if s.run_id != rid {
+                continue;
+            }
+        }
+        items.push(json!({
+            "id": s.id,
+            "subagent_id": s.subagent_id,
+            "display_name": s.display_name,
+            "name": s.name,
+            "agent_type": s.agent_type,
+            "status": s.status,
+            "model": s.model,
+            "thread_id": s.thread_id,
+            "thread_title": thread_titles.get(&s.thread_id),
+            "run_id": s.run_id,
+            "description": s.description,
+            "total_tool_calls": s.total_tool_calls,
+            "total_tokens": s.total_tokens,
+            "duration_ms": s.duration_ms,
+            "error": s.error,
+            "started_at": s.started_at,
+            "finished_at": s.finished_at,
+        }));
+        if items.len() >= limit {
+            break;
+        }
+    }
+
+    let active_agent_runs: Vec<Value> = rt
+        .db
+        .list_runs(100)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| is_active_run_status(&r.status))
+        .map(|r| {
+            json!({
+                "run_id": r.id,
+                "agent_id": r.agent_id,
+                "thread_id": r.thread_id,
+                "thread_title": thread_titles.get(&r.thread_id),
+                "status": r.status.as_str(),
+                "trigger_source": r.trigger_source,
+                "steps_taken": r.steps_taken,
+                "started_at": r.started_at,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "running_subagents_count": running_count,
+        "returned_subagents": items.len(),
+        "subagents": items,
+        "active_agent_runs_count": active_agent_runs.len(),
+        "active_agent_runs": active_agent_runs,
+        "summary": format!(
+            "{} running subagent(s), {} active agent run(s)",
+            running_count,
+            active_agent_runs.len()
+        ),
+    }))
+}
+
+pub(crate) fn tool_review_traces(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    if let Some(run_id) = opt_str(args, "run_id") {
+        let bundle = rt
+            .build_run_audit_bundle(run_id)?
+            .ok_or_else(|| anyhow!("run `{run_id}` not found"))?;
+        let messages: Vec<Value> = bundle
+            .messages
+            .into_iter()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                json!({
+                    "role": m.role,
+                    "tool_name": m.tool_name,
+                    "content": truncate_str(&m.content, 1200),
+                    "created_at": m.created_at,
+                })
+            })
+            .collect();
+        let events: Vec<Value> = bundle
+            .events
+            .into_iter()
+            .take(80)
+            .map(|e| {
+                json!({
+                    "topic": e.topic,
+                    "kind": e.kind,
+                    "created_at": e.created_at,
+                    "payload": truncate_str(&e.payload.to_string(), 400),
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "run": bundle.run,
+            "thread": bundle.thread.map(|t| json!({
+                "id": t.id,
+                "title": t.title,
+                "agent_id": t.agent_id,
+                "working_directory": t.working_directory,
+                "permission_mode": t.permission_mode,
+                "agent_mode": t.agent_mode,
+            })),
+            "approvals": bundle.approvals,
+            "clarifications": bundle.clarifications,
+            "subagents": bundle.subagents.into_iter().map(|s| json!({
+                "id": s.id,
+                "display_name": s.display_name,
+                "status": s.status,
+                "total_tool_calls": s.total_tool_calls,
+                "duration_ms": s.duration_ms,
+                "error": s.error,
+            })).collect::<Vec<_>>(),
+            "messages": messages,
+            "events": events,
+            "summary": format!("Audited run `{run_id}` ({})", bundle.run.status.as_str()),
+        }));
+    }
+
+    let status_filter = opt_str(args, "status");
+    let agent_filter = opt_str(args, "agent_id");
+    let thread_filter = opt_str(args, "thread_id");
+    let limit = opt_usize(args, "limit").unwrap_or(15).clamp(1, 50);
+
+    let runs = rt.db.list_runs(150).unwrap_or_default();
+    let events = rt.db.list_events(300).unwrap_or_default();
+    let thread_titles = rt.db.list_thread_titles_map().unwrap_or_default();
+    let agent_names: HashMap<String, String> = rt
+        .list_agent_summaries()
+        .into_iter()
+        .map(|a| (a.id, a.name))
+        .collect();
+
+    let mut run_to_corr: HashMap<String, String> = HashMap::new();
+    let mut grouped: HashMap<String, (Vec<RunRecord>, Vec<BusEvent>)> = HashMap::new();
+    for run in runs {
+        run_to_corr.insert(run.id.clone(), run.correlation_id.clone());
+        grouped
+            .entry(run.correlation_id.clone())
+            .or_insert_with(|| (Vec::new(), Vec::new()))
+            .0
+            .push(run);
+    }
+    for ev in events {
+        let target_corr = ev
+            .run_id
+            .as_deref()
+            .and_then(|rid| run_to_corr.get(rid))
+            .cloned()
+            .unwrap_or_else(|| ev.correlation.correlation_id.clone());
+        grouped
+            .entry(target_corr)
+            .or_insert_with(|| (Vec::new(), Vec::new()))
+            .1
+            .push(ev);
+    }
+
+    let mut traces: Vec<(String, Value)> = Vec::new();
+    for (corr_id, (mut c_runs, mut c_events)) in grouped {
+        c_runs.sort_by_key(|r| r.started_at);
+        c_events.sort_by_key(|e| e.created_at);
+
+        let agent_id = c_runs
+            .first()
+            .map(|r| r.agent_id.clone())
+            .or_else(|| c_events.iter().find_map(|e| e.agent_id.clone()))
+            .unwrap_or_else(|| "system".to_string());
+        let thread_id = c_runs
+            .first()
+            .map(|r| r.thread_id.clone())
+            .or_else(|| c_events.iter().find_map(|e| e.thread_id.clone()));
+
+        if let Some(af) = agent_filter {
+            if agent_id != af {
+                continue;
+            }
+        }
+        if let Some(tf) = thread_filter {
+            if thread_id.as_deref() != Some(tf) {
+                continue;
+            }
+        }
+
+        let status = if c_runs.iter().any(|r| r.status == RunStatus::Failed) {
+            "failed"
+        } else if c_runs.iter().any(|r| r.status == RunStatus::Running) {
+            "running"
+        } else if c_runs.iter().any(|r| r.status == RunStatus::WaitingApproval) {
+            "waiting_approval"
+        } else if c_runs.iter().any(|r| r.status == RunStatus::WaitingInput) {
+            "waiting_input"
+        } else if c_runs.iter().any(|r| r.status == RunStatus::WaitingAuth) {
+            "waiting_auth"
+        } else if c_runs.iter().any(|r| r.status == RunStatus::Canceled) {
+            "canceled"
+        } else {
+            "completed"
+        };
+
+        if let Some(sf) = status_filter {
+            if !status.eq_ignore_ascii_case(sf) {
+                continue;
+            }
+        }
+
+        let started_at = c_runs
+            .first()
+            .map(|r| r.started_at)
+            .into_iter()
+            .chain(c_events.first().map(|e| e.created_at))
+            .min()
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default();
+
+        let duration_ms = if !c_runs.is_empty() {
+            let start = c_runs.iter().map(|r| r.started_at).min();
+            let end = c_runs.iter().filter_map(|r| r.finished_at).max();
+            match (start, end) {
+                (Some(s), Some(e)) => Some((e - s).num_milliseconds().max(0) as u64),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let agent_name = agent_names
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_else(|| agent_id.clone());
+        let title = thread_id
+            .as_deref()
+            .and_then(|tid| thread_titles.get(tid).cloned())
+            .unwrap_or_else(|| format!("{agent_name} trace"));
+
+        let tool_calls: Vec<String> = c_events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::ToolCallStarted))
+            .filter_map(|e| {
+                e.payload
+                    .get("tool_name")
+                    .or_else(|| e.payload.get("tool"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .take(25)
+            .collect();
+
+        let run_summaries: Vec<Value> = c_runs
+            .iter()
+            .map(|r| {
+                json!({
+                    "run_id": r.id,
+                    "agent_id": r.agent_id,
+                    "status": r.status.as_str(),
+                    "trigger_source": r.trigger_source,
+                    "steps_taken": r.steps_taken,
+                    "dry_run": r.dry_run,
+                    "error": r.error,
+                    "started_at": r.started_at,
+                    "finished_at": r.finished_at,
+                })
+            })
+            .collect();
+
+        traces.push((
+            started_at.clone(),
+            json!({
+                "correlation_id": corr_id,
+                "title": title,
+                "agent_id": agent_id,
+                "agent_name": agent_name,
+                "thread_id": thread_id,
+                "status": status,
+                "started_at": started_at,
+                "duration_ms": duration_ms,
+                "run_count": run_summaries.len(),
+                "event_count": c_events.len(),
+                "tools_used": tool_calls,
+                "runs": run_summaries,
+            }),
+        ));
+    }
+
+    traces.sort_by(|a, b| b.0.cmp(&a.0));
+    let out: Vec<Value> = traces.into_iter().take(limit).map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "returned_count": out.len(),
+        "traces": out,
+        "summary": format!("Reviewed {} workflow trace(s)", out.len()),
+    }))
+}
+
+pub(crate) async fn tool_manage_run(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let action = opt_str(args, "action").ok_or_else(|| anyhow!("`action` is required"))?;
+    match action {
+        "cancel" => {
+            let run_id = opt_str(args, "run_id")
+                .ok_or_else(|| anyhow!("`run_id` is required for cancel"))?;
+            let reason = opt_str(args, "reason").map(|s| s.to_string());
+            let canceled = rt.cancel_run(run_id, reason);
+            emit_ui_refresh(
+                rt,
+                ctx,
+                "control_plane.run_canceled",
+                json!({ "run_id": run_id, "canceled_run_ids": canceled }),
+            );
+            Ok(json!({
+                "action": "cancel",
+                "run_id": run_id,
+                "canceled_run_ids": canceled,
+                "summary": format!("Canceled run `{run_id}`"),
+            }))
+        }
+        "replay" => {
+            let run_id = opt_str(args, "run_id")
+                .ok_or_else(|| anyhow!("`run_id` is required for replay"))?;
+            let dry_run = opt_bool(args, "dry_run").unwrap_or(true);
+            let replayed = rt.replay_run(run_id, dry_run).await?;
+            Ok(json!({
+                "action": "replay",
+                "source_run_id": run_id,
+                "dry_run": dry_run,
+                "replayed_run": replayed,
+                "summary": format!("Replayed run `{run_id}` (new run `{}`)", replayed.id),
+            }))
+        }
+        "cleanup_orphaned_traces" => {
+            let deleted = rt.db.cleanup_orphaned_events()?;
+            emit_ui_refresh(
+                rt,
+                ctx,
+                "control_plane.traces_cleaned",
+                json!({ "deleted_events": deleted }),
+            );
+            Ok(json!({
+                "action": "cleanup_orphaned_traces",
+                "deleted_events": deleted,
+                "summary": format!("Cleaned up {deleted} orphaned trace event(s)"),
+            }))
+        }
+        other => Err(anyhow!("unsupported run action `{other}`")),
+    }
+}
+
+pub(crate) fn tool_list_pending_gates(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let pending_only = opt_bool(args, "pending_only").unwrap_or(true);
+    let limit = opt_usize(args, "limit").unwrap_or(30).clamp(1, 100);
+    let thread_titles = rt.db.list_thread_titles_map().unwrap_or_default();
+
+    let approvals: Vec<Value> = rt
+        .db
+        .list_approvals(pending_only)?
+        .into_iter()
+        .take(limit)
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "run_id": a.run_id,
+                "thread_id": a.thread_id,
+                "thread_title": thread_titles.get(&a.thread_id),
+                "agent_id": a.agent_id,
+                "tool_name": a.tool_name,
+                "reason": a.reason,
+                "risk": a.risk,
+                "category": a.category,
+                "status": a.status.as_str(),
+                "created_at": a.created_at,
+                "decided_at": a.decided_at,
+            })
+        })
+        .collect();
+
+    let clarifications: Vec<Value> = rt
+        .db
+        .list_clarifications(pending_only)?
+        .into_iter()
+        .take(limit)
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "run_id": c.run_id,
+                "thread_id": c.thread_id,
+                "thread_title": thread_titles.get(&c.thread_id),
+                "agent_id": c.agent_id,
+                "agent_name": c.agent_name,
+                "question": c.question,
+                "options": c.options,
+                "status": c.status,
+                "answer": c.answer,
+                "created_at": c.created_at,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "pending_only": pending_only,
+        "approvals_count": approvals.len(),
+        "clarifications_count": clarifications.len(),
+        "approvals": approvals,
+        "clarifications": clarifications,
+        "summary": format!(
+            "{} approval(s), {} clarification(s)",
+            approvals.len(),
+            clarifications.len()
+        ),
+    }))
+}

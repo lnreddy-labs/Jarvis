@@ -1,0 +1,1534 @@
+use super::integrations::sync_mcp_on_thread;
+use super::*;
+use crate::bus::EventBus;
+use crate::db::Database;
+use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+use crate::mcp_store::McpStore;
+use crate::wiki::KnowledgeBase;
+use async_trait::async_trait;
+use chrono::Utc;
+use jarvis_core::config::McpServerConfig;
+use jarvis_core::{
+    BudgetBreachInfo, BudgetDimension, HarnessCapabilities, HarnessToolSummary, JarvisConfig,
+    MissionStatus,
+};
+use std::fs;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+struct DummyHarness;
+
+#[async_trait]
+impl AgentHarness for DummyHarness {
+    fn name(&self) -> &str {
+        "copilot"
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            filesystem: false,
+            shell: false,
+            mcp: false,
+            subagents: false,
+            streaming: false,
+            approvals: false,
+            clarifications: false,
+            infinite_sessions: false,
+        }
+    }
+    async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+        Ok(Vec::new())
+    }
+    async fn send_turn(
+        &self,
+        req: HarnessTurnRequest,
+        _tx: mpsc::UnboundedSender<HarnessEvent>,
+    ) -> Result<HarnessTurnResult> {
+        Ok(HarnessTurnResult {
+            session_id: req.session_id,
+            content: "ok".to_string(),
+            reasoning_text: None,
+            already_committed: false,
+            tool_executions: Vec::new(),
+        })
+    }
+    async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+        Ok(())
+    }
+    async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+    async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+        Ok(())
+    }
+    async fn respond_tool_invocation(
+        &self,
+        _: &str,
+        _: bool,
+        _: String,
+        _: Option<String>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+    async fn delete_session(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct TestDir(PathBuf);
+impl TestDir {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!("jarvis-app-tools-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&p).expect("create test temp dir");
+        Self(p)
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_test_runtime() -> (TestDir, Arc<AgentRuntime>, AppToolContext) {
+    let dir = TestDir::new();
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.path().join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.path().join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.path().join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.path().join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.path().join("agents").join("jarvis");
+    fs::create_dir_all(&jarvis_dir).unwrap();
+    let jarvis_md = "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n";
+    fs::write(jarvis_dir.join("AGENT.md"), jarvis_md).unwrap();
+
+    let db = Arc::new(Database::open(&dir.path().join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store =
+        Arc::new(McpStore::load_or_migrate(dir.path().join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.path().join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.path().join("agents")).unwrap();
+    let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+    rt.register_tool_executor(Arc::new(AppToolRegistry::new(Arc::clone(&rt))));
+    let thread = db.create_thread("jarvis", "Main Thread").unwrap();
+    let run = db
+        .create_run("jarvis", &thread.id, "corr-1", "test")
+        .unwrap();
+    let ctx = AppToolContext {
+        agent_id: "jarvis".to_string(),
+        thread_id: thread.id,
+        run_id: run.id,
+        correlation: CorrelationContext::root(),
+    };
+    (dir, rt, ctx)
+}
+
+#[tokio::test]
+async fn automation_lifecycle_and_thread_listing() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // Create automation
+    let created = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "name": "Morning Digest",
+            "description": "Summarize open work every weekday at 9am UTC",
+            "instructions": "# Morning Digest\nReview recent runs and summarize priorities.",
+            "triggers": [
+                { "type": "cron", "expression": "0 9 * * 1-5" },
+                { "type": "manual" }
+            ],
+            "enabled": true
+        }),
+    )
+    .await
+    .expect("create automation");
+    assert_eq!(created["action"], "created");
+    assert_eq!(created["automation"]["id"], "morning-digest");
+    assert_eq!(created["automation"]["enabled"], true);
+
+    // List agents reflects new automation
+    let agents = execute_app_tool(&rt, &ctx, "jarvis_list_agents", &json!({}))
+        .await
+        .expect("list agents");
+    assert_eq!(agents["total_agents"], 2);
+    assert_eq!(agents["automations_count"], 1);
+
+    // Toggle off
+    let toggled = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_toggle_automation",
+        &json!({ "id": "morning-digest", "enabled": false }),
+    )
+    .await
+    .expect("toggle automation");
+    assert_eq!(toggled["automation"]["enabled"], false);
+
+    // Partial update preserves instructions & updates description
+    let updated = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "id": "morning-digest",
+            "description": "Updated weekday digest"
+        }),
+    )
+    .await
+    .expect("update automation");
+    assert_eq!(updated["action"], "updated");
+    assert_eq!(updated["automation"]["description"], "Updated weekday digest");
+    assert!(updated["automation"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("Morning Digest"));
+
+    // Threads list includes current active thread
+    let threads = execute_app_tool(&rt, &ctx, "jarvis_list_threads", &json!({}))
+        .await
+        .expect("list threads");
+    assert_eq!(threads["returned_count"], 1);
+    assert_eq!(threads["threads"][0]["is_current_thread"], true);
+    assert_eq!(threads["threads"][0]["is_active"], true);
+
+    // Delete automation
+    let deleted = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_delete_automation",
+        &json!({ "id": "morning-digest" }),
+    )
+    .await
+    .expect("delete automation");
+    assert_eq!(deleted["deleted"], true);
+}
+
+#[tokio::test]
+async fn mcp_and_memory_kb_lifecycle() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // Add MCP server and attach to current thread
+    let added = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_manage_mcp",
+        &json!({
+            "action": "add",
+            "name": "github",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-github"],
+            "env": { "GITHUB_TOKEN": "${env:GITHUB_TOKEN}", "RAW_SECRET": "super-secret" },
+            "apply_to_current_thread": true
+        }),
+    )
+    .await
+    .expect("add mcp");
+    assert_eq!(added["server"]["name"], "github");
+    assert_eq!(added["server"]["env"]["GITHUB_TOKEN"], "${env:GITHUB_TOKEN}");
+    assert_eq!(added["server"]["env"]["RAW_SECRET"], "[REDACTED]");
+
+    // List MCPs confirms enabled_on_current_thread
+    let listed = execute_app_tool(&rt, &ctx, "jarvis_list_mcps", &json!({}))
+        .await
+        .expect("list mcps");
+    assert_eq!(listed["total_servers"], 1);
+    assert_eq!(listed["servers"][0]["enabled_on_current_thread"], true);
+
+    // Save atomic memory + write KB page + write Layer-3 playbook + unified search
+    let saved = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_memory_save",
+        &json!({
+            "key": "pref.language",
+            "value": "User strongly prefers Rust and concise bullet summaries"
+        }),
+    )
+    .await
+    .expect("save memory");
+    assert_eq!(saved["saved"], true);
+
+    let kb_written = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_kb_write",
+        &json!({
+            "path": "wiki/projects/jarvis-control-plane.md",
+            "content": "---\ntitle: Jarvis Control Plane\nsummary: Local-first AI control plane in Rust\ntags: [rust, jarvis]\n---\n\n# Jarvis Control Plane\n\nBuilt with Rust and [[overview]].\n",
+            "log_note": "documented architecture"
+        }),
+    )
+    .await
+    .expect("kb write");
+    assert_eq!(kb_written["saved"], true);
+    assert_eq!(
+        kb_written["broken_outbound_links"].as_array().unwrap().len(),
+        0
+    );
+
+    // Layer-3 playbook page is categorized under "playbooks"
+    let playbook = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_kb_write",
+        &json!({
+            "path": "wiki/playbooks/vuln-triage.md",
+            "content": "---\ntitle: Vuln Triage Playbook\nsummary: False-positive heuristics for Wiz/ArmorCode\ntags: [playbook, security]\n---\n\n# Vuln Triage Playbook\n\nIgnore dev-only container base image advisories.\n"
+        }),
+    )
+    .await
+    .expect("kb write playbook");
+    assert_eq!(playbook["category"], "playbooks");
+
+    let playbooks_ov = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_kb_overview",
+        &json!({ "category": "playbooks", "include_index": false }),
+    )
+    .await
+    .expect("kb overview playbooks");
+    assert_eq!(playbooks_ov["playbooks_count"], 1);
+    assert_eq!(playbooks_ov["wiki_pages"].as_array().unwrap().len(), 1);
+    assert_eq!(playbooks_ov["wiki_pages"][0]["category"], "playbooks");
+
+    // Multi-word tokenized unified search finds both atomic memory and KB page
+    let hits = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_memory_search",
+        &json!({ "query": "rust preferences", "include_kb": true }),
+    )
+    .await
+    .expect("memory search");
+    assert!(hits["memories"].as_array().unwrap().len() >= 1);
+    assert!(hits["kb_hits"].as_array().unwrap().len() >= 1);
+
+    // Lint passes cleanly
+    let lint = execute_app_tool(&rt, &ctx, "jarvis_kb_lint", &json!({}))
+        .await
+        .expect("kb lint");
+    assert_eq!(lint["report"]["broken_links"].as_array().unwrap().len(), 0);
+
+    // Delete atomic memory by key
+    let del_mem = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_memory_delete",
+        &json!({ "key": "pref.language", "scope": "global" }),
+    )
+    .await
+    .expect("delete memory");
+    assert_eq!(del_mem["deleted"], true);
+}
+
+#[tokio::test]
+async fn control_plane_approval_policy_gates_mcp_and_permission_changes() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    rt.mcp_store
+        .add_server(McpServerConfig {
+            name: "time".to_string(),
+            transport_type: Some("stdio".to_string()),
+            command: "uvx".to_string(),
+            args: vec!["mcp-server-time".to_string()],
+            url: None,
+            headers: HashMap::new(),
+            env: HashMap::new(),
+            cwd: None,
+            tools: Vec::new(),
+            timeout_ms: None,
+            description: None,
+            category: None,
+            enabled: false,
+        })
+        .expect("seed disabled time mcp");
+    rt.mcp_store
+        .add_server(McpServerConfig {
+            name: "fetch".to_string(),
+            transport_type: Some("stdio".to_string()),
+            command: "uvx".to_string(),
+            args: vec!["mcp-server-fetch".to_string()],
+            url: None,
+            headers: HashMap::new(),
+            env: HashMap::new(),
+            cwd: None,
+            tools: Vec::new(),
+            timeout_ms: None,
+            description: None,
+            category: None,
+            enabled: true,
+        })
+        .expect("seed enabled fetch mcp");
+    sync_mcp_on_thread(&rt, &ctx.thread_id, "fetch", true).expect("attach fetch to thread");
+
+    // Read-only listing is never gated
+    assert!(app_tool_approval_reason(&rt, &ctx, "jarvis_list_mcps", &json!({})).is_none());
+
+    // Probing an already-enabled & thread-attached MCP is frictionless
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_mcp",
+        &json!({ "action": "check", "name": "fetch" })
+    )
+    .is_none());
+
+    // Probing a disabled MCP IS gated
+    let check_disabled = app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_mcp",
+        &json!({ "action": "check", "name": "time" }),
+    );
+    assert!(check_disabled.is_some());
+
+    // Toggling, adding, or updating an MCP is ALWAYS gated
+    let toggle_reason = app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_mcp",
+        &json!({
+            "action": "toggle",
+            "name": "time",
+            "enabled": true,
+            "apply_to_current_thread": true
+        }),
+    )
+    .expect("toggle must require approval");
+    assert!(toggle_reason.contains("Enable MCP server `time`"));
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_mcp",
+        &json!({ "action": "add", "name": "new-srv", "command": "npx" })
+    )
+    .is_some());
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_mcp",
+        &json!({ "action": "update", "name": "fetch", "description": "updated" })
+    )
+    .is_some());
+
+    // Thread rename is frictionless, but attaching MCPs or changing permission_mode is gated
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_thread",
+        &json!({ "action": "update", "title": "Renamed Thread" })
+    )
+    .is_none());
+    let attach_reason = app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_thread",
+        &json!({ "action": "update", "enabled_mcp_servers": ["fetch", "time"] }),
+    )
+    .expect("attaching mcp via manage_thread must require approval");
+    assert!(attach_reason.contains("time"));
+
+    let perm_reason = app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_manage_thread",
+        &json!({ "action": "update", "permission_mode": "allow-all" }),
+    )
+    .expect("changing permission_mode must require approval");
+    assert!(perm_reason.contains("allow-all"));
+
+    // Destructive deletes remain gated
+    for (tool, args) in [
+        ("jarvis_delete_mcp", json!({ "name": "time" })),
+        ("jarvis_delete_thread", json!({ "thread_id": "t-1" })),
+        ("jarvis_delete_automation", json!({ "id": "a-1" })),
+        ("jarvis_kb_delete", json!({ "path": "wiki/x.md" })),
+    ] {
+        assert!(
+            app_tool_approval_reason(&rt, &ctx, tool, &args).is_some(),
+            "{tool} must require approval"
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_app_tool_approval_gate_blocks_reject_and_runs_approve() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    rt.mcp_store
+        .add_server(McpServerConfig {
+            name: "time".to_string(),
+            transport_type: Some("stdio".to_string()),
+            command: "uvx".to_string(),
+            args: vec!["mcp-server-time".to_string()],
+            url: None,
+            headers: HashMap::new(),
+            env: HashMap::new(),
+            cwd: None,
+            tools: Vec::new(),
+            timeout_ms: None,
+            description: None,
+            category: None,
+            enabled: false,
+        })
+        .expect("seed disabled time mcp");
+
+    // 1. Rejection leaves `time` disabled and returns explicit rejection error to LLM
+    let rt_call = Arc::clone(&rt);
+    let ctx_call = crate::execution::ports::AppToolCallContext::from(&ctx);
+    let reject_task = tokio::spawn(async move {
+        rt_call
+            .execute_harness_app_tool(
+                &ctx_call,
+                "jarvis_manage_mcp",
+                &json!({
+                    "action": "toggle",
+                    "name": "time",
+                    "enabled": true,
+                    "apply_to_current_thread": true
+                }),
+                1,
+            )
+            .await
+    });
+
+    let mut approval_id = None;
+    for _ in 0..40 {
+        let pending = rt.db.list_approvals(true).unwrap();
+        if let Some(a) = pending.first() {
+            approval_id = Some(a.id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let aid = approval_id.expect("approval should be created for toggle");
+    rt.resolve_approval(&aid, false, "once", Some("Keep time off".to_string()))
+        .await
+        .expect("reject approval");
+
+    let (ok, text, err) = reject_task.await.expect("join reject task");
+    assert!(!ok);
+    assert!(text.contains("Rejected by user"));
+    assert!(text.contains("Keep time off"));
+    assert_eq!(err.as_deref(), Some("Rejected by user"));
+    assert!(
+        !rt.mcp_store.get("time").unwrap().enabled,
+        "time MCP must remain disabled after rejection"
+    );
+
+    // 2. Approval enables `time` and attaches it to the thread
+    let rt_call2 = Arc::clone(&rt);
+    let ctx_call2 = crate::execution::ports::AppToolCallContext::from(&ctx);
+    let approve_task = tokio::spawn(async move {
+        rt_call2
+            .execute_harness_app_tool(
+                &ctx_call2,
+                "jarvis_manage_mcp",
+                &json!({
+                    "action": "toggle",
+                    "name": "time",
+                    "enabled": true,
+                    "apply_to_current_thread": true
+                }),
+                2,
+            )
+            .await
+    });
+
+    let mut approval_id2 = None;
+    for _ in 0..40 {
+        let pending = rt.db.list_approvals(true).unwrap();
+        if let Some(a) = pending.first() {
+            approval_id2 = Some(a.id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let aid2 = approval_id2.expect("second approval should be created");
+    rt.resolve_approval(&aid2, true, "once", None)
+        .await
+        .expect("approve approval");
+
+    let (ok2, text2, err2) = approve_task.await.expect("join approve task");
+    assert!(ok2, "expected approval execution to succeed, got: {text2}");
+    assert!(err2.is_none());
+    assert!(
+        rt.mcp_store.get("time").unwrap().enabled,
+        "time MCP should be enabled after approval"
+    );
+    let thread = rt.db.get_thread(&ctx.thread_id).unwrap().unwrap();
+    assert!(thread.enabled_mcp_servers.iter().any(|m| m == "time"));
+}
+
+#[tokio::test]
+async fn teams_notification_tool_gates_approval_and_posts_adaptive_card() {
+    use axum::{routing::post, Json, Router};
+    use tokio::sync::Mutex as TokioMutex;
+
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // 1. Approval gating is enforced by default
+    let reason = app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_send_teams_notification",
+        &json!({
+            "title": "Deploy Ready",
+            "summary": "Release v1.2 passed all checks."
+        }),
+    )
+    .expect("Teams notification must require approval by default");
+    assert!(reason.contains("Deploy Ready"));
+    assert!(reason.contains("Release v1.2"));
+
+    // 2. Unconfigured webhook returns a clear actionable error
+    let err = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_send_teams_notification",
+        &json!({
+            "title": "Deploy Ready",
+            "summary": "Release v1.2 passed all checks."
+        }),
+    )
+    .await
+    .expect_err("should fail cleanly when TEAMS_WEBHOOK_URL is not configured");
+    assert!(err.to_string().contains("TEAMS_WEBHOOK_URL"));
+
+    // 3. Spin up a local mock Teams webhook receiver
+    let captured: Arc<TokioMutex<Option<Value>>> = Arc::new(TokioMutex::new(None));
+    let captured_clone = Arc::clone(&captured);
+    let app = Router::new().route(
+        "/webhook",
+        post(move |Json(payload): Json<Value>| {
+            let captured = Arc::clone(&captured_clone);
+            async move {
+                *captured.lock().await = Some(payload);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock webhook listener");
+    let addr = listener.local_addr().expect("mock webhook addr");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let webhook_url = format!("http://{addr}/webhook");
+    rt.secrets
+        .set_secret("TEAMS_WEBHOOK_URL", &webhook_url, "notifications", "test webhook")
+        .expect("store test webhook in secret store");
+
+    // 4. jarvis_system_status reports teams_webhook_configured = true without leaking URL
+    let status = execute_app_tool(&rt, &ctx, "jarvis_system_status", &json!({}))
+        .await
+        .expect("system status");
+    assert_eq!(status["notifications"]["teams_webhook_configured"], true);
+    assert!(!status.to_string().contains(&webhook_url));
+
+    // 5. Executing jarvis_send_teams_notification posts an Adaptive Card v1.4 payload
+    let out = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_send_teams_notification",
+        &json!({
+            "title": "Deploy Ready",
+            "summary": "Release v1.2 passed all checks.",
+            "severity": "success",
+            "facts": [
+                { "title": "Env", "value": "Staging" }
+            ]
+        }),
+    )
+    .await
+    .expect("send teams notification should succeed");
+
+    assert_eq!(out["sent"], true);
+    assert_eq!(out["format"], "adaptive_card");
+    assert!(!out.to_string().contains(&webhook_url));
+
+    let posted = captured
+        .lock()
+        .await
+        .clone()
+        .expect("mock webhook should have received payload");
+    let card = &posted["attachments"][0]["content"];
+    assert_eq!(card["type"], "AdaptiveCard");
+    assert_eq!(card["version"], "1.4");
+    assert_eq!(card["body"][0]["text"], "Deploy Ready");
+    assert_eq!(card["body"][0]["color"], "good");
+    assert_eq!(card["body"][1]["text"], "Release v1.2 passed all checks.");
+    assert_eq!(card["body"][2]["facts"][0]["title"], "Env");
+    assert_eq!(card["body"][2]["facts"][0]["value"], "Staging");
+    assert_eq!(card["actions"][0]["type"], "Action.OpenUrl");
+    assert!(card["actions"][0]["url"]
+        .as_str()
+        .unwrap_or("")
+        .contains(&ctx.thread_id));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn swarm_app_tools_create_add_post_read_and_stop_lifecycle() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    let created = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_create",
+        &json!({
+            "title": "Test Swarm",
+            "goal": "Ship parallel modules"
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_create");
+    let swarm_id = created["swarm"]["id"]
+        .as_str()
+        .expect("swarm id")
+        .to_string();
+    assert_eq!(created["swarm"]["title"], "Test Swarm");
+    assert_eq!(created["messages"].as_array().unwrap().len(), 1);
+
+    let added = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_add_worker",
+        &json!({
+            "swarm_id": swarm_id,
+            "roster_name": "Backend",
+            "role": "Backend Dev",
+            "workspace_mode": "inherit",
+            "brief": "Implement API routes"
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_add_worker");
+    let worker_id = added["worker"]["id"]
+        .as_str()
+        .expect("worker id")
+        .to_string();
+    assert_eq!(added["worker"]["roster_name"], "backend");
+
+    let posted = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_post",
+        &json!({
+            "swarm_id": swarm_id,
+            "sender": "coordinator",
+            "content": "@backend prioritize tests",
+            "kind": "update"
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_post");
+    assert!(posted["message"]["seq"].as_i64().unwrap() >= 3);
+
+    let board = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_read_board",
+        &json!({
+            "swarm_id": swarm_id,
+            "since_seq": 1
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_read_board");
+    assert!(board["messages"].as_array().unwrap().len() >= 2);
+    assert_eq!(board["swarm"]["workers"].as_array().unwrap().len(), 1);
+
+    let stopped = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_stop_worker",
+        &json!({
+            "swarm_id": swarm_id,
+            "worker_id": worker_id
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_stop_worker");
+    assert_eq!(stopped["worker"]["status"], "stopped");
+}
+
+#[tokio::test]
+async fn swarm_read_worker_and_update_status_tools() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    let created = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_create",
+        &json!({
+            "title": "Deep Inspection Swarm",
+            "goal": "Verify worker transcript reading and completion"
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_create");
+    let swarm_id = created["swarm"]["id"]
+        .as_str()
+        .expect("swarm id")
+        .to_string();
+
+    let worker_thread = rt
+        .db
+        .create_thread("jarvis", "[Swarm] Deep Inspection · @analyst")
+        .expect("worker thread");
+    let worker = rt
+        .db
+        .add_swarm_worker(
+            &swarm_id,
+            "analyst",
+            "jarvis",
+            "Code Analyst",
+            None,
+            "inherit",
+            None,
+            &worker_thread.id,
+        )
+        .expect("add worker");
+
+    rt.db
+        .append_message(
+            &worker.thread_id,
+            "tool",
+            "read 120 lines",
+            Some("read_file".to_string()),
+            Some(json!({ "path": "crates/jarvisd/src/swarm.rs", "success": true })),
+        )
+        .expect("append tool msg");
+    rt.db
+        .append_message_with_agent(
+            &worker.thread_id,
+            "assistant",
+            "[done] Verified all swarm invariants.",
+            Some("jarvis".to_string()),
+            Some("Checked DB schema and wakeup flow.".to_string()),
+            None,
+            None,
+        )
+        .expect("append assistant msg");
+
+    let inspected = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_read_worker",
+        &json!({
+            "swarm_id": swarm_id,
+            "worker": "@analyst",
+            "limit": 20
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_read_worker");
+
+    assert_eq!(inspected["worker"]["roster_name"], "analyst");
+    assert_eq!(inspected["worker"]["role"], "Code Analyst");
+    assert_eq!(inspected["worker"]["thread_id"], worker.thread_id);
+    let msgs = inspected["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_calls"][0]["tool_name"], "read_file");
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["content"], "[done] Verified all swarm invariants.");
+    assert_eq!(
+        msgs[1]["reasoning_text"],
+        "Checked DB schema and wakeup flow."
+    );
+
+    let updated = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_update_status",
+        &json!({
+            "swarm_id": swarm_id,
+            "status": "completed"
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_update_status");
+    assert_eq!(updated["swarm"]["status"], "completed");
+
+    let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
+    let jarvis_specs = harness_specs_for_agent(&jarvis_agent);
+    let jarvis_tools: Vec<String> = jarvis_specs.iter().map(|s| s.name.clone()).collect();
+    assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_read_worker"));
+    assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
+    assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_worktree_diff"));
+    assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_merge_worktree"));
+    assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_set_worker_model"));
+    let merge_spec = jarvis_specs
+        .iter()
+        .find(|s| s.name == "jarvis_swarm_merge_worktree")
+        .expect("merge spec");
+    assert!(
+        !merge_spec.skip_permission,
+        "merge tool must require permission"
+    );
+
+    let switched = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_swarm_set_worker_model",
+        &json!({
+            "swarm_id": swarm_id,
+            "worker": "@analyst",
+            "model": "claude-sonnet-4.5",
+            "reason": "better code review"
+        }),
+    )
+    .await
+    .expect("jarvis_swarm_set_worker_model");
+    assert_eq!(switched["worker"]["model"], "claude-sonnet-4.5");
+
+    let mut worker_agent = jarvis_agent.clone();
+    worker_agent.meta.id = "specialist-reviewer".to_string();
+    worker_agent.meta.tools.clear();
+    let worker_tools: Vec<String> = harness_specs_for_agent(&worker_agent)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(worker_tools.iter().any(|t| t == "jarvis_swarm_read_worker"));
+    assert!(worker_tools.iter().any(|t| t == "jarvis_swarm_worktree_diff"));
+    assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
+    assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_merge_worktree"));
+    assert!(!worker_tools.iter().any(|t| t == "jarvis_swarm_set_worker_model"));
+}
+
+#[tokio::test]
+async fn task_tools_lifecycle_and_visibility() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    let created = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_create_tasks",
+        &json!({
+            "tasks": [
+                {
+                    "title": "Finalize Q4 budget",
+                    "priority": "high",
+                    "due_at": "2026-12-25",
+                    "project": "Finance",
+                    "tags": ["budget"]
+                },
+                {
+                    "title": "Buy coffee beans",
+                    "priority": "low"
+                }
+            ]
+        }),
+    )
+    .await
+    .expect("bulk jarvis_create_tasks");
+    assert_eq!(created["count"], 2);
+    assert_eq!(created["created"][0]["source_thread_id"], ctx.thread_id);
+
+    let single = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_create_tasks",
+        &json!({
+            "title": "Call dentist",
+            "priority": "medium"
+        }),
+    )
+    .await
+    .expect("single jarvis_create_tasks");
+    assert_eq!(single["count"], 1);
+
+    let listed = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_list_tasks",
+        &json!({ "status": "open" }),
+    )
+    .await
+    .expect("jarvis_list_tasks");
+    assert_eq!(listed["summary"]["open"], 3);
+    assert_eq!(listed["summary"]["no_due_date"], 2);
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 3);
+
+    let updated = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_update_task",
+        &json!({
+            "id_or_title": "Q4 budget",
+            "status": "in_progress",
+            "snooze_minutes": 45
+        }),
+    )
+    .await
+    .expect("jarvis_update_task");
+    assert_eq!(updated["task"]["status"], "in_progress");
+    assert!(updated["task"]["remind_at"].is_string());
+
+    let deleted = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_delete_task",
+        &json!({ "id_or_title": "Buy coffee beans" }),
+    )
+    .await
+    .expect("jarvis_delete_task");
+    assert_eq!(deleted["deleted"], true);
+
+    let after_delete = execute_app_tool(&rt, &ctx, "jarvis_list_tasks", &json!({}))
+        .await
+        .expect("list after delete");
+    assert_eq!(after_delete["summary"]["open"], 2);
+
+    let jarvis_agent = rt.get_agent("jarvis").expect("jarvis");
+    let jarvis_tools: Vec<String> = harness_specs_for_agent(&jarvis_agent)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    for name in [
+        "jarvis_create_tasks",
+        "jarvis_list_tasks",
+        "jarvis_update_task",
+        "jarvis_delete_task",
+    ] {
+        assert!(jarvis_tools.iter().any(|t| t == name), "missing {name}");
+    }
+
+    let mut specialist = jarvis_agent.clone();
+    specialist.meta.id = "daily-briefing".to_string();
+    specialist.meta.tools.clear();
+    let specialist_tools: Vec<String> = harness_specs_for_agent(&specialist)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(specialist_tools.iter().any(|t| t == "jarvis_list_tasks"));
+    assert!(!specialist_tools.iter().any(|t| t == "jarvis_delete_task"));
+}
+
+#[tokio::test]
+async fn emit_event_validates_topics_matches_subscribers_and_enforces_hops() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    let jarvis_agent = rt.get_agent("jarvis").expect("jarvis");
+    assert!(harness_specs_for_agent(&jarvis_agent)
+        .iter()
+        .any(|s| s.name == "jarvis_emit_event" && s.skip_permission));
+    let mut specialist = jarvis_agent.clone();
+    specialist.meta.id = "watcher".to_string();
+    specialist.meta.tools.clear();
+    assert!(harness_specs_for_agent(&specialist)
+        .iter()
+        .any(|s| s.name == "jarvis_emit_event"));
+
+    let _ = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "id": "oncall-responder",
+            "name": "OnCall Responder",
+            "description": "Handles prod alerts",
+            "instructions": "Investigate prod alerts",
+            "triggers": [{ "type": "event", "topic": "alert.prod.*" }],
+            "enabled": true
+        }),
+    )
+    .await
+    .expect("create oncall-responder");
+
+    let _ = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "id": "paused-responder",
+            "name": "Paused Responder",
+            "description": "Disabled subscriber",
+            "instructions": "Should not match",
+            "triggers": [{ "type": "event", "topic": "alert.**" }],
+            "enabled": false
+        }),
+    )
+    .await
+    .expect("create paused-responder");
+
+    let emitted = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_emit_event",
+        &json!({
+            "topic": " Alert.Prod.Anomaly ",
+            "summary": "p99 latency spiked above 2s",
+            "external_id": "inc-404",
+            "payload": { "severity": "sev1" }
+        }),
+    )
+    .await
+    .expect("emit custom event");
+    assert_eq!(emitted["emitted"], true);
+    assert_eq!(emitted["topic"], "alert.prod.anomaly");
+    assert_eq!(emitted["matched_agents"], json!(["oncall-responder"]));
+    let event_id = emitted["event_id"].as_str().expect("event_id");
+
+    let stored = rt
+        .db
+        .list_events(20)
+        .expect("list events")
+        .into_iter()
+        .find(|e| e.id == event_id)
+        .expect("persisted event");
+    assert_eq!(stored.topic, "alert.prod.anomaly");
+    assert_eq!(stored.payload["severity"], "sev1");
+    assert_eq!(stored.payload["external_id"], "inc-404");
+    assert_eq!(stored.payload["summary"], "p99 latency spiked above 2s");
+
+    for bad_topic in [
+        "control_plane.foo",
+        "swarm.x",
+        "task.created",
+        "agent.coder.completed",
+        "thread.updated",
+        "approval.requested",
+        "clarification.asked",
+        "bad topic!",
+        "..leading",
+    ] {
+        let err = execute_app_tool(
+            &rt,
+            &ctx,
+            "jarvis_emit_event",
+            &json!({ "topic": bad_topic }),
+        )
+        .await
+        .expect_err(&format!("expected error for `{bad_topic}`"));
+        assert!(!err.to_string().is_empty());
+    }
+
+    let mut hop_ctx = ctx.clone();
+    hop_ctx.correlation.hop_count = rt.guardrails_config().max_event_hops;
+    let hop_err = execute_app_tool(
+        &rt,
+        &hop_ctx,
+        "jarvis_emit_event",
+        &json!({ "topic": "alert.prod.loop" }),
+    )
+    .await
+    .expect_err("hop limit must be enforced");
+    assert!(hop_err.to_string().contains("max_event_hops"));
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2B Tests: 7 Mission Tools, Anti-Sprawl, Guided Workforce, PolicyEngine
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mission_tools_full_lifecycle_and_idempotency() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // Verify all 7 jarvis_mission_* tools are registered for Jarvis
+    let jarvis = rt.get_agent("jarvis").unwrap();
+    let specs = harness_specs_for_agent(&jarvis);
+    for tool in [
+        "jarvis_mission_create",
+        "jarvis_mission_get",
+        "jarvis_mission_list",
+        "jarvis_mission_resume",
+        "jarvis_mission_cancel",
+        "jarvis_mission_complete",
+        "jarvis_mission_record_deliverable",
+    ] {
+        assert!(
+            specs.iter().any(|s| s.name == tool),
+            "missing mission tool `{tool}`"
+        );
+    }
+
+    // 1. Create mission with budget_profile + idempotency_key
+    let created = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({
+            "title": "Security Audit",
+            "goal": "Audit API auth middleware and produce report",
+            "budget_profile": "quick",
+            "autonomy_tier": "recommend",
+            "idempotency_key": "audit-2026-12-23"
+        }),
+    )
+    .await
+    .expect("create mission");
+    assert_eq!(created["deduplicated"], false);
+    assert_eq!(created["mission"]["status"], "running");
+    assert_eq!(created["mission"]["budget"]["profile"], "quick");
+    assert_eq!(created["mission"]["budget"]["max_tool_calls"], 20);
+    let mission_id = created["mission"]["id"].as_str().unwrap().to_string();
+
+    // 2. Duplicate create with same idempotency_key deduplicates
+    let dedup = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({
+            "title": "Security Audit",
+            "goal": "Audit API auth middleware and produce report",
+            "idempotency_key": "audit-2026-12-23"
+        }),
+    )
+    .await
+    .expect("dedup create mission");
+    assert_eq!(dedup["deduplicated"], true);
+    assert_eq!(dedup["mission"]["id"], mission_id);
+
+    // 3. Record deliverable
+    let del = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_record_deliverable",
+        &json!({
+            "mission_id": mission_id,
+            "title": "Auth Findings Report",
+            "kind": "markdown_report",
+            "summary": "Zero critical auth issues found",
+            "content": "# Auth Audit\n\nAll endpoints enforce bearer auth."
+        }),
+    )
+    .await
+    .expect("record deliverable");
+    assert_eq!(del["deliverable"]["title"], "Auth Findings Report");
+    assert_eq!(del["deliverable"]["kind"], "markdown_report");
+
+    // 4. Get & List missions
+    let got = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_get",
+        &json!({ "mission_id": mission_id }),
+    )
+    .await
+    .expect("get mission");
+    assert_eq!(got["mission"]["deliverable_count"], 1);
+    assert_eq!(got["deliverables"].as_array().unwrap().len(), 1);
+
+    let listed = execute_app_tool(&rt, &ctx, "jarvis_mission_list", &json!({}))
+        .await
+        .expect("list missions");
+    assert_eq!(listed["count"], 1);
+
+    // 5. Simulate budget pause -> resume requires PolicyEngine gate + raised budget_override
+    let breach = BudgetBreachInfo {
+        dimension: BudgetDimension::ToolCalls,
+        limit: 20.0,
+        observed: 20.0,
+        run_id: Some(ctx.run_id.clone()),
+        triggered_at: Utc::now(),
+    };
+    rt.db
+        .transition_mission_status(
+            &mission_id,
+            MissionStatus::PausedBudget,
+            Some(Some("Tool call cap reached")),
+            Some(Some(&breach)),
+            None,
+            None,
+        )
+        .expect("pause for budget");
+
+    // PolicyEngine gate MUST require approval for resuming paused_budget
+    let resume_gate = app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_mission_resume",
+        &json!({ "mission_id": mission_id }),
+    );
+    assert!(
+        resume_gate.is_some(),
+        "resuming paused_budget mission must be approval-gated"
+    );
+
+    // Completing paused_budget without accept_partial fails; with accept_partial succeeds
+    let comp_err = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_complete",
+        &json!({ "mission_id": mission_id, "summary": "Done" }),
+    )
+    .await;
+    assert!(comp_err.is_err());
+
+    // Resuming with raised budget_override transitions back to running
+    let resumed = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_resume",
+        &json!({
+            "mission_id": mission_id,
+            "note": "Operator approved higher tool cap",
+            "budget_override": {
+                "profile": "standard",
+                "max_tool_calls": 60
+            }
+        }),
+    )
+    .await
+    .expect("resume mission with override");
+    assert_eq!(resumed["resumed"], true);
+    assert_eq!(resumed["mission"]["status"], "running");
+    assert_eq!(resumed["mission"]["budget"]["max_tool_calls"], 60);
+
+    // 6. Complete mission cleanly
+    let completed = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_complete",
+        &json!({
+            "mission_id": mission_id,
+            "summary": "Audit completed and report delivered."
+        }),
+    )
+    .await
+    .expect("complete mission");
+    assert_eq!(completed["completed"], true);
+    assert_eq!(completed["mission"]["status"], "completed");
+
+    // 7. Create a second mission and cancel it
+    let m2 = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({ "goal": "Draft architecture RFC", "auto_start": false }),
+    )
+    .await
+    .expect("create queued mission");
+    let m2_id = m2["mission"]["id"].as_str().unwrap().to_string();
+    assert_eq!(m2["mission"]["status"], "queued");
+
+    let canceled = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_cancel",
+        &json!({ "mission_id": m2_id, "reason": "No longer needed" }),
+    )
+    .await
+    .expect("cancel mission");
+    assert_eq!(canceled["canceled"], true);
+    assert_eq!(canceled["mission"]["status"], "canceled");
+}
+
+#[tokio::test]
+async fn anti_sprawl_guardrails_block_reminder_and_timestamp_duplicates() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // 1. One-time personal reminder via jarvis_upsert_automation is blocked
+    let reminder_err = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "id": "brush-teeth-reminder-20261222",
+            "name": "Brush Teeth Reminder",
+            "description": "Remind me to brush teeth tonight",
+            "instructions": "Send a reminder to brush teeth.",
+            "triggers": [{ "type": "once", "run_at": "2026-12-25T22:00:00Z" }]
+        }),
+    )
+    .await
+    .expect_err("one-time personal reminder automation must be blocked");
+    assert!(
+        reminder_err.to_string().contains("sprawl_guardrail"),
+        "unexpected error: {reminder_err}"
+    );
+
+    // 2. Timestamp-suffixed slug even on a manual automation is blocked
+    let ts_err = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "id": "weekly-report-20261222",
+            "name": "Weekly Report 20261222",
+            "description": "Summarize metrics",
+            "instructions": "Summarize metrics.",
+            "triggers": [{ "type": "manual" }]
+        }),
+    )
+    .await
+    .expect_err("timestamp-suffixed slug must be blocked");
+    assert!(
+        ts_err.to_string().contains("sprawl_guardrail"),
+        "unexpected error: {ts_err}"
+    );
+
+    // 3. Create canonical specialist, then verify timestamped duplicate is blocked
+    let created = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "id": "ci-watcher",
+            "name": "CI Watcher",
+            "description": "Monitor failing builds",
+            "instructions": "Inspect CI build logs.",
+            "triggers": [{ "type": "manual" }]
+        }),
+    )
+    .await
+    .expect("create canonical specialist");
+    assert_eq!(created["automation"]["id"], "ci-watcher");
+
+    let dup_err = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_upsert_automation",
+        &json!({
+            "id": "ci-watcher-20261223",
+            "name": "CI Watcher 2026",
+            "description": "Duplicate CI watcher",
+            "instructions": "Inspect CI build logs.",
+            "triggers": [{ "type": "manual" }]
+        }),
+    )
+    .await
+    .expect_err("duplicate timestamped slug must be blocked");
+    assert!(
+        dup_err.to_string().contains("duplicate_specialist"),
+        "unexpected error: {dup_err}"
+    );
+}
+
+#[tokio::test]
+async fn guided_workforce_draft_dry_run_activate_and_policy_gates() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // 1. List archetype templates
+    let templates = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_workforce_list_templates",
+        &json!({}),
+    )
+    .await
+    .expect("list templates");
+    assert_eq!(templates["count"], 5);
+
+    // 2. Draft a Sentinel specialist (defaults to Observe tier, draft=true, enabled=false)
+    let drafted = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_workforce_draft_specialist",
+        &json!({
+            "id": "sla-sentinel",
+            "name": "SLA Sentinel",
+            "description": "Monitors incident SLA breaches",
+            "archetype": "sentinel",
+            "instructions": "Check incident queue and report breaches.",
+            "triggers": [{ "type": "manual" }]
+        }),
+    )
+    .await
+    .expect("draft specialist");
+    assert_eq!(drafted["action"], "drafted");
+    assert_eq!(drafted["specialist_id"], "sla-sentinel");
+    assert_eq!(drafted["draft"], true);
+    assert_eq!(drafted["enabled"], false);
+    assert_eq!(drafted["automation"]["autonomy_tier"], "observe");
+
+    // 3. Dry-run the specialist (forced Observe mode) and verify persisted last_dry_run_passed
+    let dry = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_workforce_dry_run_specialist",
+        &json!({
+            "id": "sla-sentinel",
+            "prompt": "Run a dry-run check.",
+            "wait_secs": 5
+        }),
+    )
+    .await
+    .expect("dry-run specialist");
+    assert_eq!(dry["report"]["specialist_id"], "sla-sentinel");
+    assert_eq!(dry["report"]["passed"], true);
+
+    let reloaded = rt.get_agent("sla-sentinel").expect("reloaded specialist");
+    assert_eq!(reloaded.meta.last_dry_run_passed, Some(true));
+    assert!(reloaded.meta.last_dry_run_at.is_some());
+
+    // 4. PolicyEngine gate enforces approval when activating with Execute tier override,
+    //    or creating a Mission above default budget / Execute tier
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_workforce_activate_specialist",
+        &json!({ "id": "sla-sentinel", "autonomy_tier_override": "execute" })
+    )
+    .is_some());
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_workforce_activate_specialist",
+        &json!({ "id": "sla-sentinel", "autonomy_tier_override": "recommend" })
+    )
+    .is_none());
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({ "goal": "Heavy deep run", "budget_profile": "deep" })
+    )
+    .is_some());
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({ "goal": "Autonomous deploy", "autonomy_tier": "execute" })
+    )
+    .is_some());
+    assert!(app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({ "goal": "Quick triage", "budget_profile": "quick" })
+    )
+    .is_none());
+
+    // 5. Activate the drafted specialist
+    let activated = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_workforce_activate_specialist",
+        &json!({
+            "id": "sla-sentinel",
+            "enable_triggers": true,
+            "autonomy_tier_override": "recommend"
+        }),
+    )
+    .await
+    .expect("activate specialist");
+    assert_eq!(activated["activated"], true);
+    assert_eq!(activated["draft"], false);
+    assert_eq!(activated["enabled"], true);
+    assert_eq!(activated["autonomy_tier"], "recommend");
+}
