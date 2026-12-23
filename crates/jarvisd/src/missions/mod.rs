@@ -1,26 +1,30 @@
-//! Layer 4B — Mission Service Facade (`01-mission-schema.md` & `02-workforce-modules.md`).
+//! Layer 4B — Mission Engine & Safety Envelope (`01-mission-schema.md` & `02-workforce-modules.md`).
 //!
-//! Wave 2A establishes the complete public `MissionService` API backed by SQLite (`db::missions`)
-//! and Layer 3C (`state.rs`) so Wave 2B's `jarvisd-missions` (Stage 1/2 watchdog, full swarm
-//! orchestration, idempotency conflict hashing), `jarvisd-tools-sched`, and `jarvisd-api` can
-//! all build concurrently against one stable facade with zero file collisions.
+//! Public `MissionService` signatures are strictly preserved for Wave 2B parallel consumers
+//! (`jarvisd-api` and `jarvisd-tools-sched`).
+
+pub mod budget;
+pub mod idempotency;
+pub mod lifecycle;
+pub mod recovery;
+pub mod swarm;
+
+#[cfg(test)]
+mod tests;
 
 use crate::db::missions::{
-    DeliverableListFilter, MissionListFilter, MissionRecoveryReport, NewMissionParams,
-    NewMissionStepParams,
+    DeliverableListFilter, MissionListFilter, MissionRecoveryReport, NewMissionStepParams,
 };
-use crate::db::CreateThreadOptions;
-use crate::state::{AgentRuntime, CancelReason};
+use crate::state::AgentRuntime;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
     BusEvent, CancelMissionRequest, CaptureToWikiResponse, CompleteMissionRequest,
     CorrelationContext, CreateMissionDeliverableRequest, CreateMissionRequest,
-    CreateMissionResponse, EventKind, FailMissionRequest, MissionBudget, MissionDeliverable,
-    MissionDetailResponse, MissionEventRecord, MissionMode, MissionRecord, MissionSource,
-    MissionStatus, MissionStepKind, MissionStepRecord, MissionStepStatus,
-    PromoteThreadToMissionRequest, ResumeMissionRequest, SaveDeliverableToWikiRequest,
-    UpdateMissionBudgetRequest, UpdateMissionDeliverableRequest, UpdateMissionRequest,
-    UpdateTaskRequest,
+    CreateMissionResponse, EventKind, FailMissionRequest, MissionDeliverable,
+    MissionDetailResponse, MissionEventRecord, MissionRecord, MissionStepKind, MissionStepRecord,
+    MissionStepStatus, PromoteThreadToMissionRequest, ResumeMissionRequest,
+    SaveDeliverableToWikiRequest, UpdateMissionBudgetRequest, UpdateMissionDeliverableRequest,
+    UpdateMissionRequest,
 };
 use serde_json::json;
 use std::fs;
@@ -40,182 +44,14 @@ impl MissionService {
         &self.rt
     }
 
-    /// Create a new `single` or `swarm` Mission with optional idempotency deduplication.
+    /// Create a new `single` or `swarm` Mission with SHA-256 idempotency deduplication,
+    /// Stage 1 pre-flight budget check, and Stage 2 live `MissionBudgetWatchdog`.
     pub async fn create_mission(
         &self,
         req: CreateMissionRequest,
         idempotency_header: Option<&str>,
     ) -> Result<CreateMissionResponse> {
-        let goal = req.goal.trim();
-        if goal.is_empty() {
-            return Err(anyhow!("mission `goal` cannot be empty"));
-        }
-
-        let effective_key = idempotency_header
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                req.idempotency_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(str::to_string);
-
-        if let Some(ref key) = effective_key {
-            if let Some(existing) = self.rt.db.find_mission_by_idempotency_key(key)? {
-                return Ok(CreateMissionResponse {
-                    mission: existing,
-                    deduplicated: true,
-                });
-            }
-        }
-
-        let owner_agent_id = req
-            .owner_agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("jarvis")
-            .to_string();
-
-        let owner_agent = self.rt.get_agent(&owner_agent_id).ok();
-        let guardrails = self.rt.guardrails_config();
-        let resolved_budget: MissionBudget = req.budget.clone().unwrap_or_else(|| {
-            owner_agent
-                .as_ref()
-                .and_then(|a| a.meta.default_budget.as_ref())
-                .map(|d| d.to_mission_budget(&guardrails.default_mission_budget))
-                .unwrap_or_else(|| guardrails.default_mission_budget.clone())
-        });
-
-        let autonomy_tier = req.autonomy_tier.unwrap_or_else(|| {
-            owner_agent
-                .as_ref()
-                .map(|a| a.resolved_autonomy_tier())
-                .unwrap_or_default()
-        });
-
-        let title = req
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::db::derive_thread_title_from_prompt(goal));
-
-        let working_directory = req
-            .working_directory
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(self.rt.current_default_working_directory()));
-
-        // Reuse or create coordinator thread
-        let coordinator_thread_id = match req
-            .coordinator_thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(tid) => Some(tid.to_string()),
-            None => {
-                let default_mcps = self.rt.default_chat_mcp_names();
-                let created = self.rt.db.create_thread_with_options(
-                    &owner_agent_id,
-                    &title,
-                    CreateThreadOptions {
-                        harness: None,
-                        working_directory: working_directory.clone(),
-                        permission_mode: None,
-                        agent_mode: Some("autopilot".to_string()),
-                        enabled_mcp_servers: None,
-                        model: req.model.clone(),
-                    },
-                    working_directory.as_deref(),
-                    &default_mcps,
-                )?;
-                Some(created.id)
-            }
-        };
-
-        let correlation = CorrelationContext::root();
-        let initial_status = if req.auto_start {
-            MissionStatus::Running
-        } else {
-            MissionStatus::Queued
-        };
-
-        let mission = self.rt.db.create_mission(NewMissionParams {
-            title,
-            goal: goal.to_string(),
-            mode: req.mode,
-            status: initial_status,
-            source: req.source.unwrap_or(MissionSource::Chat),
-            source_ref: req.source_ref,
-            idempotency_key: effective_key.clone(),
-            owner_agent_id: owner_agent_id.clone(),
-            coordinator_thread_id: coordinator_thread_id.clone(),
-            swarm_id: None,
-            working_directory,
-            model: req.model,
-            autonomy_tier,
-            priority: req.priority.unwrap_or_else(|| "normal".to_string()),
-            budget: resolved_budget,
-            correlation_id: correlation.correlation_id.clone(),
-            metadata: req.metadata,
-        })?;
-
-        if let Some(ref key) = effective_key {
-            let _ = self.rt.db.upsert_idempotency_record(
-                key,
-                "mission_create",
-                "mission",
-                &mission.id,
-                None,
-                None,
-                guardrails.idempotency_ttl_secs,
-            );
-        }
-
-        for task_id in &req.task_ids {
-            let _ = self.rt.db.update_task(
-                task_id,
-                &UpdateTaskRequest {
-                    mission_id: Some(mission.id.clone()),
-                    ..Default::default()
-                },
-            );
-        }
-
-        let _ = self.rt.db.append_mission_event(
-            &mission.id,
-            "created",
-            "user",
-            None,
-            Some(mission.status),
-            None,
-            None,
-            &format!("Mission `{}` created ({})", mission.title, mission.mode.as_str()),
-            json!({ "mode": mission.mode, "owner_agent_id": owner_agent_id }),
-        );
-
-        let _ = self.rt.bus.publish(
-            BusEvent::new(
-                format!("mission.{}.created", mission.id),
-                EventKind::MissionCreated,
-                Some(mission.owner_agent_id.clone()),
-                mission.coordinator_thread_id.clone(),
-                None,
-                correlation,
-                json!({ "mission": mission }),
-            )
-            .with_mission_id(Some(mission.id.clone())),
-        );
-
-        Ok(CreateMissionResponse {
-            mission,
-            deduplicated: false,
-        })
+        lifecycle::create_mission(&self.rt, req, idempotency_header).await
     }
 
     /// Promote an existing chat thread into a tracked `single` or `swarm` Mission.
@@ -224,50 +60,7 @@ impl MissionService {
         thread_id: &str,
         req: PromoteThreadToMissionRequest,
     ) -> Result<CreateMissionResponse> {
-        let thread = self
-            .rt
-            .db
-            .get_thread(thread_id)?
-            .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
-
-        let goal = req
-            .goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.rt
-                    .db
-                    .get_latest_user_prompt_for_thread(thread_id)
-                    .ok()
-                    .flatten()
-            })
-            .unwrap_or_else(|| thread.title.clone());
-
-        self.create_mission(
-            CreateMissionRequest {
-                title: req.title.or_else(|| Some(thread.title.clone())),
-                goal,
-                mode: req.mode,
-                source: Some(MissionSource::Chat),
-                source_ref: Some(format!("thread:{thread_id}")),
-                idempotency_key: None,
-                owner_agent_id: req.owner_agent_id.or(Some(thread.agent_id)),
-                coordinator_thread_id: Some(thread.id),
-                working_directory: thread.working_directory,
-                model: thread.model,
-                autonomy_tier: None,
-                priority: None,
-                budget: req.budget,
-                workers: req.workers,
-                task_ids: Vec::new(),
-                auto_start: req.auto_start,
-                metadata: json!({ "promoted_from_thread": thread_id }),
-            },
-            None,
-        )
-        .await
+        lifecycle::promote_thread(&self.rt, thread_id, req).await
     }
 
     pub fn get_mission(&self, mission_id: &str) -> Result<Option<MissionRecord>> {
@@ -285,8 +78,8 @@ impl MissionService {
             ..Default::default()
         })?;
         let events = self.rt.db.list_mission_events(mission_id, None, 200)?;
-        let swarm = match mission.swarm_id.as_deref() {
-            Some(sid) => crate::swarm::get_swarm_detail(&self.rt, sid)?,
+        let swarm_detail = match mission.swarm_id.as_deref() {
+            Some(sid) => swarm::get_swarm_detail(&self.rt, sid)?,
             None => None,
         };
         let pending_approvals = self.rt.db.list_approvals_for_mission(mission_id, true)?;
@@ -302,7 +95,7 @@ impl MissionService {
             runs,
             deliverables,
             events,
-            swarm,
+            swarm: swarm_detail,
             pending_approvals,
             pending_clarifications,
             linked_tasks,
@@ -331,7 +124,7 @@ impl MissionService {
             None,
         )?;
         if let Some(ref m) = updated {
-            self.emit_mission_updated(m, None, "Mission updated");
+            lifecycle::emit_mission_updated(&self.rt, m, None, "Mission updated");
         }
         Ok(updated)
     }
@@ -358,7 +151,7 @@ impl MissionService {
             None,
         )?;
         if let Some(ref m) = updated {
-            self.emit_mission_updated(m, None, "Mission budget updated");
+            lifecycle::emit_mission_updated(&self.rt, m, None, "Mission budget updated");
         }
         Ok(updated)
     }
@@ -368,92 +161,7 @@ impl MissionService {
         mission_id: &str,
         req: ResumeMissionRequest,
     ) -> Result<MissionRecord> {
-        let current = self
-            .rt
-            .db
-            .get_mission(mission_id)?
-            .ok_or_else(|| anyhow!("mission `{mission_id}` not found"))?;
-
-        if !current.status.is_resumable() {
-            return Err(anyhow!(
-                "mission `{mission_id}` in status `{}` cannot be resumed",
-                current.status.as_str()
-            ));
-        }
-
-        if current.status == MissionStatus::PausedBudget {
-            let Some(ref override_budget) = req.budget_override else {
-                return Err(anyhow!(
-                    "resuming a `paused_budget` mission requires `budget_override` raising the breached dimension"
-                ));
-            };
-            if let Some(ref breach) = current.budget_breach {
-                if !override_budget.satisfies_breach_override(breach) {
-                    return Err(anyhow!(
-                        "provided `budget_override` does not strictly raise breached dimension `{:?}`",
-                        breach.dimension
-                    ));
-                }
-            }
-            let _ = self.rt.db.update_mission_fields(
-                mission_id,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(override_budget),
-                None,
-                None,
-                None,
-            )?;
-            let _ = self.rt.db.append_mission_event(
-                mission_id,
-                "budget_override",
-                "user",
-                Some(current.status),
-                None,
-                None,
-                None,
-                "Mission budget raised for resume",
-                json!({ "budget": override_budget }),
-            );
-        } else if let Some(ref override_budget) = req.budget_override {
-            let _ = self.rt.db.update_mission_fields(
-                mission_id,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(override_budget),
-                None,
-                None,
-                None,
-            )?;
-        }
-
-        let (prev, updated) = self.rt.db.transition_mission_status(
-            mission_id,
-            MissionStatus::Running,
-            Some(None),
-            Some(None),
-            None,
-            None,
-        )?;
-        let _ = self.rt.db.append_mission_event(
-            mission_id,
-            "resumed",
-            "user",
-            Some(prev),
-            Some(MissionStatus::Running),
-            None,
-            None,
-            req.instruction.as_deref().unwrap_or("Mission resumed"),
-            json!({ "retry_interrupted_steps": req.retry_interrupted_steps }),
-        );
-        self.emit_mission_updated(&updated, Some(prev), "Mission resumed");
-        Ok(updated)
+        lifecycle::resume_mission(&self.rt, mission_id, req).await
     }
 
     pub async fn cancel_mission(
@@ -461,41 +169,7 @@ impl MissionService {
         mission_id: &str,
         req: CancelMissionRequest,
     ) -> Result<MissionRecord> {
-        let note = req
-            .reason
-            .unwrap_or_else(|| "Canceled by user.".to_string());
-        let canceled_runs = self
-            .rt
-            .cancel_mission_runs(mission_id, CancelReason::UserCanceled(note.clone()));
-        for (_, sid) in canceled_runs {
-            if let Some(session_id) = sid {
-                let _ = self.rt.harness.cancel_session(&session_id, None).await;
-            }
-        }
-        let (prev, updated) = self.rt.db.transition_mission_status(
-            mission_id,
-            MissionStatus::Canceled,
-            Some(Some(&note)),
-            None,
-            None,
-            Some(&note),
-        )?;
-        if let Some(ref sid) = updated.swarm_id {
-            let _ = self.rt.db.update_swarm_status(sid, "paused");
-        }
-        let _ = self.rt.db.append_mission_event(
-            mission_id,
-            "canceled",
-            "user",
-            Some(prev),
-            Some(MissionStatus::Canceled),
-            None,
-            None,
-            &note,
-            json!({}),
-        );
-        self.emit_mission_updated(&updated, Some(prev), &note);
-        Ok(updated)
+        lifecycle::cancel_mission(&self.rt, mission_id, req).await
     }
 
     pub async fn fail_mission(
@@ -503,33 +177,7 @@ impl MissionService {
         mission_id: &str,
         req: FailMissionRequest,
     ) -> Result<MissionRecord> {
-        let reason = req
-            .reason
-            .unwrap_or_else(|| "Marked failed by user.".to_string());
-        let (prev, updated) = self.rt.db.transition_mission_status(
-            mission_id,
-            MissionStatus::Failed,
-            Some(Some(&reason)),
-            None,
-            None,
-            Some(&reason),
-        )?;
-        if let Some(ref sid) = updated.swarm_id {
-            let _ = self.rt.db.update_swarm_status(sid, "failed");
-        }
-        let _ = self.rt.db.append_mission_event(
-            mission_id,
-            "status_changed",
-            "user",
-            Some(prev),
-            Some(MissionStatus::Failed),
-            None,
-            None,
-            &reason,
-            json!({}),
-        );
-        self.emit_mission_updated(&updated, Some(prev), &reason);
-        Ok(updated)
+        lifecycle::fail_mission(&self.rt, mission_id, req).await
     }
 
     pub async fn complete_mission(
@@ -537,68 +185,11 @@ impl MissionService {
         mission_id: &str,
         req: CompleteMissionRequest,
     ) -> Result<MissionRecord> {
-        let current = self
-            .rt
-            .db
-            .get_mission(mission_id)?
-            .ok_or_else(|| anyhow!("mission `{mission_id}` not found"))?;
-        if matches!(
-            current.status,
-            MissionStatus::PausedBudget | MissionStatus::Interrupted
-        ) && !req.accept_partial
-        {
-            return Err(anyhow!(
-                "completing a `{}` mission requires `accept_partial: true`",
-                current.status.as_str()
-            ));
-        }
-        let summary = req.summary.as_deref().unwrap_or("Mission completed.");
-        let (prev, updated) = self.rt.db.transition_mission_status(
-            mission_id,
-            MissionStatus::Completed,
-            Some(None),
-            None,
-            Some(summary),
-            None,
-        )?;
-        if let Some(ref sid) = updated.swarm_id {
-            let _ = self.rt.db.update_swarm_status(sid, "completed");
-        }
-        let _ = self.rt.db.append_mission_event(
-            mission_id,
-            "status_changed",
-            "user",
-            Some(prev),
-            Some(MissionStatus::Completed),
-            None,
-            None,
-            summary,
-            json!({ "accept_partial": req.accept_partial }),
-        );
-        self.emit_mission_updated(&updated, Some(prev), summary);
-        Ok(updated)
+        lifecycle::complete_mission(&self.rt, mission_id, req).await
     }
 
     pub async fn delete_mission(&self, mission_id: &str, force: bool) -> Result<bool> {
-        let Some(existing) = self.rt.db.get_mission(mission_id)? else {
-            return Ok(false);
-        };
-        if existing.status.is_active() {
-            if !force {
-                return Err(anyhow!(
-                    "cannot delete active mission `{mission_id}` without `force=true`"
-                ));
-            }
-            let _ = self
-                .cancel_mission(
-                    mission_id,
-                    CancelMissionRequest {
-                        reason: Some("Canceled prior to deletion.".to_string()),
-                    },
-                )
-                .await;
-        }
-        self.rt.db.delete_mission(mission_id)
+        lifecycle::delete_mission(&self.rt, mission_id, force).await
     }
 
     pub fn list_mission_events(
@@ -619,9 +210,15 @@ impl MissionService {
         archetype: Option<jarvis_core::ArchetypeId>,
         roster_name: Option<String>,
     ) -> Result<MissionStepRecord> {
+        let next_idx = self
+            .rt
+            .db
+            .list_mission_steps(mission_id)
+            .map(|list| list.iter().map(|s| s.step_index).max().unwrap_or(0) + 1)
+            .unwrap_or(1);
         let step = self.rt.db.create_mission_step(NewMissionStepParams {
             mission_id: mission_id.to_string(),
-            step_index: 0,
+            step_index: next_idx,
             step_kind,
             title,
             agent_id,
@@ -633,18 +230,15 @@ impl MissionService {
             swarm_worker_id: None,
             model: None,
         })?;
-        let _ = self.rt.bus.publish(
-            BusEvent::new(
-                format!("mission.{mission_id}.step"),
-                EventKind::MissionStepUpdated,
-                Some(step.agent_id.clone()),
-                step.thread_id.clone(),
-                step.run_id.clone(),
-                CorrelationContext::root(),
-                json!({ "mission_id": mission_id, "step": step }),
-            )
-            .with_mission_id(Some(mission_id.to_string())),
-        );
+        let corr = self
+            .rt
+            .db
+            .get_mission(mission_id)
+            .ok()
+            .flatten()
+            .map(|m| m.correlation_id)
+            .unwrap_or_else(|| CorrelationContext::root().correlation_id);
+        lifecycle::emit_mission_step_updated(&self.rt, mission_id, &step, &corr);
         Ok(step)
     }
 
@@ -657,10 +251,7 @@ impl MissionService {
         let _ = self.rt.db.append_mission_event(
             mission_id,
             "deliverable_added",
-            deliverable
-                .agent_id
-                .as_deref()
-                .unwrap_or("system"),
+            deliverable.agent_id.as_deref().unwrap_or("system"),
             None,
             None,
             deliverable.run_id.as_deref(),
@@ -759,59 +350,6 @@ impl MissionService {
 
     /// Deterministic daemon startup recovery sweep (`01-mission-schema.md` §4.4).
     pub fn recover_interrupted_on_boot(&self) -> Result<MissionRecoveryReport> {
-        let report = self.rt.db.recover_interrupted_execution_state()?;
-        for mission in &report.recovered_missions {
-            let _ = self.rt.bus.publish(
-                BusEvent::new(
-                    format!("mission.{}.recovered", mission.id),
-                    EventKind::MissionRecovered,
-                    Some(mission.owner_agent_id.clone()),
-                    mission.coordinator_thread_id.clone(),
-                    None,
-                    CorrelationContext {
-                        correlation_id: mission.correlation_id.clone(),
-                        hop_count: 0,
-                        causation_event_id: None,
-                    },
-                    json!({
-                        "mission_id": mission.id,
-                        "previous_status": "running",
-                        "recovered_runs": report.recovered_runs,
-                        "mission": mission,
-                    }),
-                )
-                .with_mission_id(Some(mission.id.clone())),
-            );
-        }
-        Ok(report)
-    }
-
-    fn emit_mission_updated(
-        &self,
-        mission: &MissionRecord,
-        from_status: Option<MissionStatus>,
-        reason: &str,
-    ) {
-        let _ = self.rt.bus.publish(
-            BusEvent::new(
-                format!("mission.{}.updated", mission.id),
-                EventKind::MissionUpdated,
-                Some(mission.owner_agent_id.clone()),
-                mission.coordinator_thread_id.clone(),
-                None,
-                CorrelationContext {
-                    correlation_id: mission.correlation_id.clone(),
-                    hop_count: 0,
-                    causation_event_id: None,
-                },
-                json!({
-                    "mission": mission,
-                    "from_status": from_status,
-                    "to_status": mission.status,
-                    "reason": reason,
-                }),
-            )
-            .with_mission_id(Some(mission.id.clone())),
-        );
+        recovery::recover_interrupted_on_boot(&self.rt)
     }
 }
