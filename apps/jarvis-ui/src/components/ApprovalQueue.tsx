@@ -67,9 +67,10 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
               {rules.map((r) => (
                 <div key={r.id} className="rule-row">
                   <div>
-                    <div className="tool-tag">{r.tool_name}</div>
+                    <div className="tool-tag">{r.tool_pattern || r.tool_name || "*"}</div>
                     <div className="muted">
-                      {r.agent_id} · expires {new Date(r.expires_at).toLocaleString()}
+                      {r.agent_id || "all specialists"}
+                      {r.expires_at ? ` · expires ${new Date(r.expires_at).toLocaleString()}` : " · no expiry"}
                       {r.note ? ` · ${r.note}` : ""}
                     </div>
                   </div>
@@ -150,9 +151,10 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
             {rules.map((r) => (
               <div key={r.id} className="rule-row">
                 <div>
-                  <div className="tool-tag">{r.tool_name}</div>
+                  <div className="tool-tag">{r.tool_pattern || r.tool_name || "*"}</div>
                   <div className="muted">
-                    {r.agent_id} · expires {new Date(r.expires_at).toLocaleTimeString()}
+                    {r.agent_id || "all"}
+                    {r.expires_at ? ` · expires ${new Date(r.expires_at).toLocaleTimeString()}` : ""}
                   </div>
                 </div>
                 <button

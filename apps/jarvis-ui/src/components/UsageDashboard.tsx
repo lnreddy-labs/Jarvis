@@ -21,6 +21,7 @@ interface UsageDashboardProps {
   quota: AccountQuotaResponse | null;
   onQuotaUpdated: (next: AccountQuotaResponse) => void;
   onOpenThread: (threadId: string) => void;
+  onOpenMission?: (missionId: string) => void;
   onOpenSettings: () => void;
 }
 
@@ -88,6 +89,7 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({
   quota,
   onQuotaUpdated,
   onOpenThread,
+  onOpenMission,
   onOpenSettings,
 }) => {
   const [range, setRange] = useState<UsageRange>("7d");
@@ -504,6 +506,56 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({
           )}
         </section>
       </div>
+
+      {/* By Mission & Budget-Pause Telemetry (Phase 2) */}
+      {data && data.by_mission && data.by_mission.length > 0 && (
+        <section className="usage-card-panel">
+          <div className="usage-panel-head">
+            <span className="section-label" style={{ marginBottom: 0 }}>
+              BY MISSION &amp; BUDGET TELEMETRY
+            </span>
+            <span className="muted" style={{ fontSize: 11 }}>
+              {data.by_mission.length} {data.by_mission.length === 1 ? "mission" : "missions"}
+            </span>
+          </div>
+
+          <div className="usage-threads-list">
+            {data.by_mission.map((ms) => {
+              const credit = formatOptionalCredit(ms.ai_credits, ms.premium_requests);
+              const ts = ms.last_used_at || ms.updated_at || "";
+              return (
+                <button
+                  key={ms.mission_id}
+                  type="button"
+                  className="usage-thread-row"
+                  onClick={() => onOpenMission?.(ms.mission_id)}
+                >
+                  <div className="usage-thread-main">
+                    <span className="usage-thread-title truncate">
+                      {ms.title}
+                      {ms.budget_paused_count > 0 && (
+                        <span className="mission-budget-pause-tag" style={{ marginLeft: 8 }}>
+                          {ms.budget_paused_count}× budget paused
+                        </span>
+                      )}
+                    </span>
+                    <span className="usage-thread-meta">
+                      {ms.owner_agent_id} · {ms.status.replace("_", " ")} · {ms.runs}{" "}
+                      {ms.runs === 1 ? "run" : "runs"} · {ms.tool_calls} tools
+                      {ts ? ` · ${formatLastUsed(ts)}` : ""}
+                    </span>
+                  </div>
+                  <div className="usage-thread-stats">
+                    <span>{formatTokens(ms.total_tokens)}</span>
+                    {credit && <span className="mc-usage-credit-pill"> · {credit}</span>}
+                    <span className="usage-thread-arrow">↗</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Top Threads */}
       <section className="usage-card-panel">

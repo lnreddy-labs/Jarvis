@@ -5,7 +5,15 @@ import { DictationMicButton } from "./VoiceModeOverlay";
 import "./QuickCommandBar.css";
 
 export type QuickCommandMode = "ask" | "capture" | "jump";
-type NavTab = "today" | "chat" | "automations" | "subagents" | "memory" | "studio" | "settings";
+type NavTab =
+  | "today"
+  | "chat"
+  | "automations"
+  | "subagents"
+  | "approvals"
+  | "memory"
+  | "studio"
+  | "settings";
 
 export interface QuickCommandBarProps {
   open: boolean;
@@ -182,13 +190,14 @@ const QuickCommandBarInner: React.FC<QuickCommandBarProps> = ({
       },
     });
     const base: JumpAction[] = [
-      nav("today", "Today Briefing", "Go to", "today", "today briefing home command center"),
-      nav("swarm", "Swarm Board", "Go to", "subagents", "swarm board subagents workers"),
-      nav("kb", "Knowledge Base", "Go to", "memory", "knowledge base wiki memory notes"),
-      nav("auto", "Automations", "Go to", "automations", "automations schedule cron"),
-      nav("studio", "Agent Studio", "Go to", "studio", "agent studio agents editor"),
-      nav("settings", "Settings", "Go to", "settings", "settings preferences config"),
-      nav("chat", "Chat", "Go to", "chat", "chat threads conversation"),
+      nav("home", "Home (Today Briefing)", "Surface", "today", "home today briefing command center"),
+      nav("chat", "Chat", "Surface", "chat", "chat threads conversation jarvis"),
+      nav("missions", "Missions & Swarm Board", "Surface", "subagents", "missions swarm board deliverables"),
+      nav("schedules", "Missions → Schedules", "Go to", "automations", "automations schedules cron"),
+      nav("workforce", "Workforce & Specialists", "Surface", "studio", "workforce agent studio specialists templates"),
+      nav("kb", "Workforce → Knowledge & Playbooks", "Go to", "memory", "knowledge base wiki memory playbooks"),
+      nav("activity", "Activity → Approvals", "Surface", "approvals", "activity approvals traces usage"),
+      nav("settings", "Settings", "Surface", "settings", "settings guardrails budgets autonomy mcp"),
     ];
     const runs: JumpAction[] = agents
       .filter((a) => a.enabled)
