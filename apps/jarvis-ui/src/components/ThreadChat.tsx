@@ -21,7 +21,7 @@ import {
   type ComposerAttachment,
 } from "../lib/attachments";
 import { fetchVoiceStatus, type VoiceStatusResponse } from "../lib/voice";
-import { cleanReasoningForDisplay } from "../lib/reasoning";
+import { cleanReasoningForDisplay, stripSeenThoughtSections } from "../lib/reasoning";
 import type {
   A2ATaskRecord,
   AgentSummary,
@@ -1790,46 +1790,54 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </div>
           ) : (
             <>
-              {streamSegments.map((seg, segIdx) => {
-                if (seg.kind === "tool-group") {
-                  return (
-                    <ToolBatchGroup
-                      key={seg.id}
-                      tools={seg.tools}
-                      onPreviewImage={setLightboxImage}
-                    />
-                  );
-                }
+              {(() => {
+                const seenThoughtsInTurn = new Set<string>();
+                return streamSegments.map((seg, segIdx) => {
+                  if (seg.kind === "tool-group") {
+                    return (
+                      <ToolBatchGroup
+                        key={seg.id}
+                        tools={seg.tools}
+                        onPreviewImage={setLightboxImage}
+                      />
+                    );
+                  }
 
-                const m = seg.message;
-                if (m.role === "tool") {
-                  return (
-                    <ToolStepCard
-                      key={m.id}
-                      message={m}
-                      onPreviewImage={setLightboxImage}
-                    />
-                  );
-                }
+                  const m = seg.message;
+                  if (m.role === "tool") {
+                    return (
+                      <ToolStepCard
+                        key={m.id}
+                        message={m}
+                        onPreviewImage={setLightboxImage}
+                      />
+                    );
+                  }
 
-                if (m.role === "user") {
-                  return (
-                    <div key={m.id} className="mc-user-turn">
-                      <div className="mc-user-bubble">
-                        {m.attachments && m.attachments.length > 0 && (
-                          <MessageAttachments attachments={m.attachments} />
-                        )}
-                        <div className="msg-user-text">{m.content}</div>
+                  if (m.role === "user") {
+                    seenThoughtsInTurn.clear();
+                    return (
+                      <div key={m.id} className="mc-user-turn">
+                        <div className="mc-user-bubble">
+                          {m.attachments && m.attachments.length > 0 && (
+                            <MessageAttachments attachments={m.attachments} />
+                          )}
+                          <div className="msg-user-text">{m.content}</div>
+                        </div>
+                        <span className="mc-turn-time">
+                          {new Date(m.created_at).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
                       </div>
-                      <span className="mc-turn-time">
-                        {new Date(m.created_at).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
-                    </div>
-                  );
-                }
+                    );
+                  }
+
+                  const displayReasoning =
+                    m.reasoning_text && m.reasoning_text.trim().length > 0
+                      ? stripSeenThoughtSections(m.reasoning_text, seenThoughtsInTurn)
+                      : "";
 
                 const msgAgentId = m.agent_id?.trim() || null;
                 const msgAgent = msgAgentId ? agentById.get(msgAgentId) : undefined;
@@ -1920,9 +1928,9 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                       />
                     )}
 
-                    {m.reasoning_text && m.reasoning_text.trim().length > 0 && (
+                    {displayReasoning.length > 0 && (
                       <div className="mc-assistant-indent">
-                        <ThinkingBlock content={m.reasoning_text} />
+                        <ThinkingBlock content={displayReasoning} />
                       </div>
                     )}
 
@@ -1967,7 +1975,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                     )}
                   </article>
                 );
-              })}
+                });
+              })()}
 
               {pendingApprovals.map((approval) => (
                 <ApprovalCard

@@ -490,6 +490,55 @@ function dedupeRepeatedReasoning(text: string): string {
   return uniqueSections.join("\n\n").trim();
 }
 
+function splitReasoningSections(text: string): string[] {
+  const cleaned = dedupeRepeatedReasoning(text);
+  if (!cleaned) return [];
+  const paras = cleaned
+    .split(/\n\n+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  const sections: string[] = [];
+  let buf: string[] = [];
+  for (const para of paras) {
+    if (isBoldHeadingParagraph(para) && buf.length > 0) {
+      sections.push(buf.join("\n\n"));
+      buf = [para];
+    } else {
+      buf.push(para);
+    }
+  }
+  if (buf.length > 0) {
+    sections.push(buf.join("\n\n"));
+  }
+  return sections;
+}
+
+function stripCommittedReasoningSections(
+  text: string,
+  committedKeys: Set<string>
+): string {
+  if (!text.trim()) return "";
+  if (committedKeys.size === 0) return dedupeRepeatedReasoning(text);
+  const sections = splitReasoningSections(text);
+  const remaining = sections.filter((sec) => {
+    const key = normalizeReasoningKey(sec);
+    return key.length > 0 && !committedKeys.has(key);
+  });
+  return remaining.join("\n\n").trim();
+}
+
+function recordCommittedReasoningSections(
+  text: string,
+  committedKeys: Set<string>
+): void {
+  for (const sec of splitReasoningSections(text)) {
+    const key = normalizeReasoningKey(sec);
+    if (key) {
+      committedKeys.add(key);
+    }
+  }
+}
+
 function normalizePermissionMode(mode?: string): SessionPermissionMode {
   switch (mode?.trim().toLowerCase()) {
     case "allow-all":
@@ -2132,6 +2181,8 @@ async function handleSessionSend(
     let currentStreamedText = "";
     const activeReasoningBlocks = new Map<string, ReasoningBlockState>();
     const completedStepReasonings: string[] = [];
+    const committedReasoningIds = new Set<string>();
+    const committedReasoningSectionKeys = new Set<string>();
     const subagentReasoningBlocks = new Map<string, Map<string, ReasoningBlockState>>();
     const lastEmittedSubagentReasoning = new Map<string, string>();
     let lastEmittedRootReasoning = "";
@@ -2148,33 +2199,47 @@ async function handleSessionSend(
     >();
     const unsubscribers: Array<() => void> = [];
 
-    const renderBlockMap = (blocks: Map<string, ReasoningBlockState>): string => {
+    const renderBlockMap = (
+      blocks: Map<string, ReasoningBlockState>,
+      excludeSectionKeys?: Set<string>
+    ): string => {
       const seen = new Set<string>();
       const parts: string[] = [];
       for (const block of blocks.values()) {
         const raw = block.finalized !== undefined ? block.finalized : block.streamed;
-        const cleaned = dedupeRepeatedReasoning(raw);
+        const cleaned = excludeSectionKeys
+          ? stripCommittedReasoningSections(raw, excludeSectionKeys)
+          : dedupeRepeatedReasoning(raw);
         const key = normalizeReasoningKey(cleaned);
         if (!key || seen.has(key)) continue;
         seen.add(key);
         parts.push(cleaned);
       }
-      return dedupeRepeatedReasoning(parts.join("\n\n"));
+      const joined = dedupeRepeatedReasoning(parts.join("\n\n"));
+      return excludeSectionKeys
+        ? stripCommittedReasoningSections(joined, excludeSectionKeys)
+        : joined;
     };
 
-    const renderCurrentStepReasoning = (): string => renderBlockMap(activeReasoningBlocks);
+    const renderCurrentStepReasoning = (): string =>
+      renderBlockMap(activeReasoningBlocks, committedReasoningSectionKeys);
 
     const renderFullPendingReasoning = (fallbackStepReasoning?: string): string => {
       const seen = new Set<string>();
       const parts: string[] = [];
       for (const prev of completedStepReasonings) {
-        const cleaned = dedupeRepeatedReasoning(prev);
+        const cleaned = stripCommittedReasoningSections(prev, committedReasoningSectionKeys);
         const key = normalizeReasoningKey(cleaned);
         if (!key || seen.has(key)) continue;
         seen.add(key);
         parts.push(cleaned);
       }
-      const step = renderCurrentStepReasoning() || dedupeRepeatedReasoning(fallbackStepReasoning ?? "");
+      const step =
+        renderCurrentStepReasoning() ||
+        stripCommittedReasoningSections(
+          fallbackStepReasoning ?? "",
+          committedReasoningSectionKeys
+        );
       if (step) {
         const key = normalizeReasoningKey(step);
         if (key && !seen.has(key)) {
@@ -2182,7 +2247,10 @@ async function handleSessionSend(
           parts.push(step);
         }
       }
-      return dedupeRepeatedReasoning(parts.join("\n\n"));
+      return stripCommittedReasoningSections(
+        parts.join("\n\n"),
+        committedReasoningSectionKeys
+      );
     };
 
     const emitRootReasoningSnapshot = () => {
@@ -2316,6 +2384,7 @@ async function handleSessionSend(
         committedMessageIds.add(messageId);
       }
       currentStreamedText = "";
+      const activeIdsToCommit = Array.from(activeReasoningBlocks.keys());
       activeReasoningBlocks.clear();
 
       if (!trimmedContent) {
@@ -2326,12 +2395,21 @@ async function handleSessionSend(
           const alreadySaved = completedStepReasonings.some(
             (r) => normalizeReasoningKey(r) === stepKey
           );
-          if (!alreadySaved) {
+          if (!alreadySaved && !committedReasoningSectionKeys.has(stepKey)) {
             completedStepReasonings.push(stepReasoning);
           }
           emitRootReasoningSnapshot();
         }
         return;
+      }
+
+      for (const rid of activeIdsToCommit) {
+        if (rid && rid !== "__default__") {
+          committedReasoningIds.add(rid);
+        }
+      }
+      if (combinedReasoning) {
+        recordCommittedReasoningSections(combinedReasoning, committedReasoningSectionKeys);
       }
 
       completedStepReasonings.length = 0;
@@ -2431,6 +2509,9 @@ async function handleSessionSend(
           return;
         }
 
+        if (reasoningId !== "__default__" && committedReasoningIds.has(reasoningId)) {
+          return;
+        }
         if (applyReasoningDelta(activeReasoningBlocks, reasoningId, delta)) {
           emitRootReasoningSnapshot();
         }
@@ -2470,7 +2551,17 @@ async function handleSessionSend(
           return;
         }
 
-        if (applyReasoningFinal(activeReasoningBlocks, reasoningId, content)) {
+        if (reasoningId !== "__default__" && committedReasoningIds.has(reasoningId)) {
+          return;
+        }
+        const remaining = stripCommittedReasoningSections(
+          content,
+          committedReasoningSectionKeys
+        );
+        if (!remaining) {
+          return;
+        }
+        if (applyReasoningFinal(activeReasoningBlocks, reasoningId, remaining)) {
           emitRootReasoningSnapshot();
         }
       })

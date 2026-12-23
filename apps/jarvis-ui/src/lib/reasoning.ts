@@ -108,3 +108,45 @@ export function cleanReasoningForDisplay(raw: string): string {
   }
   return unique.join("\n\n").trim();
 }
+
+export function splitReasoningSections(raw: string): string[] {
+  const cleaned = cleanReasoningForDisplay(raw);
+  if (!cleaned) return [];
+  const paras = cleaned
+    .split(/\n\n+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  const sections: string[] = [];
+  let buf: string[] = [];
+  for (const para of paras) {
+    if (isBoldHeadingParagraph(para) && buf.length > 0) {
+      sections.push(buf.join("\n\n"));
+      buf = [para];
+    } else {
+      buf.push(para);
+    }
+  }
+  if (buf.length > 0) sections.push(buf.join("\n\n"));
+  return sections;
+}
+
+/**
+ * Strips any thought sections that were already displayed on an earlier
+ * assistant message within the same user turn (cleans up both live turns
+ * and any legacy threads persisted before cross-step deduplication).
+ */
+export function stripSeenThoughtSections(
+  raw: string,
+  seenInTurn: Set<string>
+): string {
+  const sections = splitReasoningSections(raw);
+  if (sections.length === 0) return "";
+  const kept: string[] = [];
+  for (const sec of sections) {
+    const key = normalizeKey(sec);
+    if (!key || seenInTurn.has(key)) continue;
+    seenInTurn.add(key);
+    kept.push(sec);
+  }
+  return kept.join("\n\n").trim();
+}

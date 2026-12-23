@@ -2320,6 +2320,9 @@ impl AgentRuntime {
         let root_reasoning_buf: Arc<std::sync::Mutex<String>> =
             Arc::new(std::sync::Mutex::new(String::new()));
         let consumer_reasoning_buf = Arc::clone(&root_reasoning_buf);
+        let committed_reasoning_sections: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let consumer_committed_reasoning = Arc::clone(&committed_reasoning_sections);
         let committed_assistant_count = Arc::new(AtomicUsize::new(0));
         let consumer_committed_count = Arc::clone(&committed_assistant_count);
         let last_committed_len = Arc::new(AtomicUsize::new(0));
@@ -2419,7 +2422,11 @@ impl AgentRuntime {
                                 ));
                             }
                         } else if is_snapshot {
-                            let cleaned = dedupe_repeated_reasoning(&delta);
+                            let cleaned = consumer_committed_reasoning
+                                .lock()
+                                .ok()
+                                .map(|seen| strip_committed_reasoning_sections(&delta, &seen))
+                                .unwrap_or_else(|| dedupe_repeated_reasoning(&delta));
                             if !cleaned.is_empty() {
                                 let changed = if let Ok(mut buf) = consumer_reasoning_buf.lock() {
                                     if *buf == cleaned {
@@ -2501,8 +2508,22 @@ impl AgentRuntime {
                             .ok()
                             .map(|mut g| std::mem::take(&mut *g))
                             .unwrap_or_default();
-                        let combined_reasoning =
-                            merge_reasoning_text(&buffered_reasoning, reasoning_text.as_deref());
+                        let combined_reasoning = merge_reasoning_text(
+                            &buffered_reasoning,
+                            reasoning_text.as_deref(),
+                        )
+                        .and_then(|r| {
+                            let stripped = consumer_committed_reasoning
+                                .lock()
+                                .ok()
+                                .map(|seen| strip_committed_reasoning_sections(&r, &seen))
+                                .unwrap_or(r);
+                            if stripped.is_empty() {
+                                None
+                            } else {
+                                Some(stripped)
+                            }
+                        });
 
                         if content.trim().is_empty() {
                             if let Some(r) = combined_reasoning {
@@ -2521,6 +2542,11 @@ impl AgentRuntime {
                                     == Some(norm.as_str());
 
                             if !is_consecutive_dup {
+                                if let Some(ref r) = combined_reasoning {
+                                    if let Ok(mut seen) = consumer_committed_reasoning.lock() {
+                                        record_committed_reasoning_sections(r, &mut seen);
+                                    }
+                                }
                                 if let Ok(msg) = consumer_db.append_message_with_agent(
                                     &c_thread_id,
                                     "assistant",
@@ -3383,7 +3409,19 @@ impl AgentRuntime {
                 let final_reasoning = merge_reasoning_text(
                     &remaining_buffered_reasoning,
                     result.reasoning_text.as_deref(),
-                );
+                )
+                .and_then(|r| {
+                    let stripped = committed_reasoning_sections
+                        .lock()
+                        .ok()
+                        .map(|seen| strip_committed_reasoning_sections(&r, &seen))
+                        .unwrap_or(r);
+                    if stripped.is_empty() {
+                        None
+                    } else {
+                        Some(stripped)
+                    }
+                });
                 let committed_count = committed_assistant_count.load(Ordering::Acquire);
                 let prev_committed_len = last_committed_len.load(Ordering::Acquire);
                 let raw_content = result.content.trim();
@@ -4109,6 +4147,64 @@ fn dedupe_repeated_reasoning(raw: &str) -> String {
     unique.join("\n\n").trim().to_string()
 }
 
+fn split_reasoning_sections(raw: &str) -> Vec<String> {
+    let cleaned = dedupe_repeated_reasoning(raw);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let paras: Vec<String> = cleaned
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut sections: Vec<String> = Vec::new();
+    let mut buf: Vec<String> = Vec::new();
+    for para in paras {
+        if is_bold_heading_paragraph(&para) && !buf.is_empty() {
+            sections.push(buf.join("\n\n"));
+            buf = vec![para];
+        } else {
+            buf.push(para);
+        }
+    }
+    if !buf.is_empty() {
+        sections.push(buf.join("\n\n"));
+    }
+    sections
+}
+
+fn strip_committed_reasoning_sections(
+    raw: &str,
+    committed: &std::collections::HashSet<String>,
+) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    if committed.is_empty() {
+        return dedupe_repeated_reasoning(raw);
+    }
+    let kept: Vec<String> = split_reasoning_sections(raw)
+        .into_iter()
+        .filter(|sec| {
+            let key = normalize_reasoning_key(sec);
+            !key.is_empty() && !committed.contains(&key)
+        })
+        .collect();
+    kept.join("\n\n").trim().to_string()
+}
+
+fn record_committed_reasoning_sections(
+    raw: &str,
+    committed: &mut std::collections::HashSet<String>,
+) {
+    for sec in split_reasoning_sections(raw) {
+        let key = normalize_reasoning_key(&sec);
+        if !key.is_empty() {
+            committed.insert(key);
+        }
+    }
+}
+
 fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Option<String> {
     // Trust the authoritative explicit reasoning from the harness when present;
     // never concatenate buffered + explicit (that was a primary source of duplication).
@@ -4323,6 +4419,17 @@ mod tests {
         assert_eq!(
             merge_reasoning_text("Earlier buffered draft that is longer than explicit", Some("Final clean thought")),
             Some("Final clean thought".to_string())
+        );
+
+        // Cross-step turn deduplication (pre-tool thought must never repeat on post-tool message)
+        let mut committed = std::collections::HashSet::new();
+        let step1 = "**Planning worker launch**\n\nI need to launch two workers with a minute delay.";
+        record_committed_reasoning_sections(step1, &mut committed);
+        assert_eq!(strip_committed_reasoning_sections(step1, &committed), "");
+        let step2_with_leak = format!("{step1}\n\n**Summarizing results**\n\nAll files created.");
+        assert_eq!(
+            strip_committed_reasoning_sections(&step2_with_leak, &committed),
+            "**Summarizing results**\n\nAll files created."
         );
     }
 
