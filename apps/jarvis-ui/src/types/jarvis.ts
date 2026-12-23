@@ -1172,7 +1172,7 @@ export interface VoiceStatusResponse {
 }
 
 export type SwarmWorkspaceMode = "inherit" | "worktree";
-export type SwarmWorkerStatus = "waiting" | "working" | "done" | "error" | "stopped";
+export type SwarmWorkerStatus = "waiting" | "working" | "blocked" | "done" | "error" | "stopped";
 export type SwarmMessageKind = "brief" | "update" | "done" | "review" | "user_steer";
 export type SwarmStatus = "active" | "paused" | "completed" | "failed";
 

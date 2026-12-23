@@ -184,6 +184,7 @@ pub async fn run_daemon(
         .scheduler
         .start(Arc::clone(&runtime), shutdown_rx.clone());
 
+    swarm::recover_orphaned_swarms_on_startup(&runtime);
     swarm::spawn_swarm_watchdog(Arc::clone(&runtime));
 
     let app = api::build_router(runtime);

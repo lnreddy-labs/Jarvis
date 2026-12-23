@@ -685,6 +685,16 @@ export class JarvisClient {
     });
   }
 
+  stopSwarm(
+    swarmId: string,
+    payload?: { reason?: string; status?: string }
+  ): Promise<SwarmRecord> {
+    return this.request(`/api/swarms/${encodeURIComponent(swarmId)}/stop`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    });
+  }
+
   stopSwarmWorker(
     swarmId: string,
     workerId: string
@@ -693,6 +703,20 @@ export class JarvisClient {
       `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}/stop`,
       {
         method: "POST",
+      }
+    );
+  }
+
+  retrySwarmWorker(
+    swarmId: string,
+    workerId: string,
+    instruction?: string
+  ): Promise<SwarmWorkerRecord> {
+    return this.request(
+      `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}/retry`,
+      {
+        method: "POST",
+        body: JSON.stringify({ instruction }),
       }
     );
   }

@@ -185,6 +185,11 @@
   font-weight: 600;
 }
 
+.swarm-inline-stats .is-blocked {
+  color: var(--warn-text);
+  font-weight: 700;
+}
+
 .swarm-inline-stats .is-done {
   color: var(--ok-text);
   font-weight: 600;
@@ -230,6 +235,19 @@
 .swarm-tb-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.swarm-tb-btn.is-stop-all {
+  background: var(--err-soft);
+  color: var(--err-text);
+  border-color: var(--err-border);
+  font-weight: 600;
+}
+
+.swarm-tb-btn.is-stop-all:hover:not(:disabled) {
+  background: var(--err);
+  color: #fff;
+  border-color: var(--err);
 }
 
 .swarm-delete-confirm {
@@ -331,6 +349,12 @@
   background: var(--warn);
 }
 
+.swarm-dot.status-blocked {
+  background: var(--warn);
+  box-shadow: 0 0 0 2.5px var(--warn-soft);
+  animation: swarm-pulse 1.4s ease-in-out infinite;
+}
+
 .swarm-dot.status-error,
 .swarm-dot.status-failed {
   background: var(--err);
@@ -383,7 +407,8 @@
   color: var(--ok-text);
 }
 
-.swarm-status-pill.status-paused {
+.swarm-status-pill.status-paused,
+.swarm-status-pill.status-blocked {
   background: var(--warn-soft);
   border-color: var(--warn-border);
   color: var(--warn-text);
@@ -693,6 +718,31 @@
 .swarm-compact-badge.status-working {
   background: var(--accent-soft);
   color: var(--accent-text);
+}
+
+.swarm-compact-badge.status-blocked {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
+}
+
+.swarm-compact-badge.status-blocked.is-pulsing {
+  animation: swarm-approval-pulse 1.7s ease-in-out infinite;
+}
+
+@keyframes swarm-approval-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 var(--warn-soft);
+  }
+  50% {
+    box-shadow: 0 0 0 3px var(--warn-soft);
+  }
+}
+
+.swarm-roster-row.status-blocked {
+  border-color: var(--warn-border);
+  background: linear-gradient(90deg, var(--warn-soft), transparent 85%);
 }
 
 .swarm-compact-badge.status-done {
@@ -1039,6 +1089,211 @@
   border-color: var(--err);
 }
 
+.swarm-mini-btn.is-retry {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+}
+
+.swarm-mini-btn.is-retry:hover:not(:disabled) {
+  background: var(--ok);
+  color: #fff;
+  border-color: var(--ok);
+}
+
+/* Inline Pending Approvals Strip (Main Stage top) */
+.swarm-approvals-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--warn-border);
+  background: linear-gradient(180deg, var(--warn-soft), var(--bg-surface) 140%);
+  flex-shrink: 0;
+}
+
+.swarm-approvals-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.swarm-approvals-banner-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--warn-text);
+}
+
+.swarm-approvals-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.swarm-approval-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--warn-border);
+}
+
+.swarm-approval-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.swarm-approval-worker {
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.swarm-approval-worker:hover {
+  filter: brightness(1.08);
+}
+
+.swarm-approval-tool {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-0);
+  background: var(--bg-tint-2);
+  border: 1px solid var(--border);
+  padding: 1px 6px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.swarm-approval-summary {
+  font-size: 12px;
+  color: var(--text-1);
+  min-width: 0;
+  flex: 1;
+}
+
+.swarm-approval-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.swarm-approval-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.swarm-approval-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.swarm-approval-btn.is-approve {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+}
+
+.swarm-approval-btn.is-approve:hover:not(:disabled) {
+  background: var(--ok);
+  color: #fff;
+  border-color: var(--ok);
+}
+
+.swarm-approval-btn.is-session {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.swarm-approval-btn.is-session:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.swarm-approval-btn.is-deny {
+  background: var(--err-soft);
+  color: var(--err-text);
+  border-color: var(--err-border);
+}
+
+.swarm-approval-btn.is-deny:hover:not(:disabled) {
+  background: var(--err);
+  color: #fff;
+  border-color: var(--err);
+}
+
+/* Linked Swarm Banner additions (Main ThreadChat header) */
+.mc-swarm-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mc-swarm-banner-stat-warn {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+.mc-swarm-banner-stat-err {
+  color: var(--err-text);
+  font-weight: 600;
+}
+
+.mc-swarm-banner-stop {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--err-border);
+  background: var(--err-soft);
+  color: var(--err-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.mc-swarm-banner-stop:hover:not(:disabled) {
+  background: var(--err);
+  color: #fff;
+  border-color: var(--err);
+}
+
+.mc-swarm-banner-stop:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .swarm-open-chat-btn {
   display: inline-flex;
   align-items: center;
@@ -1121,6 +1376,18 @@
   border-left: 3px solid var(--ok);
 }
 
+.swarm-msg-card.event-recovery {
+  border-left: 3px solid var(--accent);
+}
+
+.swarm-msg-card.event-stopped {
+  border-left: 3px solid var(--err);
+}
+
+.swarm-msg-card.event-approval {
+  border-left: 3px solid var(--warn);
+}
+
 .swarm-msg-header {
   display: flex;
   flex-wrap: wrap;
@@ -1182,6 +1449,24 @@
   color: var(--ok-text);
 }
 
+.swarm-sender-pill.is-recovery {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.swarm-sender-pill.is-stopped {
+  background: var(--err-soft);
+  border-color: var(--err-border);
+  color: var(--err-text);
+}
+
+.swarm-sender-pill.is-approval {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
 .swarm-kind-pill {
   font-size: 10px;
   font-weight: 700;
@@ -1228,6 +1513,24 @@
   background: var(--ok-soft);
   color: var(--ok-text);
   border-color: var(--ok-border);
+}
+
+.swarm-kind-pill.kind-recovery {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.swarm-kind-pill.kind-stopped {
+  background: var(--err-soft);
+  color: var(--err-text);
+  border-color: var(--err-border);
+}
+
+.swarm-kind-pill.kind-approval {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border-color: var(--warn-border);
 }
 
 .swarm-msg-time {

@@ -3592,7 +3592,7 @@ impl AgentRuntime {
                 "\n\n## Specialist Agents & Multi-Agent Swarm\n\
                  Available custom agents:\n{}\n\
                  - You can delegate focused subtasks directly to these specialist custom agents as subagents when their expertise matches.\n\
-                 - For larger tasks that benefit from parallel coordinated workers with a shared message board (and optional isolated git worktrees), launch and orchestrate a Swarm using `jarvis_swarm_create`, `jarvis_swarm_add_worker`, `jarvis_swarm_post`, `jarvis_swarm_read_board`, `jarvis_swarm_read_worker`, `jarvis_swarm_update_status`, and `jarvis_swarm_stop_worker`.",
+                 - For larger tasks that benefit from parallel coordinated workers with a shared message board (and optional isolated git worktrees), launch and orchestrate a Swarm using `jarvis_swarm_create`, `jarvis_swarm_add_worker`, `jarvis_swarm_post`, `jarvis_swarm_read_board`, `jarvis_swarm_read_worker`, `jarvis_swarm_update_status`, `jarvis_swarm_stop_swarm`, `jarvis_swarm_stop_worker`, and `jarvis_swarm_retry_worker`.",
                 specialists.join("\n")
             )
         } else {
@@ -3625,9 +3625,14 @@ impl AgentRuntime {
                                 .filter(|s| !s.is_empty())
                                 .map(|s| format!(" — {}", truncate_preview(s, 180)))
                                 .unwrap_or_default();
+                            let status_badge = match w.status.as_str() {
+                                "blocked" => "blocked — WAITING FOR APPROVAL".to_string(),
+                                "error" => "error — NEEDS RETRY/ATTENTION".to_string(),
+                                other => other.to_string(),
+                            };
                             lines.push(format!(
                                 "  - `@{}` [{}] ({}){}",
-                                w.roster_name, w.status, w.role, summary_suffix
+                                w.roster_name, status_badge, w.role, summary_suffix
                             ));
                         }
                     }
@@ -3635,7 +3640,11 @@ impl AgentRuntime {
                 }
                 format!(
                     "\n\n## Linked Swarms for This Thread\n{}\n\
-                     You have full access to inspect any swarm board (`jarvis_swarm_read_board`), read any worker's full conversation & tool calls (`jarvis_swarm_read_worker`), steer workers (`jarvis_swarm_post`), or update swarm status (`jarvis_swarm_update_status`).",
+                     You have full access to inspect any swarm board (`jarvis_swarm_read_board`), read any worker's full conversation & tool calls (`jarvis_swarm_read_worker`), steer workers (`jarvis_swarm_post`), stop a swarm (`jarvis_swarm_stop_swarm`), retry a worker (`jarvis_swarm_retry_worker`), or update swarm status (`jarvis_swarm_update_status`).\n\
+                     ### Swarm Lifecycle Rules\n\
+                     - If the user asks to stop, cancel, or abort the swarm -> call `jarvis_swarm_stop_swarm` IMMEDIATELY.\n\
+                     - If a worker failed (approval timeout, transient error, or `error` status) -> call `jarvis_swarm_retry_worker` immediately (or adjust its model/instructions) rather than leaving it dead.\n\
+                     - If a worker is `blocked` waiting for approval, let the user know they can approve it in the Swarm Board or Approvals panel.",
                     entries.join("\n")
                 )
             }

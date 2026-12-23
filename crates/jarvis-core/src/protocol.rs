@@ -738,7 +738,7 @@ pub struct SwarmWorkerRecord {
     pub workspace_mode: String,
     #[serde(default)]
     pub worktree_path: Option<String>,
-    /// "waiting" | "working" | "done" | "error" | "stopped"
+    /// "waiting" | "working" | "blocked" | "done" | "error" | "stopped"
     pub status: String,
     pub thread_id: String,
     #[serde(default)]
@@ -871,6 +871,20 @@ pub struct UpdateSwarmWorkerModelRequest {
     pub model: String,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StopSwarmRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RetrySwarmWorkerRequest {
+    #[serde(default)]
+    pub instruction: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

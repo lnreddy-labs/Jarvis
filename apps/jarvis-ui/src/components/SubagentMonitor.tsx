@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AgentSummary,
+  ApprovalRecord,
   MessageRecord,
   SubagentRunRecord,
   SubagentToolCallRecord,
   SwarmRecord,
   ThreadRecord,
 } from "../types/jarvis";
-import { jarvisClient } from "../lib/client";
+import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
 import {
   formatCompactNumber,
   formatCredits,
@@ -538,6 +539,8 @@ export interface SubagentMonitorProps {
   viewNonce?: number;
   selectedSwarmId?: string | null;
   onSwarmsChange?: (swarms: SwarmRecord[]) => void;
+  approvals?: ApprovalRecord[];
+  onDecideApproval?: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
 }
 
 export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
@@ -559,6 +562,8 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
   viewNonce,
   selectedSwarmId,
   onSwarmsChange,
+  approvals,
+  onDecideApproval,
 }) => {
   const [activeView, setActiveView] = useState<"subagents" | "swarm">(
     initialView ?? "swarm"
@@ -768,6 +773,8 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
           selectionNonce={viewNonce}
           onOpenThread={onOpenThread}
           onSwarmsLoaded={handleSwarmsLoaded}
+          approvals={approvals}
+          onDecideApproval={onDecideApproval}
         />
       ) : (
         <>

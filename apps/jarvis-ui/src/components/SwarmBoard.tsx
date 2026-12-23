@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { jarvisClient } from "../lib/client";
+import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
+import { emitToast } from "../lib/toast";
 import type {
   AddSwarmWorkerRequest,
   AgentSummary,
+  ApprovalRecord,
   CreateSwarmRequest,
   MergeSwarmWorktreeResponse,
   MessageRecord,
@@ -321,6 +323,8 @@ export interface SwarmBoardProps {
   selectionNonce?: number;
   onOpenThread: (threadId: string) => void;
   onSwarmsLoaded?: (swarms: SwarmRecord[]) => void;
+  approvals?: ApprovalRecord[];
+  onDecideApproval?: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
 }
 
 type StageView =
@@ -393,9 +397,10 @@ function normalizeSwarmStatus(status: string): "active" | "paused" | "completed"
 
 function normalizeWorkerStatus(
   status: string
-): "working" | "waiting" | "done" | "error" | "stopped" {
+): "working" | "blocked" | "waiting" | "done" | "error" | "stopped" {
   const s = status.toLowerCase();
   if (s === "working") return "working";
+  if (s === "blocked") return "blocked";
   if (s === "done") return "done";
   if (s === "error") return "error";
   if (s === "stopped") return "stopped";
@@ -403,11 +408,13 @@ function normalizeWorkerStatus(
 }
 
 function formatWorkerCompactStatus(
-  status: "working" | "waiting" | "done" | "error" | "stopped"
+  status: "working" | "blocked" | "waiting" | "done" | "error" | "stopped"
 ): string {
   switch (status) {
     case "working":
       return "Working";
+    case "blocked":
+      return "Approval";
     case "done":
       return "Done";
     case "error":
@@ -450,11 +457,43 @@ function formatKindLabel(kind: string): string {
   return "update";
 }
 
-function getBoardEventTag(content: string): "watchdog" | "merge" | null {
+function getBoardEventTag(
+  content: string
+): "watchdog" | "merge" | "recovery" | "stopped" | "approval" | null {
   const trimmed = content.trimStart();
   if (/^\[watchdog\]/i.test(trimmed)) return "watchdog";
   if (/^\[merge\]/i.test(trimmed)) return "merge";
+  if (/^\[recovery\]/i.test(trimmed)) return "recovery";
+  if (/^\[stopped\]/i.test(trimmed)) return "stopped";
+  if (/^\[approval\]/i.test(trimmed)) return "approval";
   return null;
+}
+
+function summarizeApprovalDetail(approval: ApprovalRecord): string {
+  const reason = approval.reason?.trim();
+  if (reason) {
+    const cleaned = reason.replace(/\s+/g, " ");
+    return cleaned.length > 110 ? `${cleaned.slice(0, 110)}…` : cleaned;
+  }
+  if (approval.tool_args && typeof approval.tool_args === "object") {
+    const rec = approval.tool_args as Record<string, unknown>;
+    const candidates = [
+      rec.command,
+      rec.path,
+      rec.file_path,
+      rec.url,
+      rec.query,
+      rec.description,
+      rec.prompt,
+    ];
+    for (const val of candidates) {
+      if (typeof val === "string" && val.trim()) {
+        const cleaned = val.trim().replace(/\s+/g, " ");
+        return cleaned.length > 110 ? `${cleaned.slice(0, 110)}…` : cleaned;
+      }
+    }
+  }
+  return "Action requires your approval before the worker can continue.";
 }
 
 function classifyDiffLine(line: string): "file" | "meta" | "hunk" | "add" | "del" | "ctx" {
@@ -496,6 +535,8 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   selectionNonce = 0,
   onOpenThread,
   onSwarmsLoaded,
+  approvals = [],
+  onDecideApproval,
 }) => {
   const [swarms, setSwarms] = useState<SwarmRecord[]>([]);
   const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(initialSwarmId ?? null);
@@ -521,9 +562,12 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
   // Topbar actions
   const [updatingStatus, setUpdatingStatus] = useState(false);
+  const [stoppingSwarm, setStoppingSwarm] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string | null>(null);
+  const [retryingWorkerId, setRetryingWorkerId] = useState<string | null>(null);
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
 
   // Live worker model switcher + inline toast confirmation
   const [switchingModelWorkerId, setSwitchingModelWorkerId] = useState<string | null>(null);
@@ -782,15 +826,46 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     [threadMessages]
   );
 
-  // Gentle 2.5s polling while active swarm has a working worker or coordinator auto-planning
+  // Gentle 2.5s polling while active swarm has a working/blocked worker or coordinator auto-planning
   const hasWorkingWorker = useMemo(
     () => Boolean(activeSwarm?.workers.some((w) => normalizeWorkerStatus(w.status) === "working")),
     [activeSwarm]
   );
+  const hasBlockedWorker = useMemo(
+    () => Boolean(activeSwarm?.workers.some((w) => normalizeWorkerStatus(w.status) === "blocked")),
+    [activeSwarm]
+  );
+  const hasActiveOrBlockedWorker = hasWorkingWorker || hasBlockedWorker;
+
+  const { swarmPendingApprovals, rosterNameByThreadId, pendingApprovalThreadIds } = useMemo(() => {
+    const nameMap = new Map<string, string>();
+    const threadIds = new Set<string>();
+    if (activeSwarm) {
+      if (activeSwarm.coordinator_thread_id) {
+        nameMap.set(activeSwarm.coordinator_thread_id, "coordinator");
+        threadIds.add(activeSwarm.coordinator_thread_id);
+      }
+      for (const w of activeSwarm.workers) {
+        nameMap.set(w.thread_id, w.roster_name);
+        threadIds.add(w.thread_id);
+      }
+    }
+    const pending = approvals.filter(
+      (a) => a.status === "pending" && threadIds.has(a.thread_id)
+    );
+    const pendingThreads = new Set(pending.map((a) => a.thread_id));
+    return {
+      swarmPendingApprovals: pending,
+      rosterNameByThreadId: nameMap,
+      pendingApprovalThreadIds: pendingThreads,
+    };
+  }, [activeSwarm, approvals]);
+
   const activeSwarmNormStatus = activeSwarm ? normalizeSwarmStatus(activeSwarm.status) : "active";
   const shouldPoll =
     Boolean(selectedSwarmId) &&
-    (hasWorkingWorker ||
+    (hasActiveOrBlockedWorker ||
+      swarmPendingApprovals.length > 0 ||
       (stageView.kind === "coordinator" && activeSwarmNormStatus === "active"));
 
   useEffect(() => {
@@ -867,18 +942,21 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   const kpis = useMemo(() => {
     const workers = activeSwarm?.workers ?? [];
     let working = 0;
+    let blocked = 0;
     let waiting = 0;
     let done = 0;
     let worktrees = 0;
     for (const w of workers) {
       const st = normalizeWorkerStatus(w.status);
       if (st === "working") working += 1;
+      else if (st === "blocked") blocked += 1;
       else if (st === "waiting") waiting += 1;
       else if (st === "done") done += 1;
       if (w.workspace_mode === "worktree") worktrees += 1;
     }
     return {
       working,
+      blocked,
       waiting,
       done,
       messages: Math.max(messages.length, activeSwarm?.message_count ?? 0),
@@ -1045,6 +1123,31 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     }
   };
 
+  const handleStopSwarm = async () => {
+    if (!activeSwarm || stoppingSwarm) return;
+    setStoppingSwarm(true);
+    setError(null);
+    try {
+      const updated = await jarvisClient.stopSwarm(activeSwarm.id);
+      setDetail((prev) => (prev ? { ...prev, swarm: updated } : prev));
+      setSwarms((prev) => {
+        const next = prev.map((s) => (s.id === updated.id ? updated : s));
+        onSwarmsLoaded?.(next);
+        return next;
+      });
+      emitToast({
+        kind: "info",
+        title: "Stopped swarm",
+        detail: "All active workers canceled.",
+      });
+      await refreshActiveSwarm(activeSwarm.id, true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to stop swarm");
+    } finally {
+      setStoppingSwarm(false);
+    }
+  };
+
   const handleStopWorker = async (worker: SwarmWorkerRecord) => {
     if (!activeSwarm || stoppingWorkerId) return;
     setStoppingWorkerId(worker.id);
@@ -1056,6 +1159,82 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       setError(err instanceof Error ? err.message : "Failed to stop worker");
     } finally {
       setStoppingWorkerId(null);
+    }
+  };
+
+  const handleRetryWorker = async (worker: SwarmWorkerRecord) => {
+    if (!activeSwarm || retryingWorkerId) return;
+    setRetryingWorkerId(worker.id);
+    setError(null);
+    try {
+      const updated = await jarvisClient.retrySwarmWorker(activeSwarm.id, worker.id);
+      setDetail((prev) => {
+        if (!prev || prev.swarm.id !== activeSwarm.id) return prev;
+        return {
+          ...prev,
+          swarm: {
+            ...prev.swarm,
+            workers: prev.swarm.workers.map((w) => (w.id === updated.id ? updated : w)),
+          },
+        };
+      });
+      emitToast({
+        kind: "ok",
+        title: `Restarted @${worker.roster_name}`,
+      });
+      await refreshActiveSwarm(activeSwarm.id, true);
+      if (worker.thread_id) {
+        void refreshThreadMessages(worker.thread_id, true);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to restart @${worker.roster_name}`);
+    } finally {
+      setRetryingWorkerId(null);
+    }
+  };
+
+  const handleSwarmApprovalDecision = async (
+    approval: ApprovalRecord,
+    payload: ApprovalDecisionPayload
+  ) => {
+    if (decidingApprovalId) return;
+    const targetName = rosterNameByThreadId.get(approval.thread_id) ?? approval.agent_id;
+    setDecidingApprovalId(approval.id);
+    setError(null);
+    try {
+      if (onDecideApproval) {
+        await onDecideApproval(approval.id, payload);
+      } else {
+        await jarvisClient.decideApproval(approval.id, payload);
+      }
+      if (payload.approved) {
+        emitToast({
+          kind: "ok",
+          title:
+            payload.scope === "session"
+              ? `Allowed ${approval.tool_name} for session`
+              : `Approved ${approval.tool_name}`,
+          detail: `@${targetName} resumed.`,
+        });
+      } else {
+        emitToast({
+          kind: "info",
+          title: `Denied ${approval.tool_name}`,
+          detail: `@${targetName} notified.`,
+        });
+      }
+      if (activeSwarm) {
+        void refreshActiveSwarm(activeSwarm.id, true);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to submit approval decision");
+      emitToast({
+        kind: "err",
+        title: "Approval action failed",
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setDecidingApprovalId(null);
     }
   };
 
@@ -1383,6 +1562,16 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
             <span className={kpis.working > 0 ? "is-working" : ""}>
               {kpis.working} working
             </span>
+            {kpis.blocked > 0 && (
+              <>
+                <span className="swarm-stat-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="is-blocked">
+                  {kpis.blocked} blocked
+                </span>
+              </>
+            )}
             <span className="swarm-stat-sep" aria-hidden="true">
               ·
             </span>
@@ -1413,6 +1602,17 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
         {activeSwarm && (
           <div className="swarm-toolbar-actions">
+            {hasActiveOrBlockedWorker && (
+              <button
+                type="button"
+                className="swarm-tb-btn is-stop-all"
+                disabled={stoppingSwarm}
+                onClick={() => void handleStopSwarm()}
+                title="Cancel all active and blocked workers immediately"
+              >
+                {stoppingSwarm ? "Stopping…" : "Stop All"}
+              </button>
+            )}
             {activeSwarmNormStatus === "active" && (
               <button
                 type="button"
@@ -1606,7 +1806,14 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                     <span className="swarm-roster-badge is-coordinator">@coordinator</span>
                   </div>
                   <div className="swarm-roster-row-right">
-                    <span className="swarm-lead-tag">lead</span>
+                    {activeSwarm.coordinator_thread_id &&
+                    pendingApprovalThreadIds.has(activeSwarm.coordinator_thread_id) ? (
+                      <span className="swarm-compact-badge status-blocked is-pulsing">
+                        Approval
+                      </span>
+                    ) : (
+                      <span className="swarm-lead-tag">lead</span>
+                    )}
                     {activeSwarm.coordinator_thread_id && (
                       <button
                         type="button"
@@ -1627,7 +1834,9 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
               {/* Worker slim 2-line rows */}
               {activeSwarm.workers.map((worker) => {
-                const wStatus = normalizeWorkerStatus(worker.status);
+                const rawStatus = normalizeWorkerStatus(worker.status);
+                const hasPendingApproval = pendingApprovalThreadIds.has(worker.thread_id);
+                const wStatus = hasPendingApproval ? "blocked" : rawStatus;
                 const isSelected =
                   stageView.kind === "worker" && stageView.workerId === worker.id;
                 const isWorktree = worker.workspace_mode === "worktree";
@@ -1647,7 +1856,11 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                         <span className={`swarm-dot status-${wStatus}`} />
                         <span className="swarm-roster-badge">@{worker.roster_name}</span>
                       </div>
-                      <span className={`swarm-compact-badge status-${wStatus}`}>
+                      <span
+                        className={`swarm-compact-badge status-${wStatus}${
+                          wStatus === "blocked" ? " is-pulsing" : ""
+                        }`}
+                      >
                         {formatWorkerCompactStatus(wStatus)}
                       </span>
                     </div>
@@ -1692,6 +1905,87 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
           {/* WIDE MAIN STAGE (~78% width): Mode A = Shared Board, Mode B = Coordinator / Worker Thread */}
           <section className="swarm-stage" aria-label="Swarm Main Stage">
+            {swarmPendingApprovals.length > 0 && (
+              <div
+                className="swarm-approvals-banner"
+                role="region"
+                aria-label="Swarm worker approvals required"
+              >
+                <div className="swarm-approvals-banner-head">
+                  <span className="swarm-dot status-blocked" aria-hidden="true" />
+                  <span className="swarm-approvals-banner-title">
+                    Approval Required ({swarmPendingApprovals.length})
+                  </span>
+                </div>
+                <div className="swarm-approvals-list">
+                  {swarmPendingApprovals.map((approval) => {
+                    const targetRoster =
+                      rosterNameByThreadId.get(approval.thread_id) ?? approval.agent_id;
+                    const busy = decidingApprovalId === approval.id;
+                    const detailText = summarizeApprovalDetail(approval);
+                    return (
+                      <div key={approval.id} className="swarm-approval-row">
+                        <div className="swarm-approval-info">
+                          <button
+                            type="button"
+                            className="swarm-approval-worker"
+                            onClick={() => handleMentionClick(targetRoster)}
+                            title={`Inspect @${targetRoster}`}
+                          >
+                            @{targetRoster}
+                          </button>
+                          <code className="swarm-approval-tool">{approval.tool_name}</code>
+                          <span className="swarm-approval-summary truncate" title={detailText}>
+                            {detailText}
+                          </span>
+                        </div>
+                        <div className="swarm-approval-actions">
+                          <button
+                            type="button"
+                            className="swarm-approval-btn is-approve"
+                            disabled={Boolean(decidingApprovalId)}
+                            onClick={() =>
+                              void handleSwarmApprovalDecision(approval, {
+                                approved: true,
+                                scope: "once",
+                              })
+                            }
+                          >
+                            {busy ? "…" : "Approve Once"}
+                          </button>
+                          <button
+                            type="button"
+                            className="swarm-approval-btn is-session"
+                            disabled={Boolean(decidingApprovalId)}
+                            onClick={() =>
+                              void handleSwarmApprovalDecision(approval, {
+                                approved: true,
+                                scope: "session",
+                              })
+                            }
+                          >
+                            Allow Session
+                          </button>
+                          <button
+                            type="button"
+                            className="swarm-approval-btn is-deny"
+                            disabled={Boolean(decidingApprovalId)}
+                            onClick={() =>
+                              void handleSwarmApprovalDecision(approval, {
+                                approved: false,
+                                note: "Denied from Swarm Board",
+                              })
+                            }
+                          >
+                            Deny
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {toastMessage && (
               <div className="swarm-inline-toast" role="status" aria-live="polite">
                 <span className="swarm-inline-toast-dot" aria-hidden="true" />
@@ -1995,16 +2289,38 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                           <span>Diff / Merge</span>
                         </button>
                       )}
-                    {activeStageThread.worker && activeStageThread.isWorking && (
-                      <button
-                        type="button"
-                        className="swarm-mini-btn is-stop"
-                        disabled={stoppingWorkerId === activeStageThread.worker.id}
-                        onClick={() => void handleStopWorker(activeStageThread.worker!)}
-                      >
-                        {stoppingWorkerId === activeStageThread.worker.id ? "Stopping…" : "Stop"}
-                      </button>
-                    )}
+                    {activeStageThread.worker &&
+                      (activeStageThread.status === "error" ||
+                        activeStageThread.status === "stopped") && (
+                        <button
+                          type="button"
+                          className="swarm-mini-btn is-retry"
+                          disabled={retryingWorkerId === activeStageThread.worker.id}
+                          onClick={() => void handleRetryWorker(activeStageThread.worker!)}
+                          title={
+                            activeStageThread.status === "error"
+                              ? `Retry @${activeStageThread.rosterName}`
+                              : `Resume @${activeStageThread.rosterName}`
+                          }
+                        >
+                          {retryingWorkerId === activeStageThread.worker.id
+                            ? "Restarting…"
+                            : activeStageThread.status === "error"
+                              ? "Retry"
+                              : "Resume"}
+                        </button>
+                      )}
+                    {activeStageThread.worker &&
+                      (activeStageThread.isWorking || activeStageThread.status === "blocked") && (
+                        <button
+                          type="button"
+                          className="swarm-mini-btn is-stop"
+                          disabled={stoppingWorkerId === activeStageThread.worker.id}
+                          onClick={() => void handleStopWorker(activeStageThread.worker!)}
+                        >
+                          {stoppingWorkerId === activeStageThread.worker.id ? "Stopping…" : "Stop"}
+                        </button>
+                      )}
                     <button
                       type="button"
                       className="swarm-icon-btn"

@@ -31,8 +31,9 @@ use jarvis_core::{
     ApprovalDecisionRequest, ApprovalStatus, ArchiveAutomationRequest, BusEvent,
     CaptureToWikiRequest, CaptureToWikiResponse, CorrelationContext, CreateMessageRequest,
     CreateSwarmRequest, CreateTasksRequest, EventKind, EventRecipesResponse, HealthResponse,
-    InboxEventRequest, MergeSwarmWorktreeRequest, PostSwarmMessageRequest, RunRecord, RunStatus,
-    TestEventRequest, TestEventResponse, TodayAutomationRunItem, TodayBriefingDigest,
+    InboxEventRequest, MergeSwarmWorktreeRequest, PostSwarmMessageRequest, RetrySwarmWorkerRequest,
+    RunRecord, RunStatus, StopSwarmRequest, TestEventRequest, TestEventResponse,
+    TodayAutomationRunItem, TodayBriefingDigest,
     TodayBriefingResponse, TodayUpcomingItem, TodayWikiPulseItem, ToggleAutomationRequest,
     TriggerAgentRequest, TriggerSpec, UpdateSwarmStatusRequest, UpdateSwarmWorkerModelRequest,
     UpdateTaskRequest, UpdateThreadRequest, UpsertAutomationRequest, WebhookRecipeItem,
@@ -382,10 +383,15 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
                 .patch(update_swarm_status)
                 .delete(delete_swarm),
         )
+        .route("/api/swarms/:id/stop", post(stop_swarm))
         .route("/api/swarms/:id/workers", post(add_swarm_worker))
         .route(
             "/api/swarms/:id/workers/:worker_id/stop",
             post(stop_swarm_worker),
+        )
+        .route(
+            "/api/swarms/:id/workers/:worker_id/retry",
+            post(retry_swarm_worker),
         )
         .route(
             "/api/swarms/:id/workers/:worker_id/diff",
@@ -4712,6 +4718,34 @@ async fn update_swarm_status(
     }
 }
 
+async fn stop_swarm(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(swarm_id): Path<String>,
+    req: Option<Json<StopSwarmRequest>>,
+) -> impl IntoResponse {
+    let payload = req.map(|Json(r)| r).unwrap_or_default();
+    match crate::swarm::stop_swarm(
+        &rt,
+        &swarm_id,
+        payload.reason.as_deref(),
+        payload.status.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(swarm)) => (StatusCode::OK, Json(json!(swarm))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("swarm `{swarm_id}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn delete_swarm(
     State(rt): State<Arc<AgentRuntime>>,
     Path(swarm_id): Path<String>,
@@ -4759,6 +4793,33 @@ async fn stop_swarm_worker(
     Path((swarm_id, worker_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
     match crate::swarm::stop_worker(&rt, &swarm_id, &worker_id).await {
+        Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn retry_swarm_worker(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path((swarm_id, worker_id)): Path<(String, String)>,
+    req: Option<Json<RetrySwarmWorkerRequest>>,
+) -> impl IntoResponse {
+    let payload = req.map(|Json(r)| r).unwrap_or_default();
+    match crate::swarm::retry_worker(
+        &rt,
+        &swarm_id,
+        &worker_id,
+        payload.instruction.as_deref(),
+    )
+    .await
+    {
         Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
         Err(err) => {
             let msg = err.to_string();

@@ -83,6 +83,7 @@ interface ThreadChatProps {
   onOpenSubagentMonitor?: () => void;
   linkedSwarm?: SwarmRecord | null;
   onOpenSwarmBoard?: (swarmId?: string) => void;
+  onStopSwarm?: (swarmId: string) => Promise<void>;
   harnessStatus?: HarnessStatusResponse | null;
   integrations?: McpIntegration[];
   agents?: AgentSummary[];
@@ -450,6 +451,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   onOpenSubagentMonitor,
   linkedSwarm = null,
   onOpenSwarmBoard,
+  onStopSwarm,
   harnessStatus = null,
   integrations = [],
   agents = [],
@@ -497,6 +499,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
   const [selectedTargetAgent, setSelectedTargetAgent] = useState<AgentSummary | null>(null);
   const [swarmMode, setSwarmMode] = useState(false);
+  const [stoppingLinkedSwarm, setStoppingLinkedSwarm] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
   const [voiceModeActive, setVoiceModeActive] = useState(false);
 
@@ -1290,6 +1293,13 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     const workingCount = linkedSwarm.workers.filter(
       (w) => w.status.toLowerCase() === "working"
     ).length;
+    const blockedCount = linkedSwarm.workers.filter(
+      (w) => w.status.toLowerCase() === "blocked"
+    ).length;
+    const errorCount = linkedSwarm.workers.filter(
+      (w) => w.status.toLowerCase() === "error"
+    ).length;
+    const hasActiveWorkers = workingCount > 0 || blockedCount > 0;
     const postLabel = linkedSwarm.message_count === 1 ? "post" : "posts";
     const statsLabel =
       totalWorkers === 0
@@ -1309,6 +1319,9 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       status,
       roleLabel,
       statsLabel,
+      blockedCount,
+      errorCount,
+      hasActiveWorkers,
     };
   }, [linkedSwarm, thread]);
 
@@ -1600,17 +1613,56 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             >
               {linkedSwarmMeta.roleLabel}
             </span>
-            <span className="mc-swarm-banner-stats">{linkedSwarmMeta.statsLabel}</span>
+            <span className="mc-swarm-banner-stats">
+              {linkedSwarmMeta.statsLabel}
+              {linkedSwarmMeta.blockedCount > 0 && (
+                <>
+                  {" · "}
+                  <span className="mc-swarm-banner-stat-warn">
+                    {linkedSwarmMeta.blockedCount} waiting approval
+                  </span>
+                </>
+              )}
+              {linkedSwarmMeta.errorCount > 0 && (
+                <>
+                  {" · "}
+                  <span className="mc-swarm-banner-stat-err">
+                    {linkedSwarmMeta.errorCount} failed
+                  </span>
+                </>
+              )}
+            </span>
           </div>
-          {onOpenSwarmBoard && (
-            <button
-              type="button"
-              className="mc-swarm-banner-cta"
-              onClick={() => onOpenSwarmBoard(linkedSwarmMeta.swarm.id)}
-            >
-              Open Swarm Board →
-            </button>
-          )}
+          <div className="mc-swarm-banner-actions">
+            {linkedSwarmMeta.hasActiveWorkers && onStopSwarm && (
+              <button
+                type="button"
+                className="mc-swarm-banner-stop"
+                disabled={stoppingLinkedSwarm}
+                onClick={async () => {
+                  if (stoppingLinkedSwarm) return;
+                  setStoppingLinkedSwarm(true);
+                  try {
+                    await onStopSwarm(linkedSwarmMeta.swarm.id);
+                  } finally {
+                    setStoppingLinkedSwarm(false);
+                  }
+                }}
+                title="Cancel all active workers in this swarm"
+              >
+                {stoppingLinkedSwarm ? "Stopping…" : "Stop Swarm"}
+              </button>
+            )}
+            {onOpenSwarmBoard && (
+              <button
+                type="button"
+                className="mc-swarm-banner-cta"
+                onClick={() => onOpenSwarmBoard(linkedSwarmMeta.swarm.id)}
+              >
+                Open Swarm Board →
+              </button>
+            )}
+          </div>
         </div>
       )}
 

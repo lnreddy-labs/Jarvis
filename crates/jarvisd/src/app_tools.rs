@@ -1144,6 +1144,57 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
             false,
         ),
         spec(
+            "jarvis_swarm_stop_swarm",
+            "Stop Entire Swarm",
+            "Atomically stop a Jarvis Swarm: cancel all active/blocked worker runs, deny any pending worker approvals, mark workers stopped, and transition the swarm status (defaults to 'paused').",
+            json!({
+                "type": "object",
+                "required": ["swarm_id"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional short reason for stopping the swarm."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["paused", "completed", "failed"],
+                        "description": "Optional target swarm status (defaults to 'paused')."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_swarm_retry_worker",
+            "Retry Swarm Worker",
+            "Immediately revive and retry a failed, stopped, or waiting swarm worker on its existing persistent thread (auto-resuming a paused swarm if needed).",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "worker"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "worker": {
+                        "type": "string",
+                        "description": "Worker roster_name (with or without leading '@') or worker ID."
+                    },
+                    "instruction": {
+                        "type": "string",
+                        "description": "Optional follow-up or recovery instruction to post when waking the worker."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
             "jarvis_swarm_worktree_diff",
             "Inspect Swarm Worktree Diff",
             "Inspect changed files, diff stats, commits ahead, and unified diff for a swarm worker running in an isolated git worktree.",
@@ -1401,6 +1452,8 @@ pub async fn execute_app_tool(
         "jarvis_swarm_read_worker" => tool_swarm_read_worker(rt, args),
         "jarvis_swarm_update_status" => tool_swarm_update_status(rt, args).await,
         "jarvis_swarm_stop_worker" => tool_swarm_stop_worker(rt, args).await,
+        "jarvis_swarm_stop_swarm" => tool_swarm_stop_swarm(rt, args).await,
+        "jarvis_swarm_retry_worker" => tool_swarm_retry_worker(rt, args).await,
         "jarvis_swarm_worktree_diff" => tool_swarm_worktree_diff(rt, args),
         "jarvis_swarm_merge_worktree" => tool_swarm_merge_worktree(rt, args).await,
         "jarvis_swarm_set_worker_model" => tool_swarm_set_worker_model(rt, args).await,
@@ -3780,6 +3833,42 @@ async fn tool_swarm_stop_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<
     Ok(json!({
         "worker": worker,
         "summary": format!("Stopped worker `@{}` in swarm `{}`", worker.roster_name, swarm_id),
+    }))
+}
+
+async fn tool_swarm_stop_swarm(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let reason = opt_str(args, "reason");
+    let status = opt_str(args, "status");
+
+    let swarm = crate::swarm::stop_swarm(rt, swarm_id, reason, status)
+        .await?
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
+
+    Ok(json!({
+        "swarm": swarm,
+        "summary": format!(
+            "Stopped swarm `{}` ({}) -> status `{}`",
+            swarm.title, swarm.id, swarm.status
+        ),
+    }))
+}
+
+async fn tool_swarm_retry_worker(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let worker = opt_str(args, "worker")
+        .or_else(|| opt_str(args, "worker_id"))
+        .ok_or_else(|| anyhow!("`worker` is required"))?;
+    let instruction = opt_str(args, "instruction");
+
+    let updated = crate::swarm::retry_worker(rt, swarm_id, worker, instruction).await?;
+
+    Ok(json!({
+        "worker": updated,
+        "summary": format!(
+            "Retried worker `@{}` in swarm `{}` (status: `{}`)",
+            updated.roster_name, swarm_id, updated.status
+        ),
     }))
 }
 

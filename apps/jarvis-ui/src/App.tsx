@@ -1449,6 +1449,29 @@ export const App: React.FC = () => {
     }
   }, [isMobile]);
 
+  const handleStopSwarm = useCallback(async (swarmId: string) => {
+    try {
+      await jarvisClient.stopSwarm(swarmId);
+      emitToast({
+        kind: "info",
+        title: "Stopped swarm",
+        detail: "All active workers canceled.",
+      });
+      const updatedList = await jarvisClient.listSwarms().catch(() => null);
+      if (updatedList) {
+        swarmsRef.current = updatedList;
+        setSwarms(updatedList);
+      }
+      setSwarmRevision((n) => n + 1);
+    } catch (err) {
+      emitToast({
+        kind: "err",
+        title: "Failed to stop swarm",
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    }
+  }, []);
+
   const findSwarmForThread = useCallback(
     (threadId?: string | null): SwarmRecord | null => {
       if (!threadId || swarms.length === 0) return null;
@@ -2178,6 +2201,7 @@ export const App: React.FC = () => {
                 onOpenSubagentMonitor={handleOpenSubagentRuns}
                 linkedSwarm={findSwarmForThread(selectedThread?.id)}
                 onOpenSwarmBoard={handleOpenSwarmBoard}
+                onStopSwarm={handleStopSwarm}
                 harnessStatus={harnessStatus}
                 integrations={integrations}
                 agents={agents}
@@ -2246,6 +2270,7 @@ export const App: React.FC = () => {
                   onOpenSubagentMonitor={handleOpenSubagentRuns}
                   linkedSwarm={findSwarmForThread(secondaryThread?.id)}
                   onOpenSwarmBoard={handleOpenSwarmBoard}
+                  onStopSwarm={handleStopSwarm}
                   harnessStatus={harnessStatus}
                   integrations={integrations}
                   agents={agents}
@@ -2329,6 +2354,8 @@ export const App: React.FC = () => {
               onSwarmsChange={handleSwarmsChange}
               onSelectSubagent={setSelectedSubagentId}
               onOpenThread={handleSelectThread}
+              approvals={approvals}
+              onDecideApproval={handleDecideApproval}
             />
           )}
 
