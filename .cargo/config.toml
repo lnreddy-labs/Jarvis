@@ -1,0 +1,23 @@
+# Fast local Windows Rust linking and dev/test build tuning.
+#
+# Uses rustup's bundled `rust-lld` (LLVM lld-link) on Windows MSVC targets:
+# - Much faster parallel linking and PDB generation than MSVC `link.exe`.
+# - Portable across Windows machines (resolved from rustc's sysroot, no hardcoded paths).
+# - Avoids PATH shadowing by coreutils/Git `link.exe` when `vcvars64.bat` is not loaded.
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"
+
+[profile.dev]
+# Line tables keep full file:line panic backtraces while cutting codegen & PDB I/O.
+debug = "line-tables-only"
+incremental = true
+codegen-units = 256
+
+[profile.dev.package."*"]
+# Skip debuginfo and optimization on third-party dependencies for fast clean + incremental links.
+opt-level = 0
+debug = false

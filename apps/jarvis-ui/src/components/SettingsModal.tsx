@@ -15,6 +15,7 @@ import type {
   ThreadPermissionMode,
   UpdateSettingsRequest,
 } from "../types/jarvis";
+import { RemoteRelaySettings } from "../surfaces/settings/RemoteRelaySettings";
 import { SecretsSettingsSection } from "./SecretsSettingsSection";
 
 interface SettingsModalProps {
@@ -2513,6 +2514,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 </div>
+
+                <RemoteRelaySettings
+                  settings={settings}
+                  connected={connected}
+                  onPatchSettings={patchSettings}
+                  onOpenSecretInVault={openSecretInVault}
+                />
 
                 <div className="settings-group">
                   <div className="settings-group-label">Background scheduler</div>

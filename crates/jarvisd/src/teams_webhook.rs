@@ -57,6 +57,29 @@ pub fn build_teams_payload(
     facts: &[(&str, String)],
     use_legacy_card: bool,
 ) -> Value {
+    build_teams_payload_with_relay_actions(
+        title,
+        summary,
+        severity,
+        action_url,
+        facts,
+        None,
+        use_legacy_card,
+    )
+}
+
+/// Builds a Microsoft Teams webhook payload with optional interactive remote approval
+/// `Action.OpenUrl` buttons (e.g. Approve / Reject signed relay URLs) prepended before
+/// the `Open in Jarvis` button.
+pub fn build_teams_payload_with_relay_actions(
+    title: &str,
+    summary: &str,
+    severity: &str,
+    action_url: Option<&str>,
+    facts: &[(&str, String)],
+    relay_actions: Option<&[(&str, String)]>,
+    use_legacy_card: bool,
+) -> Value {
     let cleaned_action_url = action_url.map(str::trim).filter(|u| !u.is_empty());
 
     if use_legacy_card {
@@ -83,19 +106,36 @@ pub fn build_teams_payload(
             "sections": [section]
         });
 
+        let mut legacy_actions: Vec<Value> = Vec::new();
+        if let Some(relays) = relay_actions {
+            for (label, url) in relays {
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                legacy_actions.push(json!({
+                    "@type": "OpenUri",
+                    "name": label,
+                    "targets": [{
+                        "os": "default",
+                        "uri": trimmed
+                    }]
+                }));
+            }
+        }
         if let Some(url) = cleaned_action_url {
+            legacy_actions.push(json!({
+                "@type": "OpenUri",
+                "name": "Open in Jarvis",
+                "targets": [{
+                    "os": "default",
+                    "uri": url
+                }]
+            }));
+        }
+        if !legacy_actions.is_empty() {
             if let Some(obj) = card.as_object_mut() {
-                obj.insert(
-                    "potentialAction".to_string(),
-                    json!([{
-                        "@type": "OpenUri",
-                        "name": "Open in Jarvis",
-                        "targets": [{
-                            "os": "default",
-                            "uri": url
-                        }]
-                    }]),
-                );
+                obj.insert("potentialAction".to_string(), Value::Array(legacy_actions));
             }
         }
         return card;
@@ -130,14 +170,41 @@ pub fn build_teams_payload(
         }));
     }
 
-    let actions: Vec<Value> = match cleaned_action_url {
-        Some(url) => vec![json!({
+    let mut actions: Vec<Value> = Vec::new();
+    if let Some(relays) = relay_actions {
+        for (label, url) in relays {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = label.to_ascii_lowercase();
+            let style = if lower.contains("approve") {
+                Some("positive")
+            } else if lower.contains("reject") || lower.contains("deny") {
+                Some("destructive")
+            } else {
+                None
+            };
+            let mut action = json!({
+                "type": "Action.OpenUrl",
+                "title": label,
+                "url": trimmed
+            });
+            if let Some(s) = style {
+                if let Some(obj) = action.as_object_mut() {
+                    obj.insert("style".to_string(), json!(s));
+                }
+            }
+            actions.push(action);
+        }
+    }
+    if let Some(url) = cleaned_action_url {
+        actions.push(json!({
             "type": "Action.OpenUrl",
             "title": "Open in Jarvis",
             "url": url
-        })],
-        None => Vec::new(),
-    };
+        }));
+    }
 
     json!({
         "type": "message",
@@ -200,11 +267,42 @@ pub async fn post_teams_notification(
     action_url: Option<&str>,
     facts: &[(&str, String)],
 ) -> Result<Value> {
+    post_teams_notification_with_relay_actions(
+        webhook_url,
+        title,
+        summary,
+        severity,
+        action_url,
+        facts,
+        None,
+    )
+    .await
+}
+
+/// Posts an Adaptive Card v1.4 notification with optional interactive Approve / Reject
+/// `Action.OpenUrl` relay buttons.
+pub async fn post_teams_notification_with_relay_actions(
+    webhook_url: &str,
+    title: &str,
+    summary: &str,
+    severity: &str,
+    action_url: Option<&str>,
+    facts: &[(&str, String)],
+    relay_actions: Option<&[(&str, String)]>,
+) -> Result<Value> {
     let trimmed_url = webhook_url.trim();
     if trimmed_url.is_empty() {
         return Err(anyhow!("Teams webhook URL is empty"));
     }
-    let payload = build_teams_payload(title, summary, severity, action_url, facts, false);
+    let payload = build_teams_payload_with_relay_actions(
+        title,
+        summary,
+        severity,
+        action_url,
+        facts,
+        relay_actions,
+        false,
+    );
     post_payload(trimmed_url, &payload, false).await
 }
 
@@ -329,5 +427,44 @@ mod tests {
             payload["potentialAction"][0]["targets"][0]["uri"],
             "http://127.0.0.1:5173/?thread=t-9&tab=approvals"
         );
+    }
+
+    #[test]
+    fn adaptive_card_includes_interactive_relay_approve_reject_buttons() {
+        let relay_actions = vec![
+            (
+                "Approve",
+                "https://jarvis.example.ts.net/api/relay/approvals/tok-approve".to_string(),
+            ),
+            (
+                "Reject",
+                "https://jarvis.example.ts.net/api/relay/approvals/tok-reject".to_string(),
+            ),
+        ];
+        let payload = build_teams_payload_with_relay_actions(
+            "Approval required · deploy-bot",
+            "Tool `shell` requires approval",
+            "warning",
+            Some("http://127.0.0.1:5173/?thread=t-1&tab=approvals"),
+            &[("Agent", "deploy-bot".to_string())],
+            Some(&relay_actions),
+            false,
+        );
+
+        let actions = payload["attachments"][0]["content"]["actions"]
+            .as_array()
+            .expect("actions array");
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0]["type"], "Action.OpenUrl");
+        assert_eq!(actions[0]["title"], "Approve");
+        assert_eq!(actions[0]["style"], "positive");
+        assert_eq!(
+            actions[0]["url"],
+            "https://jarvis.example.ts.net/api/relay/approvals/tok-approve"
+        );
+        assert_eq!(actions[1]["type"], "Action.OpenUrl");
+        assert_eq!(actions[1]["title"], "Reject");
+        assert_eq!(actions[1]["style"], "destructive");
+        assert_eq!(actions[2]["title"], "Open in Jarvis");
     }
 }

@@ -4,15 +4,26 @@ import {
   AudioRecorderWithVad,
   BrowserSpeechFallback,
   DEFAULT_VOICE_STATUS,
+  fetchMissionVoiceBriefing,
   fetchVoiceStatus,
   formatSttProviderLabel,
+  formatTtsProviderLabel,
+  getVoiceAnnounceMissionsEnabled,
+  getVoiceNeuralVoicePreference,
+  getVoiceTtsEnginePreference,
+  invokeRealtimeVoiceTool,
   isSpeechSynthesisSupported,
   parseApprovalVoiceCommand,
+  parseMissionVoiceCommand,
   sanitizeMarkdownForSpeech,
+  setVoiceAnnounceMissionsEnabled,
+  setVoiceNeuralVoicePreference,
+  setVoiceTtsEnginePreference,
   sharedSpeechController,
   transcribeAudioBlob,
   type VoiceModePhase,
   type VoiceStatusResponse,
+  type VoiceTtsEngine,
 } from "../lib/voice";
 import "./Voice.css";
 
@@ -85,6 +96,8 @@ export interface VoiceModeOverlayProps {
   onDecideApproval?: (approvalId: string, approved: boolean) => Promise<void> | void;
   /** Optional callback to cancel the active run if user interrupts. */
   onCancelRun?: () => Promise<void> | void;
+  /** Optional callback invoked when user says "promote to mission [goal]" hands-free. */
+  onPromoteToMission?: (goal?: string) => Promise<void> | void;
   /** Optional pre-fetched voice backend status. Fetched automatically if omitted. */
   voiceStatus?: VoiceStatusResponse | null;
   /** Optional BCP-47 language hint (e.g. "en-US"). */
@@ -103,6 +116,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   pendingApproval,
   onDecideApproval,
   onCancelRun,
+  onPromoteToMission,
   voiceStatus: externalStatus,
   language,
   className = "",
@@ -117,12 +131,22 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [isMicActive, setIsMicActive] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [briefingLoading, setBriefingLoading] = useState(false);
 
   const [autoSend, setAutoSend] = useState<boolean>(
     () => readStoredBool(VOICE_AUTO_SEND_STORAGE_KEY) ?? true
   );
   const [autoSpeak, setAutoSpeak] = useState<boolean>(
     () => readStoredBool(VOICE_AUTO_SPEAK_STORAGE_KEY) ?? true
+  );
+  const [ttsEngine, setTtsEngine] = useState<VoiceTtsEngine>(() =>
+    getVoiceTtsEnginePreference()
+  );
+  const [neuralVoice, setNeuralVoice] = useState<string>(() =>
+    getVoiceNeuralVoicePreference()
+  );
+  const [announceMissions, setAnnounceMissions] = useState<boolean>(() =>
+    getVoiceAnnounceMissionsEnabled()
   );
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>(
@@ -140,6 +164,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   const onSendMessageRef = useRef(onSendMessage);
   const onInsertDraftRef = useRef(onInsertDraft);
   const onDecideApprovalRef = useRef(onDecideApproval);
+  const onPromoteToMissionRef = useRef(onPromoteToMission);
 
   const recorderRef = useRef<AudioRecorderWithVad | null>(null);
   const bargeInMonitorRef = useRef<AudioRecorderWithVad | null>(null);
@@ -166,8 +191,12 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   onSendMessageRef.current = onSendMessage;
   onInsertDraftRef.current = onInsertDraft;
   onDecideApprovalRef.current = onDecideApproval;
+  onPromoteToMissionRef.current = onPromoteToMission;
 
-  const ttsSupported = useMemo(() => isSpeechSynthesisSupported(), []);
+  const ttsSupported = useMemo(
+    () => sharedSpeechController.isSupported() || isSpeechSynthesisSupported(),
+    []
+  );
 
   // Sync external status or fetch `/api/voice/status` when Voice Mode activates
   const ensureVoiceStatus = useCallback(async (): Promise<VoiceStatusResponse> => {
@@ -200,11 +229,22 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
       statusLoadedRef.current = true;
       statusRef.current = externalStatus;
       setStatus(externalStatus);
+      sharedSpeechController.setNeuralAvailable(Boolean(externalStatus.tts_available));
       return;
     }
     if (!active) return;
-    void ensureVoiceStatus();
+    void ensureVoiceStatus().then((res) => {
+      sharedSpeechController.setNeuralAvailable(Boolean(res.tts_available));
+    });
   }, [active, externalStatus, ensureVoiceStatus]);
+
+  useEffect(() => {
+    sharedSpeechController.setEngine(ttsEngine);
+  }, [ttsEngine]);
+
+  useEffect(() => {
+    sharedSpeechController.setNeuralVoice(neuralVoice);
+  }, [neuralVoice]);
 
   // Subscribe to TTS voices and speech speaking state
   useEffect(() => {
@@ -286,6 +326,39 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     [clearResumeTimer]
   );
 
+  const speakMissionBriefing = useCallback(
+    async (resumeAfter = false) => {
+      if (briefingLoading) return;
+      setBriefingLoading(true);
+      setErrorMsg(null);
+      try {
+        const briefing = await fetchMissionVoiceBriefing();
+        setStatusNote(briefing.spoken_summary);
+        if (ttsSupported) {
+          const started = sharedSpeechController.speakFull(
+            briefing.spoken_summary,
+            VOICE_MODE_OWNER_ID
+          );
+          if (!started && resumeAfter && activeRef.current && autoSendRef.current) {
+            scheduleResumeListening(380);
+          }
+        } else if (resumeAfter && activeRef.current && autoSendRef.current) {
+          scheduleResumeListening(380);
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Failed to fetch spoken mission briefing."
+        );
+        if (resumeAfter && activeRef.current && autoSendRef.current) {
+          scheduleResumeListening(420);
+        }
+      } finally {
+        setBriefingLoading(false);
+      }
+    },
+    [briefingLoading, scheduleResumeListening, ttsSupported]
+  );
+
   const handleRecognizedTranscript = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
@@ -312,7 +385,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
           setPhase("thinking");
           try {
             await onDecideApprovalRef.current(approval.id, approved);
-            if (autoSpeakRef.current && isSpeechSynthesisSupported()) {
+            if (autoSpeakRef.current && sharedSpeechController.isSupported()) {
               sharedSpeechController.speakFull(
                 approved ? "Approved." : "Rejected.",
                 VOICE_MODE_OWNER_ID
@@ -330,7 +403,129 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         return;
       }
 
-      // 2. Normal conversation turn
+      // 2. Hands-free Mission voice commands (status briefing, cancel/resume/promote mission)
+      const missionCmd = parseMissionVoiceCommand(text);
+      if (missionCmd && missionCmd.kind === "briefing") {
+        await speakMissionBriefing(true);
+        return;
+      }
+
+      if (missionCmd && (missionCmd.kind === "cancel_mission" || missionCmd.kind === "resume_mission")) {
+        setPhase("thinking");
+        try {
+          const listed = await invokeRealtimeVoiceTool("list_missions", {
+            include_terminal: false,
+            limit: 15,
+          });
+          const missionsList = Array.isArray(
+            (listed.result as { missions?: unknown[] } | undefined)?.missions
+          )
+            ? ((listed.result as { missions: Array<{ id: string; title: string; status: string }> })
+                .missions)
+            : [];
+
+          const needle = missionCmd.query?.toLowerCase() ?? "";
+          const candidates =
+            missionCmd.kind === "resume_mission"
+              ? missionsList.filter(
+                  (m) =>
+                    m.status === "interrupted" ||
+                    m.status === "paused_budget" ||
+                    m.status === "queued"
+                )
+              : missionsList;
+
+          const matched =
+            (needle
+              ? candidates.find((m) => m.title.toLowerCase().includes(needle))
+              : candidates[0]) ?? candidates[0];
+
+          if (!matched) {
+            const msg =
+              missionCmd.kind === "resume_mission"
+                ? "There are no paused or interrupted missions to resume."
+                : "There are no active missions to stop.";
+            setStatusNote(msg);
+            if (autoSpeakRef.current && sharedSpeechController.isSupported()) {
+              sharedSpeechController.speakFull(msg, VOICE_MODE_OWNER_ID);
+            } else {
+              scheduleResumeListening(380);
+            }
+            return;
+          }
+
+          const res = await invokeRealtimeVoiceTool(missionCmd.kind, {
+            mission_id: matched.id,
+          });
+          const reply =
+            res.spoken_summary ||
+            res.error ||
+            (res.ok ? `Updated mission ${matched.title}.` : "Mission command failed.");
+          setStatusNote(reply);
+          if (!res.ok && res.error) {
+            setErrorMsg(res.error);
+          }
+          if (autoSpeakRef.current && sharedSpeechController.isSupported()) {
+            sharedSpeechController.speakFull(reply, VOICE_MODE_OWNER_ID);
+          } else {
+            scheduleResumeListening(380);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Failed to execute mission voice command.";
+          setErrorMsg(msg);
+          setPhase("idle");
+        }
+        return;
+      }
+
+      if (missionCmd && missionCmd.kind === "promote_mission") {
+        if (onPromoteToMissionRef.current) {
+          setPhase("thinking");
+          try {
+            await onPromoteToMissionRef.current(missionCmd.goal);
+            const msg = missionCmd.goal
+              ? `Promoted to mission: ${missionCmd.goal}.`
+              : "Promoted to a tracked mission.";
+            setStatusNote(msg);
+            if (autoSpeakRef.current && sharedSpeechController.isSupported()) {
+              sharedSpeechController.speakFull(msg, VOICE_MODE_OWNER_ID);
+            } else {
+              scheduleResumeListening(380);
+            }
+          } catch (err) {
+            setErrorMsg(err instanceof Error ? err.message : "Failed to promote to mission.");
+            setPhase("idle");
+          }
+          return;
+        }
+        if (missionCmd.goal) {
+          setPhase("thinking");
+          try {
+            const res = await invokeRealtimeVoiceTool("create_mission", {
+              goal: missionCmd.goal,
+            });
+            const reply =
+              res.spoken_summary ||
+              res.error ||
+              (res.ok ? "Mission created." : "Failed to create mission.");
+            setStatusNote(reply);
+            if (!res.ok && res.error) {
+              setErrorMsg(res.error);
+            }
+            if (autoSpeakRef.current && sharedSpeechController.isSupported()) {
+              sharedSpeechController.speakFull(reply, VOICE_MODE_OWNER_ID);
+            } else {
+              scheduleResumeListening(380);
+            }
+          } catch (err) {
+            setErrorMsg(err instanceof Error ? err.message : "Failed to create mission.");
+            setPhase("idle");
+          }
+          return;
+        }
+      }
+
+      // 3. Normal conversation turn
       if (autoSendRef.current || !onInsertDraftRef.current) {
         setStatusNote(null);
         awaitingResponseRef.current = true;
@@ -348,7 +543,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         setPhase("idle");
       }
     },
-    [scheduleResumeListening]
+    [scheduleResumeListening, speakMissionBriefing]
   );
 
   const finalizeBackendRecording = useCallback(async () => {
@@ -662,7 +857,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     const cleanReason = sanitizeMarkdownForSpeech(rawReason).slice(0, 150);
     const promptText = `Jarvis needs approval to ${cleanReason}. Say approve or reject.`;
 
-    if (autoSpeak && isSpeechSynthesisSupported()) {
+    if (autoSpeak && sharedSpeechController.isSupported()) {
       const startedSpeech = sharedSpeechController.speakFull(promptText, VOICE_MODE_OWNER_ID);
       if (!startedSpeech) {
         scheduleResumeListening(250);
@@ -823,6 +1018,30 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     writeStoredValue(VOICE_URI_STORAGE_KEY, uri);
   };
 
+  const handleNeuralVoiceChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const v = e.target.value;
+    setNeuralVoice(v);
+    setVoiceNeuralVoicePreference(v);
+    sharedSpeechController.setNeuralVoice(v);
+  };
+
+  const handleToggleTtsEngine = () => {
+    setTtsEngine((prev) => {
+      const next: VoiceTtsEngine = prev === "neural" ? "browser" : "neural";
+      setVoiceTtsEnginePreference(next);
+      sharedSpeechController.setEngine(next);
+      return next;
+    });
+  };
+
+  const handleToggleAnnounceMissions = () => {
+    setAnnounceMissions((prev) => {
+      const next = !prev;
+      setVoiceAnnounceMissionsEnabled(next);
+      return next;
+    });
+  };
+
   const handleExit = () => {
     stopAllCapture();
     if (sharedSpeechController.getActiveOwnerId() === VOICE_MODE_OWNER_ID) {
@@ -859,6 +1078,15 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   const providerLabel = status.stt_available
     ? formatSttProviderLabel(status.active_provider)
     : "Browser Dictation";
+
+  const neuralVoices = status.supported_tts_voices ?? [];
+  const usingNeuralTts = ttsEngine === "neural" && Boolean(status.tts_available);
+  const ttsEngineLabel =
+    ttsEngine === "neural"
+      ? status.tts_available
+        ? `TTS: ${formatTtsProviderLabel(status.tts_provider)}`
+        : "TTS: Auto Neural"
+      : "TTS: Browser";
 
   return (
     <section
@@ -1025,6 +1253,20 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
             </span>
           </button>
 
+          <button
+            type="button"
+            className="voice-brief-btn"
+            disabled={briefingLoading}
+            onClick={() => void speakMissionBriefing(false)}
+            title="Fetch and speak a concise Mission & Approval status briefing (or say 'mission status')"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <polyline points="12 7 12 12 15 15" />
+            </svg>
+            <span>{briefingLoading ? "Briefing..." : "Brief Me"}</span>
+          </button>
+
           {(isSpeaking || (isBusy && onCancelRun)) && (
             <button
               type="button"
@@ -1074,20 +1316,67 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
             <span>Auto-speak</span>
           </button>
 
-          {ttsSupported && voices.length > 0 && (
+          <button
+            type="button"
+            className={`voice-toggle-pill voice-tts-pill ${usingNeuralTts ? "is-on" : ""}`}
+            disabled={!ttsSupported}
+            onClick={handleToggleTtsEngine}
+            aria-pressed={ttsEngine === "neural"}
+            title={
+              ttsEngine === "neural"
+                ? status.tts_available
+                  ? `Using cloud neural TTS (${formatTtsProviderLabel(status.tts_provider)}) with automatic browser fallback. Click to force Browser TTS.`
+                  : "Auto Neural mode (no cloud TTS key configured yet — automatically falling back to Browser Web Speech). Click to switch to Browser only."
+                : "Using instant local Browser Web Speech API. Click to switch to Auto Neural."
+            }
+          >
+            <span className="voice-toggle-indicator" aria-hidden="true" />
+            <span>{ttsEngineLabel}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`voice-toggle-pill ${announceMissions ? "is-on" : ""}`}
+            disabled={!ttsSupported}
+            onClick={handleToggleAnnounceMissions}
+            aria-pressed={announceMissions}
+            title="Speak concise 1-sentence announcements when missions finish, fail, hit budget limits, or request approval"
+          >
+            <span className="voice-toggle-indicator" aria-hidden="true" />
+            <span>Announce Missions: {announceMissions ? "On" : "Off"}</span>
+          </button>
+
+          {ttsSupported && usingNeuralTts && neuralVoices.length > 0 ? (
             <select
               className="voice-select"
-              aria-label="Select text-to-speech voice"
-              value={selectedVoiceURI}
-              onChange={handleVoiceChange}
-              title="Text-to-speech voice"
+              aria-label="Select neural text-to-speech voice"
+              value={neuralVoice}
+              onChange={handleNeuralVoiceChange}
+              title="Neural text-to-speech voice"
             >
-              {voices.map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>
-                  {formatVoiceDisplayName(v)}
+              {neuralVoices.map((v) => (
+                <option key={v} value={v}>
+                  {v.charAt(0).toUpperCase() + v.slice(1)} (Neural)
                 </option>
               ))}
             </select>
+          ) : (
+            ttsSupported &&
+            voices.length > 0 && (
+              <select
+                className="voice-select"
+                aria-label="Select text-to-speech voice"
+                value={selectedVoiceURI}
+                onChange={handleVoiceChange}
+                title="Text-to-speech voice"
+              >
+                {voices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {formatVoiceDisplayName(v)}
+                  </option>
+                ))}
+              </select>
+            )
           )}
         </div>
       </div>

@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use jarvis_core::config::{
+    default_relay_signing_secret_env, default_slack_webhook_env, default_telegram_bot_token_env,
     default_voice_azure_api_key_env, default_voice_azure_api_version,
     default_voice_custom_api_key_env, default_voice_custom_label,
     default_voice_custom_stt_model, default_voice_gemini_api_key_env,
@@ -98,6 +99,12 @@ struct SettingsSecurityInfo {
     inbox_secret_configured: bool,
     teams_webhook_env: String,
     teams_webhook_configured: bool,
+    relay_signing_secret_env: String,
+    relay_signing_secret_configured: bool,
+    slack_webhook_env: String,
+    slack_webhook_configured: bool,
+    telegram_bot_token_env: String,
+    telegram_bot_token_configured: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -210,6 +217,24 @@ struct NotificationsPatch {
     weekdays_only: Option<bool>,
     #[serde(default)]
     dedup_window_secs: Option<u64>,
+    #[serde(default)]
+    relay_enabled: Option<bool>,
+    #[serde(default)]
+    public_callback_base_url: Option<String>,
+    #[serde(default)]
+    relay_signing_secret_env: Option<String>,
+    #[serde(default)]
+    relay_token_ttl_secs: Option<u64>,
+    #[serde(default)]
+    slack_webhook_url_env: Option<String>,
+    #[serde(default)]
+    telegram_bot_token_env: Option<String>,
+    #[serde(default)]
+    telegram_chat_id: Option<String>,
+    #[serde(default)]
+    notify_on_mission_budget_paused: Option<bool>,
+    #[serde(default)]
+    notify_on_mission_completed: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -561,6 +586,18 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
             teams_webhook_configured: rt
                 .secrets
                 .is_configured(&notifications.teams_webhook_url_env),
+            relay_signing_secret_env: notifications.relay_signing_secret_env.clone(),
+            relay_signing_secret_configured: rt
+                .secrets
+                .is_configured(&notifications.relay_signing_secret_env),
+            slack_webhook_env: notifications.slack_webhook_url_env.clone(),
+            slack_webhook_configured: rt
+                .secrets
+                .is_configured(&notifications.slack_webhook_url_env),
+            telegram_bot_token_env: notifications.telegram_bot_token_env.clone(),
+            telegram_bot_token_configured: rt
+                .secrets
+                .is_configured(&notifications.telegram_bot_token_env),
         },
         notifications,
         scheduler,
@@ -629,45 +666,136 @@ pub(super) async fn update_settings(
     }
 
     if let Some(patch) = req.notifications {
-        if let Ok(mut guard) = rt.live_notifications.write() {
-            if let Some(v) = patch.enabled {
-                guard.enabled = v;
+        let mut next_notif = rt.notifications_config();
+        if let Some(v) = patch.enabled {
+            next_notif.enabled = v;
+        }
+        if let Some(v) = patch.notify_on_approval {
+            next_notif.notify_on_approval = v;
+        }
+        if let Some(v) = patch.notify_on_clarification {
+            next_notif.notify_on_clarification = v;
+        }
+        if let Some(v) = patch.notify_on_auth_required {
+            next_notif.notify_on_auth_required = v;
+        }
+        if let Some(v) = patch.notify_on_failure {
+            next_notif.notify_on_failure = v;
+        }
+        if let Some(v) = patch.ui_base_url {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                next_notif.ui_base_url = trimmed.to_string();
             }
-            if let Some(v) = patch.notify_on_approval {
-                guard.notify_on_approval = v;
+        }
+        if patch.clear_quiet_hours == Some(true) {
+            next_notif.quiet_hours_start = None;
+            next_notif.quiet_hours_end = None;
+        } else {
+            if let Some(h) = patch.quiet_hours_start {
+                next_notif.quiet_hours_start = Some(h.min(23));
             }
-            if let Some(v) = patch.notify_on_clarification {
-                guard.notify_on_clarification = v;
+            if let Some(h) = patch.quiet_hours_end {
+                next_notif.quiet_hours_end = Some(h.min(23));
             }
-            if let Some(v) = patch.notify_on_auth_required {
-                guard.notify_on_auth_required = v;
+        }
+        if let Some(v) = patch.weekdays_only {
+            next_notif.weekdays_only = v;
+        }
+        if let Some(v) = patch.dedup_window_secs {
+            next_notif.dedup_window_secs = v.min(86_400);
+        }
+        if let Some(v) = patch.relay_enabled {
+            next_notif.relay_enabled = v;
+        }
+        if let Some(v) = patch.public_callback_base_url {
+            let trimmed = v.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("https://")
+                && !trimmed.starts_with("http://")
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "public_callback_base_url must start with https:// or http://"
+                    })),
+                )
+                    .into_response();
             }
-            if let Some(v) = patch.notify_on_failure {
-                guard.notify_on_failure = v;
-            }
-            if let Some(v) = patch.ui_base_url {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    guard.ui_base_url = trimmed.to_string();
-                }
-            }
-            if patch.clear_quiet_hours == Some(true) {
-                guard.quiet_hours_start = None;
-                guard.quiet_hours_end = None;
+            next_notif.public_callback_base_url = trimmed;
+        }
+        if let Some(v) = patch.relay_signing_secret_env {
+            let trimmed = v.trim();
+            next_notif.relay_signing_secret_env = if trimmed.is_empty() {
+                default_relay_signing_secret_env()
             } else {
-                if let Some(h) = patch.quiet_hours_start {
-                    guard.quiet_hours_start = Some(h.min(23));
+                match validate_secret_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid relay_signing_secret_env: {err}") })),
+                        )
+                            .into_response();
+                    }
                 }
-                if let Some(h) = patch.quiet_hours_end {
-                    guard.quiet_hours_end = Some(h.min(23));
+            };
+            rt.secrets
+                .register_secret_key_name(&next_notif.relay_signing_secret_env);
+        }
+        if let Some(v) = patch.relay_token_ttl_secs {
+            next_notif.relay_token_ttl_secs = v.clamp(60, 86_400);
+        }
+        if let Some(v) = patch.slack_webhook_url_env {
+            let trimmed = v.trim();
+            next_notif.slack_webhook_url_env = if trimmed.is_empty() {
+                default_slack_webhook_env()
+            } else {
+                match validate_secret_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid slack_webhook_url_env: {err}") })),
+                        )
+                            .into_response();
+                    }
                 }
-            }
-            if let Some(v) = patch.weekdays_only {
-                guard.weekdays_only = v;
-            }
-            if let Some(v) = patch.dedup_window_secs {
-                guard.dedup_window_secs = v.min(86_400);
-            }
+            };
+            rt.secrets
+                .register_secret_key_name(&next_notif.slack_webhook_url_env);
+        }
+        if let Some(v) = patch.telegram_bot_token_env {
+            let trimmed = v.trim();
+            next_notif.telegram_bot_token_env = if trimmed.is_empty() {
+                default_telegram_bot_token_env()
+            } else {
+                match validate_secret_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid telegram_bot_token_env: {err}") })),
+                        )
+                            .into_response();
+                    }
+                }
+            };
+            rt.secrets
+                .register_secret_key_name(&next_notif.telegram_bot_token_env);
+        }
+        if let Some(v) = patch.telegram_chat_id {
+            next_notif.telegram_chat_id = v.trim().to_string();
+        }
+        if let Some(v) = patch.notify_on_mission_budget_paused {
+            next_notif.notify_on_mission_budget_paused = v;
+        }
+        if let Some(v) = patch.notify_on_mission_completed {
+            next_notif.notify_on_mission_completed = v;
+        }
+
+        if let Ok(mut guard) = rt.live_notifications.write() {
+            *guard = next_notif;
         }
     }
 
@@ -1570,6 +1698,30 @@ fn collect_known_secret_slots(rt: &AgentRuntime) -> Vec<KnownSecretSlot> {
             "notification",
             "Microsoft Teams incoming webhook URL",
             "notifications.teams".to_string(),
+        );
+    }
+    if !notifications.slack_webhook_url_env.trim().is_empty() {
+        push_slot(
+            &notifications.slack_webhook_url_env,
+            "notification",
+            "Slack incoming webhook URL for approval & mission alerts",
+            "notifications.slack".to_string(),
+        );
+    }
+    if !notifications.telegram_bot_token_env.trim().is_empty() {
+        push_slot(
+            &notifications.telegram_bot_token_env,
+            "notification",
+            "Telegram Bot API token for interactive approval relays",
+            "notifications.telegram".to_string(),
+        );
+    }
+    if !notifications.relay_signing_secret_env.trim().is_empty() {
+        push_slot(
+            &notifications.relay_signing_secret_env,
+            "security",
+            "HMAC-SHA256 signing secret for remote approval relay callbacks & Telegram webhooks",
+            "notifications.relay".to_string(),
         );
     }
 

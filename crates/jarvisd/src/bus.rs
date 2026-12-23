@@ -34,6 +34,10 @@ impl EventBus {
         self.tx.subscribe()
     }
 
+    pub fn db(&self) -> Arc<Database> {
+        Arc::clone(&self.db)
+    }
+
     /// Broadcasts a high-frequency transient event (such as streaming token deltas)
     /// directly to WebSocket subscribers without writing to SQLite.
     pub fn publish_ephemeral(&self, mut event: BusEvent) {

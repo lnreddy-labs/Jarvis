@@ -1,4 +1,5 @@
 use crate::bus::EventBus;
+use crate::policy::relay;
 use crate::secrets::SecretStore;
 use crate::teams_webhook;
 use chrono::{Datelike, Local, Timelike, Weekday};
@@ -159,11 +160,28 @@ impl NotificationRouter {
             return;
         }
 
+        let approval_id = if event.kind == EventKind::ApprovalRequested {
+            event
+                .payload
+                .pointer("/approval/id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        let dedup_run_or_entity = approval_id
+            .clone()
+            .or_else(|| event.run_id.clone())
+            .or_else(|| event.mission_id.clone());
+
         let dedup_key = DedupKey {
             kind: notification.source_kind,
             agent_id: event.agent_id.clone(),
             thread_id: event.thread_id.clone(),
-            run_id: event.run_id.clone(),
+            run_id: dedup_run_or_entity,
         };
         if !dedup.check_and_record(dedup_key, Instant::now()) {
             debug!(
@@ -193,28 +211,69 @@ impl NotificationRouter {
                 "agent_id": event.agent_id,
                 "thread_id": event.thread_id,
                 "run_id": event.run_id,
+                "mission_id": event.mission_id,
             }),
-        );
+        )
+        .with_mission_id(event.mission_id.clone());
         bus.publish_ephemeral(dispatched);
 
+        let public_base = cfg.public_callback_base_url.trim();
+        let should_mint_relay = cfg.relay_enabled
+            && !public_base.is_empty()
+            && event.kind == EventKind::ApprovalRequested
+            && approval_id.is_some();
+        let signing_secret = if should_mint_relay {
+            Some(relay::resolve_relay_signing_secret(
+                secrets,
+                &cfg.relay_signing_secret_env,
+            ))
+        } else {
+            None
+        };
+        let db = bus.db();
+
         // 2. Optionally dispatch an Adaptive Card to Microsoft Teams without blocking.
-        let webhook_env = cfg.teams_webhook_url_env.trim();
-        if !webhook_env.is_empty() {
-            if let Some(webhook_url) = secrets.get_non_placeholder(webhook_env) {
-                let title = notification.title;
-                let body = notification.body;
+        let teams_env = cfg.teams_webhook_url_env.trim();
+        if !teams_env.is_empty() {
+            if let Some(webhook_url) = secrets.get_non_placeholder(teams_env) {
+                let relay_actions = if let (Some(ref appr_id), Some(ref secret)) =
+                    (&approval_id, &signing_secret)
+                {
+                    match relay::mint_approval_relay_pair(
+                        &db,
+                        secret,
+                        public_base,
+                        appr_id,
+                        "teams",
+                        cfg.relay_token_ttl_secs,
+                    ) {
+                        Ok(pair) => {
+                            Some(vec![("Approve", pair.approve_url), ("Reject", pair.reject_url)])
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to mint Teams approval relay tokens");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let title = notification.title.clone();
+                let body = notification.body.clone();
                 let severity = notification.severity;
-                let action_url = notification.action_url;
+                let action_url = notification.action_url.clone();
                 let source_kind = notification.source_kind;
-                let facts = notification.facts;
+                let facts = notification.facts.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = teams_webhook::post_teams_notification(
+                    if let Err(err) = teams_webhook::post_teams_notification_with_relay_actions(
                         &webhook_url,
                         &title,
                         &body,
                         severity,
                         Some(&action_url),
                         &facts,
+                        relay_actions.as_deref(),
                     )
                     .await
                     {
@@ -222,6 +281,117 @@ impl NotificationRouter {
                             source_kind,
                             error = %err,
                             "Failed to post Microsoft Teams notification"
+                        );
+                    }
+                });
+            }
+        }
+
+        // 3. Optionally dispatch Block Kit message to Slack Incoming Webhook without blocking.
+        let slack_env = cfg.slack_webhook_url_env.trim();
+        if !slack_env.is_empty() {
+            if let Some(slack_url) = secrets.get_non_placeholder(slack_env) {
+                let relay_actions = if let (Some(ref appr_id), Some(ref secret)) =
+                    (&approval_id, &signing_secret)
+                {
+                    match relay::mint_approval_relay_pair(
+                        &db,
+                        secret,
+                        public_base,
+                        appr_id,
+                        "slack",
+                        cfg.relay_token_ttl_secs,
+                    ) {
+                        Ok(pair) => {
+                            Some(vec![("Approve", pair.approve_url), ("Reject", pair.reject_url)])
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to mint Slack approval relay tokens");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let title = notification.title.clone();
+                let body = notification.body.clone();
+                let severity = notification.severity;
+                let action_url = notification.action_url.clone();
+                let source_kind = notification.source_kind;
+                let facts = notification.facts.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = relay::post_slack_notification(
+                        &slack_url,
+                        &title,
+                        &body,
+                        severity,
+                        Some(&action_url),
+                        &facts,
+                        relay_actions.as_deref(),
+                    )
+                    .await
+                    {
+                        warn!(
+                            source_kind,
+                            error = %err,
+                            "Failed to post Slack notification"
+                        );
+                    }
+                });
+            }
+        }
+
+        // 4. Optionally dispatch Telegram Bot API message with interactive inline keyboard.
+        let tg_env = cfg.telegram_bot_token_env.trim();
+        let tg_chat_id = cfg.telegram_chat_id.trim().to_string();
+        if !tg_env.is_empty() && !tg_chat_id.is_empty() {
+            if let Some(bot_token) = secrets.get_non_placeholder(tg_env) {
+                let callback_buttons = if let (Some(ref appr_id), Some(ref secret)) =
+                    (&approval_id, &signing_secret)
+                {
+                    match relay::mint_telegram_approval_callbacks(
+                        &db,
+                        secret,
+                        appr_id,
+                        cfg.relay_token_ttl_secs,
+                    ) {
+                        Ok(cb) => Some(vec![
+                            ("✅ Approve", cb.approve_callback_data),
+                            ("❌ Reject", cb.reject_callback_data),
+                        ]),
+                        Err(err) => {
+                            warn!(error = %err, "Failed to mint Telegram approval relay tokens");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let title = notification.title;
+                let body = notification.body;
+                let severity = notification.severity;
+                let action_url = notification.action_url;
+                let source_kind = notification.source_kind;
+                let facts = notification.facts;
+                tokio::spawn(async move {
+                    if let Err(err) = relay::post_telegram_notification(
+                        &bot_token,
+                        &tg_chat_id,
+                        &title,
+                        &body,
+                        severity,
+                        Some(&action_url),
+                        &facts,
+                        callback_buttons.as_deref(),
+                    )
+                    .await
+                    {
+                        warn!(
+                            source_kind,
+                            error = %err,
+                            "Failed to post Telegram notification"
                         );
                     }
                 });
@@ -448,6 +618,157 @@ pub fn format_notification(
                 severity: "error",
                 action_url: build_action_url(&cfg.ui_base_url, thread_id, Some("chat")),
                 source_kind: "agent_run_failed",
+                facts,
+            })
+        }
+        EventKind::MissionBudgetExceeded => {
+            if !cfg.notify_on_mission_budget_paused {
+                return None;
+            }
+            let mission_id = event
+                .mission_id
+                .as_deref()
+                .or_else(|| event.payload.get("mission_id").and_then(|v| v.as_str()))
+                .or_else(|| event.payload.pointer("/mission/id").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mission_title = event
+                .payload
+                .pointer("/mission/title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Mission");
+            let pause_reason = event
+                .payload
+                .pointer("/mission/pause_reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let dimension = event
+                .payload
+                .pointer("/breach/dimension")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let observed = event
+                .payload
+                .pointer("/breach/observed")
+                .and_then(|v| v.as_f64());
+            let limit = event
+                .payload
+                .pointer("/breach/limit")
+                .and_then(|v| v.as_f64());
+
+            let raw_body = if let Some(reason) = pause_reason {
+                reason.to_string()
+            } else if let (Some(dim), Some(obs), Some(lim)) = (dimension, observed, limit) {
+                format!(
+                    "Mission `{mission_title}` paused after exceeding {dim} budget ({obs:.0} / {lim:.0})."
+                )
+            } else {
+                format!("Mission `{mission_title}` paused because its budget cap was exceeded.")
+            };
+
+            let mut facts = vec![
+                ("Agent", agent_label.to_string()),
+                ("Mission", mission_title.to_string()),
+            ];
+            if let Some(mid) = mission_id {
+                facts.push(("Mission ID", mid.to_string()));
+            }
+            if let Some(dim) = dimension {
+                facts.push(("Budget Cap", dim.to_string()));
+            }
+
+            let action_url = match mission_id {
+                Some(mid) => format!(
+                    "{}/?mission={mid}&tab=missions",
+                    cfg.ui_base_url.trim().trim_end_matches('/')
+                ),
+                None => build_action_url(&cfg.ui_base_url, thread_id, Some("missions")),
+            };
+
+            Some(NotificationMessage {
+                title: format!("Mission paused (budget) · {mission_title}"),
+                body: truncate_chars(&raw_body, MAX_BODY_CHARS),
+                severity: "warning",
+                action_url,
+                source_kind: "mission_budget_exceeded",
+                facts,
+            })
+        }
+        EventKind::MissionUpdated => {
+            if !cfg.notify_on_mission_completed {
+                return None;
+            }
+            let to_status = event
+                .payload
+                .get("to_status")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    event
+                        .payload
+                        .pointer("/mission/status")
+                        .and_then(|v| v.as_str())
+                })
+                .map(|s| s.trim().to_ascii_lowercase());
+            if to_status.as_deref() != Some("completed") {
+                return None;
+            }
+            let from_status = event
+                .payload
+                .get("from_status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            if from_status.as_deref() == Some("completed") {
+                return None;
+            }
+
+            let mission_id = event
+                .mission_id
+                .as_deref()
+                .or_else(|| event.payload.pointer("/mission/id").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mission_title = event
+                .payload
+                .pointer("/mission/title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Mission");
+            let summary = event
+                .payload
+                .pointer("/mission/summary")
+                .and_then(|v| v.as_str())
+                .or_else(|| event.payload.get("reason").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Mission completed successfully.");
+
+            let mut facts = vec![
+                ("Agent", agent_label.to_string()),
+                ("Mission", mission_title.to_string()),
+            ];
+            if let Some(mid) = mission_id {
+                facts.push(("Mission ID", mid.to_string()));
+            }
+
+            let action_url = match mission_id {
+                Some(mid) => format!(
+                    "{}/?mission={mid}&tab=missions",
+                    cfg.ui_base_url.trim().trim_end_matches('/')
+                ),
+                None => build_action_url(&cfg.ui_base_url, thread_id, Some("missions")),
+            };
+
+            Some(NotificationMessage {
+                title: format!("Mission completed · {mission_title}"),
+                body: truncate_chars(summary, MAX_BODY_CHARS),
+                severity: "success",
+                action_url,
+                source_kind: "mission_completed",
                 facts,
             })
         }
@@ -691,5 +1012,81 @@ mod tests {
             json!({}),
         );
         assert!(format_notification(&cfg, &dispatched_evt).is_none());
+
+        // MissionBudgetExceeded enabled by default
+        let budget_evt = BusEvent::new(
+            "mission.m-42.budget.exceeded",
+            EventKind::MissionBudgetExceeded,
+            Some("jarvis".to_string()),
+            Some("t-42".to_string()),
+            None,
+            CorrelationContext::root(),
+            json!({
+                "mission_id": "m-42",
+                "breach": { "dimension": "tokens", "observed": 520000, "limit": 500000 },
+                "mission": {
+                    "id": "m-42",
+                    "title": "Nightly Security Audit",
+                    "pause_reason": "Token budget exceeded (520000 / 500000)"
+                }
+            }),
+        )
+        .with_mission_id(Some("m-42".to_string()));
+        let budget_msg = format_notification(&cfg, &budget_evt).expect("budget notification");
+        assert_eq!(budget_msg.source_kind, "mission_budget_exceeded");
+        assert_eq!(budget_msg.severity, "warning");
+        assert!(budget_msg.title.contains("Nightly Security Audit"));
+        assert!(budget_msg.body.contains("Token budget exceeded"));
+        assert_eq!(
+            budget_msg.action_url,
+            "http://127.0.0.1:5173/?mission=m-42&tab=missions"
+        );
+
+        // MissionUpdated completion is opt-in (default false)
+        let completed_evt = BusEvent::new(
+            "mission.m-42.updated",
+            EventKind::MissionUpdated,
+            Some("jarvis".to_string()),
+            Some("t-42".to_string()),
+            None,
+            CorrelationContext::root(),
+            json!({
+                "from_status": "running",
+                "to_status": "completed",
+                "mission": {
+                    "id": "m-42",
+                    "title": "Nightly Security Audit",
+                    "status": "completed",
+                    "summary": "All 12 repos scanned cleanly."
+                }
+            }),
+        )
+        .with_mission_id(Some("m-42".to_string()));
+        assert!(format_notification(&cfg, &completed_evt).is_none());
+
+        let mut with_completion = cfg.clone();
+        with_completion.notify_on_mission_completed = true;
+        let done_msg =
+            format_notification(&with_completion, &completed_evt).expect("completion notification");
+        assert_eq!(done_msg.source_kind, "mission_completed");
+        assert_eq!(done_msg.severity, "success");
+        assert_eq!(done_msg.title, "Mission completed · Nightly Security Audit");
+        assert_eq!(done_msg.body, "All 12 repos scanned cleanly.");
+
+        // Non-completion MissionUpdated transitions do not notify
+        let running_evt = BusEvent::new(
+            "mission.m-42.updated",
+            EventKind::MissionUpdated,
+            Some("jarvis".to_string()),
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({
+                "from_status": "queued",
+                "to_status": "running",
+                "mission": { "id": "m-42", "title": "Nightly Security Audit", "status": "running" }
+            }),
+        );
+        assert!(format_notification(&with_completion, &running_evt).is_none());
     }
 }

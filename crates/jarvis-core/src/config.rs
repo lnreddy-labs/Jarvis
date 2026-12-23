@@ -705,6 +705,34 @@ pub struct NotificationsConfig {
     pub weekdays_only: bool,
     #[serde(default = "default_dedup_window_secs")]
     pub dedup_window_secs: u64,
+    /// Phase 3B: Interactive remote approval relays (Teams / Slack / Telegram).
+    #[serde(default)]
+    pub relay_enabled: bool,
+    /// Publicly reachable HTTPS base URL for signed remote approval callbacks
+    /// (e.g., Tailscale Funnel, Cloudflare Tunnel, or reverse proxy URL).
+    #[serde(default)]
+    pub public_callback_base_url: String,
+    /// Env var / SecretStore key holding the HMAC-SHA256 signing secret for relay tokens.
+    #[serde(default = "default_relay_signing_secret_env")]
+    pub relay_signing_secret_env: String,
+    /// Single-use relay token lifetime in seconds (default: 3600 = 1 hour).
+    #[serde(default = "default_relay_token_ttl_secs")]
+    pub relay_token_ttl_secs: u64,
+    /// Env var / SecretStore key holding the Slack Incoming Webhook URL.
+    #[serde(default = "default_slack_webhook_env")]
+    pub slack_webhook_url_env: String,
+    /// Env var / SecretStore key holding the Telegram Bot API token.
+    #[serde(default = "default_telegram_bot_token_env")]
+    pub telegram_bot_token_env: String,
+    /// Target Telegram chat ID (user, group, or channel) for approval & mission alerts.
+    #[serde(default)]
+    pub telegram_chat_id: String,
+    /// Emit notifications when a Mission pauses due to a hard budget breach.
+    #[serde(default = "default_true")]
+    pub notify_on_mission_budget_paused: bool,
+    /// Emit notifications when a Mission transitions to `completed`.
+    #[serde(default)]
+    pub notify_on_mission_completed: bool,
 }
 
 impl Default for NotificationsConfig {
@@ -721,6 +749,15 @@ impl Default for NotificationsConfig {
             quiet_hours_end: None,
             weekdays_only: false,
             dedup_window_secs: default_dedup_window_secs(),
+            relay_enabled: false,
+            public_callback_base_url: String::new(),
+            relay_signing_secret_env: default_relay_signing_secret_env(),
+            relay_token_ttl_secs: default_relay_token_ttl_secs(),
+            slack_webhook_url_env: default_slack_webhook_env(),
+            telegram_bot_token_env: default_telegram_bot_token_env(),
+            telegram_chat_id: String::new(),
+            notify_on_mission_budget_paused: true,
+            notify_on_mission_completed: false,
         }
     }
 }
@@ -735,6 +772,22 @@ fn default_ui_base_url() -> String {
 
 fn default_dedup_window_secs() -> u64 {
     300
+}
+
+pub fn default_relay_signing_secret_env() -> String {
+    "JARVIS_RELAY_SECRET".to_string()
+}
+
+pub fn default_relay_token_ttl_secs() -> u64 {
+    3600
+}
+
+pub fn default_slack_webhook_env() -> String {
+    "SLACK_WEBHOOK_URL".to_string()
+}
+
+pub fn default_telegram_bot_token_env() -> String {
+    "TELEGRAM_BOT_TOKEN".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1296,5 +1349,54 @@ mod tests {
         )
         .expect("parse custom autonomy toml");
         assert_eq!(custom.autonomy.default_tier, AutonomyTier::Observe);
+    }
+
+    #[test]
+    fn notifications_relay_config_defaults_and_toml_round_trip() {
+        let default_cfg: JarvisConfig = toml::from_str("").expect("parse empty toml");
+        assert!(!default_cfg.notifications.relay_enabled);
+        assert_eq!(default_cfg.notifications.public_callback_base_url, "");
+        assert_eq!(
+            default_cfg.notifications.relay_signing_secret_env,
+            "JARVIS_RELAY_SECRET"
+        );
+        assert_eq!(default_cfg.notifications.relay_token_ttl_secs, 3600);
+        assert_eq!(
+            default_cfg.notifications.slack_webhook_url_env,
+            "SLACK_WEBHOOK_URL"
+        );
+        assert_eq!(
+            default_cfg.notifications.telegram_bot_token_env,
+            "TELEGRAM_BOT_TOKEN"
+        );
+        assert_eq!(default_cfg.notifications.telegram_chat_id, "");
+        assert!(default_cfg.notifications.notify_on_mission_budget_paused);
+        assert!(!default_cfg.notifications.notify_on_mission_completed);
+
+        let custom: JarvisConfig = toml::from_str(
+            r#"
+            [notifications]
+            relay_enabled = true
+            public_callback_base_url = "https://jarvis.example.ts.net"
+            relay_token_ttl_secs = 900
+            telegram_chat_id = "123456789"
+            notify_on_mission_budget_paused = false
+            notify_on_mission_completed = true
+            "#,
+        )
+        .expect("parse custom relay notifications toml");
+        assert!(custom.notifications.relay_enabled);
+        assert_eq!(
+            custom.notifications.public_callback_base_url,
+            "https://jarvis.example.ts.net"
+        );
+        assert_eq!(custom.notifications.relay_token_ttl_secs, 900);
+        assert_eq!(custom.notifications.telegram_chat_id, "123456789");
+        assert!(!custom.notifications.notify_on_mission_budget_paused);
+        assert!(custom.notifications.notify_on_mission_completed);
+        assert_eq!(
+            custom.notifications.relay_signing_secret_env,
+            "JARVIS_RELAY_SECRET"
+        );
     }
 }

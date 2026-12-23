@@ -1,5 +1,6 @@
 pub mod control_plane;
 pub mod engine;
+pub mod relay;
 pub mod standing_rules;
 
 pub use control_plane::{

@@ -69,6 +69,12 @@ export interface SettingsSecurityInfo {
   inbox_secret_configured: boolean;
   teams_webhook_env: string;
   teams_webhook_configured: boolean;
+  relay_signing_secret_env?: string;
+  relay_signing_secret_configured?: boolean;
+  slack_webhook_env?: string;
+  slack_webhook_configured?: boolean;
+  telegram_bot_token_env?: string;
+  telegram_bot_token_configured?: boolean;
 }
 
 export interface ProviderEnvStatus {
@@ -92,6 +98,32 @@ export interface NotificationsSettings {
   quiet_hours_end: number | null;
   weekdays_only: boolean;
   dedup_window_secs: number;
+  // Phase 3B: Interactive Remote Approval Relays
+  relay_enabled?: boolean;
+  public_callback_base_url?: string;
+  relay_signing_secret_env?: string;
+  relay_token_ttl_secs?: number;
+  slack_webhook_url_env?: string;
+  telegram_bot_token_env?: string;
+  telegram_chat_id?: string;
+  notify_on_mission_budget_paused?: boolean;
+  notify_on_mission_completed?: boolean;
+}
+
+export interface RelayChannelTestResult {
+  channel: "teams" | "slack" | "telegram" | string;
+  configured: boolean;
+  sent: boolean;
+  detail: string;
+}
+
+export interface RelayTestResponse {
+  ok: boolean;
+  any_configured: boolean;
+  any_sent: boolean;
+  relay_enabled: boolean;
+  public_callback_base_url: string;
+  channels: RelayChannelTestResult[];
 }
 
 export interface SchedulerSettings {
@@ -281,6 +313,15 @@ export interface UpdateSettingsRequest {
     clear_quiet_hours?: boolean;
     weekdays_only?: boolean;
     dedup_window_secs?: number;
+    relay_enabled?: boolean;
+    public_callback_base_url?: string;
+    relay_signing_secret_env?: string;
+    relay_token_ttl_secs?: number;
+    slack_webhook_url_env?: string;
+    telegram_bot_token_env?: string;
+    telegram_chat_id?: string;
+    notify_on_mission_budget_paused?: boolean;
+    notify_on_mission_completed?: boolean;
   };
   scheduler?: {
     single_flight_per_agent?: boolean;

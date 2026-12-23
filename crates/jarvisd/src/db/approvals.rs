@@ -2,6 +2,17 @@ use super::standing_rules::{category_from_db, category_to_str, risk_from_db, ris
 use super::*;
 use rusqlite::{params, OptionalExtension, Row};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRelayTokenRecord {
+    pub token_hash: String,
+    pub approval_id: String,
+    pub action: String,
+    pub channel: String,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
 const APPROVAL_SELECT: &str =
     "SELECT a.id, a.run_id, a.thread_id, r.mission_id, a.agent_id, a.tool_name, a.tool_args_json,
             a.reason, a.status, a.risk, a.category, a.decision_note, a.created_at, a.decided_at
@@ -329,6 +340,121 @@ impl Database {
         }
         Ok(out)
     }
+
+    // -----------------------------------------------------------------------
+    // Phase 3B: Single-use Approval Relay Tokens
+    // -----------------------------------------------------------------------
+
+    pub fn insert_relay_token(
+        &self,
+        token_hash: &str,
+        approval_id: &str,
+        action: &str,
+        channel: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ApprovalRelayTokenRecord> {
+        let now = Utc::now();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO approval_relay_tokens (token_hash, approval_id, action, channel, expires_at, consumed_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+            params![
+                token_hash,
+                approval_id,
+                action,
+                channel,
+                expires_at.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        Ok(ApprovalRelayTokenRecord {
+            token_hash: token_hash.to_string(),
+            approval_id: approval_id.to_string(),
+            action: action.to_string(),
+            channel: channel.to_string(),
+            expires_at,
+            consumed_at: None,
+            created_at: now,
+        })
+    }
+
+    pub fn get_relay_token(&self, token_hash: &str) -> Result<Option<ApprovalRelayTokenRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT token_hash, approval_id, action, channel, expires_at, consumed_at, created_at
+                 FROM approval_relay_tokens
+                 WHERE token_hash = ?1",
+                params![token_hash],
+                row_to_relay_token,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Atomically marks an unconsumed, non-expired relay token as consumed.
+    /// Returns `Ok(Some(record))` on the single winning consumption, or `Ok(None)` if the token
+    /// does not exist, was already consumed, or has expired.
+    pub fn consume_relay_token(&self, token_hash: &str) -> Result<Option<ApprovalRelayTokenRecord>> {
+        let now = Utc::now();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let existing = conn
+            .query_row(
+                "SELECT token_hash, approval_id, action, channel, expires_at, consumed_at, created_at
+                 FROM approval_relay_tokens
+                 WHERE token_hash = ?1",
+                params![token_hash],
+                row_to_relay_token,
+            )
+            .optional()?;
+
+        let Some(mut rec) = existing else {
+            return Ok(None);
+        };
+        if rec.consumed_at.is_some() || rec.expires_at <= now {
+            return Ok(None);
+        }
+
+        let updated = conn.execute(
+            "UPDATE approval_relay_tokens
+             SET consumed_at = ?1
+             WHERE token_hash = ?2 AND consumed_at IS NULL",
+            params![now.to_rfc3339(), token_hash],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+
+        rec.consumed_at = Some(now);
+        Ok(Some(rec))
+    }
+
+    /// Marks any remaining unconsumed relay tokens for `approval_id` as consumed once the
+    /// approval has been decided so sibling Approve/Reject links cannot be replayed.
+    pub fn revoke_relay_tokens_for_approval(&self, approval_id: &str) -> Result<usize> {
+        let now = Utc::now();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE approval_relay_tokens
+             SET consumed_at = ?1
+             WHERE approval_id = ?2 AND consumed_at IS NULL",
+            params![now.to_rfc3339(), approval_id],
+        )?;
+        Ok(updated)
+    }
+}
+
+fn row_to_relay_token(row: &Row<'_>) -> rusqlite::Result<ApprovalRelayTokenRecord> {
+    let consumed_str: Option<String> = row.get(5)?;
+    Ok(ApprovalRelayTokenRecord {
+        token_hash: row.get(0)?,
+        approval_id: row.get(1)?,
+        action: row.get(2)?,
+        channel: row.get(3)?,
+        expires_at: parse_dt(&row.get::<_, String>(4)?),
+        consumed_at: consumed_str.map(|s| parse_dt(&s)),
+        created_at: parse_dt(&row.get::<_, String>(6)?),
+    })
 }
 
 fn row_to_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRecord> {

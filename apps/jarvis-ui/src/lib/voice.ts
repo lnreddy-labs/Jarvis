@@ -1,27 +1,96 @@
 /**
- * Jarvis Voice Engine (Frontend Phases 2 & 3)
+ * Jarvis Voice Engine (Frontend Phases 2, 3 & 5)
  *
  * Provides:
- * - Backend STT API integration (`GET /api/voice/status`, `POST /api/voice/transcribe`)
+ * - Backend STT & Neural TTS API integration (`GET /api/voice/status`, `POST /api/voice/transcribe`, `POST /api/voice/speak`)
+ * - Spoken Mission Briefing & Thin Realtime Voice Bridge clients (`GET /api/voice/mission-briefing`, `POST /api/voice/realtime/tool-call`)
  * - Markdown-to-speech sanitizer for natural TTS output
- * - `SpeechQueueController` with Edge Natural/Neural voice prioritization and streaming sentence-by-sentence TTS
+ * - `SpeechQueueController` with dual-mode chunked TTS ("neural" pipelined prefetch Audio queue + automatic seamless "browser" Web Speech fallback)
  * - `AudioRecorderWithVad` with MediaRecorder + Web Audio AnalyserNode (16-bar live waveform + VAD silence trigger)
  * - `BrowserSpeechFallback` wrapper around Web Speech API with explicit error reporting
- * - Spoken approval command recognizer (`approve` / `reject`)
+ * - Spoken approval & mission voice command recognizers + mission event speech formatter
  */
 
-import type { VoiceStatusResponse, VoiceSttProvider } from "../types/jarvis";
+import type {
+  ApprovalRecord,
+  BusEvent,
+  MissionRecord,
+  VoiceStatusResponse as BaseVoiceStatusResponse,
+  VoiceSttProvider,
+} from "../types/jarvis";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-export type { VoiceStatusResponse, VoiceSttProvider };
+export type { VoiceSttProvider };
+
+export type VoiceTtsProvider =
+  | "openai"
+  | "azure_openai"
+  | "custom_openai"
+  | "browser"
+  | (string & {});
+
+export type VoiceTtsEngine = "neural" | "browser";
+
+export interface VoiceStatusResponse extends BaseVoiceStatusResponse {
+  tts_available?: boolean;
+  tts_provider?: VoiceTtsProvider;
+  realtime_bridge_available?: boolean;
+  supported_tts_voices?: string[];
+}
 
 export interface TranscribeResponse {
   text: string;
   provider: string;
   duration_ms?: number;
+}
+
+export interface MissionVoiceBriefingItem {
+  id: string;
+  title: string;
+  status: string;
+  mode: string;
+  owner_agent_id: string;
+  step_count: number;
+  completed_step_count: number;
+  pending_approval_count: number;
+  pause_reason?: string | null;
+}
+
+export interface PendingApprovalVoiceItem {
+  id: string;
+  tool_name: string;
+  agent_id: string;
+  reason: string;
+  mission_id?: string | null;
+}
+
+export interface MissionVoiceBriefingResponse {
+  spoken_summary: string;
+  active_count: number;
+  waiting_approval_count: number;
+  paused_budget_count: number;
+  pending_approvals: PendingApprovalVoiceItem[];
+  active_missions: MissionVoiceBriefingItem[];
+}
+
+export type RealtimeVoiceToolName =
+  | "mission_briefing"
+  | "create_mission"
+  | "list_missions"
+  | "resume_mission"
+  | "cancel_mission"
+  | "list_pending_approvals"
+  | "decide_approval";
+
+export interface RealtimeVoiceToolCallResponse {
+  ok: boolean;
+  tool: string;
+  spoken_summary?: string;
+  result?: unknown;
+  error?: string;
 }
 
 export type VoiceModePhase =
@@ -33,6 +102,81 @@ export type VoiceModePhase =
   | "waiting_approval";
 
 export type ApprovalVoiceCommand = "approve" | "reject" | null;
+
+export type MissionVoiceCommand =
+  | { kind: "briefing" }
+  | { kind: "approve" }
+  | { kind: "reject" }
+  | { kind: "cancel_mission"; query?: string }
+  | { kind: "resume_mission"; query?: string }
+  | { kind: "promote_mission"; goal?: string };
+
+// ---------------------------------------------------------------------------
+// Persisted Voice Polish Preferences
+// ---------------------------------------------------------------------------
+
+export const VOICE_TTS_ENGINE_STORAGE_KEY = "jarvis_voice_tts_engine";
+export const VOICE_TTS_NEURAL_VOICE_STORAGE_KEY = "jarvis_voice_tts_neural_voice";
+export const VOICE_ANNOUNCE_MISSIONS_STORAGE_KEY = "jarvis_voice_announce_missions";
+
+export function getVoiceTtsEnginePreference(): VoiceTtsEngine {
+  try {
+    if (typeof window === "undefined") return "neural";
+    const raw = window.localStorage?.getItem(VOICE_TTS_ENGINE_STORAGE_KEY);
+    return raw === "browser" ? "browser" : "neural";
+  } catch {
+    return "neural";
+  }
+}
+
+export function setVoiceTtsEnginePreference(engine: VoiceTtsEngine): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(VOICE_TTS_ENGINE_STORAGE_KEY, engine);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getVoiceNeuralVoicePreference(): string {
+  try {
+    if (typeof window === "undefined") return "nova";
+    const raw = window.localStorage?.getItem(VOICE_TTS_NEURAL_VOICE_STORAGE_KEY)?.trim();
+    return raw || "nova";
+  } catch {
+    return "nova";
+  }
+}
+
+export function setVoiceNeuralVoicePreference(voice: string): void {
+  try {
+    if (typeof window !== "undefined" && voice.trim()) {
+      window.localStorage?.setItem(VOICE_TTS_NEURAL_VOICE_STORAGE_KEY, voice.trim());
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getVoiceAnnounceMissionsEnabled(): boolean {
+  try {
+    if (typeof window === "undefined") return false;
+    return window.localStorage?.getItem(VOICE_ANNOUNCE_MISSIONS_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function setVoiceAnnounceMissionsEnabled(enabled: boolean): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(VOICE_ANNOUNCE_MISSIONS_STORAGE_KEY, String(enabled));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 // ---------------------------------------------------------------------------
 // API Base & Auth Helpers (mirrors apps/jarvis-ui/src/lib/client.ts)
@@ -119,6 +263,24 @@ export function formatSttProviderLabel(provider?: string | null): string {
   }
 }
 
+export function formatTtsProviderLabel(provider?: string | null): string {
+  switch ((provider || "").toLowerCase()) {
+    case "openai":
+      return "OpenAI Neural";
+    case "azure_openai":
+    case "azure":
+      return "Azure Neural";
+    case "custom_openai":
+    case "custom":
+      return "Custom Neural";
+    case "browser":
+    case "":
+      return "Browser Speech";
+    default:
+      return provider || "Browser Speech";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Backend Voice Endpoints
 // ---------------------------------------------------------------------------
@@ -135,6 +297,10 @@ export const DEFAULT_VOICE_STATUS: VoiceStatusResponse = {
   default_auto_send: false,
   default_auto_speak: false,
   silence_timeout_ms: 1400,
+  tts_available: false,
+  tts_provider: "browser",
+  realtime_bridge_available: true,
+  supported_tts_voices: [],
 };
 
 export async function fetchVoiceStatus(
@@ -166,6 +332,145 @@ export async function fetchVoiceStatus(
       typeof data.silence_timeout_ms === "number" && data.silence_timeout_ms >= 300
         ? data.silence_timeout_ms
         : 1400,
+    tts_available: Boolean(data.tts_available),
+    tts_provider: data.tts_provider ?? "browser",
+    realtime_bridge_available: data.realtime_bridge_available ?? true,
+    supported_tts_voices: Array.isArray(data.supported_tts_voices)
+      ? data.supported_tts_voices
+      : [],
+  };
+}
+
+export interface SynthesizeSpeechOptions {
+  voice?: string | null;
+  speed?: number;
+  provider?: string;
+  baseUrl?: string;
+  signal?: AbortSignal;
+}
+
+class NeuralTtsFetchError extends Error {
+  public readonly status: number;
+  public readonly fallbackToBrowser: boolean;
+
+  constructor(message: string, status: number, fallbackToBrowser = true) {
+    super(message);
+    this.name = "NeuralTtsFetchError";
+    this.status = status;
+    this.fallbackToBrowser = fallbackToBrowser;
+  }
+}
+
+export async function synthesizeSpeechChunk(
+  text: string,
+  options?: SynthesizeSpeechOptions
+): Promise<Blob> {
+  const clean = text.trim();
+  if (!clean) {
+    throw new NeuralTtsFetchError("Empty text chunk", 400, true);
+  }
+  const baseUrl = options?.baseUrl ?? resolveVoiceApiBase();
+  const body: Record<string, unknown> = { text: clean };
+  if (options?.voice && options.voice.trim()) {
+    body.voice = options.voice.trim();
+  }
+  if (typeof options?.speed === "number" && Number.isFinite(options.speed)) {
+    body.speed = Math.min(4.0, Math.max(0.25, options.speed));
+  }
+  if (options?.provider && options.provider.trim()) {
+    body.provider = options.provider.trim();
+  }
+
+  const resp = await fetch(`${baseUrl}/api/voice/speak`, {
+    method: "POST",
+    headers: buildAuthHeaders(),
+    body: JSON.stringify(body),
+    signal: options?.signal,
+  });
+
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => "");
+    throw new NeuralTtsFetchError(extractErrorMessage(raw, resp.status), resp.status, true);
+  }
+
+  const blob = await resp.blob();
+  if (!blob || blob.size === 0) {
+    throw new NeuralTtsFetchError("Empty neural TTS audio response", 502, true);
+  }
+  return blob;
+}
+
+export async function fetchMissionVoiceBriefing(options?: {
+  baseUrl?: string;
+  signal?: AbortSignal;
+}): Promise<MissionVoiceBriefingResponse> {
+  const baseUrl = options?.baseUrl ?? resolveVoiceApiBase();
+  const resp = await fetch(`${baseUrl}/api/voice/mission-briefing`, {
+    method: "GET",
+    headers: buildAuthHeaders(),
+    signal: options?.signal,
+  });
+  if (!resp.ok) {
+    const raw = await resp.text();
+    throw new Error(extractErrorMessage(raw, resp.status));
+  }
+  const data = (await resp.json()) as Partial<MissionVoiceBriefingResponse>;
+  return {
+    spoken_summary:
+      typeof data.spoken_summary === "string" && data.spoken_summary.trim()
+        ? data.spoken_summary.trim()
+        : "All clear. You have no active missions.",
+    active_count: typeof data.active_count === "number" ? data.active_count : 0,
+    waiting_approval_count:
+      typeof data.waiting_approval_count === "number" ? data.waiting_approval_count : 0,
+    paused_budget_count:
+      typeof data.paused_budget_count === "number" ? data.paused_budget_count : 0,
+    pending_approvals: Array.isArray(data.pending_approvals) ? data.pending_approvals : [],
+    active_missions: Array.isArray(data.active_missions) ? data.active_missions : [],
+  };
+}
+
+export async function invokeRealtimeVoiceTool(
+  tool: RealtimeVoiceToolName | string,
+  args: Record<string, unknown> = {},
+  options?: { baseUrl?: string; signal?: AbortSignal }
+): Promise<RealtimeVoiceToolCallResponse> {
+  const baseUrl = options?.baseUrl ?? resolveVoiceApiBase();
+  const resp = await fetch(`${baseUrl}/api/voice/realtime/tool-call`, {
+    method: "POST",
+    headers: buildAuthHeaders(),
+    body: JSON.stringify({ tool, arguments: args }),
+    signal: options?.signal,
+  });
+
+  const rawText = await resp.text();
+  let parsed: Partial<RealtimeVoiceToolCallResponse> | null = null;
+  try {
+    parsed = JSON.parse(rawText) as Partial<RealtimeVoiceToolCallResponse>;
+  } catch {
+    parsed = null;
+  }
+
+  if (!resp.ok) {
+    const errMsg =
+      (typeof parsed?.error === "string" && parsed.error.trim()) ||
+      extractErrorMessage(rawText, resp.status);
+    return {
+      ok: false,
+      tool,
+      spoken_summary:
+        typeof parsed?.spoken_summary === "string" ? parsed.spoken_summary : undefined,
+      error: errMsg,
+    };
+  }
+
+  return {
+    ok: Boolean(parsed?.ok ?? true),
+    tool: typeof parsed?.tool === "string" ? parsed.tool : tool,
+    spoken_summary:
+      typeof parsed?.spoken_summary === "string" ? parsed.spoken_summary : undefined,
+    result: parsed?.result,
+    error: typeof parsed?.error === "string" ? parsed.error : undefined,
   };
 }
 
@@ -390,6 +695,167 @@ export function parseApprovalVoiceCommand(transcript: string): ApprovalVoiceComm
 }
 
 // ---------------------------------------------------------------------------
+// Hands-Free Mission Voice Command Parser & Mission Event Speech Formatter
+// ---------------------------------------------------------------------------
+
+const MISSION_BRIEFING_PATTERNS: RegExp[] = [
+  /\b(mission|missions)\s+(status|briefing|update|summary|report)\b/i,
+  /\bwhat\s+(are|is)\s+(my\s+)?missions?\s+doing\b/i,
+  /\bhow\s+(are|is)\s+(my\s+)?missions?\b/i,
+  /\bstatus\s+of\s+(my\s+)?missions?\b/i,
+  /\b(brief\s+me|give\s+me\s+a\s+mission\s+(briefing|update)|any\s+active\s+missions?)\b/i,
+];
+
+const MISSION_CANCEL_PATTERN =
+  /^(?:jarvis[,\s]+)?(?:please\s+)?(?:cancel|stop|pause|abort)\s+(?:the\s+|my\s+)?mission(?:\s+(?:called|named|for|on)?\s*(.+))?$/i;
+
+const MISSION_RESUME_PATTERN =
+  /^(?:jarvis[,\s]+)?(?:please\s+)?(?:resume|continue|restart)\s+(?:the\s+|my\s+)?mission(?:\s+(?:called|named|for|on)?\s*(.+))?$/i;
+
+const MISSION_PROMOTE_PATTERNS: RegExp[] = [
+  /^(?:jarvis[,\s]+)?(?:please\s+)?promote(?:\s+(?:this|chat|thread|it))?\s+to\s+(?:a\s+)?mission(?:\s+(?:to|for|:)?\s*(.+))?$/i,
+  /^(?:jarvis[,\s]+)?(?:please\s+)?turn\s+(?:this|that)\s+into\s+(?:a\s+)?mission(?:\s+(?:to|for|:)?\s*(.+))?$/i,
+  /^(?:jarvis[,\s]+)?(?:please\s+)?(?:start|create|launch)\s+(?:a\s+)?(?:new\s+)?mission(?:\s+(?:to|for|:)\s*(.+))$/i,
+];
+
+/**
+ * Recognizes hands-free voice commands for Mission control & approvals:
+ * - `"mission status"` / `"what are my missions doing"` / `"brief me"` -> `briefing`
+ * - `"pause/cancel/stop mission [name]"` -> `cancel_mission`
+ * - `"resume mission [name]"` -> `resume_mission`
+ * - `"promote to mission [goal]"` -> `promote_mission`
+ * - `"approve"` / `"reject"` -> `approve` / `reject`
+ */
+export function parseMissionVoiceCommand(transcript: string): MissionVoiceCommand | null {
+  const clean = transcript.trim().replace(/[.!?]+$/g, "").trim();
+  if (!clean) return null;
+
+  for (const pat of MISSION_BRIEFING_PATTERNS) {
+    if (pat.test(clean)) {
+      return { kind: "briefing" };
+    }
+  }
+
+  const cancelMatch = clean.match(MISSION_CANCEL_PATTERN);
+  if (cancelMatch) {
+    const query = cancelMatch[1]?.trim();
+    return query ? { kind: "cancel_mission", query } : { kind: "cancel_mission" };
+  }
+
+  const resumeMatch = clean.match(MISSION_RESUME_PATTERN);
+  if (resumeMatch) {
+    const query = resumeMatch[1]?.trim();
+    return query ? { kind: "resume_mission", query } : { kind: "resume_mission" };
+  }
+
+  for (const pat of MISSION_PROMOTE_PATTERNS) {
+    const m = clean.match(pat);
+    if (m) {
+      const goal = m[1]?.trim();
+      return goal ? { kind: "promote_mission", goal } : { kind: "promote_mission" };
+    }
+  }
+
+  // Only treat concise utterances as standalone approve/reject commands
+  const wordCount = clean.split(/\s+/).length;
+  if (wordCount <= 4) {
+    const approval = parseApprovalVoiceCommand(clean);
+    if (approval === "approve") return { kind: "approve" };
+    if (approval === "reject") return { kind: "reject" };
+  }
+
+  return null;
+}
+
+function formatBudgetDimensionSpeech(dim?: string | null): string {
+  switch ((dim || "").toLowerCase()) {
+    case "tokens":
+      return "token";
+    case "tool_calls":
+      return "tool call";
+    case "wall_clock_secs":
+      return "time";
+    case "ai_credits":
+      return "AI credit";
+    case "premium_requests":
+      return "premium request";
+    case "workers":
+      return "worker";
+    default:
+      return "budget";
+  }
+}
+
+export type MissionSpeechEventLike = Pick<BusEvent, "kind" | "payload"> & {
+  mission_id?: string | null;
+  agent_id?: string | null;
+};
+
+/**
+ * Formats crisp 1-sentence spoken announcements for high-signal Mission & Gate events:
+ * - `mission_budget_exceeded`
+ * - `mission_updated` (only `completed` or `failed`)
+ * - `approval_requested`
+ */
+export function formatMissionEventSpeech(
+  event: MissionSpeechEventLike,
+  options?: { missionTitle?: string | null }
+): string | null {
+  if (!event) return null;
+
+  if (event.kind === "mission_budget_exceeded") {
+    const payload = event.payload as {
+      mission?: Partial<MissionRecord>;
+      breach?: { dimension?: string | null };
+      title?: string;
+    } | null;
+    const title = sanitizeMarkdownForSpeech(
+      payload?.mission?.title || payload?.title || options?.missionTitle || "Your mission"
+    ).slice(0, 72);
+    const dim = formatBudgetDimensionSpeech(payload?.breach?.dimension);
+    return `Mission ${title} paused after reaching its ${dim} budget limit.`;
+  }
+
+  if (event.kind === "mission_updated") {
+    const payload = event.payload as {
+      mission?: Partial<MissionRecord>;
+      to_status?: string;
+      reason?: string;
+    } | null;
+    const status = (payload?.mission?.status || payload?.to_status || "").toLowerCase();
+    const title = sanitizeMarkdownForSpeech(
+      payload?.mission?.title || options?.missionTitle || "Your mission"
+    ).slice(0, 72);
+
+    if (status === "completed") {
+      const deliverables = payload?.mission?.deliverable_count ?? 0;
+      if (deliverables > 0) {
+        return `Mission ${title} completed with ${deliverables} deliverable${deliverables === 1 ? "" : "s"}.`;
+      }
+      return `Mission ${title} completed.`;
+    }
+    if (status === "failed") {
+      return `Mission ${title} failed and needs your attention.`;
+    }
+    return null;
+  }
+
+  if (event.kind === "approval_requested") {
+    const payload = event.payload as {
+      approval?: Partial<ApprovalRecord>;
+    } | null;
+    const approval = payload?.approval;
+    const tool = sanitizeMarkdownForSpeech(approval?.tool_name || "a tool action").slice(0, 48);
+    const agent = sanitizeMarkdownForSpeech(
+      approval?.agent_id || event.agent_id || "Jarvis"
+    ).slice(0, 32);
+    return `Approval needed for ${tool} on ${agent}.`;
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // SpeechQueueController (Web SpeechSynthesis with Streaming Sentence Queue)
 // ---------------------------------------------------------------------------
 
@@ -569,16 +1035,35 @@ function findSafeStreamingCommitIndex(raw: string): number {
 export type SpeechStateListener = (speaking: boolean, ownerId: string | null) => void;
 export type VoicesListener = (voices: SpeechSynthesisVoice[]) => void;
 
+interface SpeechQueueItem {
+  text: string;
+  audioPromise: Promise<Blob> | null;
+  abortController: AbortController | null;
+}
+
+const NEURAL_PREFETCH_AHEAD = 2;
+
+function isAudioPlaybackSupported(): boolean {
+  return typeof window !== "undefined" && typeof Audio !== "undefined";
+}
+
 export class SpeechQueueController {
-  private queue: string[] = [];
+  private queue: SpeechQueueItem[] = [];
   private speaking = false;
   private activeOwnerId: string | null = null;
   private voiceURI: string | null = null;
+  private neuralVoice: string;
+  private engine: VoiceTtsEngine;
+  private neuralAvailableHint: boolean | null = null;
+  private neuralSessionFallback = false;
   private rate = 1.0;
   private pitch = 1.0;
   private preferredLang: string;
   private generation = 0;
   private activeUtterance: SpeechSynthesisUtterance | null = null;
+  private activeAudio: HTMLAudioElement | null = null;
+  private activeObjectUrl: string | null = null;
+  private activePlayback = false;
 
   // Streaming state
   private rawStreamCursor = 0;
@@ -593,6 +1078,8 @@ export class SpeechQueueController {
   constructor(options?: {
     preferredLang?: string;
     voiceURI?: string | null;
+    neuralVoice?: string | null;
+    engine?: VoiceTtsEngine;
     rate?: number;
     onStateChange?: (speaking: boolean) => void;
   }) {
@@ -600,6 +1087,8 @@ export class SpeechQueueController {
       options?.preferredLang ??
       (typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US");
     this.voiceURI = options?.voiceURI ?? null;
+    this.engine = options?.engine ?? getVoiceTtsEnginePreference();
+    this.neuralVoice = options?.neuralVoice?.trim() || getVoiceNeuralVoicePreference();
     if (typeof options?.rate === "number") {
       this.setRate(options.rate);
     }
@@ -637,7 +1126,7 @@ export class SpeechQueueController {
   }
 
   public isSupported(): boolean {
-    return isSpeechSynthesisSupported();
+    return isSpeechSynthesisSupported() || isAudioPlaybackSupported();
   }
 
   public isSpeaking(): boolean {
@@ -646,6 +1135,47 @@ export class SpeechQueueController {
 
   public getActiveOwnerId(): string | null {
     return this.activeOwnerId;
+  }
+
+  public setEngine(engine: VoiceTtsEngine): void {
+    this.engine = engine;
+    if (engine === "neural") {
+      this.neuralSessionFallback = false;
+    }
+    setVoiceTtsEnginePreference(engine);
+  }
+
+  public getEngine(): VoiceTtsEngine {
+    return this.engine;
+  }
+
+  public setNeuralVoice(voice: string | null): void {
+    const clean = voice?.trim() || "nova";
+    this.neuralVoice = clean;
+    setVoiceNeuralVoicePreference(clean);
+  }
+
+  public getNeuralVoice(): string {
+    return this.neuralVoice;
+  }
+
+  /**
+   * Updates whether backend neural TTS is currently configured (from `/api/voice/status`).
+   * Resetting `available = true` also clears any prior session fallback flag.
+   */
+  public setNeuralAvailable(available: boolean): void {
+    this.neuralAvailableHint = available;
+    if (available) {
+      this.neuralSessionFallback = false;
+    }
+  }
+
+  private shouldUseNeuralMode(): boolean {
+    if (this.engine !== "neural") return false;
+    if (!isAudioPlaybackSupported()) return false;
+    if (this.neuralAvailableHint === false) return false;
+    if (this.neuralSessionFallback) return false;
+    return true;
   }
 
   public getAvailableVoices(): SpeechSynthesisVoice[] {
@@ -731,7 +1261,7 @@ export class SpeechQueueController {
    * and immediately queues them for playback.
    */
   public pushStreamingText(fullTextSoFar: string, ownerId = "voice-mode"): void {
-    if (!isSpeechSynthesisSupported() || !fullTextSoFar) return;
+    if (!this.isSupported() || !fullTextSoFar) return;
 
     // If a new owner takes over, cancel previous speech cleanly
     if (this.activeOwnerId && this.activeOwnerId !== ownerId) {
@@ -761,7 +1291,7 @@ export class SpeechQueueController {
    * Flushes any trailing unspoken sentence at the end of a streamed response.
    */
   public flush(finalFullText?: string, ownerId = "voice-mode"): void {
-    if (!isSpeechSynthesisSupported()) return;
+    if (!this.isSupported()) return;
 
     const source = typeof finalFullText === "string" ? finalFullText : this.lastStreamText;
     if (!source) return;
@@ -780,7 +1310,7 @@ export class SpeechQueueController {
    * Immediately stops any current speech and speaks a complete markdown/plain string.
    */
   public speakFull(markdownOrText: string, ownerId = "default"): boolean {
-    if (!isSpeechSynthesisSupported()) return false;
+    if (!this.isSupported()) return false;
     this.stop();
 
     const sanitized = sanitizeMarkdownForSpeech(markdownOrText);
@@ -791,12 +1321,55 @@ export class SpeechQueueController {
   }
 
   /**
+   * Queues a non-intrusive spoken announcement (e.g. Mission updates / approvals).
+   * Never interrupts an active live Voice Mode turn; queues behind prior announcements.
+   */
+  public announce(text: string, ownerId = "mission-announcer"): boolean {
+    if (!this.isSupported()) return false;
+    if (this.speaking && this.activeOwnerId === "voice-mode-overlay") {
+      return false;
+    }
+    const sanitized = sanitizeMarkdownForSpeech(text);
+    if (!sanitized) return false;
+
+    this.enqueuePlainText(sanitized, ownerId);
+    return true;
+  }
+
+  private cleanupActiveAudio(): void {
+    if (this.activeAudio) {
+      try {
+        this.activeAudio.onended = null;
+        this.activeAudio.onerror = null;
+        this.activeAudio.pause();
+        this.activeAudio.src = "";
+      } catch {
+        // ignore audio teardown errors
+      }
+      this.activeAudio = null;
+    }
+    if (this.activeObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.activeObjectUrl);
+      } catch {
+        // ignore revoke errors
+      }
+      this.activeObjectUrl = null;
+    }
+  }
+
+  /**
    * Immediately halts all queued and active speech (barge-in).
    */
   public stop(): void {
     this.generation += 1;
+    for (const item of this.queue) {
+      item.abortController?.abort();
+    }
     this.queue = [];
     this.activeUtterance = null;
+    this.activePlayback = false;
+    this.cleanupActiveAudio();
     this.resetStream();
 
     if (isSpeechSynthesisSupported()) {
@@ -832,27 +1405,138 @@ export class SpeechQueueController {
       this.stop();
     }
 
-    this.queue.push(...chunks);
-    if (!this.activeUtterance) {
+    for (const chunk of chunks) {
+      this.queue.push({
+        text: chunk,
+        audioPromise: null,
+        abortController: null,
+      });
+    }
+
+    this.prefetchUpcomingNeuralChunks();
+
+    if (!this.activePlayback) {
       this.pumpQueue(ownerId);
     }
   }
 
+  private prefetchUpcomingNeuralChunks(): void {
+    if (!this.shouldUseNeuralMode()) return;
+
+    const prefetchLimit = Math.min(this.queue.length, NEURAL_PREFETCH_AHEAD);
+    for (let i = 0; i < prefetchLimit; i += 1) {
+      const item = this.queue[i];
+      if (!item || item.audioPromise) continue;
+      const controller = new AbortController();
+      item.abortController = controller;
+      item.audioPromise = synthesizeSpeechChunk(item.text, {
+        voice: this.neuralVoice,
+        speed: this.rate,
+        signal: controller.signal,
+      });
+      // Prevent unhandled rejection warnings if aborted or failed before dequeue
+      item.audioPromise.catch(() => undefined);
+    }
+  }
+
+  private abortQueuedNeuralPrefetches(): void {
+    for (const item of this.queue) {
+      item.abortController?.abort();
+      item.abortController = null;
+      item.audioPromise = null;
+    }
+  }
+
   private pumpQueue(ownerId: string): void {
-    if (!isSpeechSynthesisSupported()) {
+    if (!this.isSupported()) {
       this.queue = [];
+      this.activePlayback = false;
       this.notifyState(false, null);
       return;
     }
 
-    const nextText = this.queue.shift();
-    if (!nextText) {
+    const nextItem = this.queue.shift();
+    if (!nextItem) {
       this.activeUtterance = null;
+      this.activePlayback = false;
+      this.cleanupActiveAudio();
       this.notifyState(false, null);
       return;
     }
 
+    this.activePlayback = true;
     const gen = this.generation;
+    this.notifyState(true, ownerId);
+
+    if (this.shouldUseNeuralMode()) {
+      this.prefetchUpcomingNeuralChunks();
+      void this.playNeuralChunk(nextItem, ownerId, gen);
+      return;
+    }
+
+    this.playBrowserChunk(nextItem.text, ownerId, gen);
+  }
+
+  private async playNeuralChunk(
+    item: SpeechQueueItem,
+    ownerId: string,
+    gen: number
+  ): Promise<void> {
+    try {
+      const controller = item.abortController ?? new AbortController();
+      item.abortController = controller;
+      const blob = await (item.audioPromise ??
+        synthesizeSpeechChunk(item.text, {
+          voice: this.neuralVoice,
+          speed: this.rate,
+          signal: controller.signal,
+        }));
+
+      if (this.generation !== gen) return;
+
+      const objectUrl = URL.createObjectURL(blob);
+      const audio = new Audio(objectUrl);
+      this.cleanupActiveAudio();
+      this.activeAudio = audio;
+      this.activeObjectUrl = objectUrl;
+
+      await new Promise<void>((resolve, reject) => {
+        audio.onended = () => resolve();
+        audio.onerror = () => reject(new Error("Audio element playback failed"));
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          playPromise.catch(reject);
+        }
+      });
+
+      if (this.generation !== gen) return;
+      this.cleanupActiveAudio();
+      this.pumpQueue(ownerId);
+    } catch (err) {
+      if (this.generation !== gen) return;
+      this.cleanupActiveAudio();
+
+      // On 503/400 unconfigured neural TTS, switch cleanly to browser fallback for this session
+      if (
+        err instanceof NeuralTtsFetchError &&
+        (err.status === 503 || err.status === 400)
+      ) {
+        this.neuralSessionFallback = true;
+        this.abortQueuedNeuralPrefetches();
+      }
+
+      // Seamless instant fallback to browser Web Speech API for this chunk
+      this.playBrowserChunk(item.text, ownerId, gen);
+    }
+  }
+
+  private playBrowserChunk(nextText: string, ownerId: string, gen: number): void {
+    if (!isSpeechSynthesisSupported()) {
+      this.activeUtterance = null;
+      this.pumpQueue(ownerId);
+      return;
+    }
+
     const utterance = new SpeechSynthesisUtterance(nextText);
     const voice = this.resolveVoice();
     if (voice) {
@@ -865,7 +1549,6 @@ export class SpeechQueueController {
     utterance.pitch = this.pitch;
 
     this.activeUtterance = utterance;
-    this.notifyState(true, ownerId);
 
     utterance.onend = () => {
       if (this.generation !== gen) return;
@@ -887,6 +1570,7 @@ export class SpeechQueueController {
       window.speechSynthesis.speak(utterance);
     } catch {
       this.activeUtterance = null;
+      this.activePlayback = false;
       this.notifyState(false, null);
     }
   }

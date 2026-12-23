@@ -1,7 +1,14 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import { VoiceModeOverlay } from "../../components/VoiceModeOverlay";
+import { fetchMissionVoiceBriefing, sharedSpeechController } from "../../lib/voice";
 import { activityActions, isActiveRunStatus, useActivityStore } from "../../state/activityStore";
 import { chatActions, useChatStore } from "../../state/chatStore";
+import {
+  isActiveMissionStatus,
+  isAttentionMissionStatus,
+  missionsActions,
+  useMissionsStore,
+} from "../../state/missionsStore";
 import { navigationActions } from "../../state/navigationStore";
 
 interface HomeVoiceDockProps {
@@ -12,6 +19,8 @@ interface HomeVoiceDockProps {
 export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose }) => {
   const { selectedThreadId, messages, streamingByThread, sendingThreadId } = useChatStore();
   const { approvals, runs } = useActivityStore();
+  const { missions } = useMissionsStore();
+  const [briefingBusy, setBriefingBusy] = useState(false);
 
   const activeRun = useMemo(
     () =>
@@ -24,9 +33,22 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
     [approvals]
   );
 
+  const activeMissionCount = useMemo(
+    () =>
+      missions.filter(
+        (m) => isActiveMissionStatus(m.status) || isAttentionMissionStatus(m.status)
+      ).length,
+    [missions]
+  );
+
   const lastAssistant = useMemo(() => {
     const found = [...messages].reverse().find((m) => m.role === "assistant" && m.content.trim());
     return found ? { id: found.id, content: found.content } : null;
+  }, [messages]);
+
+  const lastUserPrompt = useMemo(() => {
+    const found = [...messages].reverse().find((m) => m.role === "user" && m.content.trim());
+    return found ? found.content.trim() : null;
   }, [messages]);
 
   const streamingText = selectedThreadId ? streamingByThread[selectedThreadId] ?? null : null;
@@ -34,24 +56,55 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
     activeRun || (sendingThreadId && sendingThreadId === selectedThreadId)
   );
 
+  const handleQuickBriefing = async () => {
+    if (briefingBusy) return;
+    setBriefingBusy(true);
+    try {
+      const briefing = await fetchMissionVoiceBriefing();
+      sharedSpeechController.speakFull(briefing.spoken_summary, "voice-mode-overlay");
+    } catch {
+      // Errors are surfaced inside VoiceModeOverlay when triggered there
+    } finally {
+      setBriefingBusy(false);
+    }
+  };
+
   if (!active) return null;
 
   return (
     <div className="sf-home-voice-dock">
       <div className="sf-home-voice-head">
-        <span>Live Voice with Jarvis</span>
-        {selectedThreadId && (
+        <div className="sf-home-voice-head-title">
+          <span>Live Voice with Jarvis</span>
+          {activeMissionCount > 0 && (
+            <span className="voice-mission-badge">
+              {activeMissionCount} active {activeMissionCount === 1 ? "mission" : "missions"}
+            </span>
+          )}
+        </div>
+        <div className="sf-home-voice-head-actions">
           <button
             type="button"
             className="btn-ghost btn-xs"
-            onClick={() => {
-              onClose();
-              chatActions.selectThread(selectedThreadId, true);
-            }}
+            disabled={briefingBusy}
+            onClick={() => void handleQuickBriefing()}
+            title="Speak current Mission & Approval status"
           >
-            Continue in Chat →
+            {briefingBusy ? "Briefing..." : "Mission Status"}
           </button>
-        )}
+          {selectedThreadId && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => {
+                onClose();
+                chatActions.selectThread(selectedThreadId, true);
+              }}
+            >
+              Continue in Chat →
+            </button>
+          )}
+        </div>
       </div>
 
       {streamingText && (
@@ -69,6 +122,19 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
             navigationActions.openSurface("home");
           }
           await chatActions.sendMessage(tid, text, false);
+        }}
+        onPromoteToMission={async (spokenGoal) => {
+          const goal = spokenGoal?.trim() || lastUserPrompt;
+          if (!goal) {
+            throw new Error("Specify a goal after saying 'promote to mission'.");
+          }
+          await missionsActions.createMission({
+            goal,
+            mode: "single",
+            source: "chat",
+            coordinator_thread_id: selectedThreadId ?? undefined,
+            auto_start: true,
+          });
         }}
         isBusy={isBusy}
         streamingText={streamingText}

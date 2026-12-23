@@ -4,6 +4,7 @@ mod health;
 mod inbox;
 mod memory;
 mod missions;
+mod relay;
 mod settings;
 mod threads;
 mod workforce;
@@ -71,10 +72,13 @@ async fn api_auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    // Always allow health checks and CORS preflights; `/api/inbox/*` enforces its own secret check.
+    // Always allow health checks and CORS preflights; `/api/inbox/*` enforces its own secret check;
+    // `/api/relay/approvals/*` & `/api/relay/telegram/webhook` enforce HMAC + single-use DB nonces.
     if req.method() == axum::http::Method::OPTIONS
         || path == "/api/health"
         || path.starts_with("/api/inbox/")
+        || path.starts_with("/api/relay/approvals/")
+        || path == "/api/relay/telegram/webhook"
     {
         return next.run(req).await;
     }
@@ -345,6 +349,17 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         )
         .route("/api/approvals", get(activity::list_approvals))
         .route("/api/approvals/:id/decide", post(activity::decide_approval))
+        // Phase 3B: Interactive Remote Approval Relays
+        .route(
+            "/api/relay/approvals/:token",
+            get(relay::get_approval_confirmation_page),
+        )
+        .route(
+            "/api/relay/approvals/:token/confirm",
+            post(relay::confirm_approval_relay),
+        )
+        .route("/api/relay/telegram/webhook", post(relay::telegram_webhook))
+        .route("/api/relay/test", post(relay::test_relay))
         .route("/api/clarifications", get(activity::list_clarifications))
         .route(
             "/api/clarifications/:id/answer",

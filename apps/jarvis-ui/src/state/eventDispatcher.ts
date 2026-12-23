@@ -1,6 +1,11 @@
 import { jarvisClient } from "../api";
 import { notifyJarvisEvent } from "../lib/notifications";
 import { emitToast } from "../lib/toast";
+import {
+  formatMissionEventSpeech,
+  getVoiceAnnounceMissionsEnabled,
+  sharedSpeechController,
+} from "../lib/voice";
 import type {
   A2ATaskRecord,
   ApprovalRecord,
@@ -146,6 +151,33 @@ export function startEventDispatcher(): () => void {
       void missionsActions.refreshSwarms();
       void chatActions.refreshThreads();
     }, 260);
+  };
+
+  const SPEECH_ANNOUNCE_DEDUPE_MS = 6_000;
+  const announcedSpeechAt = new Map<string, number>();
+  const maybeAnnounceMissionSpeech = (
+    evt: BusEvent,
+    dedupeKey: string,
+    fallbackTitle?: string | null
+  ) => {
+    if (!getVoiceAnnounceMissionsEnabled()) return;
+    const text = formatMissionEventSpeech(evt, { missionTitle: fallbackTitle });
+    if (!text) return;
+
+    const now = Date.now();
+    const prev = announcedSpeechAt.get(dedupeKey);
+    if (prev !== undefined && now - prev < SPEECH_ANNOUNCE_DEDUPE_MS) {
+      return;
+    }
+    announcedSpeechAt.set(dedupeKey, now);
+    if (announcedSpeechAt.size > 64) {
+      for (const [k, ts] of announcedSpeechAt.entries()) {
+        if (now - ts >= SPEECH_ANNOUNCE_DEDUPE_MS) {
+          announcedSpeechAt.delete(k);
+        }
+      }
+    }
+    sharedSpeechController.announce(text, "mission-announcer");
   };
 
   const handleEvent = (evt: BusEvent) => {
@@ -558,6 +590,12 @@ export function startEventDispatcher(): () => void {
           approvals: [incoming, ...prev.approvals.filter((a) => a.id !== incoming.id)],
         }));
       }
+      if (evt.kind === "approval_requested") {
+        maybeAnnounceMissionSpeech(
+          evt,
+          `approval_requested:${payload?.approval?.id ?? evt.run_id ?? evt.id}`
+        );
+      }
       if (
         evt.kind === "approval_requested" &&
         typeof document !== "undefined" &&
@@ -810,6 +848,7 @@ export function startEventDispatcher(): () => void {
       if (payload?.mission) {
         const m = payload.mission;
         missionsActions.upsertMission(m);
+        maybeAnnounceMissionSpeech(evt, `mission_updated:${m.id}:${m.status}`, m.title);
         if (m.status === "paused_budget" || m.status === "interrupted") {
           const label =
             m.status === "paused_budget" ? "Mission paused (budget limit)" : "Mission interrupted";
@@ -826,6 +865,12 @@ export function startEventDispatcher(): () => void {
           }
         }
       } else if (mid) {
+        const existingTitle = missionsStore.getState().missions.find((m) => m.id === mid)?.title;
+        maybeAnnounceMissionSpeech(
+          evt,
+          `mission_updated:${mid}:${payload?.to_status ?? evt.id}`,
+          existingTitle
+        );
         void missionsActions.loadMissionDetail(mid);
       }
       return;
@@ -907,6 +952,7 @@ export function startEventDispatcher(): () => void {
         payload?.mission?.title ??
         missionsStore.getState().missions.find((m) => m.id === mid)?.title ??
         "Mission";
+      maybeAnnounceMissionSpeech(evt, `mission_budget_exceeded:${mid ?? evt.id}`, mTitle);
       const dim = payload?.breach?.dimension ?? "budget";
       emitToast({
         kind: "err",

@@ -57,16 +57,69 @@ if ((-not (Test-Path $sidecarDist)) -or ((Get-Item $sidecarSrc).LastWriteTimeUtc
     npm run sidecar:build
 }
 
+function Import-MsvcBuildEnv {
+    if ($env:LIB -and (Get-Command "cl.exe" -ErrorAction SilentlyContinue)) {
+        return
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $installPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1)
+        if ($installPath) {
+            $candidates.Add((Join-Path $installPath "VC\Auxiliary\Build\vcvars64.bat"))
+        }
+    }
+    foreach ($root in @("${env:ProgramFiles(x86)}\Microsoft Visual Studio", "${env:ProgramFiles}\Microsoft Visual Studio")) {
+        foreach ($year in @("2022", "2019")) {
+            foreach ($edition in @("BuildTools", "Community", "Professional", "Enterprise")) {
+                $candidates.Add((Join-Path $root "$year\$edition\VC\Auxiliary\Build\vcvars64.bat"))
+            }
+        }
+    }
+
+    $vcvars = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $vcvars) {
+        return
+    }
+
+    $envLines = & cmd.exe /d /c "call `"$vcvars`" >nul 2>&1 && set"
+    if ($LASTEXITCODE -ne 0) {
+        return
+    }
+
+    $keysToImport = @(
+        "PATH", "LIB", "LIBPATH", "INCLUDE",
+        "VCINSTALLDIR", "VCToolsInstallDir", "VCToolsVersion",
+        "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion", "VSCMD_VER"
+    )
+    foreach ($line in $envLines) {
+        $eq = $line.IndexOf('=')
+        if ($eq -le 0) { continue }
+        $name = $line.Substring(0, $eq)
+        if ($keysToImport -contains $name) {
+            $val = $line.Substring($eq + 1)
+            [Environment]::SetEnvironmentVariable($name, $val, "Process")
+        }
+    }
+}
+
+Import-MsvcBuildEnv
+
 Write-Host "Starting jarvisd daemon..."
 $daemon = Start-Process -FilePath "cargo" -ArgumentList "run -p jarvisd -- run --config jarvis.toml" -PassThru -NoNewWindow
+$pushedUiLocation = $false
 
 try {
     Start-Sleep -Seconds 2
     Write-Host "Launching jarvis-ui (Tauri v2 + React)..."
     Push-Location "apps\jarvis-ui"
+    $pushedUiLocation = $true
     npm run tauri -- dev
-    Pop-Location
 } finally {
+    if ($pushedUiLocation) {
+        Pop-Location
+    }
     if ($daemon -and -not $daemon.HasExited) {
         Write-Host "Stopping jarvisd..."
         Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue

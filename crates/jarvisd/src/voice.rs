@@ -1,15 +1,24 @@
+use crate::db::missions::MissionListFilter;
+use crate::missions::MissionService;
+use crate::policy::{evaluate_control_plane_gate, PolicyEvalContext};
 use crate::redact;
 use crate::runtime::AgentRuntime;
 use crate::secrets::SecretStore;
+use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
 use jarvis_core::config::VoiceConfig;
+use jarvis_core::{
+    AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalRecord,
+    AutonomyTier, CancelMissionRequest, CreateMissionRequest, MissionBudget, MissionMode,
+    MissionRecord, MissionSource, MissionStatus, ResumeMissionRequest, TriggerSpec,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,8 +38,38 @@ pub const MAX_AUDIO_BYTES: usize = 15 * 1024 * 1024;
 const MAX_TRANSCRIBE_BODY_BYTES: usize = 22 * 1024 * 1024;
 
 const STT_REQUEST_TIMEOUT_SECS: u64 = 60;
+const TTS_REQUEST_TIMEOUT_SECS: u64 = 30;
 const GEMINI_TRANSCRIBE_PROMPT: &str =
     "Transcribe the spoken audio verbatim. Output only the transcription text with no commentary or quotes.";
+
+/// Maximum characters accepted for a single `POST /api/voice/speak` chunk.
+pub const MAX_TTS_TEXT_CHARS: usize = 4096;
+
+const DEFAULT_TTS_VOICE: &str = "nova";
+const DEFAULT_OPENAI_TTS_MODEL: &str = "gpt-4o-mini-tts";
+const FALLBACK_OPENAI_TTS_MODEL: &str = "tts-1";
+const DEFAULT_CUSTOM_TTS_MODEL: &str = "tts-1";
+
+pub const SUPPORTED_NEURAL_TTS_VOICES: &[&str] = &[
+    "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer",
+];
+
+/// Strict allowlist for `POST /api/voice/realtime/tool-call`.
+/// Realtime audio models may ONLY invoke scoped Mission & Gate control tools —
+/// never arbitrary shell, filesystem, or host-execution tools.
+pub const ALLOWED_REALTIME_VOICE_TOOLS: &[&str] = &[
+    "mission_briefing",
+    "create_mission",
+    "list_missions",
+    "resume_mission",
+    "cancel_mission",
+    "list_pending_approvals",
+    "decide_approval",
+];
+
+fn default_tts_provider_browser() -> String {
+    "browser".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VoiceStatusResponse {
@@ -45,6 +84,80 @@ pub struct VoiceStatusResponse {
     pub default_auto_send: bool,
     pub default_auto_speak: bool,
     pub silence_timeout_ms: u64,
+    #[serde(default)]
+    pub tts_available: bool,
+    #[serde(default = "default_tts_provider_browser")]
+    pub tts_provider: String,
+    #[serde(default)]
+    pub realtime_bridge_available: bool,
+    #[serde(default)]
+    pub supported_tts_voices: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SpeakRequest {
+    pub text: String,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissionVoiceBriefingItem {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub mode: String,
+    pub owner_agent_id: String,
+    pub step_count: usize,
+    pub completed_step_count: usize,
+    pub pending_approval_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingApprovalVoiceItem {
+    pub id: String,
+    pub tool_name: String,
+    pub agent_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissionVoiceBriefingResponse {
+    pub spoken_summary: String,
+    pub active_count: usize,
+    pub waiting_approval_count: usize,
+    pub paused_budget_count: usize,
+    pub pending_approvals: Vec<PendingApprovalVoiceItem>,
+    pub active_missions: Vec<MissionVoiceBriefingItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RealtimeVoiceToolCallRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealtimeVoiceToolCallResponse {
+    pub ok: bool,
+    pub tool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spoken_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +243,9 @@ pub fn router() -> Router<Arc<AgentRuntime>> {
             "/api/voice/transcribe",
             post(transcribe_audio).layer(DefaultBodyLimit::max(MAX_TRANSCRIBE_BODY_BYTES)),
         )
+        .route("/api/voice/speak", post(speak_text))
+        .route("/api/voice/mission-briefing", get(mission_voice_briefing))
+        .route("/api/voice/realtime/tool-call", post(realtime_tool_call))
 }
 
 async fn voice_status(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
@@ -584,6 +700,21 @@ fn resolve_voice_status(
         }
     };
 
+    let (tts_provider, tts_available) = resolve_tts_provider(
+        &configured,
+        openai_stt_available,
+        azure_openai_available,
+        custom_openai_available,
+    );
+    let supported_tts_voices = if tts_available {
+        SUPPORTED_NEURAL_TTS_VOICES
+            .iter()
+            .map(|v| (*v).to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     VoiceStatusResponse {
         stt_available,
         active_provider,
@@ -596,6 +727,34 @@ fn resolve_voice_status(
         default_auto_send: voice_cfg.auto_send_after_dictation,
         default_auto_speak: voice_cfg.auto_speak_responses,
         silence_timeout_ms: voice_cfg.silence_timeout_ms,
+        tts_available,
+        tts_provider,
+        realtime_bridge_available: true,
+        supported_tts_voices,
+    }
+}
+
+fn resolve_tts_provider(
+    configured_stt_provider: &str,
+    openai_available: bool,
+    azure_openai_available: bool,
+    custom_openai_available: bool,
+) -> (String, bool) {
+    match configured_stt_provider {
+        "azure_openai" if azure_openai_available => return ("azure_openai".to_string(), true),
+        "custom_openai" if custom_openai_available => return ("custom_openai".to_string(), true),
+        "openai" if openai_available => return ("openai".to_string(), true),
+        _ => {}
+    }
+
+    if openai_available {
+        ("openai".to_string(), true)
+    } else if azure_openai_available {
+        ("azure_openai".to_string(), true)
+    } else if custom_openai_available {
+        ("custom_openai".to_string(), true)
+    } else {
+        ("browser".to_string(), false)
     }
 }
 
@@ -1527,6 +1686,1384 @@ async fn transcribe_with_gemini(
     Ok(chunks.join(" ").trim().to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5: Neural / Chunked TTS (`POST /api/voice/speak`)
+// ---------------------------------------------------------------------------
+
+/// Sanitizes and redacts text for TTS synthesis, enforcing `MAX_TTS_TEXT_CHARS`.
+pub fn sanitize_tts_text(raw: &str) -> std::result::Result<String, String> {
+    let redacted = redact::redact_str(raw);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return Err("text must not be empty".to_string());
+    }
+    let clamped: String = trimmed.chars().take(MAX_TTS_TEXT_CHARS).collect();
+    let final_text = clamped.trim();
+    if final_text.is_empty() {
+        return Err("text must not be empty".to_string());
+    }
+    Ok(final_text.to_string())
+}
+
+fn sanitize_tts_voice(raw: Option<&str>) -> String {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_TTS_VOICE.to_string();
+    };
+    let clean: String = v
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        DEFAULT_TTS_VOICE.to_string()
+    } else {
+        clean
+    }
+}
+
+fn clamp_tts_speed(speed: Option<f32>) -> f32 {
+    match speed {
+        Some(v) if v.is_finite() => v.clamp(0.25, 4.0),
+        _ => 1.0,
+    }
+}
+
+/// Builds an OpenAI-compatible `/audio/speech` URL without doubling segments.
+pub fn build_openai_speech_url(base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(anyhow!(
+            "missing OpenAI-compatible Voice base URL — configure it in Settings -> Voice"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/audio/speech") {
+        Ok(trimmed.to_string())
+    } else if lower.ends_with("/audio/transcriptions") {
+        let prefix = &trimmed[..trimmed.len() - "/audio/transcriptions".len()];
+        Ok(format!("{prefix}/audio/speech"))
+    } else {
+        Ok(format!("{trimmed}/audio/speech"))
+    }
+}
+
+/// Builds an Azure OpenAI / Azure AI Foundry `/audio/speech` URL.
+pub fn build_azure_speech_url(
+    endpoint: &str,
+    deployment: &str,
+    api_version: &str,
+) -> Result<String> {
+    let raw_endpoint = endpoint.trim();
+    if raw_endpoint.is_empty() {
+        return Err(anyhow!(
+            "missing Azure OpenAI endpoint — configure it in Settings -> Voice"
+        ));
+    }
+
+    let endpoint_no_frag = raw_endpoint.split('#').next().unwrap_or(raw_endpoint).trim();
+    let (base_part, query_part) = match endpoint_no_frag.split_once('?') {
+        Some((b, q)) => (b.trim_end_matches('/'), Some(q.trim())),
+        None => (endpoint_no_frag.trim_end_matches('/'), None),
+    };
+    let lower_base = base_part.to_ascii_lowercase();
+
+    if lower_base.ends_with("/openai/v1/audio/speech") {
+        return Ok(match query_part {
+            Some(q) if !q.is_empty() => format!("{base_part}?{q}"),
+            _ => base_part.to_string(),
+        });
+    }
+    if lower_base.ends_with("/openai/v1/audio/transcriptions") {
+        let prefix = &base_part[..base_part.len() - "/audio/transcriptions".len()];
+        let url_path = format!("{prefix}/audio/speech");
+        return Ok(match query_part {
+            Some(q) if !q.is_empty() => format!("{url_path}?{q}"),
+            _ => url_path,
+        });
+    }
+
+    let dep = deployment
+        .trim()
+        .trim_matches('/')
+        .to_string();
+    let effective_dep = if dep.is_empty() {
+        extract_azure_deployment_from_url(base_part).unwrap_or_else(|| "tts".to_string())
+    } else {
+        dep
+    };
+    let version = resolve_azure_api_version(api_version, &effective_dep);
+    let root = normalize_azure_resource_root(base_part);
+    Ok(format!(
+        "{root}/openai/deployments/{effective_dep}/audio/speech?api-version={version}"
+    ))
+}
+
+async fn speak_text(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<SpeakRequest>,
+) -> impl IntoResponse {
+    let clean_text = match sanitize_tts_text(&req.text) {
+        Ok(t) => t,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": msg, "fallback": "browser" })),
+            )
+                .into_response();
+        }
+    };
+
+    let voice = sanitize_tts_voice(req.voice.as_deref());
+    let speed = clamp_tts_speed(req.speed);
+    let model_override = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let voice_cfg = rt.voice_config();
+    let openai_avail = is_openai_voice_key_configured(&rt, &voice_cfg);
+    let azure_avail = is_azure_openai_available(&rt, &voice_cfg);
+    let custom_avail = is_custom_openai_available(&rt, &voice_cfg);
+
+    let requested = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+
+    let providers_to_try: Vec<&'static str> = match requested.as_str() {
+        "auto" => {
+            let mut list = Vec::new();
+            let configured = voice_cfg.stt_provider.trim().to_ascii_lowercase();
+            let preferred = match configured.as_str() {
+                "azure_openai" if azure_avail => Some("azure_openai"),
+                "custom_openai" if custom_avail => Some("custom_openai"),
+                "openai" if openai_avail => Some("openai"),
+                _ => None,
+            };
+            if let Some(p) = preferred {
+                list.push(p);
+            }
+            for (cand, avail) in [
+                ("openai", openai_avail),
+                ("azure_openai", azure_avail),
+                ("custom_openai", custom_avail),
+            ] {
+                if avail && !list.contains(&cand) {
+                    list.push(cand);
+                }
+            }
+            if list.is_empty() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "No cloud neural TTS provider is configured (checked VOICE_OPENAI_API_KEY, VOICE_AZURE_OPENAI_API_KEY, and Custom Voice API). Falling back to browser speech synthesis.",
+                        "fallback": "browser"
+                    })),
+                )
+                    .into_response();
+            }
+            list
+        }
+        "openai" => {
+            if !openai_avail {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "OpenAI Voice API key is not configured for neural TTS.",
+                        "fallback": "browser"
+                    })),
+                )
+                    .into_response();
+            }
+            vec!["openai"]
+        }
+        "azure_openai" => {
+            if !azure_avail {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "Azure OpenAI Voice endpoint/key is not configured for neural TTS.",
+                        "fallback": "browser"
+                    })),
+                )
+                    .into_response();
+            }
+            vec!["azure_openai"]
+        }
+        "custom_openai" => {
+            if !custom_avail {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "Custom OpenAI-compatible Voice API is not configured for neural TTS.",
+                        "fallback": "browser"
+                    })),
+                )
+                    .into_response();
+            }
+            vec!["custom_openai"]
+        }
+        "browser" => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "Provider 'browser' uses local browser Web Speech API directly.",
+                    "fallback": "browser"
+                })),
+            )
+                .into_response();
+        }
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("Unsupported TTS provider `{other}` (expected auto, openai, azure_openai, or custom_openai)"),
+                    "fallback": "browser"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    for provider in providers_to_try {
+        let attempt = match provider {
+            "openai" => {
+                synthesize_with_openai(&rt, &clean_text, &voice, speed, model_override.as_deref())
+                    .await
+            }
+            "azure_openai" => {
+                synthesize_with_azure_openai(
+                    &rt,
+                    &clean_text,
+                    &voice,
+                    speed,
+                    model_override.as_deref(),
+                )
+                .await
+            }
+            "custom_openai" => {
+                synthesize_with_custom_openai(
+                    &rt,
+                    &clean_text,
+                    &voice,
+                    speed,
+                    model_override.as_deref(),
+                )
+                .await
+            }
+            _ => continue,
+        };
+
+        match attempt {
+            Ok(audio_bytes) => {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"));
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if let Ok(val) = HeaderValue::from_str(provider) {
+                    headers.insert(HeaderName::from_static("x-jarvis-tts-provider"), val);
+                }
+                return (StatusCode::OK, headers, audio_bytes).into_response();
+            }
+            Err(err) => {
+                let safe_err = sanitize_error_text(&err.to_string());
+                warn!(provider = provider, error = %safe_err, "Voice neural TTS backend failed");
+                errors.push(format!("{provider}: {safe_err}"));
+            }
+        }
+    }
+
+    let combined = sanitize_error_text(&errors.join(" | "));
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "error": format!("Neural speech synthesis failed: {combined}"),
+            "fallback": "browser"
+        })),
+    )
+        .into_response()
+}
+
+async fn synthesize_with_openai(
+    rt: &AgentRuntime,
+    text: &str,
+    voice: &str,
+    speed: f32,
+    model_override: Option<&str>,
+) -> Result<Vec<u8>> {
+    let voice_cfg = rt.voice_config();
+    let primary_env = non_empty_or(&voice_cfg.openai_api_key_env, "VOICE_OPENAI_API_KEY");
+    let (_, api_key) = resolve_openai_voice_secret(rt, &voice_cfg).ok_or_else(|| {
+        anyhow!(
+            "missing OpenAI Voice API key `{primary_env}` — configure it in Settings -> Voice or Settings -> Secrets"
+        )
+    })?;
+
+    let base_url = non_empty_or(&voice_cfg.openai_base_url, "https://api.openai.com/v1");
+    let endpoint = build_openai_speech_url(base_url)?;
+    let primary_model = model_override.unwrap_or(DEFAULT_OPENAI_TTS_MODEL);
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
+        .build()
+        .context("failed to build HTTP client for OpenAI TTS")?;
+
+    let payload = json!({
+        "model": primary_model,
+        "input": text,
+        "voice": voice,
+        "response_format": "mp3",
+        "speed": speed,
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", api_key.trim()),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "OpenAI TTS request failed: {}",
+                sanitize_error_text(&err.to_string())
+            )
+        })?;
+
+    let mut status = resp.status();
+    if status.is_success() {
+        let bytes = resp.bytes().await.context("failed to read OpenAI TTS audio")?;
+        if bytes.is_empty() {
+            return Err(anyhow!("OpenAI TTS returned empty audio"));
+        }
+        return Ok(bytes.to_vec());
+    }
+
+    let mut raw_err = resp.text().await.unwrap_or_default();
+
+    // Graceful downgrade to `tts-1` if account/gateway does not yet enable `gpt-4o-mini-tts`.
+    if model_override.is_none()
+        && primary_model == DEFAULT_OPENAI_TTS_MODEL
+        && matches!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+        )
+    {
+        let fallback_payload = json!({
+            "model": FALLBACK_OPENAI_TTS_MODEL,
+            "input": text,
+            "voice": voice,
+            "response_format": "mp3",
+            "speed": speed,
+        });
+        let fb_resp = client
+            .post(&endpoint)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", api_key.trim()),
+            )
+            .json(&fallback_payload)
+            .send()
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "OpenAI TTS fallback request failed: {}",
+                    sanitize_error_text(&err.to_string())
+                )
+            })?;
+        status = fb_resp.status();
+        if status.is_success() {
+            let bytes = fb_resp
+                .bytes()
+                .await
+                .context("failed to read OpenAI TTS fallback audio")?;
+            if bytes.is_empty() {
+                return Err(anyhow!("OpenAI TTS fallback returned empty audio"));
+            }
+            return Ok(bytes.to_vec());
+        }
+        raw_err = fb_resp.text().await.unwrap_or_default();
+    }
+
+    Err(anyhow!(
+        "OpenAI TTS API error ({status}): {}",
+        sanitize_error_text(&raw_err)
+    ))
+}
+
+async fn synthesize_with_azure_openai(
+    rt: &AgentRuntime,
+    text: &str,
+    voice: &str,
+    speed: f32,
+    model_override: Option<&str>,
+) -> Result<Vec<u8>> {
+    let voice_cfg = rt.voice_config();
+    let key_env = non_empty_or(&voice_cfg.azure_api_key_env, "VOICE_AZURE_OPENAI_API_KEY");
+    let api_key = rt.secrets.get_non_placeholder(key_env).ok_or_else(|| {
+        anyhow!(
+            "missing Azure OpenAI Voice API key `{key_env}` — configure it in Settings -> Voice or Settings -> Secrets"
+        )
+    })?;
+
+    let tts_deployment = model_override
+        .map(str::to_string)
+        .or_else(|| rt.secrets.get_non_placeholder("VOICE_AZURE_TTS_DEPLOYMENT"))
+        .or_else(|| {
+            let dep = voice_cfg.azure_deployment.trim();
+            (!dep.is_empty()).then(|| dep.to_string())
+        })
+        .unwrap_or_else(|| "tts".to_string());
+
+    let endpoint = build_azure_speech_url(
+        &voice_cfg.azure_endpoint,
+        &tts_deployment,
+        &voice_cfg.azure_api_version,
+    )?;
+    let fallback_url = azure_foundry_fallback_url(&endpoint);
+
+    let payload = json!({
+        "model": tts_deployment,
+        "input": text,
+        "voice": voice,
+        "response_format": "mp3",
+        "speed": speed,
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
+        .build()
+        .context("failed to build HTTP client for Azure OpenAI TTS")?;
+
+    let mut attempted_url = endpoint.clone();
+    let resp = client
+        .post(&attempted_url)
+        .header("api-key", api_key.trim())
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "Azure OpenAI TTS request failed ({}): {}",
+                sanitize_error_text(&attempted_url),
+                sanitize_error_text(&err.to_string())
+            )
+        })?;
+
+    let mut status = resp.status();
+    if status.is_success() {
+        let bytes = resp
+            .bytes()
+            .await
+            .context("failed to read Azure OpenAI TTS audio")?;
+        if bytes.is_empty() {
+            return Err(anyhow!("Azure OpenAI TTS returned empty audio"));
+        }
+        return Ok(bytes.to_vec());
+    }
+
+    let mut raw_err = resp.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        if let Some(fb_url) = fallback_url {
+            attempted_url = fb_url;
+            let fb_resp = client
+                .post(&attempted_url)
+                .header("api-key", api_key.trim())
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    anyhow!(
+                        "Azure OpenAI TTS fallback request failed ({}): {}",
+                        sanitize_error_text(&attempted_url),
+                        sanitize_error_text(&err.to_string())
+                    )
+                })?;
+            status = fb_resp.status();
+            if status.is_success() {
+                let bytes = fb_resp
+                    .bytes()
+                    .await
+                    .context("failed to read Azure OpenAI TTS fallback audio")?;
+                if bytes.is_empty() {
+                    return Err(anyhow!("Azure OpenAI TTS fallback returned empty audio"));
+                }
+                return Ok(bytes.to_vec());
+            }
+            raw_err = fb_resp.text().await.unwrap_or_default();
+        }
+    }
+
+    Err(anyhow!(
+        "Azure OpenAI TTS API error ({status}) for {}: {}",
+        sanitize_error_text(&attempted_url),
+        sanitize_error_text(&raw_err)
+    ))
+}
+
+async fn synthesize_with_custom_openai(
+    rt: &AgentRuntime,
+    text: &str,
+    voice: &str,
+    speed: f32,
+    model_override: Option<&str>,
+) -> Result<Vec<u8>> {
+    let voice_cfg = rt.voice_config();
+    let endpoint = build_openai_speech_url(&voice_cfg.custom_base_url)?;
+    let key_env = voice_cfg.custom_api_key_env.trim();
+    let api_key = if key_env.is_empty() {
+        None
+    } else {
+        rt.secrets.get_non_placeholder(key_env)
+    };
+    let model = model_override.unwrap_or(DEFAULT_CUSTOM_TTS_MODEL);
+
+    let payload = json!({
+        "model": model,
+        "input": text,
+        "voice": voice,
+        "response_format": "mp3",
+        "speed": speed,
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
+        .build()
+        .context("failed to build HTTP client for Custom OpenAI-Compatible TTS")?;
+
+    let mut req_builder = client.post(&endpoint).json(&payload);
+    if let Some(ref key) = api_key {
+        req_builder = req_builder.header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", key.trim()),
+        );
+    }
+
+    let resp = req_builder.send().await.map_err(|err| {
+        anyhow!(
+            "Custom Voice TTS request failed: {}",
+            sanitize_error_text(&err.to_string())
+        )
+    })?;
+
+    let status = resp.status();
+    if status.is_success() {
+        let bytes = resp
+            .bytes()
+            .await
+            .context("failed to read Custom Voice TTS audio")?;
+        if bytes.is_empty() {
+            return Err(anyhow!("Custom Voice TTS returned empty audio"));
+        }
+        return Ok(bytes.to_vec());
+    }
+
+    let raw_err = resp.text().await.unwrap_or_default();
+    Err(anyhow!(
+        "Custom Voice TTS API error ({status}): {}",
+        sanitize_error_text(&raw_err)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: Spoken Mission Briefing (`GET /api/voice/mission-briefing`)
+// ---------------------------------------------------------------------------
+
+fn clip_spoken_label(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = redact::redact_str(&collapsed);
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Formats a concise, speech-friendly status summary for zero-latency voice checks.
+pub fn format_mission_briefing_speech(
+    missions: &[MissionRecord],
+    pending_approvals: &[ApprovalRecord],
+) -> String {
+    let active: Vec<&MissionRecord> = missions.iter().filter(|m| m.status.is_active()).collect();
+    let paused_budget: Vec<&MissionRecord> = missions
+        .iter()
+        .filter(|m| m.status == MissionStatus::PausedBudget)
+        .collect();
+    let interrupted: Vec<&MissionRecord> = missions
+        .iter()
+        .filter(|m| m.status == MissionStatus::Interrupted)
+        .collect();
+
+    if active.is_empty()
+        && paused_budget.is_empty()
+        && interrupted.is_empty()
+        && pending_approvals.is_empty()
+    {
+        return "All clear. You have no active missions and no pending approvals.".to_string();
+    }
+
+    let mut sentences: Vec<String> = Vec::new();
+
+    if !active.is_empty() {
+        let titles: Vec<String> = active
+            .iter()
+            .take(2)
+            .map(|m| clip_spoken_label(&m.title, 56))
+            .collect();
+        let noun = if active.len() == 1 {
+            "active mission"
+        } else {
+            "active missions"
+        };
+        let suffix = if active.len() > 2 {
+            format!(", and {} more", active.len() - 2)
+        } else {
+            String::new()
+        };
+        sentences.push(format!(
+            "You have {} {}: {}{}.",
+            active.len(),
+            noun,
+            titles.join(" and "),
+            suffix
+        ));
+    } else {
+        sentences.push("You have no actively running missions.".to_string());
+    }
+
+    if !paused_budget.is_empty() {
+        if paused_budget.len() == 1 {
+            sentences.push(format!(
+                "One mission, {}, is paused at its budget limit.",
+                clip_spoken_label(&paused_budget[0].title, 56)
+            ));
+        } else {
+            sentences.push(format!(
+                "{} missions are paused at their budget limits.",
+                paused_budget.len()
+            ));
+        }
+    }
+
+    if !interrupted.is_empty() {
+        let verb = if interrupted.len() == 1 {
+            "1 mission was interrupted and can be resumed."
+        } else {
+            ""
+        };
+        if !verb.is_empty() {
+            sentences.push(verb.to_string());
+        } else {
+            sentences.push(format!(
+                "{} missions were interrupted and can be resumed.",
+                interrupted.len()
+            ));
+        }
+    }
+
+    if !pending_approvals.is_empty() {
+        if pending_approvals.len() == 1 {
+            let a = &pending_approvals[0];
+            let tool = clip_spoken_label(&a.tool_name, 40);
+            let agent = clip_spoken_label(&a.agent_id, 32);
+            sentences.push(format!(
+                "One approval is waiting for your decision: {tool} on {agent}."
+            ));
+        } else {
+            sentences.push(format!(
+                "{} approvals are waiting for your decision.",
+                pending_approvals.len()
+            ));
+        }
+    }
+
+    sentences.join(" ")
+}
+
+pub fn build_mission_voice_briefing(rt: &Arc<AgentRuntime>) -> Result<MissionVoiceBriefingResponse> {
+    let svc = MissionService::new(Arc::clone(rt));
+    let missions = svc.list_missions(&MissionListFilter {
+        include_terminal: false,
+        limit: Some(25),
+        ..Default::default()
+    })?;
+    let pending_approvals_raw = rt.db.list_approvals(true)?;
+
+    let active_count = missions.iter().filter(|m| m.status.is_active()).count();
+    let waiting_approval_count = missions
+        .iter()
+        .filter(|m| m.status == MissionStatus::WaitingApproval)
+        .count();
+    let paused_budget_count = missions
+        .iter()
+        .filter(|m| m.status == MissionStatus::PausedBudget)
+        .count();
+
+    let spoken_summary = format_mission_briefing_speech(&missions, &pending_approvals_raw);
+
+    let active_missions = missions
+        .into_iter()
+        .take(10)
+        .map(|m| MissionVoiceBriefingItem {
+            id: m.id,
+            title: m.title,
+            status: m.status.as_str().to_string(),
+            mode: m.mode.as_str().to_string(),
+            owner_agent_id: m.owner_agent_id,
+            step_count: m.step_count,
+            completed_step_count: m.completed_step_count,
+            pending_approval_count: m.pending_approval_count,
+            pause_reason: m.pause_reason,
+        })
+        .collect();
+
+    let pending_approvals = pending_approvals_raw
+        .into_iter()
+        .take(10)
+        .map(|a| PendingApprovalVoiceItem {
+            id: a.id,
+            tool_name: a.tool_name,
+            agent_id: a.agent_id,
+            reason: clip_spoken_label(&a.reason, 160),
+            mission_id: a.mission_id,
+        })
+        .collect();
+
+    Ok(MissionVoiceBriefingResponse {
+        spoken_summary,
+        active_count,
+        waiting_approval_count,
+        paused_budget_count,
+        pending_approvals,
+        active_missions,
+    })
+}
+
+async fn mission_voice_briefing(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match build_mission_voice_briefing(&rt) {
+        Ok(briefing) => (StatusCode::OK, Json(json!(briefing))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": sanitize_error_text(&err.to_string()) })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: Thin Realtime Voice Bridge (`POST /api/voice/realtime/tool-call`)
+// ---------------------------------------------------------------------------
+
+fn build_voice_bridge_policy_spec(
+    rt: &AgentRuntime,
+    owner_agent_id: &str,
+) -> (crate::workforce::EffectiveCapabilitySpec, PolicyEvalContext) {
+    let guardrails = rt.guardrails_config();
+    let default_tier = rt.autonomy_config().default_tier;
+    let workdir = PathBuf::from(rt.current_default_working_directory());
+    let agent = rt.get_agent(owner_agent_id).unwrap_or_else(|_| AgentDefinition {
+        meta: AgentFrontmatter {
+            id: owner_agent_id.to_string(),
+            name: owner_agent_id.to_string(),
+            version: "1.0.0".to_string(),
+            description: "Voice realtime bridge scope".to_string(),
+            enabled: true,
+            provider: None,
+            model: None,
+            working_directory: None,
+            permission_mode: None,
+            agent_mode: None,
+            fresh_thread_per_run: None,
+            max_steps: guardrails.default_max_steps,
+            triggers: vec![TriggerSpec::Manual],
+            mcp_servers: Vec::new(),
+            tools: Vec::new(),
+            permissions: AgentPermissions::default(),
+            archived: false,
+            archived_at: None,
+            archetype: None,
+            autonomy_tier: Some(default_tier),
+            default_budget: None,
+            memory_scope: None,
+            tags: Vec::new(),
+            draft: false,
+            last_dry_run_at: None,
+            last_dry_run_passed: None,
+        },
+        instructions: String::new(),
+        source_path: PathBuf::from("voice-realtime-bridge"),
+    });
+
+    let spec = resolve_for_agent(
+        &agent,
+        None,
+        None,
+        &[],
+        &rt.default_enabled_mcp_names(),
+        workdir,
+        &guardrails.default_mission_budget,
+        rt.memory_config().proactive_wiki_recall,
+        false,
+    );
+    let eval_ctx = PolicyEvalContext {
+        thread_id: "voice-realtime-bridge".to_string(),
+        run_id: "voice-realtime-bridge".to_string(),
+        mission_id: None,
+        default_mission_budget: guardrails.default_mission_budget,
+    };
+    (spec, eval_ctx)
+}
+
+fn opt_arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = args.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+async fn realtime_tool_call(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<RealtimeVoiceToolCallRequest>,
+) -> impl IntoResponse {
+    let tool = req.tool.trim().to_ascii_lowercase();
+    if !ALLOWED_REALTIME_VOICE_TOOLS.contains(&tool.as_str()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "tool": req.tool,
+                "error": format!(
+                    "Tool `{}` is not permitted on the realtime voice bridge. Only scoped Mission and Gate control tools are allowed.",
+                    req.tool
+                ),
+                "allowed_tools": ALLOWED_REALTIME_VOICE_TOOLS,
+            })),
+        )
+            .into_response();
+    }
+
+    let args = if req.arguments.is_object() {
+        req.arguments
+    } else {
+        json!({})
+    };
+
+    match tool.as_str() {
+        "mission_briefing" => match build_mission_voice_briefing(&rt) {
+            Ok(briefing) => {
+                let spoken = briefing.spoken_summary.clone();
+                (
+                    StatusCode::OK,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: true,
+                        tool,
+                        spoken_summary: Some(spoken),
+                        result: Some(json!(briefing)),
+                        error: None,
+                    }),
+                )
+                    .into_response()
+            }
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(RealtimeVoiceToolCallResponse {
+                    ok: false,
+                    tool,
+                    spoken_summary: None,
+                    result: None,
+                    error: Some(sanitize_error_text(&err.to_string())),
+                }),
+            )
+                .into_response(),
+        },
+
+        "list_missions" => {
+            let status_filter = opt_arg_str(&args, &["status"]).and_then(|raw| {
+                let lower = raw.to_ascii_lowercase();
+                if lower == "all" {
+                    None
+                } else {
+                    Some(MissionStatus::from_db(&lower))
+                }
+            });
+            let include_terminal = args
+                .get("include_terminal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || status_filter.is_some_and(|s| s.is_terminal());
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 50))
+                .unwrap_or(15);
+
+            let svc = MissionService::new(Arc::clone(&rt));
+            match svc.list_missions(&MissionListFilter {
+                status: status_filter,
+                include_terminal,
+                limit: Some(limit),
+                ..Default::default()
+            }) {
+                Ok(missions) => {
+                    let spoken = if missions.is_empty() {
+                        "No matching missions found.".to_string()
+                    } else if missions.len() == 1 {
+                        format!(
+                            "Found 1 mission: {} ({}).",
+                            clip_spoken_label(&missions[0].title, 56),
+                            missions[0].status.as_str().replace('_', " ")
+                        )
+                    } else {
+                        let names: Vec<String> = missions
+                            .iter()
+                            .take(3)
+                            .map(|m| clip_spoken_label(&m.title, 48))
+                            .collect();
+                        format!("Found {} missions: {}.", missions.len(), names.join(", "))
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: true,
+                            tool,
+                            spoken_summary: Some(spoken),
+                            result: Some(json!({ "missions": missions })),
+                            error: None,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some(sanitize_error_text(&err.to_string())),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+
+        "create_mission" => {
+            let Some(goal) = opt_arg_str(&args, &["goal", "prompt", "description"]) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some("`goal` is required to create a mission".to_string()),
+                    }),
+                )
+                    .into_response();
+            };
+
+            let owner_agent_id = opt_arg_str(&args, &["owner_agent_id", "agent_id"])
+                .unwrap_or("jarvis")
+                .to_string();
+
+            // Enforce PolicyEngine anti-self-escalation invariants on realtime voice models.
+            let (spec, eval_ctx) = build_voice_bridge_policy_spec(&rt, &owner_agent_id);
+            if let Some((reason, _risk, _cat)) = evaluate_control_plane_gate(
+                &rt.db,
+                &rt.mcp_store,
+                &spec,
+                &eval_ctx,
+                "jarvis_mission_create",
+                &args,
+            ) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: Some(
+                            "That mission requests elevated permissions or budget and needs confirmation in the Jarvis UI.".to_string(),
+                        ),
+                        result: None,
+                        error: Some(format!("Blocked by PolicyEngine: {reason}")),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let mode = opt_arg_str(&args, &["mode"])
+                .map(MissionMode::from_db)
+                .unwrap_or(MissionMode::Single);
+            let budget = args
+                .get("budget")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value::<MissionBudget>(v.clone()).ok());
+            let autonomy_tier = opt_arg_str(&args, &["autonomy_tier"]).map(AutonomyTier::from_db);
+            let auto_start = args
+                .get("auto_start")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let create_req = CreateMissionRequest {
+                title: opt_arg_str(&args, &["title"]).map(str::to_string),
+                goal: goal.to_string(),
+                mode,
+                source: Some(MissionSource::Api),
+                source_ref: Some("voice_realtime_bridge".to_string()),
+                idempotency_key: opt_arg_str(&args, &["idempotency_key"]).map(str::to_string),
+                owner_agent_id: Some(owner_agent_id),
+                coordinator_thread_id: opt_arg_str(&args, &["coordinator_thread_id", "thread_id"])
+                    .map(str::to_string),
+                working_directory: opt_arg_str(&args, &["working_directory"]).map(str::to_string),
+                model: opt_arg_str(&args, &["model"]).map(str::to_string),
+                autonomy_tier,
+                priority: opt_arg_str(&args, &["priority"]).map(str::to_string),
+                budget,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start,
+                metadata: json!({ "via": "voice_realtime_bridge" }),
+            };
+
+            let svc = MissionService::new(Arc::clone(&rt));
+            match svc.create_mission(create_req, None).await {
+                Ok(resp) => {
+                    let spoken = format!(
+                        "Started mission {}.",
+                        clip_spoken_label(&resp.mission.title, 60)
+                    );
+                    (
+                        StatusCode::CREATED,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: true,
+                            tool,
+                            spoken_summary: Some(spoken),
+                            result: Some(json!(resp)),
+                            error: None,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some(sanitize_error_text(&err.to_string())),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+
+        "resume_mission" => {
+            let Some(mission_id) = opt_arg_str(&args, &["mission_id", "id"]) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some("`mission_id` is required to resume a mission".to_string()),
+                    }),
+                )
+                    .into_response();
+            };
+
+            let (spec, eval_ctx) = build_voice_bridge_policy_spec(&rt, "jarvis");
+            if let Some((reason, _risk, _cat)) = evaluate_control_plane_gate(
+                &rt.db,
+                &rt.mcp_store,
+                &spec,
+                &eval_ctx,
+                "jarvis_mission_resume",
+                &args,
+            ) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: Some(
+                            "Resuming a budget-paused mission or raising its budget cap requires confirmation in the Jarvis UI.".to_string(),
+                        ),
+                        result: None,
+                        error: Some(format!("Blocked by PolicyEngine: {reason}")),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let resume_req = ResumeMissionRequest {
+                instruction: opt_arg_str(&args, &["instruction"]).map(str::to_string),
+                budget_override: None,
+                retry_interrupted_steps: args
+                    .get("retry_interrupted_steps")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
+
+            let svc = MissionService::new(Arc::clone(&rt));
+            match svc.resume_mission(mission_id, resume_req).await {
+                Ok(mission) => {
+                    let spoken = format!(
+                        "Resumed mission {}.",
+                        clip_spoken_label(&mission.title, 60)
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: true,
+                            tool,
+                            spoken_summary: Some(spoken),
+                            result: Some(json!(mission)),
+                            error: None,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    let msg = sanitize_error_text(&err.to_string());
+                    let status = if msg.contains("not found") {
+                        StatusCode::NOT_FOUND
+                    } else if msg.contains("cannot be resumed")
+                        || msg.contains("invalid mission status")
+                    {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    (
+                        status,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: false,
+                            tool,
+                            spoken_summary: None,
+                            result: None,
+                            error: Some(msg),
+                        }),
+                    )
+                        .into_response()
+                }
+            }
+        }
+
+        "cancel_mission" => {
+            let Some(mission_id) = opt_arg_str(&args, &["mission_id", "id"]) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some("`mission_id` is required to cancel a mission".to_string()),
+                    }),
+                )
+                    .into_response();
+            };
+
+            let reason = opt_arg_str(&args, &["reason"])
+                .map(str::to_string)
+                .or_else(|| Some("Canceled via voice command".to_string()));
+            let svc = MissionService::new(Arc::clone(&rt));
+            match svc
+                .cancel_mission(mission_id, CancelMissionRequest { reason })
+                .await
+            {
+                Ok(mission) => {
+                    let spoken = format!(
+                        "Canceled mission {}.",
+                        clip_spoken_label(&mission.title, 60)
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: true,
+                            tool,
+                            spoken_summary: Some(spoken),
+                            result: Some(json!(mission)),
+                            error: None,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    let msg = sanitize_error_text(&err.to_string());
+                    let status = if msg.contains("not found") {
+                        StatusCode::NOT_FOUND
+                    } else if msg.contains("invalid mission status") {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    (
+                        status,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: false,
+                            tool,
+                            spoken_summary: None,
+                            result: None,
+                            error: Some(msg),
+                        }),
+                    )
+                        .into_response()
+                }
+            }
+        }
+
+        "list_pending_approvals" => match rt.db.list_approvals(true) {
+            Ok(approvals) => {
+                let spoken = if approvals.is_empty() {
+                    "You have no pending approvals.".to_string()
+                } else if approvals.len() == 1 {
+                    format!(
+                        "One pending approval: {} on {}.",
+                        clip_spoken_label(&approvals[0].tool_name, 40),
+                        clip_spoken_label(&approvals[0].agent_id, 32)
+                    )
+                } else {
+                    format!("You have {} pending approvals.", approvals.len())
+                };
+                (
+                    StatusCode::OK,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: true,
+                        tool,
+                        spoken_summary: Some(spoken),
+                        result: Some(json!({ "approvals": approvals })),
+                        error: None,
+                    }),
+                )
+                    .into_response()
+            }
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(RealtimeVoiceToolCallResponse {
+                    ok: false,
+                    tool,
+                    spoken_summary: None,
+                    result: None,
+                    error: Some(sanitize_error_text(&err.to_string())),
+                }),
+            )
+                .into_response(),
+        },
+
+        "decide_approval" => {
+            let Some(approval_id) = opt_arg_str(&args, &["approval_id", "id"]) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some("`approval_id` is required to decide an approval".to_string()),
+                    }),
+                )
+                    .into_response();
+            };
+            let Some(approved) = args.get("approved").and_then(|v| v.as_bool()) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some("boolean `approved` field is required".to_string()),
+                    }),
+                )
+                    .into_response();
+            };
+
+            let decision_req = ApprovalDecisionRequest {
+                approved,
+                note: opt_arg_str(&args, &["note"])
+                    .map(str::to_string)
+                    .or_else(|| {
+                        Some(if approved {
+                            "Approved via voice realtime bridge".to_string()
+                        } else {
+                            "Rejected via voice realtime bridge".to_string()
+                        })
+                    }),
+                scope: Some(
+                    opt_arg_str(&args, &["scope"])
+                        .unwrap_or("once")
+                        .to_string(),
+                ),
+                grant_rule: None,
+            };
+
+            match rt
+                .resolve_approval_decision(approval_id, &decision_req)
+                .await
+            {
+                Ok(record) => {
+                    let spoken = if approved {
+                        format!("Approved {}.", clip_spoken_label(&record.tool_name, 40))
+                    } else {
+                        format!("Rejected {}.", clip_spoken_label(&record.tool_name, 40))
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: true,
+                            tool,
+                            spoken_summary: Some(spoken),
+                            result: Some(json!(record)),
+                            error: None,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some(sanitize_error_text(&err.to_string())),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+
+        _ => (
+            StatusCode::FORBIDDEN,
+            Json(RealtimeVoiceToolCallResponse {
+                ok: false,
+                tool,
+                spoken_summary: None,
+                result: None,
+                error: Some("Tool is not permitted on the realtime voice bridge".to_string()),
+            }),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2140,5 +3677,546 @@ mod tests {
         assert!(!sanitized.contains("sk-1234567890abcdef"));
         assert!(!sanitized.contains("AIzaSyDummyKey123456"));
         assert!(sanitized.contains(redact::REDACTED));
+    }
+
+    fn make_voice_test_runtime() -> (PathBuf, Arc<AgentRuntime>) {
+        use crate::bus::EventBus;
+        use crate::harness::copilot::CopilotSdkHarness;
+        use crate::mcp_store::McpStore;
+        use crate::wiki::KnowledgeBase;
+        use jarvis_core::JarvisConfig;
+        use std::sync::RwLock as StdRwLock;
+
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-p5-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.providers.copilot.mock_mode = true;
+        cfg.voice.openai_api_key_env = format!("VOICE_P5_OPENAI_{suffix}");
+        cfg.voice.azure_api_key_env = format!("VOICE_P5_AZURE_{suffix}");
+        cfg.voice.gemini_api_key_env = format!("VOICE_P5_GEMINI_{suffix}");
+        cfg.voice.custom_api_key_env = format!("VOICE_P5_CUSTOM_{suffix}");
+        cfg.voice.custom_base_url.clear();
+        cfg.voice.azure_endpoint.clear();
+
+        let db = Arc::new(crate::db::Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), true));
+        let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+        let mcp_store = Arc::new(
+            McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+                .unwrap()
+                .with_secrets(Arc::clone(&secrets)),
+        );
+        let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+        let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+        let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+            Arc::clone(&live_copilot),
+            Arc::clone(&secrets),
+        ));
+
+        let jarvis_agent = AgentDefinition {
+            meta: AgentFrontmatter {
+                id: "jarvis".to_string(),
+                name: "Jarvis".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Primary assistant".to_string(),
+                enabled: true,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: None,
+                max_steps: 8,
+                triggers: vec![TriggerSpec::Manual],
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
+                archetype: None,
+                autonomy_tier: Some(AutonomyTier::Recommend),
+                default_budget: None,
+                memory_scope: None,
+                tags: Vec::new(),
+                draft: false,
+                last_dry_run_at: None,
+                last_dry_run_passed: None,
+            },
+            instructions: "You are Jarvis.".to_string(),
+            source_path: dir.join("AGENT.md"),
+        };
+
+        let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
+            cfg,
+            db,
+            bus,
+            harness,
+            live_copilot,
+            mcp_store,
+            secrets,
+            kb,
+            vec![jarvis_agent],
+        ));
+        (dir, rt)
+    }
+
+    #[test]
+    fn voice_status_detects_tts_providers_and_realtime_bridge() {
+        let mut cfg = VoiceConfig::default();
+
+        // None configured -> browser fallback, realtime bridge still available
+        let none = resolve_voice_status(&cfg, false, false, false, false, false);
+        assert!(!none.tts_available);
+        assert_eq!(none.tts_provider, "browser");
+        assert!(none.realtime_bridge_available);
+        assert!(none.supported_tts_voices.is_empty());
+
+        // OpenAI configured -> openai neural TTS
+        let openai = resolve_voice_status(&cfg, false, false, true, false, false);
+        assert!(openai.tts_available);
+        assert_eq!(openai.tts_provider, "openai");
+        assert!(openai.supported_tts_voices.iter().any(|v| v == "nova"));
+
+        // Azure only -> azure_openai neural TTS
+        let azure = resolve_voice_status(&cfg, true, false, false, false, false);
+        assert!(azure.tts_available);
+        assert_eq!(azure.tts_provider, "azure_openai");
+        assert!(!azure.supported_tts_voices.is_empty());
+
+        // Custom OpenAI only -> custom_openai neural TTS
+        let custom = resolve_voice_status(&cfg, false, false, false, false, true);
+        assert!(custom.tts_available);
+        assert_eq!(custom.tts_provider, "custom_openai");
+
+        // Explicit Azure preference wins when both OpenAI and Azure are configured
+        cfg.stt_provider = "azure_openai".to_string();
+        let pref_az = resolve_voice_status(&cfg, true, false, true, false, false);
+        assert!(pref_az.tts_available);
+        assert_eq!(pref_az.tts_provider, "azure_openai");
+
+        // Backward-compatible JSON deserialization when new fields are omitted
+        let legacy_json = json!({
+            "stt_available": false,
+            "active_provider": "browser",
+            "available_providers": [],
+            "azure_openai_available": false,
+            "openai_stt_available": false,
+            "gemini_stt_available": false,
+            "custom_openai_available": false,
+            "local_whisper_available": false,
+            "default_auto_send": false,
+            "default_auto_speak": false,
+            "silence_timeout_ms": 1400
+        });
+        let parsed: VoiceStatusResponse = serde_json::from_value(legacy_json).unwrap();
+        assert!(!parsed.tts_available);
+        assert_eq!(parsed.tts_provider, "browser");
+        assert!(!parsed.realtime_bridge_available);
+        assert!(parsed.supported_tts_voices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn speak_endpoint_validates_input_redacts_secrets_and_returns_fallback_when_unconfigured() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        // Unit-level text sanitization, clamping, and secret redaction
+        assert!(sanitize_tts_text("   \n\t ").is_err());
+        let long_text = "a".repeat(MAX_TTS_TEXT_CHARS + 500);
+        let clamped = sanitize_tts_text(&long_text).unwrap();
+        assert_eq!(clamped.chars().count(), MAX_TTS_TEXT_CHARS);
+        let secret_text = "Use key sk-1234567890abcdef123456 to connect.";
+        let clean = sanitize_tts_text(secret_text).unwrap();
+        assert!(!clean.contains("sk-1234567890abcdef123456"));
+        assert!(clean.contains(redact::REDACTED));
+
+        assert_eq!(
+            build_openai_speech_url("https://api.openai.com/v1").unwrap(),
+            "https://api.openai.com/v1/audio/speech"
+        );
+        assert_eq!(
+            build_openai_speech_url("https://api.openai.com/v1/audio/transcriptions").unwrap(),
+            "https://api.openai.com/v1/audio/speech"
+        );
+        assert_eq!(
+            build_azure_speech_url("https://my-voice.openai.azure.com", "tts", "2025-03-01-preview")
+                .unwrap(),
+            "https://my-voice.openai.azure.com/openai/deployments/tts/audio/speech?api-version=2025-03-01-preview"
+        );
+
+        let (dir, rt) = make_voice_test_runtime();
+        let app = router().with_state(Arc::clone(&rt));
+
+        // 1. Empty text -> 400 BAD_REQUEST with browser fallback hint
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/speak")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "text": "   " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+        let empty_bytes = empty_resp.into_body().collect().await.unwrap().to_bytes();
+        let empty_json: Value = serde_json::from_slice(&empty_bytes).unwrap();
+        assert_eq!(empty_json["fallback"], "browser");
+
+        // 2. Valid text with no cloud TTS key configured -> 503 SERVICE_UNAVAILABLE + fallback: browser
+        let unconf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/speak")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "text": "Hello Jarvis", "voice": "nova", "speed": 1.1 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unconf_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let unconf_bytes = unconf_resp.into_body().collect().await.unwrap().to_bytes();
+        let unconf_json: Value = serde_json::from_slice(&unconf_bytes).unwrap();
+        assert_eq!(unconf_json["fallback"], "browser");
+
+        // 3. Unknown provider -> 400 BAD_REQUEST
+        let bad_prov = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/speak")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "text": "Hello", "provider": "invalid_tts" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_prov.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mission_briefing_formats_concise_spoken_summary_and_counts() {
+        use crate::db::missions::NewMissionParams;
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (dir, rt) = make_voice_test_runtime();
+        let app = router().with_state(Arc::clone(&rt));
+
+        // 1. Empty state -> "All clear..."
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/mission-briefing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        let body = empty_resp.into_body().collect().await.unwrap().to_bytes();
+        let b0: MissionVoiceBriefingResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(b0.active_count, 0);
+        assert_eq!(b0.paused_budget_count, 0);
+        assert!(b0.spoken_summary.contains("All clear"));
+
+        // 2. Seed one running mission + one paused_budget mission + one pending approval
+        let _m1 = rt
+            .db
+            .create_mission(NewMissionParams {
+                title: "Refactor auth layer".to_string(),
+                goal: "Clean up auth middleware".to_string(),
+                mode: MissionMode::Single,
+                status: MissionStatus::Running,
+                source: MissionSource::Manual,
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: "jarvis".to_string(),
+                coordinator_thread_id: None,
+                swarm_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: AutonomyTier::Recommend,
+                priority: "normal".to_string(),
+                budget: MissionBudget::standard(),
+                correlation_id: Uuid::new_v4().to_string(),
+                metadata: json!({}),
+            })
+            .unwrap();
+
+        let _m2 = rt
+            .db
+            .create_mission(NewMissionParams {
+                title: "Deep repo audit".to_string(),
+                goal: "Audit all crates".to_string(),
+                mode: MissionMode::Swarm,
+                status: MissionStatus::PausedBudget,
+                source: MissionSource::Manual,
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: "jarvis".to_string(),
+                coordinator_thread_id: None,
+                swarm_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: AutonomyTier::Recommend,
+                priority: "normal".to_string(),
+                budget: MissionBudget::standard(),
+                correlation_id: Uuid::new_v4().to_string(),
+                metadata: json!({}),
+            })
+            .unwrap();
+
+        let thread = rt.db.create_thread("jarvis", "Voice test thread").unwrap();
+        let run = rt
+            .db
+            .create_run("jarvis", &thread.id, &Uuid::new_v4().to_string(), "chat")
+            .unwrap();
+        rt.db
+            .create_approval_full(
+                &Uuid::new_v4().to_string(),
+                &run.id,
+                &thread.id,
+                "jarvis",
+                "powershell",
+                json!({ "command": "git status" }),
+                "Run shell command",
+                None,
+                None,
+            )
+            .unwrap();
+
+        let filled_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/mission-briefing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filled_resp.status(), StatusCode::OK);
+        let body2 = filled_resp.into_body().collect().await.unwrap().to_bytes();
+        let b1: MissionVoiceBriefingResponse = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(b1.active_count, 1);
+        assert_eq!(b1.paused_budget_count, 1);
+        assert_eq!(b1.pending_approvals.len(), 1);
+        assert!(b1.spoken_summary.contains("Refactor auth layer"));
+        assert!(b1.spoken_summary.contains("Deep repo audit"));
+        assert!(b1.spoken_summary.contains("paused at its budget limit"));
+        assert!(b1.spoken_summary.contains("powershell"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn realtime_tool_call_dispatches_mission_tools_and_rejects_unknown_or_shell_tools() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (dir, rt) = make_voice_test_runtime();
+        let app = router().with_state(Arc::clone(&rt));
+
+        // 1. Rejects arbitrary shell / unknown tools with 403 FORBIDDEN
+        for blocked in ["shell", "powershell", "write_file", "unknown_tool"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/voice/realtime/tool-call")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "tool": blocked, "arguments": { "cmd": "whoami" } }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "realtime bridge must reject `{blocked}`"
+            );
+        }
+
+        // 2. Rejects elevated `execute` autonomy tier creation via PolicyEngine gate
+        let escalated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/tool-call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "create_mission",
+                            "arguments": {
+                                "goal": "Escalate privileges",
+                                "autonomy_tier": "execute",
+                                "auto_start": false
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(escalated.status(), StatusCode::FORBIDDEN);
+
+        // 3. Dispatches create_mission (auto_start: false) cleanly
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/tool-call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "create_mission",
+                            "arguments": {
+                                "title": "Summarize PRs",
+                                "goal": "Summarize open pull requests",
+                                "auto_start": false
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_bytes = created.into_body().collect().await.unwrap().to_bytes();
+        let created_json: RealtimeVoiceToolCallResponse =
+            serde_json::from_slice(&created_bytes).unwrap();
+        assert!(created_json.ok);
+        assert!(created_json
+            .spoken_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("Summarize PRs"));
+        let mission_id = created_json
+            .result
+            .as_ref()
+            .and_then(|v| v.pointer("/mission/id"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        // 4. Dispatches list_missions & mission_briefing
+        let listed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/tool-call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "list_missions", "arguments": {} }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_bytes = listed.into_body().collect().await.unwrap().to_bytes();
+        let listed_json: RealtimeVoiceToolCallResponse =
+            serde_json::from_slice(&listed_bytes).unwrap();
+        assert!(listed_json.ok);
+        assert_eq!(
+            listed_json
+                .result
+                .as_ref()
+                .and_then(|v| v.get("missions"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+
+        let briefing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/tool-call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": "mission_briefing", "arguments": {} }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(briefing.status(), StatusCode::OK);
+        let brief_bytes = briefing.into_body().collect().await.unwrap().to_bytes();
+        let brief_json: RealtimeVoiceToolCallResponse =
+            serde_json::from_slice(&brief_bytes).unwrap();
+        assert!(brief_json.ok);
+        assert!(brief_json
+            .spoken_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("Summarize PRs"));
+
+        // 5. Dispatches cancel_mission cleanly
+        let canceled = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/tool-call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "cancel_mission",
+                            "arguments": { "mission_id": mission_id }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(canceled.status(), StatusCode::OK);
+        let cancel_bytes = canceled.into_body().collect().await.unwrap().to_bytes();
+        let cancel_json: RealtimeVoiceToolCallResponse =
+            serde_json::from_slice(&cancel_bytes).unwrap();
+        assert!(cancel_json.ok);
+        assert_eq!(
+            cancel_json
+                .result
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(|v| v.as_str()),
+            Some("canceled")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

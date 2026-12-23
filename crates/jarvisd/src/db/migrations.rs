@@ -415,7 +415,21 @@ pub(super) fn apply_additive_migrations(conn: &Connection) -> Result<()> {
             match_count INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_standing_rules_agent_enabled
-            ON standing_rules (agent_id, enabled, created_at DESC);",
+            ON standing_rules (agent_id, enabled, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS approval_relay_tokens (
+            token_hash TEXT PRIMARY KEY,
+            approval_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            consumed_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_approval_relay_tokens_approval
+            ON approval_relay_tokens (approval_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_approval_relay_tokens_expires
+            ON approval_relay_tokens (expires_at ASC);",
     )?;
 
     // --- Additive nullable FK & metadata columns on existing tables ---
