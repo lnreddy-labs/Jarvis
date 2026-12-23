@@ -399,17 +399,19 @@ export const WorkforceSurface: React.FC = () => {
         )}
       </div>
 
-      <GuidedSpecialistDrawer
-        open={drawerOpen}
-        initialTemplate={drawerTemplate}
-        onClose={() => setDrawerOpen(false)}
-        onActivated={(agentId) => {
-          navigationActions.openSurface("workforce", {
-            subTab: "specialists",
-            agentId,
-          });
-        }}
-      />
+      {drawerOpen && (
+        <GuidedSpecialistDrawer
+          open={drawerOpen}
+          initialTemplate={drawerTemplate}
+          onClose={() => setDrawerOpen(false)}
+          onActivated={(agentId) => {
+            navigationActions.openSurface("workforce", {
+              subTab: "specialists",
+              agentId,
+            });
+          }}
+        />
+      )}
     </div>
   );
 };

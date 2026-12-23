@@ -154,24 +154,30 @@ export const ActivitySurface: React.FC = () => {
                   RECENT POLICY DECISIONS ({policyAuditEvents.length})
                 </div>
                 <div className="sf-event-timeline">
-                  {policyAuditEvents.slice(0, 15).map((ev, idx) => (
-                    <div key={ev.id ?? idx} className="sf-event-row">
-                      <span
-                        className={`sf-mini-tag ${
-                          ev.decision === "deny"
-                            ? "sf-tag-err"
-                            : ev.decision === "require_approval"
-                              ? "sf-tag-warn"
-                              : ""
-                        }`}
-                      >
-                        {ev.decision}
-                      </span>
-                      <span className="mono-id">{ev.tool_name}</span>
-                      <span className="muted">{ev.agent_id}</span>
-                      {ev.reason && <span className="muted truncate">· {ev.reason}</span>}
-                    </div>
-                  ))}
+                  {policyAuditEvents.slice(0, 15).map((ev, idx) => {
+                    const outcome =
+                      typeof ev.decision === "string"
+                        ? ev.decision
+                        : ((ev.decision as { outcome?: string } | undefined)?.outcome ?? "allow");
+                    return (
+                      <div key={ev.id ?? idx} className="sf-event-row">
+                        <span
+                          className={`sf-mini-tag ${
+                            outcome === "deny"
+                              ? "sf-tag-err"
+                              : outcome === "require_approval"
+                                ? "sf-tag-warn"
+                                : ""
+                          }`}
+                        >
+                          {outcome}
+                        </span>
+                        <span className="mono-id">{ev.tool_name}</span>
+                        <span className="muted">{ev.agent_id}</span>
+                        {ev.reason && <span className="muted truncate">· {ev.reason}</span>}
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             )}

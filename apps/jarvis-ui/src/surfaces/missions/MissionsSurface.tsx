@@ -3,6 +3,10 @@ import { ApprovalCard } from "../../components/ApprovalCard";
 import { AutomationsView } from "../../components/AutomationsView";
 import { ClarificationCard } from "../../components/ClarificationCard";
 import { SwarmBoard } from "../../components/SwarmBoard";
+import {
+  formatBudgetPresetOption,
+  resolveLiveBudgetPresets,
+} from "../../lib/budgetPresets";
 import { emitToast } from "../../lib/toast";
 import { activityActions, useActivityStore } from "../../state/activityStore";
 import { chatActions, chatStore } from "../../state/chatStore";
@@ -14,6 +18,7 @@ import {
   useMissionsStore,
 } from "../../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../../state/navigationStore";
+import { settingsActions, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore } from "../../state/workforceStore";
 import type {
   BudgetProfile,
@@ -27,33 +32,6 @@ import { MissionBudgetMeter, MissionStatusBadge } from "./MissionBudgetMeter";
 
 type MissionFilter = "all" | "active" | "attention" | "completed" | "failed";
 type MissionDetailTab = "overview" | "board" | "deliverables";
-
-const PRESET_BUDGETS: Record<Exclude<BudgetProfile, "custom">, MissionBudget> = {
-  quick: {
-    profile: "quick",
-    max_tokens: 150_000,
-    max_tool_calls: 20,
-    max_wall_clock_secs: 300,
-    max_workers: 1,
-    warn_threshold_pct: 80,
-  },
-  standard: {
-    profile: "standard",
-    max_tokens: 500_000,
-    max_tool_calls: 60,
-    max_wall_clock_secs: 900,
-    max_workers: 3,
-    warn_threshold_pct: 80,
-  },
-  deep: {
-    profile: "deep",
-    max_tokens: 1_500_000,
-    max_tool_calls: 150,
-    max_wall_clock_secs: 2400,
-    max_workers: 4,
-    warn_threshold_pct: 80,
-  },
-};
 
 function computeExtendedBudget(mission: MissionRecord): MissionBudget {
   const b = mission.budget;
@@ -93,6 +71,8 @@ export const MissionsSurface: React.FC = () => {
   const integrations = useWorkforceStore((s) => s.integrations);
   const { providersStatus, harnessStatus } = useConnectionStore();
   const approvals = useActivityStore((s) => s.approvals);
+  const settings = useSettingsStore((s) => s.settings);
+  const livePresets = useMemo(() => resolveLiveBudgetPresets(settings), [settings]);
 
   const [filter, setFilter] = useState<MissionFilter>("all");
   const [search, setSearch] = useState("");
@@ -127,6 +107,9 @@ export const MissionsSurface: React.FC = () => {
     void missionsActions.refreshMissions();
     void missionsActions.refreshSwarms();
     void missionsActions.refreshAutomations();
+    if (!settings) {
+      void settingsActions.loadSettings();
+    }
   }, []);
 
   useEffect(() => {
@@ -196,7 +179,7 @@ export const MissionsSurface: React.FC = () => {
               max_workers: newMode === "swarm" ? 3 : 1,
               warn_threshold_pct: 80,
             }
-          : PRESET_BUDGETS[newPreset];
+          : livePresets[newPreset];
       const res = await missionsActions.createMission({
         title: newTitle.trim() || undefined,
         goal: newGoal.trim(),
@@ -937,9 +920,11 @@ export const MissionsSurface: React.FC = () => {
                   value={newPreset}
                   onChange={(e) => setNewPreset(e.target.value as BudgetProfile)}
                 >
-                  <option value="quick">Quick (150k tok · 20 tools · 5m)</option>
-                  <option value="standard">Standard (500k tok · 60 tools · 15m)</option>
-                  <option value="deep">Deep (1.5M tok · 150 tools · 40m)</option>
+                  <option value="quick">{formatBudgetPresetOption("quick", livePresets.quick)}</option>
+                  <option value="standard">
+                    {formatBudgetPresetOption("standard", livePresets.standard)}
+                  </option>
+                  <option value="deep">{formatBudgetPresetOption("deep", livePresets.deep)}</option>
                   <option value="custom">Custom limits…</option>
                 </select>
               </label>

@@ -270,9 +270,7 @@ export interface CompleteMissionRequest {
   accept_partial?: boolean;
 }
 
-export interface UpdateMissionBudgetRequest {
-  budget: MissionBudget;
-}
+export type UpdateMissionBudgetRequest = MissionBudget;
 
 export interface MissionUsageBreakdown {
   mission_id: string;
