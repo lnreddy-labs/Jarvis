@@ -876,7 +876,12 @@ export const App: React.FC = () => {
           } | null;
           if (payload?.subagent_record_id) {
             const subRecId = payload.subagent_record_id;
-            if (typeof payload.delta === "string" && payload.delta.length > 0) {
+            if (typeof payload.text === "string") {
+              setSubagentReasoningById((prev) => ({
+                ...prev,
+                [subRecId]: payload.text as string,
+              }));
+            } else if (typeof payload.delta === "string" && payload.delta.length > 0) {
               setSubagentReasoningById((prev) => ({
                 ...prev,
                 [subRecId]: (prev[subRecId] ?? "") + payload.delta,
@@ -892,11 +897,11 @@ export const App: React.FC = () => {
                 delete next[tid];
                 return next;
               }
-              if (typeof payload.delta === "string") {
-                return { ...prev, [tid]: (prev[tid] ?? "") + payload.delta };
-              }
               if (typeof payload.text === "string") {
                 return { ...prev, [tid]: payload.text };
+              }
+              if (typeof payload.delta === "string") {
+                return { ...prev, [tid]: (prev[tid] ?? "") + payload.delta };
               }
               return prev;
             });

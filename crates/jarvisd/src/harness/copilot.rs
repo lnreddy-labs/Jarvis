@@ -517,14 +517,27 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
             }
         }
         "session.reasoning_delta" => {
-            let delta = params.get("delta").and_then(|v| v.as_str())?.to_string();
-            if delta.is_empty() {
-                None
+            if let Some(text) = params.get("text").and_then(|v| v.as_str()) {
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(HarnessEvent::ReasoningDelta {
+                        delta: text.to_string(),
+                        is_snapshot: true,
+                        subagent_id: opt_nonempty_str(params, "subagent_id"),
+                    })
+                }
             } else {
-                Some(HarnessEvent::ReasoningDelta {
-                    delta,
-                    subagent_id: opt_nonempty_str(params, "subagent_id"),
-                })
+                let delta = params.get("delta").and_then(|v| v.as_str())?.to_string();
+                if delta.is_empty() {
+                    None
+                } else {
+                    Some(HarnessEvent::ReasoningDelta {
+                        delta,
+                        is_snapshot: false,
+                        subagent_id: opt_nonempty_str(params, "subagent_id"),
+                    })
+                }
             }
         }
         "session.assistant_message" => {

@@ -358,12 +358,33 @@ function truncatePreview(text: string | undefined | null, maxLen = 1200): string
   return `${trimmed.slice(0, maxLen)}…`;
 }
 
+function normalizeReasoningKey(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+}
+
+function splitGluedBoldHeadings(text: string): string {
+  // OpenAI Responses / Copilot reasoning summaries use standalone **Heading** lines.
+  // When two reasoning passes or duplicate summaries get concatenated without a newline
+  // (e.g. `...posts.**Checking tool status and updates**\n\n...`), separate them cleanly
+  // so paragraph/section deduplication and markdown rendering treat them as distinct blocks.
+  return text.replace(
+    /([^\s*\n])(\*\*[^*\n]{3,120}\*\*)(?=\s*\n|\s*$)/g,
+    "$1\n\n$2"
+  );
+}
+
+function isBoldHeadingParagraph(para: string): boolean {
+  const t = para.trim();
+  return /^\*\*[^*\n]{2,140}\*\*$/.test(t);
+}
+
 function dedupeRepeatedReasoning(text: string): string {
-  let current = text.trim();
+  let current = splitGluedBoldHeadings(text.replace(/\r\n/g, "\n")).trim();
   if (!current) return "";
 
+  // Pass 1: exact or whitespace-separated full-string halving (A+A, A\nA, A\n\nA)
   for (let pass = 0; pass < 4; pass++) {
-    if (current.length < 40) break;
+    if (current.length < 24) break;
 
     if (current.length % 2 === 0) {
       const half = current.length / 2;
@@ -384,9 +405,9 @@ function dedupeRepeatedReasoning(text: string): string {
         wsEnd++;
       }
       if (
-        wsStart >= 20 &&
-        wsStart === current.length - wsEnd &&
-        current.slice(0, wsStart) === current.slice(wsEnd)
+        wsStart >= 12 &&
+        normalizeReasoningKey(current.slice(0, wsStart)) ===
+          normalizeReasoningKey(current.slice(wsEnd))
       ) {
         current = current.slice(0, wsStart).trim();
         continue;
@@ -396,22 +417,77 @@ function dedupeRepeatedReasoning(text: string): string {
     break;
   }
 
-  const rawParagraphs = current.split(/\n\n+/);
-  if (rawParagraphs.length > 1) {
-    const dedupedParagraphs: string[] = [];
-    for (const para of rawParagraphs) {
-      const trimmedPara = para.trim();
-      if (!trimmedPara) continue;
-      const prev = dedupedParagraphs[dedupedParagraphs.length - 1];
-      if (prev !== undefined && prev.trim() === trimmedPara) {
-        continue;
-      }
-      dedupedParagraphs.push(para);
-    }
-    current = dedupedParagraphs.join("\n\n").trim();
+  // Pass 2: split into paragraphs, collapse repeated consecutive multi-paragraph runs
+  // (e.g. [P1, P2, P1, P2] -> [P1, P2] for period 1..6), then group into logical thought
+  // sections (**Heading** + body) and drop duplicate sections.
+  const rawParagraphs = current
+    .split(/\n\n+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+
+  if (rawParagraphs.length <= 1) {
+    return rawParagraphs[0] ?? "";
   }
 
-  return current;
+  let paras = rawParagraphs;
+  let changed = true;
+  let guard = 0;
+  while (changed && guard < 8) {
+    changed = false;
+    guard++;
+    for (let period = 1; period <= Math.min(6, Math.floor(paras.length / 2)); period++) {
+      const next: string[] = [];
+      let i = 0;
+      while (i < paras.length) {
+        if (next.length >= period && i + period <= paras.length) {
+          let matches = true;
+          for (let k = 0; k < period; k++) {
+            if (
+              normalizeReasoningKey(next[next.length - period + k]) !==
+              normalizeReasoningKey(paras[i + k])
+            ) {
+              matches = false;
+              break;
+            }
+          }
+          if (matches) {
+            i += period;
+            changed = true;
+            continue;
+          }
+        }
+        next.push(paras[i]);
+        i++;
+      }
+      paras = next;
+    }
+  }
+
+  // Group into logical sections (**Bold Heading** starts a new section) and drop duplicates.
+  const sections: string[] = [];
+  let buf: string[] = [];
+  for (const para of paras) {
+    if (isBoldHeadingParagraph(para) && buf.length > 0) {
+      sections.push(buf.join("\n\n"));
+      buf = [para];
+    } else {
+      buf.push(para);
+    }
+  }
+  if (buf.length > 0) {
+    sections.push(buf.join("\n\n"));
+  }
+
+  const seenSections = new Set<string>();
+  const uniqueSections: string[] = [];
+  for (const sec of sections) {
+    const key = normalizeReasoningKey(sec);
+    if (!key || seenSections.has(key)) continue;
+    seenSections.add(key);
+    uniqueSections.push(sec);
+  }
+
+  return uniqueSections.join("\n\n").trim();
 }
 
 function normalizePermissionMode(mode?: string): SessionPermissionMode {
@@ -2048,12 +2124,18 @@ async function handleSessionSend(
       throw new Error("Session turn canceled by Jarvis host.");
     }
 
+    interface ReasoningBlockState {
+      streamed: string;
+      finalized?: string;
+    }
+
     let currentStreamedText = "";
-    let currentReasoningText = "";
-    let pendingReasoningText = "";
-    let lastReasoningId: string | null = null;
+    const activeReasoningBlocks = new Map<string, ReasoningBlockState>();
+    const completedStepReasonings: string[] = [];
+    const subagentReasoningBlocks = new Map<string, Map<string, ReasoningBlockState>>();
+    const lastEmittedSubagentReasoning = new Map<string, string>();
+    let lastEmittedRootReasoning = "";
     let lastCommittedTextNorm = "";
-    let lastCommittedReasoning = "";
     let preToolFlushedThisStep = false;
     let hadToolActivitySinceLastCommit = false;
     const committedMessageIds = new Set<string>();
@@ -2066,14 +2148,102 @@ async function handleSessionSend(
     >();
     const unsubscribers: Array<() => void> = [];
 
-    const mergeReasoningBlocks = (existing: string, nextBlock: string): string => {
-      const a = dedupeRepeatedReasoning(existing);
-      const b = dedupeRepeatedReasoning(nextBlock);
-      if (!b) return a;
-      if (!a) return b;
-      if (a === b || a.endsWith(b)) return a;
-      if (b.startsWith(a)) return b;
-      return dedupeRepeatedReasoning(`${a}\n\n${b}`);
+    const renderBlockMap = (blocks: Map<string, ReasoningBlockState>): string => {
+      const seen = new Set<string>();
+      const parts: string[] = [];
+      for (const block of blocks.values()) {
+        const raw = block.finalized !== undefined ? block.finalized : block.streamed;
+        const cleaned = dedupeRepeatedReasoning(raw);
+        const key = normalizeReasoningKey(cleaned);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        parts.push(cleaned);
+      }
+      return dedupeRepeatedReasoning(parts.join("\n\n"));
+    };
+
+    const renderCurrentStepReasoning = (): string => renderBlockMap(activeReasoningBlocks);
+
+    const renderFullPendingReasoning = (fallbackStepReasoning?: string): string => {
+      const seen = new Set<string>();
+      const parts: string[] = [];
+      for (const prev of completedStepReasonings) {
+        const cleaned = dedupeRepeatedReasoning(prev);
+        const key = normalizeReasoningKey(cleaned);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        parts.push(cleaned);
+      }
+      const step = renderCurrentStepReasoning() || dedupeRepeatedReasoning(fallbackStepReasoning ?? "");
+      if (step) {
+        const key = normalizeReasoningKey(step);
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          parts.push(step);
+        }
+      }
+      return dedupeRepeatedReasoning(parts.join("\n\n"));
+    };
+
+    const emitRootReasoningSnapshot = () => {
+      const snapshot = renderFullPendingReasoning();
+      if (!snapshot || snapshot === lastEmittedRootReasoning) return;
+      lastEmittedRootReasoning = snapshot;
+      sendNotification("session.reasoning_delta", {
+        request_id: requestId,
+        session_id: session.sessionId,
+        thread_id: threadId ?? null,
+        run_id: runId ?? null,
+        subagent_id: null,
+        text: snapshot,
+      });
+    };
+
+    const applyReasoningDelta = (
+      blocks: Map<string, ReasoningBlockState>,
+      reasoningId: string,
+      delta: string
+    ): boolean => {
+      let block = blocks.get(reasoningId);
+      if (!block) {
+        block = { streamed: "" };
+        blocks.set(reasoningId, block);
+      }
+      // Once a reasoning block is finalized via `assistant.reasoning`, ignore late/replayed deltas.
+      if (block.finalized !== undefined) {
+        return false;
+      }
+      const cur = block.streamed;
+      const curTrim = cur.trim();
+      const deltaTrim = delta.trim();
+      if (deltaTrim.length >= 16 && (curTrim === deltaTrim || curTrim.endsWith(deltaTrim))) {
+        return false;
+      }
+      if (curTrim.length >= 16 && delta.startsWith(cur)) {
+        if (delta.length === cur.length) return false;
+        block.streamed = delta;
+        return true;
+      }
+      block.streamed += delta;
+      return true;
+    };
+
+    const applyReasoningFinal = (
+      blocks: Map<string, ReasoningBlockState>,
+      reasoningId: string,
+      content: string
+    ): boolean => {
+      const cleaned = dedupeRepeatedReasoning(content);
+      if (!cleaned) return false;
+      let block = blocks.get(reasoningId);
+      if (!block) {
+        block = { streamed: cleaned, finalized: cleaned };
+        blocks.set(reasoningId, block);
+        return true;
+      }
+      if (block.finalized === cleaned) return false;
+      block.finalized = cleaned;
+      return true;
     };
 
     const normalizeMessageForDedupe = (text: string): string =>
@@ -2089,20 +2259,23 @@ async function handleSessionSend(
       // Guard 1: messageId idempotency
       if (messageId && committedMessageIds.has(messageId)) {
         currentStreamedText = "";
-        currentReasoningText = "";
-        lastReasoningId = null;
+        activeReasoningBlocks.clear();
         return;
       }
 
       const trimmedContent = content.trim();
       const incomingNorm = normalizeMessageForDedupe(trimmedContent);
-      const explicitClean = explicitReasoning ? dedupeRepeatedReasoning(explicitReasoning) : "";
-      const currentClean = dedupeRepeatedReasoning(currentReasoningText);
-      const stepReasoning =
-        explicitClean.length >= currentClean.length ? explicitClean : currentClean;
-      const combinedReasoning = dedupeRepeatedReasoning(
-        mergeReasoningBlocks(pendingReasoningText, stepReasoning)
-      );
+
+      // Strict fallback rule (matches VS Code Copilot / Codex / Copilot SDK spec):
+      // Prefer the reasoningId-keyed blocks from `assistant.reasoning*`; only fall back to
+      // `assistant.message.data.reasoningText` when no reasoning events arrived for this step.
+      const streamedOrFinalized = renderCurrentStepReasoning();
+      const stepReasoning = streamedOrFinalized
+        ? streamedOrFinalized
+        : explicitReasoning
+          ? dedupeRepeatedReasoning(explicitReasoning)
+          : "";
+      const combinedReasoning = renderFullPendingReasoning(stepReasoning);
 
       // Guard 2: pre_tool -> assistant_event reconciliation
       if (source === "assistant_event" && preToolFlushedThisStep) {
@@ -2117,20 +2290,9 @@ async function handleSessionSend(
             (lastCommittedTextNorm.startsWith(incomingNorm) ||
               incomingNorm.startsWith(lastCommittedTextNorm)))
         ) {
+          // Already committed this step's text & reasoning on pre_tool; never re-queue its reasoning.
           currentStreamedText = "";
-          currentReasoningText = "";
-          lastReasoningId = null;
-          if (
-            explicitClean.length > lastCommittedReasoning.length &&
-            explicitClean !== lastCommittedReasoning &&
-            !lastCommittedReasoning.endsWith(explicitClean)
-          ) {
-            pendingReasoningText = dedupeRepeatedReasoning(
-              mergeReasoningBlocks(pendingReasoningText, explicitClean)
-            );
-          } else {
-            pendingReasoningText = "";
-          }
+          activeReasoningBlocks.clear();
           return;
         }
       }
@@ -2145,8 +2307,7 @@ async function handleSessionSend(
           committedMessageIds.add(messageId);
         }
         currentStreamedText = "";
-        currentReasoningText = "";
-        lastReasoningId = null;
+        activeReasoningBlocks.clear();
         return;
       }
 
@@ -2155,19 +2316,27 @@ async function handleSessionSend(
         committedMessageIds.add(messageId);
       }
       currentStreamedText = "";
-      currentReasoningText = "";
-      lastReasoningId = null;
+      activeReasoningBlocks.clear();
 
       if (!trimmedContent) {
         // Thinking-only step (e.g. model reasoned and invoked a tool with no text):
-        // retain accumulated reasoning so it attaches cleanly to the next assistant reply.
-        pendingReasoningText = combinedReasoning;
+        // store this step's reasoning cleanly separated so the next step never glues onto it.
+        if (stepReasoning) {
+          const stepKey = normalizeReasoningKey(stepReasoning);
+          const alreadySaved = completedStepReasonings.some(
+            (r) => normalizeReasoningKey(r) === stepKey
+          );
+          if (!alreadySaved) {
+            completedStepReasonings.push(stepReasoning);
+          }
+          emitRootReasoningSnapshot();
+        }
         return;
       }
 
-      pendingReasoningText = "";
+      completedStepReasonings.length = 0;
+      lastEmittedRootReasoning = "";
       lastCommittedTextNorm = incomingNorm;
-      lastCommittedReasoning = combinedReasoning;
       preToolFlushedThisStep = source === "pre_tool";
       hadToolActivitySinceLastCommit = false;
 
@@ -2233,54 +2402,37 @@ async function handleSessionSend(
       session.on("assistant.reasoning_delta", (evt: AssistantReasoningDeltaEvent) => {
         if (handle.aborted) return;
         const delta = evt.data?.deltaContent ?? "";
-        if (typeof delta === "string" && delta.length > 0) {
-          const subagentId = evt.agentId?.trim() || null;
-          let emitDelta = delta;
-          if (!subagentId) {
-            const reasoningId =
-              typeof evt.data?.reasoningId === "string" && evt.data.reasoningId.trim()
-                ? evt.data.reasoningId.trim()
-                : null;
-            const curTrim = currentReasoningText.trim();
-            const deltaTrim = delta.trim();
+        if (typeof delta !== "string" || delta.length === 0) return;
 
-            if (
-              deltaTrim.length >= 16 &&
-              (curTrim === deltaTrim || curTrim.endsWith(deltaTrim))
-            ) {
-              return;
-            }
+        const subagentId = evt.agentId?.trim() || null;
+        const reasoningId =
+          typeof evt.data?.reasoningId === "string" && evt.data.reasoningId.trim()
+            ? evt.data.reasoningId.trim()
+            : "__default__";
 
-            if (curTrim.length >= 16 && delta.startsWith(currentReasoningText)) {
-              const suffix = delta.slice(currentReasoningText.length);
-              if (!suffix) return;
-              emitDelta = suffix;
-            }
-
-            if (
-              currentReasoningText.length > 0 &&
-              reasoningId &&
-              lastReasoningId &&
-              reasoningId !== lastReasoningId &&
-              !/^\s/.test(emitDelta) &&
-              !/\s$/.test(currentReasoningText)
-            ) {
-              emitDelta = `\n\n${emitDelta}`;
-            }
-
-            if (reasoningId) {
-              lastReasoningId = reasoningId;
-            }
-            currentReasoningText += emitDelta;
+        if (subagentId) {
+          let subBlocks = subagentReasoningBlocks.get(subagentId);
+          if (!subBlocks) {
+            subBlocks = new Map<string, ReasoningBlockState>();
+            subagentReasoningBlocks.set(subagentId, subBlocks);
           }
+          if (!applyReasoningDelta(subBlocks, reasoningId, delta)) return;
+          const snapshot = renderBlockMap(subBlocks);
+          if (!snapshot || snapshot === lastEmittedSubagentReasoning.get(subagentId)) return;
+          lastEmittedSubagentReasoning.set(subagentId, snapshot);
           sendNotification("session.reasoning_delta", {
             request_id: requestId,
             session_id: session.sessionId,
             thread_id: threadId ?? null,
             run_id: runId ?? null,
             subagent_id: subagentId,
-            delta: emitDelta,
+            text: snapshot,
           });
+          return;
+        }
+
+        if (applyReasoningDelta(activeReasoningBlocks, reasoningId, delta)) {
+          emitRootReasoningSnapshot();
         }
       })
     );
@@ -2288,23 +2440,38 @@ async function handleSessionSend(
     unsubscribers.push(
       session.on("assistant.reasoning", (evt: AssistantReasoningEvent) => {
         if (handle.aborted) return;
+        const content = typeof evt.data?.content === "string" ? evt.data.content : "";
+        if (!content.trim()) return;
+
         const subagentId = evt.agentId?.trim() || null;
-        if (subagentId) return;
-        const fullReasoning = dedupeRepeatedReasoning(
-          typeof evt.data?.content === "string" ? evt.data.content : ""
-        );
-        if (fullReasoning.length > currentReasoningText.trim().length) {
-          if (!currentReasoningText.trim()) {
-            sendNotification("session.reasoning_delta", {
-              request_id: requestId,
-              session_id: session.sessionId,
-              thread_id: threadId ?? null,
-              run_id: runId ?? null,
-              subagent_id: null,
-              delta: fullReasoning,
-            });
+        const reasoningId =
+          typeof evt.data?.reasoningId === "string" && evt.data.reasoningId.trim()
+            ? evt.data.reasoningId.trim()
+            : "__default__";
+
+        if (subagentId) {
+          let subBlocks = subagentReasoningBlocks.get(subagentId);
+          if (!subBlocks) {
+            subBlocks = new Map<string, ReasoningBlockState>();
+            subagentReasoningBlocks.set(subagentId, subBlocks);
           }
-          currentReasoningText = fullReasoning;
+          if (!applyReasoningFinal(subBlocks, reasoningId, content)) return;
+          const snapshot = renderBlockMap(subBlocks);
+          if (!snapshot || snapshot === lastEmittedSubagentReasoning.get(subagentId)) return;
+          lastEmittedSubagentReasoning.set(subagentId, snapshot);
+          sendNotification("session.reasoning_delta", {
+            request_id: requestId,
+            session_id: session.sessionId,
+            thread_id: threadId ?? null,
+            run_id: runId ?? null,
+            subagent_id: subagentId,
+            text: snapshot,
+          });
+          return;
+        }
+
+        if (applyReasoningFinal(activeReasoningBlocks, reasoningId, content)) {
+          emitRootReasoningSnapshot();
         }
       })
     );
@@ -2367,7 +2534,7 @@ async function handleSessionSend(
         if (!subagentId && currentStreamedText.trim().length > 0) {
           flushRootAssistantMessage(
             currentStreamedText,
-            currentReasoningText,
+            null,
             null,
             true,
             "pre_tool"
@@ -2747,7 +2914,7 @@ async function handleSessionSend(
         return {
           session_id: session.sessionId,
           content: "",
-          reasoning_text: dedupeRepeatedReasoning(pendingReasoningText) || null,
+          reasoning_text: renderFullPendingReasoning() || null,
           already_committed: true,
           tool_executions: Array.from(toolExecutions.values()),
         };
@@ -2757,13 +2924,7 @@ async function handleSessionSend(
         currentStreamedText.trim().length > replyContent.trim().length
           ? currentStreamedText
           : replyContent || currentStreamedText || "";
-      const replyClean = dedupeRepeatedReasoning(replyReasoning);
-      const currentClean = dedupeRepeatedReasoning(currentReasoningText);
-      const stepReasoning =
-        replyClean.length >= currentClean.length ? replyClean : currentClean;
-      const finalReasoning = dedupeRepeatedReasoning(
-        mergeReasoningBlocks(pendingReasoningText, stepReasoning)
-      );
+      const finalReasoning = renderFullPendingReasoning(replyReasoning);
 
       if (!currentStreamedText && finalText) {
         sendNotification("session.delta", {

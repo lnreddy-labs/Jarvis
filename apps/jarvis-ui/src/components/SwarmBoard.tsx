@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
 import { emitToast } from "../lib/toast";
+import { cleanReasoningForDisplay } from "../lib/reasoning";
 import type {
   AddSwarmWorkerRequest,
   AgentSummary,
@@ -56,7 +57,7 @@ export const ThreadThinkingBlock: React.FC<{
     }
   }, [content, open, isStreaming]);
 
-  const trimmed = content.trim();
+  const trimmed = useMemo(() => cleanReasoningForDisplay(content), [content]);
   if (!trimmed) return null;
 
   const lineCount = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0).length;

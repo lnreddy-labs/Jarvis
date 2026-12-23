@@ -2370,30 +2370,81 @@ impl AgentRuntime {
                             ));
                         }
                     }
-                    HarnessEvent::ReasoningDelta { delta, subagent_id } => {
+                    HarnessEvent::ReasoningDelta {
+                        delta,
+                        is_snapshot,
+                        subagent_id,
+                    } => {
                         if let Some(sid) = subagent_id {
                             let rec_id = make_subagent_record_id(&sid);
-                            if let Some(rec) = subagent_states.get_mut(&sid) {
-                                let buf = rec.reasoning_text.get_or_insert_with(String::new);
-                                if buf.len() < 32_768 {
-                                    buf.push_str(&delta);
+                            if is_snapshot {
+                                let cleaned = dedupe_repeated_reasoning(&delta);
+                                if !cleaned.is_empty() {
+                                    if let Some(rec) = subagent_states.get_mut(&sid) {
+                                        rec.reasoning_text = Some(truncate_preview(&cleaned, 32_768));
+                                    }
+                                    consumer_bus.publish_ephemeral(BusEvent::new(
+                                        format!("thread.{c_thread_id}.subagent_reasoning"),
+                                        EventKind::ReasoningDelta,
+                                        Some(c_agent_id.clone()),
+                                        Some(c_thread_id.clone()),
+                                        Some(c_run_id.clone()),
+                                        c_corr.clone(),
+                                        json!({
+                                            "text": cleaned,
+                                            "subagent_id": sid,
+                                            "subagent_record_id": rec_id,
+                                        }),
+                                    ));
+                                }
+                            } else {
+                                if let Some(rec) = subagent_states.get_mut(&sid) {
+                                    let buf = rec.reasoning_text.get_or_insert_with(String::new);
+                                    if buf.len() < 32_768 {
+                                        buf.push_str(&delta);
+                                    }
+                                }
+                                consumer_bus.publish_ephemeral(BusEvent::new(
+                                    format!("thread.{c_thread_id}.subagent_reasoning"),
+                                    EventKind::ReasoningDelta,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({
+                                        "delta": delta,
+                                        "subagent_id": sid,
+                                        "subagent_record_id": rec_id,
+                                    }),
+                                ));
+                            }
+                        } else if is_snapshot {
+                            let cleaned = dedupe_repeated_reasoning(&delta);
+                            if !cleaned.is_empty() {
+                                let changed = if let Ok(mut buf) = consumer_reasoning_buf.lock() {
+                                    if *buf == cleaned {
+                                        false
+                                    } else {
+                                        *buf = truncate_preview(&cleaned, 65_536);
+                                        true
+                                    }
+                                } else {
+                                    true
+                                };
+                                if changed {
+                                    consumer_bus.publish_ephemeral(BusEvent::new(
+                                        format!("thread.{c_thread_id}.reasoning"),
+                                        EventKind::ReasoningDelta,
+                                        Some(c_agent_id.clone()),
+                                        Some(c_thread_id.clone()),
+                                        Some(c_run_id.clone()),
+                                        c_corr.clone(),
+                                        json!({ "text": cleaned }),
+                                    ));
                                 }
                             }
-                            consumer_bus.publish_ephemeral(BusEvent::new(
-                                format!("thread.{c_thread_id}.subagent_reasoning"),
-                                EventKind::ReasoningDelta,
-                                Some(c_agent_id.clone()),
-                                Some(c_thread_id.clone()),
-                                Some(c_run_id.clone()),
-                                c_corr.clone(),
-                                json!({
-                                    "delta": delta,
-                                    "subagent_id": sid,
-                                    "subagent_record_id": rec_id,
-                                }),
-                            ));
                         } else {
-                            let emit_delta: Option<String> =
+                            let snapshot: Option<String> =
                                 if let Ok(mut buf) = consumer_reasoning_buf.lock() {
                                     let cur_trim = buf.trim();
                                     let delta_trim = delta.trim();
@@ -2405,25 +2456,30 @@ impl AgentRuntime {
                                     } else if cur_trim.len() >= 16
                                         && delta.starts_with(buf.as_str())
                                     {
-                                        let suffix = &delta[buf.len()..];
-                                        if suffix.is_empty() {
+                                        let cleaned = dedupe_repeated_reasoning(&delta);
+                                        if cleaned == *buf {
                                             None
                                         } else {
-                                            if buf.len() < 65_536 {
-                                                buf.push_str(suffix);
-                                            }
-                                            Some(suffix.to_string())
+                                            *buf = truncate_preview(&cleaned, 65_536);
+                                            Some(buf.clone())
                                         }
                                     } else {
-                                        if buf.len() < 65_536 {
-                                            buf.push_str(&delta);
+                                        let mut next = buf.clone();
+                                        if next.len() < 65_536 {
+                                            next.push_str(&delta);
                                         }
-                                        Some(delta)
+                                        let cleaned = dedupe_repeated_reasoning(&next);
+                                        if cleaned == *buf {
+                                            None
+                                        } else {
+                                            *buf = truncate_preview(&cleaned, 65_536);
+                                            Some(buf.clone())
+                                        }
                                     }
                                 } else {
-                                    Some(delta)
+                                    Some(dedupe_repeated_reasoning(&delta))
                                 };
-                            if let Some(emit_delta) = emit_delta {
+                            if let Some(text) = snapshot {
                                 consumer_bus.publish_ephemeral(BusEvent::new(
                                     format!("thread.{c_thread_id}.reasoning"),
                                     EventKind::ReasoningDelta,
@@ -2431,7 +2487,7 @@ impl AgentRuntime {
                                     Some(c_thread_id.clone()),
                                     Some(c_run_id.clone()),
                                     c_corr.clone(),
-                                    json!({ "delta": emit_delta }),
+                                    json!({ "text": text }),
                                 ));
                             }
                         }
@@ -3888,14 +3944,72 @@ fn derive_memory_slug(question: &str) -> String {
     }
 }
 
+fn normalize_reasoning_key(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_glued_bold_headings(raw: &str) -> String {
+    // Separate glued markdown bold headings like `...posts.**Checking tool status**\n`
+    // into `...posts.\n\n**Checking tool status**\n`.
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if i > 0 && i + 4 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            let prev = out.chars().next_back();
+            let prev_is_glued = prev.is_some_and(|c| !c.is_whitespace() && c != '*');
+            if prev_is_glued {
+                // Find closing `**` on the same line within 140 bytes
+                if let Some(rel_end) = raw[i + 2..].find("**") {
+                    let inner = &raw[i + 2..i + 2 + rel_end];
+                    let valid_heading = inner.len() >= 3
+                        && inner.len() <= 140
+                        && !inner.contains('\n')
+                        && !inner.contains('*');
+                    let after_idx = i + 2 + rel_end + 2;
+                    let followed_by_eol = raw[after_idx..]
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with('\n')
+                        || raw[after_idx..].trim().is_empty();
+                    if valid_heading && followed_by_eol {
+                        out.push_str("\n\n");
+                        out.push_str(&raw[i..after_idx]);
+                        i = after_idx;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_bold_heading_paragraph(para: &str) -> bool {
+    let t = para.trim();
+    t.len() >= 6
+        && t.len() <= 144
+        && t.starts_with("**")
+        && t.ends_with("**")
+        && !t[2..t.len() - 2].contains('\n')
+        && !t[2..t.len() - 2].contains('*')
+}
+
 fn dedupe_repeated_reasoning(raw: &str) -> String {
-    let mut current = raw.trim().to_string();
+    let normalized = raw.replace("\r\n", "\n");
+    let mut current = split_glued_bold_headings(&normalized).trim().to_string();
     if current.is_empty() {
         return current;
     }
 
+    // Pass 1: exact or whitespace-normalized halving (A+A, A\nA, A\n\nA)
     for _ in 0..4 {
-        if current.len() < 32 {
+        if current.len() < 24 {
             break;
         }
 
@@ -3915,9 +4029,9 @@ fn dedupe_repeated_reasoning(raw: &str) -> String {
         if current[mid..].chars().next().is_some_and(char::is_whitespace) {
             let ws_start = current[..mid].trim_end().len();
             let ws_end = current.len() - current[mid..].trim_start().len();
-            if ws_start >= 16
-                && ws_start == current.len() - ws_end
-                && current[..ws_start] == current[ws_end..]
+            if ws_start >= 12
+                && normalize_reasoning_key(&current[..ws_start])
+                    == normalize_reasoning_key(&current[ws_end..])
             {
                 current = current[..ws_start].trim().to_string();
                 continue;
@@ -3927,49 +4041,86 @@ fn dedupe_repeated_reasoning(raw: &str) -> String {
         break;
     }
 
-    if current.contains("\n\n") {
-        let mut deduped_paragraphs: Vec<&str> = Vec::new();
-        for para in current.split("\n\n") {
-            let trimmed = para.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if deduped_paragraphs
-                .last()
-                .is_some_and(|prev| prev.trim() == trimmed)
-            {
-                continue;
-            }
-            deduped_paragraphs.push(para);
-        }
-        current = deduped_paragraphs.join("\n\n").trim().to_string();
+    // Pass 2: collapse repeated multi-paragraph cycles ([P1, P2, P1, P2] -> [P1, P2])
+    // and deduplicate logical thought sections (**Heading** + body).
+    let raw_paras: Vec<String> = current
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    if raw_paras.len() <= 1 {
+        return raw_paras.into_iter().next().unwrap_or_default();
     }
 
-    current
+    let mut paras = raw_paras;
+    let mut changed = true;
+    let mut guard = 0;
+    while changed && guard < 8 {
+        changed = false;
+        guard += 1;
+        let max_period = (paras.len() / 2).min(6);
+        for period in 1..=max_period {
+            let mut next: Vec<String> = Vec::with_capacity(paras.len());
+            let mut i = 0;
+            while i < paras.len() {
+                if next.len() >= period && i + period <= paras.len() {
+                    let matches = (0..period).all(|k| {
+                        normalize_reasoning_key(&next[next.len() - period + k])
+                            == normalize_reasoning_key(&paras[i + k])
+                    });
+                    if matches {
+                        i += period;
+                        changed = true;
+                        continue;
+                    }
+                }
+                next.push(paras[i].clone());
+                i += 1;
+            }
+            paras = next;
+        }
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut buf: Vec<String> = Vec::new();
+    for para in paras {
+        if is_bold_heading_paragraph(&para) && !buf.is_empty() {
+            sections.push(buf.join("\n\n"));
+            buf = vec![para];
+        } else {
+            buf.push(para);
+        }
+    }
+    if !buf.is_empty() {
+        sections.push(buf.join("\n\n"));
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut unique: Vec<String> = Vec::new();
+    for sec in sections {
+        let key = normalize_reasoning_key(&sec);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        unique.push(sec);
+    }
+
+    unique.join("\n\n").trim().to_string()
 }
 
 fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Option<String> {
-    let a = dedupe_repeated_reasoning(buffered);
+    // Trust the authoritative explicit reasoning from the harness when present;
+    // never concatenate buffered + explicit (that was a primary source of duplication).
     let b = explicit.map(dedupe_repeated_reasoning).unwrap_or_default();
-    let merged = match (a.is_empty(), b.is_empty()) {
-        (true, true) => return None,
-        (false, true) => a,
-        (true, false) => b,
-        (false, false) => {
-            if a == b || a.ends_with(&b) {
-                a
-            } else if b.contains(&a) || b.len() >= a.len() {
-                b
-            } else {
-                format!("{a}\n\n{b}")
-            }
-        }
-    };
-    let deduped = dedupe_repeated_reasoning(&merged);
-    if deduped.is_empty() {
+    if !b.is_empty() {
+        return Some(b);
+    }
+    let a = dedupe_repeated_reasoning(buffered);
+    if a.is_empty() {
         None
     } else {
-        Some(deduped)
+        Some(a)
     }
 }
 
@@ -4135,19 +4286,43 @@ mod tests {
 
     #[test]
     fn dedupe_repeated_reasoning_collapses_exact_back_to_back_and_preserves_normal_text() {
-        let single = "**Checking**\nI need to call the tool to inspect recent posts.";
+        let single = "**Checking tool status and updates**\n\nI need to call for an update on the status and post that it's done.";
         let glued = format!("{single}{single}");
         assert_eq!(dedupe_repeated_reasoning(&glued), single);
 
         let spaced = format!("{single}\n\n{single}");
         assert_eq!(dedupe_repeated_reasoning(&spaced), single);
 
-        let normal = "**Checking**\nI need to call the tool.\n\n**Summarizing**\nNow I will summarize the findings.";
+        // Multi-step prefix followed by glued duplicate (what old halving missed!)
+        let prefix = "**Planning**\n\nLet me inspect the active workers first.";
+        let prefixed_glued = format!("{prefix}\n\n{single}{single}");
+        assert_eq!(
+            dedupe_repeated_reasoning(&prefixed_glued),
+            format!("{prefix}\n\n{single}")
+        );
+
+        // Multi-paragraph cycle [P1, P2, P1, P2] after a prefix
+        let prefixed_spaced = format!("{prefix}\n\n{single}\n\n{single}");
+        assert_eq!(
+            dedupe_repeated_reasoning(&prefixed_spaced),
+            format!("{prefix}\n\n{single}")
+        );
+
+        // Whitespace / CRLF differences between copies
+        let crlf_dup = format!("{}\r\n\r\n{}", single, single.replace('\n', "\r\n"));
+        assert_eq!(dedupe_repeated_reasoning(&crlf_dup), single);
+
+        let normal = "**Checking**\n\nI need to call the tool.\n\n**Summarizing**\n\nNow I will summarize the findings.";
         assert_eq!(dedupe_repeated_reasoning(normal), normal);
 
+        // merge_reasoning_text trusts explicit authoritative reasoning without concatenating buffered
         assert_eq!(
             merge_reasoning_text(&glued, Some(single)),
             Some(single.to_string())
+        );
+        assert_eq!(
+            merge_reasoning_text("Earlier buffered draft that is longer than explicit", Some("Final clean thought")),
+            Some("Final clean thought".to_string())
         );
     }
 

@@ -101,6 +101,7 @@ pub enum HarnessEvent {
     },
     ReasoningDelta {
         delta: String,
+        is_snapshot: bool,
         subagent_id: Option<String>,
     },
     AssistantMessage {
