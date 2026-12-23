@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ApprovalCard } from "../../components/ApprovalCard";
 import { AutomationsView } from "../../components/AutomationsView";
 import { ClarificationCard } from "../../components/ClarificationCard";
 import { SwarmBoard } from "../../components/SwarmBoard";
@@ -145,6 +144,40 @@ export const MissionsSurface: React.FC = () => {
     filteredMissions[0] ??
     null;
   const activeDetail = activeMission ? missionDetailById[activeMission.id] ?? null : null;
+
+  // Always derive pending approvals from live `activityStore.approvals` so approved items
+  // clear instantaneously even if `activeDetail` holds an older REST snapshot.
+  const liveMissionApprovals = useMemo(() => {
+    if (!activeMission) return [];
+    const threadIds = new Set<string>();
+    if (activeMission.coordinator_thread_id) threadIds.add(activeMission.coordinator_thread_id);
+    if (activeDetail) {
+      for (const run of activeDetail.runs) {
+        if (run.thread_id) threadIds.add(run.thread_id);
+      }
+      for (const step of activeDetail.steps) {
+        if (step.thread_id) threadIds.add(step.thread_id);
+      }
+      if (activeDetail.swarm?.swarm) {
+        if (activeDetail.swarm.swarm.coordinator_thread_id) {
+          threadIds.add(activeDetail.swarm.swarm.coordinator_thread_id);
+        }
+        for (const w of activeDetail.swarm.swarm.workers) {
+          if (w.thread_id) threadIds.add(w.thread_id);
+        }
+      }
+    }
+    const detailApprovalIds = new Set(
+      (activeDetail?.pending_approvals ?? []).map((a) => a.id)
+    );
+    return approvals.filter(
+      (a) =>
+        a.status === "pending" &&
+        (a.mission_id === activeMission.id ||
+          threadIds.has(a.thread_id) ||
+          detailApprovalIds.has(a.id))
+    );
+  }, [activeMission, activeDetail, approvals]);
 
   useEffect(() => {
     if (!activeMission) return;
@@ -314,6 +347,9 @@ export const MissionsSurface: React.FC = () => {
             onSwarmsLoaded={handleSwarmsLoaded}
             approvals={approvals}
             onDecideApproval={activityActions.decideApproval}
+            onOpenApprovals={() =>
+              navigationActions.openSurface("activity", { subTab: "approvals" })
+            }
           />
         )}
 
@@ -728,19 +764,30 @@ export const MissionsSurface: React.FC = () => {
 
                     {detailTab === "overview" && (
                       <div className="sf-overview-stack">
-                        {activeDetail && activeDetail.pending_approvals.length > 0 && (
-                          <div className="sf-card-block">
-                            <div className="section-label">PENDING APPROVALS</div>
-                            <div className="stack">
-                              {activeDetail.pending_approvals.map((a) => (
-                                <ApprovalCard
-                                  key={a.id}
-                                  item={a}
-                                  variant="inline"
-                                  onDecide={activityActions.decideApproval}
-                                  onJumpToThread={(tid) => chatActions.selectThread(tid, true)}
-                                />
-                              ))}
+                        {liveMissionApprovals.length > 0 && (
+                          <div className="sf-banner sf-banner-warn" role="status">
+                            <div className="sf-banner-copy">
+                              <strong>
+                                Waiting on approval ({liveMissionApprovals.length}):{" "}
+                                <code>{liveMissionApprovals[0].tool_name}</code>
+                              </strong>
+                              <span>
+                                {liveMissionApprovals[0].reason ||
+                                  "Review pending approval in Activity to resume this mission."}
+                              </span>
+                            </div>
+                            <div className="sf-btn-group">
+                              <button
+                                type="button"
+                                className="btn-primary btn-xs"
+                                onClick={() =>
+                                  navigationActions.openSurface("activity", {
+                                    subTab: "approvals",
+                                  })
+                                }
+                              >
+                                Review in Activity →
+                              </button>
                             </div>
                           </div>
                         )}

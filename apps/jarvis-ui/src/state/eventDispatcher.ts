@@ -582,18 +582,44 @@ export function startEventDispatcher(): () => void {
 
     // 6. Approvals & Clarifications
     if (evt.kind === "approval_requested" || evt.kind === "approval_decided") {
-      const payload = evt.payload as { approval?: ApprovalRecord } | null;
-      if (payload?.approval) {
-        const incoming = payload.approval;
+      const payload = evt.payload as {
+        approval?: ApprovalRecord;
+        approval_id?: string;
+        approved?: boolean;
+      } | null;
+      const approvalObj = payload?.approval;
+      const approvalId = approvalObj?.id ?? payload?.approval_id ?? null;
+      const resolvedMissionId = mid ?? approvalObj?.mission_id ?? null;
+
+      if (approvalObj) {
         activityStore.setState((prev) => ({
           ...prev,
-          approvals: [incoming, ...prev.approvals.filter((a) => a.id !== incoming.id)],
+          approvals: [approvalObj, ...prev.approvals.filter((a) => a.id !== approvalObj.id)],
+        }));
+      } else if (evt.kind === "approval_decided" && approvalId) {
+        const nextStatus: ApprovalRecord["status"] =
+          payload?.approved === false ? "rejected" : "approved";
+        activityStore.setState((prev) => ({
+          ...prev,
+          approvals: prev.approvals.map((a) =>
+            a.id === approvalId ? { ...a, status: nextStatus } : a
+          ),
         }));
       }
+
+      if (evt.kind === "approval_decided" && approvalId) {
+        const nextStatus =
+          approvalObj?.status ?? (payload?.approved === false ? "rejected" : "approved");
+        missionsActions.reconcileApproval(approvalId, nextStatus, resolvedMissionId);
+      } else if (evt.kind === "approval_requested") {
+        void missionsActions.refreshMissions();
+        if (resolvedMissionId) void missionsActions.loadMissionDetail(resolvedMissionId);
+      }
+
       if (evt.kind === "approval_requested") {
         maybeAnnounceMissionSpeech(
           evt,
-          `approval_requested:${payload?.approval?.id ?? evt.run_id ?? evt.id}`
+          `approval_requested:${approvalId ?? evt.run_id ?? evt.id}`
         );
       }
       if (
@@ -601,7 +627,7 @@ export function startEventDispatcher(): () => void {
         typeof document !== "undefined" &&
         document.hidden
       ) {
-        const approval = payload?.approval;
+        const approval = approvalObj;
         const targetTid = tid ?? approval?.thread_id ?? null;
         notifyJarvisEvent({
           key: buildNotificationDedupeKey(
@@ -619,21 +645,36 @@ export function startEventDispatcher(): () => void {
       }
       void activityActions.refreshApprovals();
       void activityActions.refreshRuns();
-      if (mid) void missionsActions.loadMissionDetail(mid);
       return;
     }
 
     if (evt.kind === "clarification_requested" || evt.kind === "clarification_answered") {
-      const payload = evt.payload as { clarification?: ClarificationRecord } | null;
-      if (payload?.clarification) {
-        const incoming = payload.clarification;
+      const payload = evt.payload as {
+        clarification?: ClarificationRecord;
+        clarification_id?: string;
+      } | null;
+      const clarificationObj = payload?.clarification;
+      const clarificationId = clarificationObj?.id ?? payload?.clarification_id ?? null;
+      const resolvedMissionId = mid ?? clarificationObj?.mission_id ?? null;
+
+      if (clarificationObj) {
         activityStore.setState((prev) => ({
           ...prev,
           clarifications: [
-            incoming,
-            ...prev.clarifications.filter((c) => c.id !== incoming.id),
+            clarificationObj,
+            ...prev.clarifications.filter((c) => c.id !== clarificationObj.id),
           ],
         }));
+      }
+      if (evt.kind === "clarification_answered" && clarificationId) {
+        missionsActions.reconcileClarification(
+          clarificationId,
+          clarificationObj?.status ?? "answered",
+          resolvedMissionId
+        );
+      } else if (evt.kind === "clarification_requested") {
+        void missionsActions.refreshMissions();
+        if (resolvedMissionId) void missionsActions.loadMissionDetail(resolvedMissionId);
       }
       if (
         evt.kind === "clarification_requested" &&

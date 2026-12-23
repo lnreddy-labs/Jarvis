@@ -258,6 +258,10 @@ export const AppShell: React.FC = () => {
             navigationActions.setInspectorOpen(false);
           }}
           onDecideApproval={activityActions.decideApproval}
+          onOpenApprovals={() => {
+            navigationActions.openSurface("activity", { subTab: "approvals" });
+            navigationActions.setInspectorOpen(false);
+          }}
           onRevokeRule={activityActions.revokeRule}
           onOpenThread={(tid) => chatActions.selectThread(tid, true)}
           onCancelRun={chatActions.cancelRun}

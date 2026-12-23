@@ -15,6 +15,7 @@ import type {
 } from "../types/jarvis";
 import { createStore, useStore } from "./createStore";
 import { homeActions } from "./homeStore";
+import { missionsActions } from "./missionsStore";
 
 export const ACTIVE_RUN_STATUSES = new Set<RunRecord["status"]>([
   "running",
@@ -182,6 +183,7 @@ export const activityActions = {
       ...prev,
       approvals: [updated, ...prev.approvals.filter((a) => a.id !== updated.id)],
     }));
+    missionsActions.reconcileApproval(updated.id, updated.status, updated.mission_id);
     homeActions.bumpTodayRevision();
     void activityActions.refreshApprovals();
     void activityActions.refreshRuns();
@@ -202,6 +204,11 @@ export const activityActions = {
         ? [resp.resumed_run, ...prev.runs.filter((r) => r.id !== resp.resumed_run!.id)]
         : prev.runs,
     }));
+    missionsActions.reconcileClarification(
+      resp.clarification.id,
+      resp.clarification.status,
+      resp.clarification.mission_id
+    );
     homeActions.bumpTodayRevision();
     void activityActions.refreshClarifications();
     void activityActions.refreshRuns();

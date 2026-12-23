@@ -44,6 +44,7 @@ interface RightPanelProps {
   onSelectSubagent: (id: string | null) => void;
   onExpandSubagentMonitor: (id: string) => void;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
+  onOpenApprovals?: () => void;
   onRevokeRule: (ruleId: string) => Promise<void>;
   onOpenThread: (threadId: string) => void;
   onCancelRun: (runId: string, threadId?: string) => Promise<void>;
@@ -103,6 +104,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onSelectSubagent,
   onExpandSubagentMonitor,
   onDecideApproval,
+  onOpenApprovals,
   onRevokeRule,
   onOpenThread,
   onCancelRun,
@@ -769,19 +771,35 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </div>
           ) : (
             <div className="rp-scroll-list rp-tasks-sections">
-              {/* Pending Approvals */}
+              {/* Pending Approvals (compact pointer — Chat shows inline & Activity is canonical inbox) */}
               {threadPendingApprovals.length > 0 && (
                 <div className="rp-task-section">
                   <div className="rp-task-section-head">
                     <span>Pending Approvals ({threadPendingApprovals.length})</span>
+                    {onOpenApprovals && (
+                      <button
+                        type="button"
+                        className="rp-link-btn"
+                        onClick={onOpenApprovals}
+                      >
+                        Review in Activity →
+                      </button>
+                    )}
                   </div>
-                  <ApprovalQueue
-                    approvals={threadPendingApprovals}
-                    rules={rules}
-                    onDecide={onDecideApproval}
-                    onRevokeRule={onRevokeRule}
-                    onOpenThread={onOpenThread}
-                  />
+                  {onOpenApprovals ? (
+                    <div className="rp-empty-inline">
+                      Waiting on <code>{threadPendingApprovals[0].tool_name}</code> — approve inline in
+                      Chat or open Activity.
+                    </div>
+                  ) : (
+                    <ApprovalQueue
+                      approvals={threadPendingApprovals}
+                      rules={rules}
+                      onDecide={onDecideApproval}
+                      onRevokeRule={onRevokeRule}
+                      onOpenThread={onOpenThread}
+                    />
+                  )}
                 </div>
               )}
 

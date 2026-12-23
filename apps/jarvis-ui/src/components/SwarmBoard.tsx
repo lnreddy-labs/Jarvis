@@ -326,6 +326,7 @@ export interface SwarmBoardProps {
   onSwarmsLoaded?: (swarms: SwarmRecord[]) => void;
   approvals?: ApprovalRecord[];
   onDecideApproval?: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
+  onOpenApprovals?: () => void;
 }
 
 type StageView =
@@ -538,6 +539,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   onSwarmsLoaded,
   approvals = [],
   onDecideApproval,
+  onOpenApprovals,
 }) => {
   const [swarms, setSwarms] = useState<SwarmRecord[]>([]);
   const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(initialSwarmId ?? null);
@@ -1941,45 +1943,57 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                           </span>
                         </div>
                         <div className="swarm-approval-actions">
-                          <button
-                            type="button"
-                            className="swarm-approval-btn is-approve"
-                            disabled={Boolean(decidingApprovalId)}
-                            onClick={() =>
-                              void handleSwarmApprovalDecision(approval, {
-                                approved: true,
-                                scope: "once",
-                              })
-                            }
-                          >
-                            {busy ? "…" : "Approve Once"}
-                          </button>
-                          <button
-                            type="button"
-                            className="swarm-approval-btn is-session"
-                            disabled={Boolean(decidingApprovalId)}
-                            onClick={() =>
-                              void handleSwarmApprovalDecision(approval, {
-                                approved: true,
-                                scope: "session",
-                              })
-                            }
-                          >
-                            Allow Session
-                          </button>
-                          <button
-                            type="button"
-                            className="swarm-approval-btn is-deny"
-                            disabled={Boolean(decidingApprovalId)}
-                            onClick={() =>
-                              void handleSwarmApprovalDecision(approval, {
-                                approved: false,
-                                note: "Denied from Swarm Board",
-                              })
-                            }
-                          >
-                            Deny
-                          </button>
+                          {onOpenApprovals ? (
+                            <button
+                              type="button"
+                              className="swarm-approval-btn is-approve"
+                              onClick={onOpenApprovals}
+                            >
+                              Review in Activity →
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="swarm-approval-btn is-approve"
+                                disabled={Boolean(decidingApprovalId)}
+                                onClick={() =>
+                                  void handleSwarmApprovalDecision(approval, {
+                                    approved: true,
+                                    scope: "once",
+                                  })
+                                }
+                              >
+                                {busy ? "…" : "Approve Once"}
+                              </button>
+                              <button
+                                type="button"
+                                className="swarm-approval-btn is-session"
+                                disabled={Boolean(decidingApprovalId)}
+                                onClick={() =>
+                                  void handleSwarmApprovalDecision(approval, {
+                                    approved: true,
+                                    scope: "session",
+                                  })
+                                }
+                              >
+                                Allow Session
+                              </button>
+                              <button
+                                type="button"
+                                className="swarm-approval-btn is-deny"
+                                disabled={Boolean(decidingApprovalId)}
+                                onClick={() =>
+                                  void handleSwarmApprovalDecision(approval, {
+                                    approved: false,
+                                    note: "Denied from Swarm Board",
+                                  })
+                                }
+                              >
+                                Deny
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );

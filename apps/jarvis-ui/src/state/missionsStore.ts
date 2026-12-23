@@ -421,6 +421,120 @@ export const missionsActions = {
       };
     });
   },
+
+  reconcileApproval(approvalId: string, status: string, missionId?: string | null) {
+    const isPending = status === "pending";
+    const affectedMissionIds = new Set<string>();
+    if (missionId) affectedMissionIds.add(missionId);
+
+    missionsStore.setState((prev) => {
+      let changed = false;
+      const nextDetailById: Record<string, MissionDetailResponse> = { ...prev.missionDetailById };
+
+      for (const [mid, detail] of Object.entries(prev.missionDetailById)) {
+        const hadApproval = detail.pending_approvals.some((a) => a.id === approvalId);
+        if (hadApproval && !isPending) {
+          affectedMissionIds.add(mid);
+          changed = true;
+          const nextPending = detail.pending_approvals.filter((a) => a.id !== approvalId);
+          nextDetailById[mid] = {
+            ...detail,
+            pending_approvals: nextPending,
+            mission: {
+              ...detail.mission,
+              pending_approval_count: nextPending.length,
+              status:
+                nextPending.length === 0 && detail.mission.status === "waiting_approval"
+                  ? "running"
+                  : detail.mission.status,
+            },
+          };
+        }
+      }
+
+      const nextMissions = prev.missions.map((m) => {
+        if (!affectedMissionIds.has(m.id)) return m;
+        if (!isPending && m.pending_approval_count > 0) {
+          changed = true;
+          const nextCount = Math.max(0, m.pending_approval_count - 1);
+          return {
+            ...m,
+            pending_approval_count: nextCount,
+            status: nextCount === 0 && m.status === "waiting_approval" ? "running" : m.status,
+          };
+        }
+        return m;
+      });
+
+      return changed
+        ? { ...prev, missions: nextMissions, missionDetailById: nextDetailById }
+        : prev;
+    });
+
+    if (affectedMissionIds.size > 0 || !isPending) {
+      void missionsActions.refreshMissions();
+      for (const mid of affectedMissionIds) {
+        void missionsActions.loadMissionDetail(mid);
+      }
+    }
+  },
+
+  reconcileClarification(clarificationId: string, status: string, missionId?: string | null) {
+    const isPending = status === "pending";
+    const affectedMissionIds = new Set<string>();
+    if (missionId) affectedMissionIds.add(missionId);
+
+    missionsStore.setState((prev) => {
+      let changed = false;
+      const nextDetailById: Record<string, MissionDetailResponse> = { ...prev.missionDetailById };
+
+      for (const [mid, detail] of Object.entries(prev.missionDetailById)) {
+        const hadClarification = detail.pending_clarifications.some((c) => c.id === clarificationId);
+        if (hadClarification && !isPending) {
+          affectedMissionIds.add(mid);
+          changed = true;
+          const nextPending = detail.pending_clarifications.filter((c) => c.id !== clarificationId);
+          nextDetailById[mid] = {
+            ...detail,
+            pending_clarifications: nextPending,
+            mission: {
+              ...detail.mission,
+              pending_clarification_count: nextPending.length,
+              status:
+                nextPending.length === 0 && detail.mission.status === "waiting_input"
+                  ? "running"
+                  : detail.mission.status,
+            },
+          };
+        }
+      }
+
+      const nextMissions = prev.missions.map((m) => {
+        if (!affectedMissionIds.has(m.id)) return m;
+        if (!isPending && m.pending_clarification_count > 0) {
+          changed = true;
+          const nextCount = Math.max(0, m.pending_clarification_count - 1);
+          return {
+            ...m,
+            pending_clarification_count: nextCount,
+            status: nextCount === 0 && m.status === "waiting_input" ? "running" : m.status,
+          };
+        }
+        return m;
+      });
+
+      return changed
+        ? { ...prev, missions: nextMissions, missionDetailById: nextDetailById }
+        : prev;
+    });
+
+    if (affectedMissionIds.size > 0 || !isPending) {
+      void missionsActions.refreshMissions();
+      for (const mid of affectedMissionIds) {
+        void missionsActions.loadMissionDetail(mid);
+      }
+    }
+  },
 };
 
 export function useMissionsStore<S = MissionsState>(

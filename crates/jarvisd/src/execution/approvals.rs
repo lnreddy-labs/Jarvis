@@ -29,31 +29,42 @@ impl AgentRuntime {
             .decide_approval(approval_id, approved, note.clone())?
             .ok_or_else(|| anyhow!("approval `{approval_id}` not found or already decided"))?;
 
-        let correlation = self
-            .db
-            .get_run(&decided.run_id)
-            .ok()
-            .flatten()
+        let run = self.db.get_run(&decided.run_id).ok().flatten();
+        let mission_id = run
+            .as_ref()
+            .and_then(|r| r.mission_id.clone())
+            .or_else(|| {
+                self.db
+                    .get_thread(&decided.thread_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.mission_id)
+            });
+        let correlation = run
             .map(|r| CorrelationContext {
                 correlation_id: r.correlation_id,
                 hop_count: r.hop_count,
                 causation_event_id: None,
             })
             .unwrap_or_else(CorrelationContext::root);
-        let _ = self.bus.publish(BusEvent::new(
-            format!("approval.{}", decided.id),
-            EventKind::ApprovalDecided,
-            Some(decided.agent_id.clone()),
-            Some(decided.thread_id.clone()),
-            Some(decided.run_id.clone()),
-            correlation.clone(),
-            json!({
-                "approval_id": decided.id,
-                "approved": approved,
-                "tool_name": decided.tool_name,
-                "note": note,
-            }),
-        ));
+        let _ = self.bus.publish(
+            BusEvent::new(
+                format!("approval.{}", decided.id),
+                EventKind::ApprovalDecided,
+                Some(decided.agent_id.clone()),
+                Some(decided.thread_id.clone()),
+                Some(decided.run_id.clone()),
+                correlation.clone(),
+                json!({
+                    "approval": decided,
+                    "approval_id": decided.id,
+                    "approved": approved,
+                    "tool_name": decided.tool_name,
+                    "note": note,
+                }),
+            )
+            .with_mission_id(mission_id),
+        );
 
         let req = ApprovalDecisionRequest {
             approved,

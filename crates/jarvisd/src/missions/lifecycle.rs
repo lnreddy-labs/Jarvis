@@ -207,9 +207,19 @@ pub async fn create_mission(
         }
         None => {
             let default_mcps = rt.default_chat_mcp_names();
+            let thread_title = if title.starts_with("[Mission]")
+                || title.starts_with("[Swarm]")
+                || title.starts_with("Swarm:")
+            {
+                title.clone()
+            } else if req.mode == MissionMode::Swarm {
+                format!("[Swarm] {title}")
+            } else {
+                format!("[Mission] {title}")
+            };
             let created = rt.db.create_thread_with_options(
                 &owner_agent_id,
-                &title,
+                &thread_title,
                 CreateThreadOptions {
                     harness: None,
                     working_directory: working_directory.clone(),

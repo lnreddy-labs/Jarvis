@@ -2,7 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { jarvisClient } from "../lib/client";
 import type { ApprovalDecisionPayload } from "../lib/client";
 import { emitToast } from "../lib/toast";
-import type { SwarmRecord, TaskRecord, TodayBriefingResponse } from "../types/jarvis";
+import type {
+  ApprovalRecord,
+  SwarmRecord,
+  TaskRecord,
+  TodayBriefingResponse,
+} from "../types/jarvis";
 import { MarkdownBody } from "./MarkdownBody";
 import { DeliverableActions } from "./DeliverableActions";
 import "./TodayView.css";
@@ -17,6 +22,8 @@ export interface TodayViewProps {
   onOpenAutomations: () => void;
   onOpenQuickCommand: (initialMode?: "ask" | "capture") => void;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
+  onOpenApprovals?: () => void;
+  livePendingApprovals?: ApprovalRecord[];
   onTriggerAgent: (agentId: string) => Promise<void>;
 }
 
@@ -136,6 +143,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onOpenAutomations,
   onOpenQuickCommand,
   onDecideApproval,
+  onOpenApprovals,
+  livePendingApprovals,
   onTriggerAgent,
 }) => {
   const [data, setData] = useState<TodayBriefingResponse | null>(null);
@@ -276,7 +285,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const name = preferredName?.trim();
   const greeting = `${greetingFor(nowDate)}${name ? `, ${name}` : ""}`;
 
-  const approvals = data?.pending_approvals ?? [];
+  const approvals = livePendingApprovals ?? data?.pending_approvals ?? [];
   const clarifications = data?.pending_clarifications ?? [];
   const recentRuns = data?.recent_runs ?? [];
   const failedRuns = recentRuns.filter((r) => r.status === "failed").slice(0, 4);
@@ -379,41 +388,71 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   <section className="today-section today-attention">
                     <h2 className="today-section-title">Needs your attention</h2>
                     <ul className="today-list">
-                      {approvals.map((a) => {
-                        const busy = busyKeys.has(`approval:${a.id}`);
-                        return (
-                          <li key={a.id} className="today-row today-row-attn">
-                            <span className="today-dot today-dot-warn" aria-hidden="true" />
-                            <div className="today-row-main">
-                              <div className="today-row-title">
-                                Approve <code>{approvalLabel(a.tool_name)}</code>?
+                      {onOpenApprovals && approvals.length > 0 ? (
+                        <li className="today-row today-row-attn">
+                          <span className="today-dot today-dot-warn" aria-hidden="true" />
+                          <div className="today-row-main">
+                            <div className="today-row-title">
+                              {plural(approvals.length, "approval")} waiting for your decision
+                            </div>
+                            <div className="today-row-sub">
+                              Latest: <code>{approvalLabel(approvals[0].tool_name)}</code>
+                              {approvals[0].reason ? ` — ${approvals[0].reason}` : ""}
+                            </div>
+                          </div>
+                          <div className="today-row-actions">
+                            <button
+                              type="button"
+                              className="btn-primary btn-xs"
+                              onClick={onOpenApprovals}
+                            >
+                              Review in Activity →
+                            </button>
+                          </div>
+                        </li>
+                      ) : (
+                        approvals.map((a) => {
+                          const busy = busyKeys.has(`approval:${a.id}`);
+                          return (
+                            <li key={a.id} className="today-row today-row-attn">
+                              <span className="today-dot today-dot-warn" aria-hidden="true" />
+                              <div className="today-row-main">
+                                <div className="today-row-title">
+                                  Approve <code>{approvalLabel(a.tool_name)}</code>?
+                                </div>
+                                <div className="today-row-sub">
+                                  {a.reason || `Requested by ${a.agent_id}`}
+                                </div>
                               </div>
-                              <div className="today-row-sub">{a.reason || `Requested by ${a.agent_id}`}</div>
-                            </div>
-                            <div className="today-row-actions">
-                              <button
-                                type="button"
-                                className="btn-primary btn-xs"
-                                disabled={busy}
-                                onClick={() => void decide(a.id, true)}
-                              >
-                                Approve once
-                              </button>
-                              <button
-                                type="button"
-                                className="btn-secondary btn-xs"
-                                disabled={busy}
-                                onClick={() => void decide(a.id, false)}
-                              >
-                                Deny
-                              </button>
-                              <button type="button" className="btn-ghost btn-xs" onClick={() => onOpenThread(a.thread_id)}>
-                                Open
-                              </button>
-                            </div>
-                          </li>
-                        );
-                      })}
+                              <div className="today-row-actions">
+                                <button
+                                  type="button"
+                                  className="btn-primary btn-xs"
+                                  disabled={busy}
+                                  onClick={() => void decide(a.id, true)}
+                                >
+                                  Approve once
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-xs"
+                                  disabled={busy}
+                                  onClick={() => void decide(a.id, false)}
+                                >
+                                  Deny
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-xs"
+                                  onClick={() => onOpenThread(a.thread_id)}
+                                >
+                                  Open
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })
+                      )}
                       {clarifications.map((c) => (
                         <li key={c.id} className="today-row today-row-attn">
                           <span className="today-dot today-dot-warn" aria-hidden="true" />

@@ -111,8 +111,8 @@ export const Sidebar: React.FC = () => {
   const agentPickerRef = useRef<HTMLDivElement>(null);
 
   const sidebarThreads = useMemo(
-    () => getVisibleSidebarThreads(threads, swarms),
-    [threads, swarms]
+    () => getVisibleSidebarThreads(threads, swarms, missions),
+    [threads, swarms, missions]
   );
 
   const specialistAgents = useMemo(

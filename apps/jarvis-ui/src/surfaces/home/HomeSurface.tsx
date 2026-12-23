@@ -2,7 +2,7 @@ import React, { useMemo } from "react";
 import { DeliverableActions } from "../../components/DeliverableActions";
 import { TodayView } from "../../components/TodayView";
 import { emitToast } from "../../lib/toast";
-import { activityActions } from "../../state/activityStore";
+import { activityActions, useActivityStore } from "../../state/activityStore";
 import { chatActions } from "../../state/chatStore";
 import { useHomeStore } from "../../state/homeStore";
 import {
@@ -21,6 +21,11 @@ export const HomeSurface: React.FC = () => {
   const todayRevision = useHomeStore((s) => s.todayRevision);
   const homeVoiceOpen = useNavigationStore((s) => s.homeVoiceOpen);
   const { missions, deliverables } = useMissionsStore();
+  const approvals = useActivityStore((s) => s.approvals);
+  const livePendingApprovals = useMemo(
+    () => approvals.filter((a) => a.status === "pending"),
+    [approvals]
+  );
 
   const highlightedMissions = useMemo(
     () =>
@@ -182,6 +187,10 @@ export const HomeSurface: React.FC = () => {
         }
         onOpenQuickCommand={(mode) => navigationActions.openQuickCommand(mode ?? "ask")}
         onDecideApproval={activityActions.decideApproval}
+        onOpenApprovals={() =>
+          navigationActions.openSurface("activity", { subTab: "approvals" })
+        }
+        livePendingApprovals={livePendingApprovals}
         onTriggerAgent={chatActions.triggerAgent}
       />
 

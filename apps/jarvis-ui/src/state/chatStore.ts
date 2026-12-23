@@ -3,6 +3,7 @@ import type {
   AttachmentRecord,
   CreateMissionResponse,
   MessageRecord,
+  MissionRecord,
   NewThreadDefaults,
   PromoteThreadToMissionRequest,
   SwarmRecord,
@@ -40,17 +41,53 @@ function readNewThreadDefaults(): NewThreadDefaults {
 }
 
 export function isLegacyOrphanedSwarmWorkerThread(thread: ThreadRecord): boolean {
-  return thread.title.startsWith("[Swarm] ") && thread.title.includes(" · @");
+  const title = thread.title.trim();
+  return (
+    title.startsWith("[Swarm]") ||
+    title.startsWith("Swarm:") ||
+    title.startsWith("[Mission]")
+  );
 }
 
+/**
+ * Returns user-facing conversation threads for the Chat sidebar, hiding internal
+ * Swarm worker threads, dedicated Swarm coordinator threads, and autopilot Mission
+ * execution threads (which live under the Missions surface instead of polluting Chat).
+ * User-initiated chats promoted to a Mission (`agent_mode !== "autopilot"`) stay visible.
+ */
 export function getVisibleSidebarThreads(
   threads: ThreadRecord[],
-  swarms: SwarmRecord[]
+  swarms: SwarmRecord[],
+  missions?: MissionRecord[]
 ): ThreadRecord[] {
   const workerIds = new Set(swarms.flatMap((s) => s.workers.map((w) => w.thread_id)));
-  return threads.filter(
-    (t) => !workerIds.has(t.id) && !isLegacyOrphanedSwarmWorkerThread(t)
+  const swarmCoordinatorIds = new Set(
+    swarms.map((s) => s.coordinator_thread_id).filter((id): id is string => Boolean(id))
   );
+  const swarmMissionIds = new Set(
+    (missions ?? []).filter((m) => m.mode === "swarm").map((m) => m.id)
+  );
+  const internalMissionCoordinatorIds = new Set(
+    (missions ?? [])
+      .filter((m) => m.source !== "chat" && Boolean(m.coordinator_thread_id))
+      .map((m) => m.coordinator_thread_id as string)
+  );
+
+  return threads.filter((t) => {
+    if (workerIds.has(t.id)) return false;
+    if (isLegacyOrphanedSwarmWorkerThread(t)) return false;
+    // Internal mission/swarm threads spawned in autopilot mode belong in Missions, not Chat.
+    if (t.agent_mode === "autopilot" && (Boolean(t.mission_id) || swarmCoordinatorIds.has(t.id))) {
+      return false;
+    }
+    if (t.mission_id && swarmMissionIds.has(t.mission_id) && t.agent_mode === "autopilot") {
+      return false;
+    }
+    if (internalMissionCoordinatorIds.has(t.id) && t.agent_mode === "autopilot") {
+      return false;
+    }
+    return true;
+  });
 }
 
 export interface ChatState {
@@ -85,8 +122,9 @@ export const chatStore = createStore<ChatState>({
 
 export const chatActions = {
   syncThreadsWithSelectionFallback(nextThreads: ThreadRecord[], activeSwarms?: SwarmRecord[]) {
-    const swarmList = activeSwarms ?? missionsStore.getState().swarms;
-    const primaryPool = getVisibleSidebarThreads(nextThreads, swarmList);
+    const { swarms, missions } = missionsStore.getState();
+    const swarmList = activeSwarms ?? swarms;
+    const primaryPool = getVisibleSidebarThreads(nextThreads, swarmList, missions);
     const candidates = primaryPool.length > 0 ? primaryPool : nextThreads;
 
     chatStore.setState((prev) => {
