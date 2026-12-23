@@ -1,0 +1,1487 @@
+//! Phase 2 Mission Lifecycle Orchestration (`01-mission-schema.md` §3, §4).
+//!
+//! Owns:
+//! - Single-agent execution (`MissionMode::Single`) with tracked `mission_steps`, `MissionBudgetWatchdog`,
+//!   auto-deliverable synthesis on completion, and human-gate status synchronization.
+//! - Swarm execution (`MissionMode::Swarm`) linked atomically with `missions::swarm`.
+//! - `promote_thread`, `resume_mission`, `cancel_mission`, `fail_mission`, `complete_mission`, `delete_mission`.
+
+use crate::db::missions::{NewMissionParams, NewMissionStepParams};
+use crate::db::CreateThreadOptions;
+use crate::missions::budget::{
+    check_preflight_budget, spawn_mission_budget_watchdog, stop_mission_budget_watchdog,
+};
+use crate::missions::idempotency::{
+    check_mission_idempotency, format_conflict_error, record_mission_idempotency,
+    MissionIdempotencyOutcome,
+};
+use crate::missions::swarm as mission_swarm;
+use crate::state::{ActiveRunCancel, AgentRuntime, CancelReason};
+use anyhow::{anyhow, Result};
+use jarvis_core::{
+    AddSwarmWorkerRequest, AgentDefinition, BusEvent, CancelMissionRequest, CompleteMissionRequest,
+    CorrelationContext, CreateMissionDeliverableRequest, CreateMissionRequest,
+    CreateMissionResponse, DeliverableKind, DeliverableStatus, EventKind, FailMissionRequest,
+    MissionBudget, MissionMode, MissionRecord, MissionSource, MissionStatus, MissionStepKind,
+    MissionStepRecord, MissionStepStatus, PromoteThreadToMissionRequest, ResumeMissionRequest,
+    RunRecord, RunStatus, ThreadRecord, UpdateTaskRequest,
+};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{info, warn};
+
+/// Spawns an execution run bound directly to `mission_id` and optional `mission_step_id`,
+/// registering `ActiveRunCancel.mission_id` so Stage 2 `MissionBudgetWatchdog` and
+/// `cancel_mission` can abort the live Copilot SDK session cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_mission_run(
+    rt: &Arc<AgentRuntime>,
+    agent: AgentDefinition,
+    thread: ThreadRecord,
+    mission_id: &str,
+    mission_step_id: Option<&str>,
+    prompt: String,
+    dry_run: bool,
+    trigger_source: String,
+    correlation: CorrelationContext,
+    append_user_message: bool,
+) -> Result<RunRecord> {
+    if append_user_message {
+        let user_msg = rt.db.append_message_full(
+            &thread.id,
+            "user",
+            &prompt,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )?;
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("thread.{}.message", thread.id),
+                EventKind::MessagePosted,
+                Some(agent.meta.id.clone()),
+                Some(thread.id.clone()),
+                None,
+                correlation.clone(),
+                json!({ "message": user_msg }),
+            )
+            .with_mission_id(Some(mission_id.to_string())),
+        );
+    }
+
+    let run = rt.db.create_run_for_mission(
+        &agent.meta.id,
+        &thread.id,
+        Some(mission_id),
+        mission_step_id,
+        &correlation.correlation_id,
+        &trigger_source,
+        dry_run,
+        correlation.hop_count,
+    )?;
+
+    let (cancel_tx, cancel_rx) = watch::channel::<Option<CancelReason>>(None);
+    if let Ok(mut guard) = rt.active_cancels.write() {
+        guard.insert(
+            run.id.clone(),
+            ActiveRunCancel {
+                thread_id: thread.id.clone(),
+                mission_id: Some(mission_id.to_string()),
+                session_id: thread.harness_session_id.clone(),
+                cancel_tx,
+            },
+        );
+    }
+
+    let rt_task = Arc::clone(rt);
+    let run_for_task = run.clone();
+    tokio::spawn(async move {
+        rt_task
+            .execute_started_run(
+                agent,
+                thread,
+                run_for_task,
+                prompt,
+                Vec::new(),
+                dry_run,
+                trigger_source,
+                correlation,
+                cancel_rx,
+            )
+            .await;
+    });
+
+    Ok(run)
+}
+
+/// Full Phase 2 `create_mission`:
+/// 1. Validates goal & enforces atomic idempotency (SHA-256 payload match -> replay; mismatch -> conflict).
+/// 2. Resolves owner specialist, budget defaults, autonomy tier, and coordinator thread.
+/// 3. In `MissionMode::Swarm`, creates and links the backing `swarms` row atomically.
+/// 4. Persists `missions` + `idempotency_records` + linked `tasks` + `mission_events(created)`.
+/// 5. If `auto_start == true`, runs Stage 1 pre-flight budget check, starts Stage 2
+///    `MissionBudgetWatchdog`, and launches `single` or `swarm` execution!
+pub async fn create_mission(
+    rt: &Arc<AgentRuntime>,
+    req: CreateMissionRequest,
+    idempotency_header: Option<&str>,
+) -> Result<CreateMissionResponse> {
+    let goal = req.goal.trim().to_string();
+    if goal.is_empty() {
+        return Err(anyhow!("mission `goal` cannot be empty"));
+    }
+
+    // 1. Idempotency check (SHA-256 payload conflict detection + replay)
+    let idempotency_new: Option<(String, String)> =
+        match check_mission_idempotency(&rt.db, &req, idempotency_header)? {
+            Some(MissionIdempotencyOutcome::Replay { mission }) => {
+                return Ok(CreateMissionResponse {
+                    mission,
+                    deduplicated: true,
+                });
+            }
+            Some(MissionIdempotencyOutcome::Conflict {
+                key,
+                existing_mission_id,
+            }) => {
+                return Err(format_conflict_error(&key, &existing_mission_id));
+            }
+            Some(MissionIdempotencyOutcome::New { key, request_hash }) => Some((key, request_hash)),
+            None => None,
+        };
+
+    let owner_agent_id = req
+        .owner_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("jarvis")
+        .to_string();
+
+    let owner_agent = rt.get_agent(&owner_agent_id).ok();
+    let guardrails = rt.guardrails_config();
+    let resolved_budget: MissionBudget = req.budget.clone().unwrap_or_else(|| {
+        owner_agent
+            .as_ref()
+            .and_then(|a| a.meta.default_budget.as_ref())
+            .map(|d| d.to_mission_budget(&guardrails.default_mission_budget))
+            .unwrap_or_else(|| guardrails.default_mission_budget.clone())
+    });
+
+    let autonomy_tier = req.autonomy_tier.unwrap_or_else(|| {
+        owner_agent
+            .as_ref()
+            .map(|a| a.resolved_autonomy_tier())
+            .unwrap_or_default()
+    });
+
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::db::derive_thread_title_from_prompt(&goal));
+
+    let working_directory = req
+        .working_directory
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| Some(rt.current_default_working_directory()));
+
+    // Reuse or create coordinator thread
+    let coordinator_thread_id = match req
+        .coordinator_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tid) => {
+            if rt.db.get_thread(tid)?.is_none() {
+                return Err(anyhow!("coordinator thread `{tid}` not found"));
+            }
+            Some(tid.to_string())
+        }
+        None => {
+            let default_mcps = rt.default_chat_mcp_names();
+            let created = rt.db.create_thread_with_options(
+                &owner_agent_id,
+                &title,
+                CreateThreadOptions {
+                    harness: None,
+                    working_directory: working_directory.clone(),
+                    permission_mode: Some(match autonomy_tier {
+                        jarvis_core::AutonomyTier::Execute => "allow-all".to_string(),
+                        _ => "manual".to_string(),
+                    }),
+                    agent_mode: Some("autopilot".to_string()),
+                    enabled_mcp_servers: None,
+                    model: req.model.clone(),
+                },
+                working_directory.as_deref(),
+                &default_mcps,
+            )?;
+            Some(created.id)
+        }
+    };
+
+    // For swarm mode, create the backing `swarms` row before `create_mission` so `create_mission`
+    // atomically links BOTH `missions.swarm_id` and `swarms.mission_id`!
+    let swarm_id = if req.mode == MissionMode::Swarm {
+        let swarm = rt.db.create_swarm(
+            &title,
+            &goal,
+            coordinator_thread_id.as_deref(),
+            working_directory.as_deref(),
+        )?;
+        let init_msg = rt
+            .db
+            .post_swarm_message(&swarm.id, "user", &[], &goal, "brief")?;
+        let _ = rt.db.set_swarm_coordinator_seen_seq(&swarm.id, init_msg.seq);
+        let _ = rt.bus.publish(BusEvent::new(
+            format!("swarm.{}.created", swarm.id),
+            EventKind::SwarmCreated,
+            None,
+            swarm.coordinator_thread_id.clone(),
+            None,
+            CorrelationContext::root(),
+            json!({ "swarm": swarm }),
+        ));
+        Some(swarm.id)
+    } else {
+        None
+    };
+
+    let correlation = CorrelationContext::root();
+    let effective_key = idempotency_new.as_ref().map(|(k, _)| k.clone());
+
+    // Start in `Queued` first; if `auto_start` is true we transition cleanly `Queued -> Running`
+    // after Stage 1 pre-flight passes (strictly respecting the state machine).
+    let mut mission = rt.db.create_mission(NewMissionParams {
+        title,
+        goal: goal.clone(),
+        mode: req.mode,
+        status: MissionStatus::Queued,
+        source: req.source.unwrap_or(MissionSource::Chat),
+        source_ref: req.source_ref,
+        idempotency_key: effective_key,
+        owner_agent_id: owner_agent_id.clone(),
+        coordinator_thread_id: coordinator_thread_id.clone(),
+        swarm_id,
+        working_directory,
+        model: req.model,
+        autonomy_tier,
+        priority: req.priority.unwrap_or_else(|| "normal".to_string()),
+        budget: resolved_budget,
+        correlation_id: correlation.correlation_id.clone(),
+        metadata: req.metadata,
+    })?;
+
+    if let Some((ref key, ref request_hash)) = idempotency_new {
+        let _ = record_mission_idempotency(
+            &rt.db,
+            key,
+            &mission.id,
+            request_hash,
+            guardrails.idempotency_ttl_secs,
+        );
+    }
+
+    for task_id in &req.task_ids {
+        let _ = rt.db.update_task(
+            task_id,
+            &UpdateTaskRequest {
+                mission_id: Some(mission.id.clone()),
+                ..Default::default()
+            },
+        );
+    }
+
+    let _ = rt.db.append_mission_event(
+        &mission.id,
+        "created",
+        "user",
+        None,
+        Some(mission.status),
+        None,
+        None,
+        &format!(
+            "Mission `{}` created ({})",
+            mission.title,
+            mission.mode.as_str()
+        ),
+        json!({ "mode": mission.mode, "owner_agent_id": owner_agent_id }),
+    );
+
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            format!("mission.{}.created", mission.id),
+            EventKind::MissionCreated,
+            Some(mission.owner_agent_id.clone()),
+            mission.coordinator_thread_id.clone(),
+            None,
+            correlation.clone(),
+            json!({ "mission": mission }),
+        )
+        .with_mission_id(Some(mission.id.clone())),
+    );
+
+    if req.auto_start {
+        mission = start_or_dispatch_mission(
+            rt,
+            mission,
+            req.workers,
+            false,
+            None,
+            false,
+        )
+        .await?;
+    }
+
+    Ok(CreateMissionResponse {
+        mission,
+        deduplicated: false,
+    })
+}
+
+/// Promotes an existing chat thread into a tracked `single` or `swarm` Mission, preserving
+/// message history and linking `threads.mission_id` to the newly created Mission.
+pub async fn promote_thread(
+    rt: &Arc<AgentRuntime>,
+    thread_id: &str,
+    req: PromoteThreadToMissionRequest,
+) -> Result<CreateMissionResponse> {
+    let thread = rt
+        .db
+        .get_thread(thread_id)?
+        .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
+
+    if let Some(ref existing_mid) = thread.mission_id {
+        if let Some(existing) = rt.db.get_mission(existing_mid)? {
+            if !existing.status.is_terminal() {
+                return Ok(CreateMissionResponse {
+                    mission: existing,
+                    deduplicated: true,
+                });
+            }
+        }
+    }
+
+    let goal = req
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            rt.db
+                .get_latest_user_prompt_for_thread(thread_id)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_else(|| thread.title.clone());
+
+    create_mission(
+        rt,
+        CreateMissionRequest {
+            title: req.title.or_else(|| Some(thread.title.clone())),
+            goal,
+            mode: req.mode,
+            source: Some(MissionSource::Chat),
+            source_ref: Some(format!("thread:{thread_id}")),
+            idempotency_key: None,
+            owner_agent_id: req.owner_agent_id.or(Some(thread.agent_id)),
+            coordinator_thread_id: Some(thread.id),
+            working_directory: thread.working_directory,
+            model: thread.model,
+            autonomy_tier: None,
+            priority: None,
+            budget: req.budget,
+            workers: req.workers,
+            task_ids: Vec::new(),
+            auto_start: req.auto_start,
+            metadata: json!({ "promoted_from_thread": thread_id }),
+        },
+        None,
+    )
+    .await
+}
+
+/// Resumes a `queued`, `paused_budget`, or `interrupted` Mission:
+/// - `paused_budget` strictly requires `budget_override` satisfying `satisfies_breach_override`.
+/// - Runs Stage 1 pre-flight budget check before transitioning to `Running`.
+/// - Launches Stage 2 `MissionBudgetWatchdog` and resumes `single` or `swarm` execution.
+pub async fn resume_mission(
+    rt: &Arc<AgentRuntime>,
+    mission_id: &str,
+    req: ResumeMissionRequest,
+) -> Result<MissionRecord> {
+    let current = rt
+        .db
+        .get_mission(mission_id)?
+        .ok_or_else(|| anyhow!("mission `{mission_id}` not found"))?;
+
+    if !current.status.is_resumable() {
+        return Err(anyhow!(
+            "mission `{mission_id}` in status `{}` cannot be resumed",
+            current.status.as_str()
+        ));
+    }
+
+    if current.status == MissionStatus::PausedBudget {
+        let Some(ref override_budget) = req.budget_override else {
+            return Err(anyhow!(
+                "resuming a `paused_budget` mission requires `budget_override` raising the breached dimension"
+            ));
+        };
+        if let Some(ref breach) = current.budget_breach {
+            if !override_budget.satisfies_breach_override(breach) {
+                return Err(anyhow!(
+                    "provided `budget_override` does not strictly raise breached dimension `{}`",
+                    crate::missions::budget::dimension_label(breach.dimension)
+                ));
+            }
+        }
+        let _ = rt.db.update_mission_fields(
+            mission_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(override_budget),
+            None,
+            None,
+            None,
+        )?;
+        let _ = rt.db.append_mission_event(
+            mission_id,
+            "budget_override",
+            "user",
+            Some(current.status),
+            None,
+            None,
+            None,
+            "Mission budget raised for resume",
+            json!({ "budget": override_budget }),
+        );
+    } else if let Some(ref override_budget) = req.budget_override {
+        let _ = rt.db.update_mission_fields(
+            mission_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(override_budget),
+            None,
+            None,
+            None,
+        )?;
+    }
+
+    let refreshed = rt
+        .db
+        .get_mission(mission_id)?
+        .ok_or_else(|| anyhow!("mission `{mission_id}` disappeared"))?;
+
+    start_or_dispatch_mission(
+        rt,
+        refreshed,
+        Vec::new(),
+        true,
+        req.instruction,
+        req.retry_interrupted_steps,
+    )
+    .await
+}
+
+/// Transitions a `queued` / `paused_budget` / `interrupted` mission to `Running` after passing
+/// Stage 1 pre-flight budget check, spawns the Stage 2 `MissionBudgetWatchdog`, and launches
+/// either `MissionMode::Single` or `MissionMode::Swarm` execution.
+async fn start_or_dispatch_mission(
+    rt: &Arc<AgentRuntime>,
+    mission: MissionRecord,
+    initial_workers: Vec<AddSwarmWorkerRequest>,
+    is_resume: bool,
+    resume_instruction: Option<String>,
+    retry_interrupted_steps: bool,
+) -> Result<MissionRecord> {
+    // Stage 1 Pre-Flight Gate
+    check_preflight_budget(rt, &mission.id).await?;
+
+    let (prev, running) = rt.db.transition_mission_status(
+        &mission.id,
+        MissionStatus::Running,
+        Some(None),
+        Some(None),
+        None,
+        None,
+    )?;
+
+    let event_kind = if is_resume { "resumed" } else { "started" };
+    let event_summary = if is_resume {
+        resume_instruction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Mission resumed")
+    } else {
+        "Mission started"
+    };
+    let _ = rt.db.append_mission_event(
+        &running.id,
+        event_kind,
+        "user",
+        Some(prev),
+        Some(MissionStatus::Running),
+        None,
+        None,
+        event_summary,
+        json!({ "retry_interrupted_steps": retry_interrupted_steps }),
+    );
+    emit_mission_updated(rt, &running, Some(prev), event_summary);
+
+    // Spawn Stage 2 Live MissionBudgetWatchdog
+    spawn_mission_budget_watchdog(Arc::clone(rt), running.id.clone());
+
+    match running.mode {
+        MissionMode::Single => {
+            if let Err(err) = launch_single_mission_turn(
+                rt,
+                &running,
+                is_resume,
+                resume_instruction.as_deref(),
+            )
+            .await
+            {
+                // Fail mission cleanly if owner agent/thread resolution fails at launch time
+                let msg = format!("Failed to start mission run: {err}");
+                stop_mission_budget_watchdog(rt, &running.id);
+                if let Ok((p, failed)) = rt.db.transition_mission_status(
+                    &running.id,
+                    MissionStatus::Failed,
+                    None,
+                    None,
+                    None,
+                    Some(&msg),
+                ) {
+                    let _ = rt.db.append_mission_event(
+                        &running.id,
+                        "status_changed",
+                        "system",
+                        Some(p),
+                        Some(MissionStatus::Failed),
+                        None,
+                        None,
+                        &msg,
+                        json!({}),
+                    );
+                    emit_mission_updated(rt, &failed, Some(p), &msg);
+                    return Ok(failed);
+                }
+                return Err(err);
+            }
+        }
+        MissionMode::Swarm => {
+            launch_swarm_mission(
+                rt,
+                &running,
+                initial_workers,
+                is_resume,
+                resume_instruction.as_deref(),
+                retry_interrupted_steps,
+            )
+            .await?;
+        }
+    }
+
+    rt.db
+        .get_mission(&running.id)?
+        .ok_or_else(|| anyhow!("mission `{}` disappeared after launch", running.id))
+}
+
+async fn launch_single_mission_turn(
+    rt: &Arc<AgentRuntime>,
+    mission: &MissionRecord,
+    is_resume: bool,
+    resume_instruction: Option<&str>,
+) -> Result<MissionStepRecord> {
+    let agent = rt
+        .get_agent(&mission.owner_agent_id)
+        .or_else(|_| rt.get_agent("jarvis"))?;
+    let coord_tid = mission
+        .coordinator_thread_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("mission `{}` has no coordinator_thread_id", mission.id))?;
+    let thread = rt
+        .db
+        .get_thread(coord_tid)?
+        .ok_or_else(|| anyhow!("coordinator thread `{coord_tid}` not found"))?;
+
+    let existing_steps = rt.db.list_mission_steps(&mission.id).unwrap_or_default();
+    let next_index = existing_steps
+        .iter()
+        .map(|s| s.step_index)
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    let step_title = if is_resume {
+        format!("Resume execution (step {next_index})")
+    } else {
+        format!("Execute mission: {}", mission.title)
+    };
+
+    let step = rt.db.create_mission_step(NewMissionStepParams {
+        mission_id: mission.id.clone(),
+        step_index: next_index,
+        step_kind: MissionStepKind::Turn,
+        title: step_title,
+        agent_id: agent.meta.id.clone(),
+        archetype: agent.meta.archetype,
+        roster_name: None,
+        status: MissionStepStatus::Running,
+        thread_id: Some(thread.id.clone()),
+        run_id: None,
+        swarm_worker_id: None,
+        model: mission.model.clone().or_else(|| agent.meta.model.clone()),
+    })?;
+
+    let prompt = if is_resume {
+        build_single_resume_prompt(rt, mission, resume_instruction)
+    } else {
+        format!(
+            "[Mission `{}` (id: `{}`)]\nGoal: {}\n\nComplete the mission goal and deliver a clear, self-contained summary of your findings or results.",
+            mission.title, mission.id, mission.goal
+        )
+    };
+
+    let correlation = CorrelationContext {
+        correlation_id: mission.correlation_id.clone(),
+        hop_count: 0,
+        causation_event_id: None,
+    };
+
+    let run = spawn_mission_run(
+        rt,
+        agent.clone(),
+        thread.clone(),
+        &mission.id,
+        Some(&step.id),
+        prompt,
+        false,
+        if is_resume {
+            "mission_resume".to_string()
+        } else {
+            "mission".to_string()
+        },
+        correlation.clone(),
+        !is_resume,
+    )?;
+
+    let updated_step = rt
+        .db
+        .update_mission_step(
+            &step.id,
+            Some(MissionStepStatus::Running),
+            Some(&run.id),
+            0,
+            None,
+            None,
+        )?
+        .unwrap_or(step);
+
+    emit_mission_step_updated(rt, &mission.id, &updated_step, &mission.correlation_id);
+
+    // Spawn completion watcher for this single-mode mission run
+    let rt_watch = Arc::clone(rt);
+    let mission_id = mission.id.clone();
+    let step_id = updated_step.id.clone();
+    let run_id = run.id.clone();
+    let thread_id = thread.id.clone();
+    let agent_id = agent.meta.id.clone();
+    let run_started_at = run.started_at;
+    let mission_title = mission.title.clone();
+    let corr_id = mission.correlation_id.clone();
+
+    tokio::spawn(async move {
+        let mut bus_rx = rt_watch.bus.subscribe();
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut last_step_status = MissionStepStatus::Running;
+
+        let final_run = loop {
+            if let Ok(Some(r)) = rt_watch.db.get_run(&run_id) {
+                match r.status {
+                    RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Canceled
+                    | RunStatus::Interrupted => break r,
+                    RunStatus::WaitingApproval if last_step_status != MissionStepStatus::WaitingApproval => {
+                        last_step_status = MissionStepStatus::WaitingApproval;
+                        if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                            &step_id,
+                            Some(MissionStepStatus::WaitingApproval),
+                            None,
+                            0,
+                            Some("Waiting for approval"),
+                            None,
+                        ) {
+                            emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                        }
+                    }
+                    RunStatus::WaitingInput if last_step_status != MissionStepStatus::WaitingInput => {
+                        last_step_status = MissionStepStatus::WaitingInput;
+                        if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                            &step_id,
+                            Some(MissionStepStatus::WaitingInput),
+                            None,
+                            0,
+                            Some("Waiting for user input"),
+                            None,
+                        ) {
+                            emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                        }
+                    }
+                    RunStatus::Running if last_step_status != MissionStepStatus::Running => {
+                        last_step_status = MissionStepStatus::Running;
+                        if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                            &step_id,
+                            Some(MissionStepStatus::Running),
+                            None,
+                            0,
+                            None,
+                            None,
+                        ) {
+                            emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                return;
+            }
+
+            tokio::select! {
+                ev = bus_rx.recv() => {
+                    if let Ok(event) = ev {
+                        if event.run_id.as_deref() == Some(run_id.as_str())
+                            && matches!(
+                                event.kind,
+                                EventKind::AgentRunCompleted
+                                    | EventKind::AgentRunFailed
+                                    | EventKind::AgentRunCanceled
+                                    | EventKind::ApprovalRequested
+                                    | EventKind::ApprovalDecided
+                                    | EventKind::ClarificationRequested
+                                    | EventKind::ClarificationAnswered
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                }
+                _ = interval.tick() => {}
+            }
+        };
+
+        let Some(current_mission) = rt_watch.db.get_mission(&mission_id).ok().flatten() else {
+            return;
+        };
+        let _ = rt_watch.db.recompute_mission_usage(&mission_id);
+
+        match final_run.status {
+            RunStatus::Completed => {
+                let assistant_output = rt_watch
+                    .latest_assistant_message_since(&thread_id, Some(run_started_at))
+                    .map(|m| m.content)
+                    .unwrap_or_default();
+                let summary = if assistant_output.trim().is_empty() {
+                    "Mission completed.".to_string()
+                } else {
+                    truncate_chars(&assistant_output, 400)
+                };
+
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(MissionStepStatus::Completed),
+                    None,
+                    0,
+                    Some(&summary),
+                    None,
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+
+                // Auto-record a final MarkdownReport deliverable when substantive output was produced
+                if assistant_output.trim().chars().count() >= 40 {
+                    let already_has_step_del = rt_watch
+                        .db
+                        .list_mission_deliverables(&crate::db::missions::DeliverableListFilter {
+                            mission_id: Some(mission_id.clone()),
+                            ..Default::default()
+                        })
+                        .map(|list| {
+                            list.iter()
+                                .any(|d| d.step_id.as_deref() == Some(step_id.as_str()))
+                        })
+                        .unwrap_or(false);
+                    if !already_has_step_del {
+                        if let Ok(del) = rt_watch.db.create_mission_deliverable(
+                            &mission_id,
+                            &CreateMissionDeliverableRequest {
+                                step_id: Some(step_id.clone()),
+                                run_id: Some(run_id.clone()),
+                                thread_id: Some(thread_id.clone()),
+                                agent_id: Some(agent_id.clone()),
+                                kind: DeliverableKind::MarkdownReport,
+                                title: format!("{mission_title} — Summary"),
+                                summary: Some(summary.clone()),
+                                content: Some(assistant_output.clone()),
+                                file_path: None,
+                                uri: None,
+                                mime_type: Some("text/markdown".to_string()),
+                                status: Some(DeliverableStatus::Ready),
+                                metadata: json!({ "auto_captured": true }),
+                            },
+                        ) {
+                            let _ = rt_watch.bus.publish(
+                                BusEvent::new(
+                                    format!("mission.{mission_id}.deliverable"),
+                                    EventKind::MissionDeliverableCreated,
+                                    del.agent_id.clone(),
+                                    del.thread_id.clone(),
+                                    del.run_id.clone(),
+                                    CorrelationContext {
+                                        correlation_id: corr_id.clone(),
+                                        hop_count: 0,
+                                        causation_event_id: None,
+                                    },
+                                    json!({ "mission_id": mission_id, "deliverable": del }),
+                                )
+                                .with_mission_id(Some(mission_id.clone())),
+                            );
+                        }
+                    }
+                }
+
+                // Only transition mission to Completed if it is still active (not paused_budget/canceled)
+                if current_mission.status.is_active() {
+                    stop_mission_budget_watchdog(&rt_watch, &mission_id);
+                    if let Ok((prev, completed)) = rt_watch.db.transition_mission_status(
+                        &mission_id,
+                        MissionStatus::Completed,
+                        Some(None),
+                        None,
+                        Some(&summary),
+                        None,
+                    ) {
+                        let _ = rt_watch.db.append_mission_event(
+                            &mission_id,
+                            "status_changed",
+                            &agent_id,
+                            Some(prev),
+                            Some(MissionStatus::Completed),
+                            Some(&run_id),
+                            Some(&step_id),
+                            &summary,
+                            json!({}),
+                        );
+                        emit_mission_updated(&rt_watch, &completed, Some(prev), &summary);
+                    }
+                }
+            }
+            RunStatus::Failed => {
+                let err_msg = final_run
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Mission run failed.".to_string());
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(MissionStepStatus::Failed),
+                    None,
+                    0,
+                    None,
+                    Some(&err_msg),
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+                if current_mission.status.is_active() {
+                    stop_mission_budget_watchdog(&rt_watch, &mission_id);
+                    if let Ok((prev, failed)) = rt_watch.db.transition_mission_status(
+                        &mission_id,
+                        MissionStatus::Failed,
+                        None,
+                        None,
+                        None,
+                        Some(&err_msg),
+                    ) {
+                        let _ = rt_watch.db.append_mission_event(
+                            &mission_id,
+                            "status_changed",
+                            &agent_id,
+                            Some(prev),
+                            Some(MissionStatus::Failed),
+                            Some(&run_id),
+                            Some(&step_id),
+                            &err_msg,
+                            json!({}),
+                        );
+                        emit_mission_updated(&rt_watch, &failed, Some(prev), &err_msg);
+                    }
+                }
+            }
+            RunStatus::Canceled => {
+                // Respect `paused_budget` if watchdog already paused the mission
+                let target_step = if current_mission.status == MissionStatus::PausedBudget {
+                    MissionStepStatus::PausedBudget
+                } else {
+                    MissionStepStatus::Canceled
+                };
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(target_step),
+                    None,
+                    0,
+                    final_run.error.as_deref(),
+                    None,
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+                if current_mission.status.is_active() {
+                    stop_mission_budget_watchdog(&rt_watch, &mission_id);
+                    let note = final_run
+                        .error
+                        .unwrap_or_else(|| "Mission run canceled.".to_string());
+                    if let Ok((prev, canceled)) = rt_watch.db.transition_mission_status(
+                        &mission_id,
+                        MissionStatus::Canceled,
+                        Some(Some(&note)),
+                        None,
+                        None,
+                        Some(&note),
+                    ) {
+                        let _ = rt_watch.db.append_mission_event(
+                            &mission_id,
+                            "canceled",
+                            "system",
+                            Some(prev),
+                            Some(MissionStatus::Canceled),
+                            Some(&run_id),
+                            Some(&step_id),
+                            &note,
+                            json!({}),
+                        );
+                        emit_mission_updated(&rt_watch, &canceled, Some(prev), &note);
+                    }
+                }
+            }
+            RunStatus::Interrupted => {
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(MissionStepStatus::Interrupted),
+                    None,
+                    0,
+                    Some("Interrupted"),
+                    None,
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+            }
+            _ => {}
+        }
+    });
+
+    Ok(updated_step)
+}
+
+async fn launch_swarm_mission(
+    rt: &Arc<AgentRuntime>,
+    mission: &MissionRecord,
+    initial_workers: Vec<AddSwarmWorkerRequest>,
+    is_resume: bool,
+    resume_instruction: Option<&str>,
+    retry_interrupted_steps: bool,
+) -> Result<()> {
+    let swarm_id = match mission.swarm_id.clone() {
+        Some(sid) => sid,
+        None => {
+            // Defensive: create and link a swarm if missing
+            let swarm = rt.db.create_swarm(
+                &mission.title,
+                &mission.goal,
+                mission.coordinator_thread_id.as_deref(),
+                mission.working_directory.as_deref(),
+            )?;
+            let _ = rt.db.update_mission_fields(
+                &mission.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&swarm.id),
+            )?;
+            swarm.id
+        }
+    };
+
+    if is_resume {
+        let _ = rt.db.update_swarm_status(&swarm_id, "active");
+        if retry_interrupted_steps {
+            if let Ok(workers) = rt.db.list_swarm_workers(&swarm_id) {
+                for w in workers {
+                    if w.status == "stopped" || w.status == "error" {
+                        let _ = rt.db.update_swarm_worker_state(
+                            &w.id,
+                            Some("waiting"),
+                            Some(None),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            if let Ok(steps) = rt.db.list_mission_steps(&mission.id) {
+                for s in steps {
+                    if matches!(
+                        s.status,
+                        MissionStepStatus::Interrupted | MissionStepStatus::PausedBudget
+                    ) {
+                        let _ = rt.db.update_mission_step(
+                            &s.id,
+                            Some(MissionStepStatus::Pending),
+                            None,
+                            0,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        let msg = match resume_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(instr) => format!("@coordinator [resumed] Mission resumed: {instr}"),
+            None => "@coordinator [resumed] Mission resumed. Review roster state and continue remaining work without duplicating completed slices.".to_string(),
+        };
+        let _ = mission_swarm::post_board_message(rt, &swarm_id, "user", &msg, "user_steer").await;
+        return Ok(());
+    }
+
+    // Fresh swarm mission launch: add any initial workers (honoring EffectiveCapabilitySpec + worker cap)
+    let had_initial_workers = !initial_workers.is_empty();
+    for worker_req in initial_workers {
+        if let Err(err) = mission_swarm::add_worker(rt, &swarm_id, worker_req).await {
+            warn!(mission_id = %mission.id, swarm_id = %swarm_id, %err, "Failed adding initial swarm worker");
+        }
+    }
+
+    // If no initial workers were specified, launch coordinator planning turn linked to this mission
+    if !had_initial_workers {
+        if let (Some(swarm), Some(coord_tid)) = (
+            rt.db.get_swarm(&swarm_id)?,
+            mission.coordinator_thread_id.as_deref(),
+        ) {
+            if let (Ok(agent), Ok(Some(thread))) = (
+                rt.get_agent(&mission.owner_agent_id)
+                    .or_else(|_| rt.get_agent("jarvis")),
+                rt.db.get_thread(coord_tid),
+            ) {
+                let prompt = mission_swarm::build_coordinator_prompt(rt, &swarm);
+                let step = rt.db.create_mission_step(NewMissionStepParams {
+                    mission_id: mission.id.clone(),
+                    step_index: 1,
+                    step_kind: MissionStepKind::Plan,
+                    title: format!("Coordinate swarm: {}", mission.title),
+                    agent_id: agent.meta.id.clone(),
+                    archetype: agent.meta.archetype,
+                    roster_name: Some("coordinator".to_string()),
+                    status: MissionStepStatus::Running,
+                    thread_id: Some(thread.id.clone()),
+                    run_id: None,
+                    swarm_worker_id: None,
+                    model: mission.model.clone(),
+                })?;
+                let corr = CorrelationContext {
+                    correlation_id: mission.correlation_id.clone(),
+                    hop_count: 0,
+                    causation_event_id: None,
+                };
+                if let Ok(run) = spawn_mission_run(
+                    rt,
+                    agent,
+                    thread,
+                    &mission.id,
+                    Some(&step.id),
+                    prompt,
+                    false,
+                    "swarm_coordinator".to_string(),
+                    corr,
+                    true,
+                ) {
+                    let _ = rt.db.update_mission_step(
+                        &step.id,
+                        Some(MissionStepStatus::Running),
+                        Some(&run.id),
+                        0,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn cancel_mission(
+    rt: &Arc<AgentRuntime>,
+    mission_id: &str,
+    req: CancelMissionRequest,
+) -> Result<MissionRecord> {
+    let note = req
+        .reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Canceled by user.".to_string());
+
+    stop_mission_budget_watchdog(rt, mission_id);
+
+    let canceled_runs = rt.cancel_mission_runs(mission_id, CancelReason::UserCanceled(note.clone()));
+    for (run_id, sid) in &canceled_runs {
+        rt.clear_pending_for_run(run_id);
+        if let Some(session_id) = sid {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                rt.harness.cancel_session(session_id, None),
+            )
+            .await;
+        }
+    }
+
+    let (prev, updated) = rt.db.transition_mission_status(
+        mission_id,
+        MissionStatus::Canceled,
+        Some(Some(&note)),
+        None,
+        None,
+        Some(&note),
+    )?;
+
+    // Cancel any non-terminal mission steps
+    if let Ok(steps) = rt.db.list_mission_steps(mission_id) {
+        for step in steps {
+            if !matches!(
+                step.status,
+                MissionStepStatus::Completed
+                    | MissionStepStatus::Failed
+                    | MissionStepStatus::Canceled
+            ) {
+                let _ = rt.db.update_mission_step(
+                    &step.id,
+                    Some(MissionStepStatus::Canceled),
+                    None,
+                    0,
+                    Some(&note),
+                    None,
+                );
+            }
+        }
+    }
+
+    if let Some(ref sid) = updated.swarm_id {
+        let _ = mission_swarm::stop_swarm(rt, sid, Some(&note), Some("paused")).await;
+    }
+
+    let _ = rt.db.append_mission_event(
+        mission_id,
+        "canceled",
+        "user",
+        Some(prev),
+        Some(MissionStatus::Canceled),
+        None,
+        None,
+        &note,
+        json!({ "canceled_runs": canceled_runs.len() }),
+    );
+    emit_mission_updated(rt, &updated, Some(prev), &note);
+    info!(mission_id = %mission_id, canceled_runs = canceled_runs.len(), "Mission canceled");
+    Ok(updated)
+}
+
+pub async fn fail_mission(
+    rt: &Arc<AgentRuntime>,
+    mission_id: &str,
+    req: FailMissionRequest,
+) -> Result<MissionRecord> {
+    let reason = req
+        .reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Marked failed by user.".to_string());
+
+    stop_mission_budget_watchdog(rt, mission_id);
+
+    let canceled_runs =
+        rt.cancel_mission_runs(mission_id, CancelReason::UserCanceled(reason.clone()));
+    for (run_id, sid) in &canceled_runs {
+        rt.clear_pending_for_run(run_id);
+        if let Some(session_id) = sid {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                rt.harness.cancel_session(session_id, None),
+            )
+            .await;
+        }
+    }
+
+    let (prev, updated) = rt.db.transition_mission_status(
+        mission_id,
+        MissionStatus::Failed,
+        Some(Some(&reason)),
+        None,
+        None,
+        Some(&reason),
+    )?;
+
+    if let Ok(steps) = rt.db.list_mission_steps(mission_id) {
+        for step in steps {
+            if !matches!(
+                step.status,
+                MissionStepStatus::Completed
+                    | MissionStepStatus::Failed
+                    | MissionStepStatus::Canceled
+            ) {
+                let _ = rt.db.update_mission_step(
+                    &step.id,
+                    Some(MissionStepStatus::Failed),
+                    None,
+                    0,
+                    None,
+                    Some(&reason),
+                );
+            }
+        }
+    }
+
+    if let Some(ref sid) = updated.swarm_id {
+        let _ = mission_swarm::stop_swarm(rt, sid, Some(&reason), Some("failed")).await;
+    }
+
+    let _ = rt.db.append_mission_event(
+        mission_id,
+        "status_changed",
+        "user",
+        Some(prev),
+        Some(MissionStatus::Failed),
+        None,
+        None,
+        &reason,
+        json!({}),
+    );
+    emit_mission_updated(rt, &updated, Some(prev), &reason);
+    Ok(updated)
+}
+
+pub async fn complete_mission(
+    rt: &Arc<AgentRuntime>,
+    mission_id: &str,
+    req: CompleteMissionRequest,
+) -> Result<MissionRecord> {
+    let current = rt
+        .db
+        .get_mission(mission_id)?
+        .ok_or_else(|| anyhow!("mission `{mission_id}` not found"))?;
+    if matches!(
+        current.status,
+        MissionStatus::PausedBudget | MissionStatus::Interrupted
+    ) && !req.accept_partial
+    {
+        return Err(anyhow!(
+            "completing a `{}` mission requires `accept_partial: true`",
+            current.status.as_str()
+        ));
+    }
+
+    stop_mission_budget_watchdog(rt, mission_id);
+    let _ = rt.db.recompute_mission_usage(mission_id);
+
+    let summary = req
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Mission completed.");
+
+    let (prev, updated) = rt.db.transition_mission_status(
+        mission_id,
+        MissionStatus::Completed,
+        Some(None),
+        None,
+        Some(summary),
+        None,
+    )?;
+
+    if let Some(ref sid) = updated.swarm_id {
+        let _ = mission_swarm::update_swarm_status(rt, sid, "completed").await;
+    }
+
+    let _ = rt.db.append_mission_event(
+        mission_id,
+        "status_changed",
+        "user",
+        Some(prev),
+        Some(MissionStatus::Completed),
+        None,
+        None,
+        summary,
+        json!({ "accept_partial": req.accept_partial }),
+    );
+    emit_mission_updated(rt, &updated, Some(prev), summary);
+    Ok(updated)
+}
+
+pub async fn delete_mission(rt: &Arc<AgentRuntime>, mission_id: &str, force: bool) -> Result<bool> {
+    let Some(existing) = rt.db.get_mission(mission_id)? else {
+        return Ok(false);
+    };
+    if existing.status.is_active() {
+        if !force {
+            return Err(anyhow!(
+                "cannot delete active mission `{mission_id}` without `force=true`"
+            ));
+        }
+        let _ = cancel_mission(
+            rt,
+            mission_id,
+            CancelMissionRequest {
+                reason: Some("Canceled prior to deletion.".to_string()),
+            },
+        )
+        .await;
+    } else {
+        stop_mission_budget_watchdog(rt, mission_id);
+    }
+    rt.db.delete_mission(mission_id)
+}
+
+fn build_single_resume_prompt(
+    rt: &AgentRuntime,
+    mission: &MissionRecord,
+    instruction: Option<&str>,
+) -> String {
+    let steps = rt.db.list_mission_steps(&mission.id).unwrap_or_default();
+    let completed_steps: Vec<String> = steps
+        .iter()
+        .filter(|s| s.status == MissionStepStatus::Completed)
+        .map(|s| {
+            format!(
+                "- Step {}: {} ({})",
+                s.step_index,
+                s.title,
+                s.summary.as_deref().unwrap_or("done")
+            )
+        })
+        .collect();
+    let deliverables = rt
+        .db
+        .list_mission_deliverables(&crate::db::missions::DeliverableListFilter {
+            mission_id: Some(mission.id.clone()),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    let del_lines: Vec<String> = deliverables
+        .iter()
+        .map(|d| format!("- [{}] {}", d.kind.as_str(), d.title))
+        .collect();
+
+    let mut prompt = format!(
+        "[Mission Resumed — `{}` (id: `{}`)]\nGoal: {}\n",
+        mission.title, mission.id, mission.goal
+    );
+    if !completed_steps.is_empty() {
+        prompt.push_str("\n## Already Completed Steps\n");
+        prompt.push_str(&completed_steps.join("\n"));
+        prompt.push('\n');
+    }
+    if !del_lines.is_empty() {
+        prompt.push_str("\n## Existing Deliverables\n");
+        prompt.push_str(&del_lines.join("\n"));
+        prompt.push('\n');
+    }
+    if let Some(instr) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n## User Resume Instruction\n");
+        prompt.push_str(instr);
+        prompt.push('\n');
+    }
+    prompt.push_str("\nContinue from where execution paused without duplicating completed work.");
+    prompt
+}
+
+fn truncate_chars(raw: &str, max: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+pub(crate) fn emit_mission_updated(
+    rt: &AgentRuntime,
+    mission: &MissionRecord,
+    from_status: Option<MissionStatus>,
+    reason: &str,
+) {
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            format!("mission.{}.updated", mission.id),
+            EventKind::MissionUpdated,
+            Some(mission.owner_agent_id.clone()),
+            mission.coordinator_thread_id.clone(),
+            None,
+            CorrelationContext {
+                correlation_id: mission.correlation_id.clone(),
+                hop_count: 0,
+                causation_event_id: None,
+            },
+            json!({
+                "mission": mission,
+                "from_status": from_status,
+                "to_status": mission.status,
+                "reason": reason,
+            }),
+        )
+        .with_mission_id(Some(mission.id.clone())),
+    );
+}
+
+pub(crate) fn emit_mission_step_updated(
+    rt: &AgentRuntime,
+    mission_id: &str,
+    step: &MissionStepRecord,
+    correlation_id: &str,
+) {
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            format!("mission.{mission_id}.step"),
+            EventKind::MissionStepUpdated,
+            Some(step.agent_id.clone()),
+            step.thread_id.clone(),
+            step.run_id.clone(),
+            CorrelationContext {
+                correlation_id: correlation_id.to_string(),
+                hop_count: 0,
+                causation_event_id: None,
+            },
+            json!({ "mission_id": mission_id, "step": step }),
+        )
+        .with_mission_id(Some(mission_id.to_string())),
+    );
+}

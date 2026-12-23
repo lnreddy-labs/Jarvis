@@ -101,14 +101,6 @@ pub async fn run_daemon(
         dotenv_path,
         isolated_dotenv_secrets,
     ));
-    if let Ok(recovered) = db.recover_orphaned_runs() {
-        if recovered > 0 {
-            info!(
-                recovered,
-                "Recovered orphaned in-progress runs from previous daemon session"
-            );
-        }
-    }
     if let Ok(backfilled) = db.backfill_generic_thread_titles() {
         if backfilled > 0 {
             info!(backfilled, "Backfilled descriptive titles for existing generic threads");
@@ -182,12 +174,17 @@ pub async fn run_daemon(
     ))));
 
     if let Ok(report) = missions::MissionService::new(Arc::clone(&runtime)).recover_interrupted_on_boot() {
-        if !report.recovered_missions.is_empty() || report.recovered_runs > 0 {
+        if !report.recovered_missions.is_empty()
+            || report.recovered_runs > 0
+            || report.expired_approvals > 0
+            || report.dismissed_clarifications > 0
+        {
             info!(
                 recovered_missions = report.recovered_missions.len(),
                 recovered_runs = report.recovered_runs,
                 expired_approvals = report.expired_approvals,
-                "Recovered interrupted missions and runs from previous daemon session"
+                dismissed_clarifications = report.dismissed_clarifications,
+                "Recovered interrupted missions, runs, and zombie gates from previous daemon session"
             );
         }
     }
