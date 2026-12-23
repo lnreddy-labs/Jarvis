@@ -22,8 +22,97 @@ use std::sync::RwLock as StdRwLock;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+struct PendingStubHarness;
+
+#[async_trait::async_trait]
+impl crate::harness::AgentHarness for PendingStubHarness {
+    fn name(&self) -> &str {
+        "pending-stub-harness"
+    }
+
+    fn capabilities(&self) -> jarvis_core::HarnessCapabilities {
+        jarvis_core::HarnessCapabilities {
+            filesystem: true,
+            shell: true,
+            mcp: true,
+            subagents: true,
+            streaming: true,
+            approvals: true,
+            clarifications: true,
+            infinite_sessions: true,
+        }
+    }
+
+    async fn list_builtin_tools(&self) -> anyhow::Result<Vec<jarvis_core::HarnessToolSummary>> {
+        Ok(Vec::new())
+    }
+
+    async fn send_turn(
+        &self,
+        _req: crate::harness::HarnessTurnRequest,
+        _event_tx: tokio::sync::mpsc::UnboundedSender<crate::harness::HarnessEvent>,
+    ) -> anyhow::Result<crate::harness::HarnessTurnResult> {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+
+    async fn respond_permission(
+        &self,
+        _: &str,
+        _: bool,
+        _: &str,
+        _: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn configure_session(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn respond_user_input(
+        &self,
+        _: &str,
+        _: String,
+        _: bool,
+        _: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn respond_tool_invocation(
+        &self,
+        _: &str,
+        _: bool,
+        _: String,
+        _: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 fn build_test_router(
     dotenv_contents: Option<&str>,
+) -> (Router, Arc<AgentRuntime>, PathBuf) {
+    build_test_router_with_harness(dotenv_contents, None)
+}
+
+fn build_test_router_with_harness(
+    dotenv_contents: Option<&str>,
+    custom_harness: Option<Arc<dyn crate::harness::AgentHarness>>,
 ) -> (Router, Arc<AgentRuntime>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("jarvis-api-secrets-{}", Uuid::new_v4()));
     fs::create_dir_all(dir.join("agents")).unwrap();
@@ -61,10 +150,12 @@ fn build_test_router(
     );
     let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
     let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
-    let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
-        Arc::clone(&live_copilot),
-        Arc::clone(&secrets),
-    ));
+    let harness: Arc<dyn crate::harness::AgentHarness> = custom_harness.unwrap_or_else(|| {
+        Arc::new(CopilotSdkHarness::new(
+            Arc::clone(&live_copilot),
+            Arc::clone(&secrets),
+        ))
+    });
     let rt = Arc::new(
         AgentRuntime::new_with_copilot_cfg(
             cfg,
@@ -1427,7 +1518,43 @@ async fn automation_events_endpoint_filters_wildcard_and_watch_folder_triggers()
 
 #[tokio::test]
 async fn missions_crud_idempotency_promote_deliverables_wiki_and_usage() {
-    let (app, rt, dir) = build_test_router(None);
+    let (app, rt, dir) =
+        build_test_router_with_harness(None, Some(Arc::new(PendingStubHarness)));
+    rt.agents.write().unwrap().insert(
+        "jarvis".to_string(),
+        AgentDefinition {
+            meta: AgentFrontmatter {
+                id: "jarvis".to_string(),
+                name: "Jarvis".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Primary orchestrator".to_string(),
+                enabled: true,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: Some(false),
+                max_steps: 5,
+                triggers: vec![TriggerSpec::Manual],
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
+                archetype: None,
+                autonomy_tier: Some(AutonomyTier::Execute),
+                default_budget: None,
+                memory_scope: None,
+                tags: Vec::new(),
+                draft: false,
+                last_dry_run_at: None,
+                last_dry_run_passed: None,
+            },
+            instructions: "# Jarvis\n".to_string(),
+            source_path: dir.join("agents/jarvis/AGENT.md"),
+        },
+    );
 
     // 1. POST /api/missions with Idempotency-Key -> 201 Created
     let create_payload = json!({
