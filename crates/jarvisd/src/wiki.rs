@@ -176,6 +176,12 @@ impl KnowledgeBase {
         fs::create_dir_all(root_dir.join("wiki")).with_context(|| {
             format!("failed to create knowledge wiki dir at {}", root_dir.display())
         })?;
+        fs::create_dir_all(root_dir.join("wiki").join("playbooks")).with_context(|| {
+            format!(
+                "failed to create knowledge playbooks dir at {}",
+                root_dir.display()
+            )
+        })?;
 
         let kb = Self { root_dir };
 
@@ -783,7 +789,13 @@ impl KnowledgeBase {
             if selected.len() >= max_pages {
                 break;
             }
-            if hit.layer == "wiki" && hit.score >= 1.5 && seen_paths.insert(hit.path.clone()) {
+            // Exclude Layer-3 specialist playbooks (`wiki/playbooks/*`) from general Layer-2
+            // proactive wiki recall so specialist heuristics do not leak across agents.
+            if hit.layer == "wiki"
+                && !hit.path.starts_with("wiki/playbooks/")
+                && hit.score >= 1.5
+                && seen_paths.insert(hit.path.clone())
+            {
                 selected.push((hit.path.clone(), slug_for_path(&hit.path), hit.title));
             }
         }
@@ -865,6 +877,57 @@ impl KnowledgeBase {
             out = truncate_chars_clean(&out, max_chars);
         }
         out
+    }
+
+    /// Read a specialist's Layer-3 playbook at `wiki/playbooks/<agent_id>.md` if it exists.
+    pub fn read_playbook(&self, agent_id: &str) -> Result<Option<WikiPageDetail>> {
+        let slug = slugify(agent_id);
+        if slug.is_empty() {
+            return Ok(None);
+        }
+        let rel = format!("wiki/playbooks/{slug}.md");
+        let abs = self.resolve_safe(&rel)?;
+        if !abs.is_file() {
+            return Ok(None);
+        }
+        self.read_page(&rel).map(Some)
+    }
+
+    /// Create or update a specialist's Layer-3 playbook at `wiki/playbooks/<agent_id>.md`.
+    pub fn upsert_playbook(
+        &self,
+        agent_id: &str,
+        content: &str,
+        note: Option<&str>,
+    ) -> Result<WikiPageDetail> {
+        let slug = slugify(agent_id);
+        if slug.is_empty() {
+            return Err(anyhow!("invalid specialist agent id for playbook"));
+        }
+        let rel = format!("wiki/playbooks/{slug}.md");
+        let trimmed = content.trim();
+        let final_content = if trimmed.starts_with("---\n") || trimmed.starts_with("---\r\n") {
+            trimmed.to_string()
+        } else {
+            format!(
+                "---\ntitle: {} Playbook\nsummary: Learned heuristics, conventions, and operating notes for specialist `{}`.\ncategory: playbooks\ntags: [playbook, {}]\n---\n\n{}\n",
+                capitalize(&slug),
+                slug,
+                slug,
+                trimmed
+            )
+        };
+        self.write_wiki_page(&rel, &final_content, note)
+    }
+
+    /// List all Layer-3 specialist playbooks under `wiki/playbooks/`.
+    pub fn list_playbooks(&self) -> Result<Vec<WikiPageSummary>> {
+        let overview = self.overview()?;
+        Ok(overview
+            .wiki_pages
+            .into_iter()
+            .filter(|p| p.category == "playbooks" || p.path.starts_with("wiki/playbooks/"))
+            .collect())
     }
 
     /// Build a focused runbook prompt for the Automatic Wiki Librarian to compile uncompiled `raw/` sources.
@@ -1549,6 +1612,44 @@ mod tests {
         let tight = kb.proactive_recall_block("apollo telemetry scheduler", 3, 180);
         assert!(!tight.is_empty());
         assert!(tight.chars().count() <= 180);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specialist_playbooks_crud_and_proactive_recall_isolation() {
+        let dir = std::env::temp_dir().join(format!("jarvis-kb-playbooks-{}", uuid::Uuid::new_v4()));
+        let kb = KnowledgeBase::open(dir.clone()).unwrap();
+
+        assert!(dir.join("wiki").join("playbooks").exists());
+        assert!(kb.read_playbook("github-reviewer").unwrap().is_none());
+
+        let saved = kb
+            .upsert_playbook(
+                "github-reviewer",
+                "---\ntitle: GitHub Reviewer Playbook\nsummary: PR review checklist.\ntags: [playbook, github]\n---\n\n# Checklist\n\nAlways check xylophone-security-token invariants.\n",
+                Some("seeded reviewer checklist"),
+            )
+            .expect("upsert playbook");
+        assert_eq!(saved.path, "wiki/playbooks/github-reviewer.md");
+        assert_eq!(saved.category, "playbooks");
+
+        let read_back = kb
+            .read_playbook("github-reviewer")
+            .unwrap()
+            .expect("playbook exists");
+        assert!(read_back.content.contains("xylophone-security-token"));
+
+        let listed = kb.list_playbooks().expect("list playbooks");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "wiki/playbooks/github-reviewer.md");
+
+        // Layer 3 playbooks MUST be excluded from Layer 2 general proactive_recall_block
+        let recall = kb.proactive_recall_block("xylophone-security-token checklist", 3, 4500);
+        assert!(
+            recall.is_empty(),
+            "playbooks must not leak into general proactive wiki recall; got: {recall}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
