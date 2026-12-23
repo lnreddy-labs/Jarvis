@@ -1,4 +1,5 @@
 use crate::missions::MissionBudget;
+use crate::policy::AutonomyTier;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +12,8 @@ pub struct JarvisConfig {
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub guardrails: GuardrailsConfig,
+    #[serde(default)]
+    pub autonomy: AutonomyConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]
@@ -34,6 +37,7 @@ impl Default for JarvisConfig {
         Self {
             daemon: DaemonConfig::default(),
             guardrails: GuardrailsConfig::default(),
+            autonomy: AutonomyConfig::default(),
             notifications: NotificationsConfig::default(),
             security: SecurityConfig::default(),
             secrets: SecretsConfig::default(),
@@ -354,6 +358,21 @@ fn default_idempotency_ttl_secs() -> u64 {
 
 fn default_budget_presets() -> BTreeMap<String, MissionBudget> {
     MissionBudget::default_presets_map()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutonomyConfig {
+    /// Global default autonomy tier for new specialists and Missions (`observe` | `recommend` | `execute`).
+    #[serde(default)]
+    pub default_tier: AutonomyTier,
+}
+
+impl Default for AutonomyConfig {
+    fn default() -> Self {
+        Self {
+            default_tier: AutonomyTier::Recommend,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1262,5 +1281,20 @@ mod tests {
             custom.guardrails.resolve_budget_preset("deep").max_tokens,
             Some(1_500_000)
         );
+    }
+
+    #[test]
+    fn autonomy_config_defaults_and_toml_round_trip() {
+        let default_cfg: JarvisConfig = toml::from_str("").expect("parse empty toml");
+        assert_eq!(default_cfg.autonomy.default_tier, AutonomyTier::Recommend);
+
+        let custom: JarvisConfig = toml::from_str(
+            r#"
+            [autonomy]
+            default_tier = "observe"
+            "#,
+        )
+        .expect("parse custom autonomy toml");
+        assert_eq!(custom.autonomy.default_tier, AutonomyTier::Observe);
     }
 }

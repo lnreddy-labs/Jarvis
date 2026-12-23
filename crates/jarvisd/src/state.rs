@@ -13,8 +13,8 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use jarvis_core::config::{
-    CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, MemoryConfig, NotificationsConfig,
-    SchedulerConfig, VoiceConfig,
+    AutonomyConfig, CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, MemoryConfig,
+    NotificationsConfig, SchedulerConfig, VoiceConfig,
 };
 use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, AutomationRecord, BudgetBreachInfo,
@@ -450,6 +450,7 @@ pub struct AgentRuntime {
     pub live_scheduler: RwLock<SchedulerConfig>,
     pub live_memory: RwLock<MemoryConfig>,
     pub live_guardrails: RwLock<GuardrailsConfig>,
+    pub live_autonomy: RwLock<AutonomyConfig>,
     pub live_voice: RwLock<VoiceConfig>,
     pub live_redact_secrets: RwLock<bool>,
     pub live_default_working_directory: RwLock<String>,
@@ -544,6 +545,7 @@ impl AgentRuntime {
         let live_scheduler = RwLock::new(cfg.scheduler.clone());
         let live_memory = RwLock::new(cfg.memory.clone());
         let live_guardrails = RwLock::new(cfg.guardrails.clone());
+        let live_autonomy = RwLock::new(cfg.autonomy.clone());
         let live_voice = RwLock::new(cfg.voice.clone());
         let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
         let live_default_working_directory = RwLock::new(default_working_directory.clone());
@@ -573,6 +575,7 @@ impl AgentRuntime {
             live_scheduler,
             live_memory,
             live_guardrails,
+            live_autonomy,
             live_voice,
             live_redact_secrets,
             live_default_working_directory,
@@ -625,6 +628,13 @@ impl AgentRuntime {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.cfg.guardrails.clone())
+    }
+
+    pub fn autonomy_config(&self) -> AutonomyConfig {
+        self.live_autonomy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.autonomy.clone())
     }
 
     pub fn voice_config(&self) -> VoiceConfig {
@@ -719,6 +729,7 @@ impl AgentRuntime {
         disk_cfg.scheduler = self.scheduler_config();
         disk_cfg.memory = self.memory_config();
         disk_cfg.guardrails = self.guardrails_config();
+        disk_cfg.autonomy = self.autonomy_config();
         disk_cfg.voice = self.voice_config();
         disk_cfg.security.redact_secrets_in_logs = self.redact_secrets_enabled();
 
