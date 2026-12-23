@@ -97,6 +97,23 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
     setTestError(null);
     setTestResult(null);
     try {
+      const clampedTtl = Math.max(60, Math.min(86400, Math.round(tokenTtlSecs || 3600)));
+      const hasUnsavedChanges =
+        callbackBaseUrl.trim() !== (notif?.public_callback_base_url ?? "").trim() ||
+        telegramChatId.trim() !== (notif?.telegram_chat_id ?? "").trim() ||
+        clampedTtl !== (notif?.relay_token_ttl_secs ?? 3600);
+      if (hasUnsavedChanges) {
+        await onPatchSettings(
+          {
+            notifications: {
+              public_callback_base_url: callbackBaseUrl.trim(),
+              relay_token_ttl_secs: clampedTtl,
+              telegram_chat_id: telegramChatId.trim(),
+            },
+          },
+          "Remote relay saved"
+        );
+      }
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
       };
