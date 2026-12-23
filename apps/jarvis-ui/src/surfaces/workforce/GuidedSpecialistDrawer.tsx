@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { emitToast } from "../../lib/toast";
 import { useWorkforceStore, workforceActions } from "../../state/workforceStore";
 import type {
@@ -50,6 +50,27 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) return;
+    const arch = (initialTemplate?.id as SpecialistArchetype) || "engineer";
+    setStep(1);
+    setArchetype(arch);
+    setName("");
+    setDescription("");
+    setInstructions("");
+    setAutonomyTier(
+      initialTemplate?.default_autonomy_tier ?? defaultTierForArchetype(arch)
+    );
+    setSelectedMcps(initialTemplate?.recommended_mcp_servers ?? []);
+    setWikiRead(true);
+    setPlaybookEnabled(true);
+    setDraftId(null);
+    setWarningNote(null);
+    setDryRunPrompt("");
+    setDryRunReport(null);
+    setError(null);
+  }, [open, initialTemplate]);
+
   const selectedTemplate = useMemo(
     () => templates.find((t) => t.id === archetype) ?? templates[0],
     [templates, archetype]
@@ -76,12 +97,16 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
     setError(null);
     setWarningNote(null);
     try {
+      const effectiveInstructions =
+        instructions.trim() ||
+        selectedTemplate?.template_markdown?.trim() ||
+        `# ${name.trim()} Runbook\n\n${description.trim()}`;
       const res = await workforceActions.draftSpecialist({
         name: name.trim(),
         description: description.trim(),
         archetype,
         autonomy_tier: autonomyTier,
-        instructions: instructions.trim() || undefined,
+        instructions: effectiveInstructions,
         mcp_servers: selectedMcps,
         default_budget: selectedTemplate?.default_budget ?? undefined,
         memory_scope: {
@@ -142,7 +167,7 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
     setBusy(true);
     setError(null);
     try {
-      await workforceActions.activateSpecialist(draftId, { force: false });
+      await workforceActions.activateSpecialist(draftId, { enable_triggers: true });
       emitToast({ kind: "ok", title: "Specialist activated", detail: draftId });
       onActivated?.(draftId);
       onClose();

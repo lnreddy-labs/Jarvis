@@ -1,10 +1,16 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  formatBudgetPresetOption,
+  resolveLiveBudgetPresets,
+  type NamedBudgetPreset,
+} from "../../lib/budgetPresets";
 import { emitToast } from "../../lib/toast";
 import { chatActions } from "../../state/chatStore";
 import { missionsActions } from "../../state/missionsStore";
 import { navigationActions } from "../../state/navigationStore";
+import { settingsActions, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore } from "../../state/workforceStore";
-import type { BudgetProfile, MissionBudget, MissionMode, ThreadRecord } from "../../types/jarvis";
+import type { MissionMode, ThreadRecord } from "../../types/jarvis";
 
 interface PromoteToMissionModalProps {
   thread: ThreadRecord;
@@ -12,47 +18,29 @@ interface PromoteToMissionModalProps {
   onClose: () => void;
 }
 
-const PRESETS: Record<Exclude<BudgetProfile, "custom">, MissionBudget> = {
-  quick: {
-    profile: "quick",
-    max_tokens: 150_000,
-    max_tool_calls: 20,
-    max_wall_clock_secs: 300,
-    max_workers: 1,
-    warn_threshold_pct: 80,
-  },
-  standard: {
-    profile: "standard",
-    max_tokens: 500_000,
-    max_tool_calls: 60,
-    max_wall_clock_secs: 900,
-    max_workers: 3,
-    warn_threshold_pct: 80,
-  },
-  deep: {
-    profile: "deep",
-    max_tokens: 1_500_000,
-    max_tool_calls: 150,
-    max_wall_clock_secs: 2400,
-    max_workers: 4,
-    warn_threshold_pct: 80,
-  },
-};
-
 export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
   thread,
   suggestedGoal,
   onClose,
 }) => {
   const agents = useWorkforceStore((s) => s.agents);
+  const settings = useSettingsStore((s) => s.settings);
+  const livePresets = useMemo(() => resolveLiveBudgetPresets(settings), [settings]);
+
   const [title, setTitle] = useState(
     thread.title && thread.title !== "New thread" ? thread.title : ""
   );
   const [goal, setGoal] = useState(suggestedGoal);
   const [mode, setMode] = useState<MissionMode>("single");
   const [owner, setOwner] = useState(thread.agent_id || "jarvis");
-  const [preset, setPreset] = useState<Exclude<BudgetProfile, "custom">>("standard");
+  const [preset, setPreset] = useState<NamedBudgetPreset>("standard");
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!settings) {
+      void settingsActions.loadSettings();
+    }
+  }, [settings]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -64,7 +52,7 @@ export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
         goal: goal.trim(),
         mode,
         owner_agent_id: owner,
-        budget: PRESETS[preset],
+        budget: livePresets[preset],
         auto_start: true,
       });
       missionsActions.setSelectedMissionId(res.mission.id);
@@ -165,13 +153,13 @@ export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
             <select
               className="sf-select"
               value={preset}
-              onChange={(e) =>
-                setPreset(e.target.value as Exclude<BudgetProfile, "custom">)
-              }
+              onChange={(e) => setPreset(e.target.value as NamedBudgetPreset)}
             >
-              <option value="quick">Quick (150k tok · 20 tools · 5m)</option>
-              <option value="standard">Standard (500k tok · 60 tools · 15m)</option>
-              <option value="deep">Deep (1.5M tok · 150 tools · 40m)</option>
+              <option value="quick">{formatBudgetPresetOption("quick", livePresets.quick)}</option>
+              <option value="standard">
+                {formatBudgetPresetOption("standard", livePresets.standard)}
+              </option>
+              <option value="deep">{formatBudgetPresetOption("deep", livePresets.deep)}</option>
             </select>
           </label>
         </div>

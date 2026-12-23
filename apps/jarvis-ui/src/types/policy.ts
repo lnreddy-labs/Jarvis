@@ -69,6 +69,26 @@ export interface UpdateStandingRuleRequest {
   expires_at?: string | null;
 }
 
+export type PolicyDecisionOutcome = "allow" | "require_approval" | "deny";
+
+export type PolicyDecision =
+  | {
+      outcome: "allow";
+      source?: PolicyAllowSource;
+      audit_note?: string | null;
+    }
+  | {
+      outcome: "require_approval";
+      reason?: string | null;
+      risk?: RiskLevel;
+      category?: ActionCategory | string;
+    }
+  | {
+      outcome: "deny";
+      reason?: string | null;
+      code?: string;
+    };
+
 export interface AutonomyDecisionAuditRecord {
   id?: string;
   agent_id: string;
@@ -76,7 +96,8 @@ export interface AutonomyDecisionAuditRecord {
   run_id?: string | null;
   tool_name: string;
   category?: ActionCategory | string;
-  decision: "allow" | "require_approval" | "deny";
+  decision: PolicyDecisionOutcome;
+  raw_decision?: PolicyDecision;
   reason?: string | null;
   created_at: string;
 }

@@ -943,8 +943,36 @@ export function startEventDispatcher(): () => void {
     }
 
     if (evt.kind === "policy_decision_recorded") {
-      const payload = evt.payload as Partial<AutonomyDecisionAuditRecord> | null;
+      const payload = evt.payload as {
+        id?: string;
+        agent_id?: string;
+        mission_id?: string | null;
+        run_id?: string | null;
+        tool_name?: string;
+        category?: string;
+        decision?:
+          | string
+          | {
+              outcome?: string;
+              reason?: string | null;
+              audit_note?: string | null;
+              code?: string;
+            };
+        reason?: string | null;
+        created_at?: string;
+      } | null;
       if (payload && payload.tool_name) {
+        const rawDecision = payload.decision;
+        const outcomeRaw =
+          typeof rawDecision === "string" ? rawDecision : rawDecision?.outcome ?? "allow";
+        const normalizedDecision: AutonomyDecisionAuditRecord["decision"] =
+          outcomeRaw === "deny" || outcomeRaw === "require_approval" ? outcomeRaw : "allow";
+        const normalizedReason =
+          (typeof rawDecision === "object" && rawDecision !== null
+            ? rawDecision.reason ?? rawDecision.audit_note ?? null
+            : null) ??
+          payload.reason ??
+          null;
         const record: AutonomyDecisionAuditRecord = {
           id: payload.id ?? evt.id,
           agent_id: payload.agent_id ?? evt.agent_id ?? "jarvis",
@@ -952,8 +980,8 @@ export function startEventDispatcher(): () => void {
           run_id: payload.run_id ?? evt.run_id,
           tool_name: payload.tool_name,
           category: payload.category,
-          decision: payload.decision ?? "allow",
-          reason: payload.reason,
+          decision: normalizedDecision,
+          reason: normalizedReason,
           created_at: payload.created_at ?? evt.created_at,
         };
         activityActions.pushPolicyAudit(record);

@@ -1,34 +1,8 @@
 import React, { useEffect, useState } from "react";
+import { DEFAULT_BUDGET_PRESETS, resolveLiveBudgetPresets } from "../../lib/budgetPresets";
 import { emitToast } from "../../lib/toast";
 import { settingsActions, useSettingsStore } from "../../state/settingsStore";
 import type { BudgetPresetsMap, MissionBudget } from "../../types/jarvis";
-
-const DEFAULT_PRESETS: Record<"quick" | "standard" | "deep", MissionBudget> = {
-  quick: {
-    profile: "quick",
-    max_tokens: 150_000,
-    max_tool_calls: 20,
-    max_wall_clock_secs: 300,
-    max_workers: 1,
-    warn_threshold_pct: 80,
-  },
-  standard: {
-    profile: "standard",
-    max_tokens: 500_000,
-    max_tool_calls: 60,
-    max_wall_clock_secs: 900,
-    max_workers: 3,
-    warn_threshold_pct: 80,
-  },
-  deep: {
-    profile: "deep",
-    max_tokens: 1_500_000,
-    max_tool_calls: 150,
-    max_wall_clock_secs: 2400,
-    max_workers: 4,
-    warn_threshold_pct: 80,
-  },
-};
 
 export const GuardrailsBudgetSettings: React.FC = () => {
   const { settings, saving } = useSettingsStore();
@@ -40,7 +14,7 @@ export const GuardrailsBudgetSettings: React.FC = () => {
   const [approvalTimeoutSecs, setApprovalTimeoutSecs] = useState(900);
   const [defaultProfile, setDefaultProfile] = useState<"quick" | "standard" | "deep">("standard");
   const [presets, setPresets] = useState<Record<"quick" | "standard" | "deep", MissionBudget>>(
-    DEFAULT_PRESETS
+    DEFAULT_BUDGET_PRESETS
   );
   const [activePresetTab, setActivePresetTab] = useState<"quick" | "standard" | "deep">("standard");
 
@@ -62,16 +36,7 @@ export const GuardrailsBudgetSettings: React.FC = () => {
       setDefaultProfile(prof);
     }
 
-    const incoming = g.budget_presets ?? {};
-    setPresets({
-      quick: { ...DEFAULT_PRESETS.quick, ...(incoming.quick ?? {}) },
-      standard: {
-        ...DEFAULT_PRESETS.standard,
-        ...(g.default_mission_budget?.profile === "standard" ? g.default_mission_budget : {}),
-        ...(incoming.standard ?? {}),
-      },
-      deep: { ...DEFAULT_PRESETS.deep, ...(incoming.deep ?? {}) },
-    });
+    setPresets(resolveLiveBudgetPresets(settings));
   }, [settings]);
 
   const updatePresetField = (

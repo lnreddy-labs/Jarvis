@@ -70,7 +70,7 @@ export interface DraftSpecialistRequest {
   description: string;
   archetype?: SpecialistArchetype;
   autonomy_tier?: AutonomyTier;
-  instructions?: string;
+  instructions: string;
   model?: string | null;
   mcp_servers?: string[];
   tools?: string[];
@@ -112,7 +112,9 @@ export interface DryRunReport {
 }
 
 export interface ActivateSpecialistRequest {
-  force?: boolean;
+  enable_triggers?: boolean;
+  autonomy_tier_override?: AutonomyTier | null;
+  note?: string | null;
 }
 
 export interface McpToolInfo {
