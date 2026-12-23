@@ -145,9 +145,9 @@ export const WorkforceSurface: React.FC = () => {
                   <div className="sf-title-row">
                     <h3>Jarvis</h3>
                     <span className="sf-mini-tag sf-tag-accent">Primary Orchestrator</span>
-                    <span className="sf-mini-tag">Always Active</span>
+                    <span className="sf-mini-tag sf-tag-live">Always Active</span>
                   </div>
-                  <p className="muted" style={{ margin: "4px 0 0", fontSize: 13 }}>
+                  <p className="sf-jarvis-core-desc">
                     {jarvisAgent.description ||
                       "Your single persistent AI chief-of-staff coordinating specialists, missions, and memory."}
                   </p>
@@ -162,7 +162,7 @@ export const WorkforceSurface: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    className="btn-ghost btn-xs"
+                    className="btn-secondary btn-xs"
                     onClick={() => {
                       navigationActions.openSurface("workforce", {
                         subTab: "specialists",
@@ -185,68 +185,77 @@ export const WorkforceSurface: React.FC = () => {
                   : agent.default_budget?.max_tokens
                     ? `${formatCompactNumber(agent.default_budget.max_tokens)} tok`
                     : "standard";
+                const descText = agent.description || "Tool-scoped specialist.";
                 return (
                   <article key={agent.id} className="sf-specialist-card">
-                    <div className="sf-list-card-top">
-                      <div className="sf-title-row">
-                        <span
-                          className={`sf-status-dot ${
-                            agent.draft
-                              ? "sf-tone-warn"
-                              : agent.enabled
-                                ? "sf-tone-ok"
-                                : "sf-tone-idle"
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <strong className="truncate">{agent.name}</strong>
+                    <div className="sf-specialist-head">
+                      <div className="sf-specialist-identity">
+                        <div className="sf-specialist-name-row">
+                          <span
+                            className={`sf-status-dot ${
+                              agent.draft
+                                ? "sf-tone-warn"
+                                : agent.enabled
+                                  ? "sf-tone-ok"
+                                  : "sf-tone-idle"
+                            }`}
+                            title={
+                              agent.draft
+                                ? "Draft (not activated)"
+                                : agent.enabled
+                                  ? "Active"
+                                  : "Paused"
+                            }
+                            aria-hidden="true"
+                          />
+                          <strong className="sf-specialist-name" title={agent.name}>
+                            {agent.name}
+                          </strong>
+                        </div>
+                        <span className="sf-specialist-handle" title={`@${agent.id}`}>
+                          @{agent.id}
+                        </span>
                       </div>
-                      <span className="mono-id muted" style={{ fontSize: 11 }}>
-                        @{agent.id}
-                      </span>
+                      <div className="sf-btn-group">
+                        {agent.draft && <span className="sf-mini-tag sf-tag-warn">draft</span>}
+                        {typeof agent.active_mission_count === "number" &&
+                          agent.active_mission_count > 0 && (
+                            <span className="sf-mini-tag sf-tag-live">
+                              {agent.active_mission_count} active
+                            </span>
+                          )}
+                      </div>
                     </div>
 
-                    <p className="sf-specialist-desc">
-                      {agent.description || "Tool-scoped specialist."}
+                    <p className="sf-specialist-desc" title={descText}>
+                      {descText}
                     </p>
 
-                    <div className="sf-pill-row">
+                    <div className="sf-specialist-meta">
                       {agent.archetype && (
                         <span className="sf-mini-tag sf-tag-accent">{agent.archetype}</span>
                       )}
-                      <span className={`sf-mini-tag sf-tier-${tier}`}>tier: {tier}</span>
                       <span className="sf-mini-tag">budget: {budgetLabel}</span>
-                      {agent.draft && <span className="sf-mini-tag sf-tag-warn">draft</span>}
-                      {typeof agent.active_mission_count === "number" &&
-                        agent.active_mission_count > 0 && (
-                          <span className="sf-mini-tag sf-tag-live">
-                            {agent.active_mission_count} active
-                          </span>
-                        )}
+                      {agent.mcp_servers.map((mcp) => (
+                        <button
+                          key={mcp}
+                          type="button"
+                          className="sf-chip-btn"
+                          title="Configure MCP server in Settings"
+                          onClick={() =>
+                            navigationActions.openSurface("settings", { subTab: "mcp" })
+                          }
+                        >
+                          MCP: {mcp}
+                        </button>
+                      ))}
                     </div>
-
-                    {agent.mcp_servers.length > 0 && (
-                      <div className="sf-pill-row">
-                        {agent.mcp_servers.map((mcp) => (
-                          <button
-                            key={mcp}
-                            type="button"
-                            className="sf-chip-btn"
-                            title="Configure MCP server in Settings"
-                            onClick={() =>
-                              navigationActions.openSurface("settings", { subTab: "mcp" })
-                            }
-                          >
-                            MCP: {mcp}
-                          </button>
-                        ))}
-                      </div>
-                    )}
 
                     <div className="sf-specialist-foot">
                       <select
-                        className="sf-select-xs"
+                        className={`sf-tier-select sf-tier-${tier}`}
                         aria-label={`Autonomy tier for ${agent.name}`}
+                        title="Autonomy tier (Observe / Recommend / Execute)"
                         disabled={updatingTierId === agent.id}
                         value={agent.autonomy_tier ?? "recommend"}
                         onChange={(e) =>
@@ -333,14 +342,23 @@ export const WorkforceSurface: React.FC = () => {
             <div className="sf-card-grid">
               {templates.map((tpl) => (
                 <article key={tpl.id} className="sf-specialist-card">
-                  <div className="sf-list-card-top">
-                    <strong>{tpl.label}</strong>
+                  <div className="sf-specialist-head">
+                    <div className="sf-specialist-identity">
+                      <strong className="sf-specialist-name" title={tpl.label}>
+                        {tpl.label}
+                      </strong>
+                      <span className="sf-specialist-handle" style={{ paddingLeft: 0 }}>
+                        archetype: {tpl.id}
+                      </span>
+                    </div>
                     <span className={`sf-mini-tag sf-tier-${tpl.default_autonomy_tier}`}>
                       {tpl.default_autonomy_tier}
                     </span>
                   </div>
-                  <p className="sf-specialist-desc">{tpl.description}</p>
-                  <div className="sf-pill-row">
+                  <p className="sf-specialist-desc" title={tpl.description}>
+                    {tpl.description}
+                  </p>
+                  <div className="sf-specialist-meta">
                     <span className="sf-mini-tag">
                       budget: {tpl.default_budget.profile || "standard"}
                     </span>
@@ -352,18 +370,16 @@ export const WorkforceSurface: React.FC = () => {
                     {tpl.default_budget.max_tool_calls && (
                       <span className="sf-mini-tag">{tpl.default_budget.max_tool_calls} tools</span>
                     )}
+                    {tpl.recommended_tools.slice(0, 3).map((tool) => (
+                      <span key={tool} className="sf-mini-tag">
+                        {tool}
+                      </span>
+                    ))}
                   </div>
-                  {tpl.recommended_tools.length > 0 && (
-                    <div className="sf-pill-row">
-                      {tpl.recommended_tools.slice(0, 5).map((tool) => (
-                        <span key={tool} className="sf-mini-tag">
-                          {tool}
-                        </span>
-                      ))}
-                    </div>
-                  )}
                   <div className="sf-specialist-foot">
-                    <span />
+                    <span className="muted" style={{ fontSize: 11.5 }}>
+                      Default tier: {tpl.default_autonomy_tier}
+                    </span>
                     <button
                       type="button"
                       className="btn-primary btn-xs"
