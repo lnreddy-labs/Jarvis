@@ -196,6 +196,8 @@ pub async fn run_daemon(
         shutdown_rx.clone(),
     );
 
+    api::relay::spawn_telegram_poller(Arc::clone(&runtime), shutdown_rx.clone());
+
     runtime
         .scheduler
         .start(Arc::clone(&runtime), shutdown_rx.clone());

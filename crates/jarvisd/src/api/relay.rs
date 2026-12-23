@@ -12,6 +12,8 @@ use jarvis_core::{ApprovalRecord, ApprovalStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 // ---------------------------------------------------------------------------
@@ -570,11 +572,13 @@ pub(super) async fn test_relay(State(rt): State<Arc<AgentRuntime>>) -> impl Into
     let facts = vec![
         ("Relay Enabled", notif.relay_enabled.to_string()),
         (
-            "Callback URL",
-            if notif.public_callback_base_url.trim().is_empty() {
-                "Not set".to_string()
-            } else {
+            "Callback Mode",
+            if !notif.public_callback_base_url.trim().is_empty() {
                 notif.public_callback_base_url.clone()
+            } else if !notif.telegram_chat_id.trim().is_empty() {
+                "Telegram Long-Polling (outbound, no public URL)".to_string()
+            } else {
+                "Not set".to_string()
             },
         ),
     ];
@@ -717,6 +721,221 @@ pub(super) async fn test_relay(State(rt): State<Arc<AgentRuntime>>) -> impl Into
         "channels": channels,
     });
     (StatusCode::OK, Json(body))
+}
+
+// ---------------------------------------------------------------------------
+// Outbound Telegram Long-Polling (`getUpdates`) — Zero Public URL Required
+// ---------------------------------------------------------------------------
+
+/// Processes a single Telegram `callback_query` received via outbound long-polling,
+/// enforcing configured `telegram_chat_id` authorization + HMAC single-use verification.
+pub(crate) async fn process_telegram_poller_callback(
+    rt: &Arc<AgentRuntime>,
+    client: &reqwest::Client,
+    bot_token: &str,
+    configured_chat_id: &str,
+    cb: &relay::TelegramPollCallbackQuery,
+) -> Result<(String, RelayAction), String> {
+    let msg_chat_id = cb.message.as_ref().map(|m| m.chat.id);
+    let from_user_id = cb.from.as_ref().map(|u| u.id);
+    if !relay::is_authorized_telegram_chat(configured_chat_id, msg_chat_id, from_user_id) {
+        warn!(
+            message_chat_id = ?msg_chat_id,
+            from_user_id = ?from_user_id,
+            "Ignored Telegram approval callback from unauthorized chat"
+        );
+        let _ = relay::answer_telegram_callback_query(
+            bot_token,
+            &cb.id,
+            "Jarvis: unauthorized Telegram chat",
+            true,
+        )
+        .await;
+        return Err("unauthorized chat".to_string());
+    }
+
+    let Some(data) = cb.data.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("callback_query.data is missing".to_string());
+    };
+
+    let notif_cfg = rt.notifications_config();
+    let signing_secret = relay::resolve_relay_signing_secret(
+        &rt.secrets,
+        &notif_cfg.relay_signing_secret_env,
+    );
+
+    let (approval_id, action, channel) =
+        match relay::consume_and_verify_telegram_callback(&rt.db, &signing_secret, data, Utc::now())
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = relay::answer_telegram_callback_query(
+                    bot_token,
+                    &cb.id,
+                    &format!("Jarvis: {err}"),
+                    true,
+                )
+                .await;
+                return Err(err.to_string());
+            }
+        };
+
+    let approved = action == RelayAction::Approve;
+    let note = format!("Decided via {channel} long-polling ({})", action.as_str());
+    match rt
+        .resolve_approval(&approval_id, approved, "once", Some(note))
+        .await
+    {
+        Ok(record) => {
+            let _ = rt.db.revoke_relay_tokens_for_approval(&record.id);
+            let feedback = if approved {
+                format!("Approved `{}` in Jarvis ✅", record.tool_name)
+            } else {
+                format!("Rejected `{}` in Jarvis ❌", record.tool_name)
+            };
+            let _ = relay::answer_telegram_callback_query(bot_token, &cb.id, &feedback, false).await;
+            if let Some(ref msg) = cb.message {
+                let status_line = if approved {
+                    format!("✅ Approved in Jarvis ({})", record.tool_name)
+                } else {
+                    format!("❌ Rejected in Jarvis ({})", record.tool_name)
+                };
+                let _ = relay::mark_telegram_approval_decided(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    msg.message_id,
+                    msg.text.as_deref(),
+                    &status_line,
+                )
+                .await;
+            }
+            info!(
+                approval_id = %record.id,
+                action = action.as_str(),
+                "Resolved approval via Telegram outbound long-polling"
+            );
+            Ok((record.id, action))
+        }
+        Err(err) => {
+            let _ = rt.db.revoke_relay_tokens_for_approval(&approval_id);
+            let _ = relay::answer_telegram_callback_query(
+                bot_token,
+                &cb.id,
+                &format!("Jarvis: {err}"),
+                true,
+            )
+            .await;
+            Err(err.to_string())
+        }
+    }
+}
+
+/// Spawns the outbound Telegram `getUpdates` long-polling loop.
+/// Automatically activates whenever `notifications.enabled && notifications.relay_enabled`,
+/// `TELEGRAM_BOT_TOKEN` + `telegram_chat_id` are configured, and `public_callback_base_url`
+/// is blank (so it never conflicts with an explicitly configured webhook).
+pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .build()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(error = %err, "Failed to initialize HTTP client for Telegram long-poller");
+                return;
+            }
+        };
+
+        let mut next_offset: Option<i64> = None;
+        let mut active_token_fingerprint: Option<String> = None;
+        let mut backoff_secs: u64 = 2;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let notif = rt.notifications_config();
+            let wants_polling = notif.enabled
+                && notif.relay_enabled
+                && notif.public_callback_base_url.trim().is_empty()
+                && !notif.telegram_chat_id.trim().is_empty()
+                && !notif.telegram_bot_token_env.trim().is_empty();
+
+            let bot_token = if wants_polling {
+                rt.secrets
+                    .get_non_placeholder(notif.telegram_bot_token_env.trim())
+            } else {
+                None
+            };
+
+            let Some(token) = bot_token else {
+                if active_token_fingerprint.take().is_some() {
+                    info!("Telegram outbound long-polling paused (disabled, unconfigured, or webhook URL set)");
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                }
+            };
+
+            let token_fp = relay::token_sha256_hex(&token);
+            if active_token_fingerprint.as_deref() != Some(token_fp.as_str()) {
+                if let Err(err) = relay::delete_telegram_webhook(&client, &token).await {
+                    warn!(error = %err, "Telegram deleteWebhook before long-polling failed");
+                } else {
+                    info!(
+                        chat_id = %notif.telegram_chat_id.trim(),
+                        "Telegram outbound long-polling started (zero public URL required)"
+                    );
+                }
+                active_token_fingerprint = Some(token_fp);
+                backoff_secs = 2;
+            }
+
+            let poll_fut = relay::get_telegram_updates(&client, &token, next_offset, 25);
+            let poll_res = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = poll_fut => res,
+            };
+
+            match poll_res {
+                Ok(updates) => {
+                    backoff_secs = 2;
+                    for upd in updates {
+                        next_offset = Some(upd.update_id.saturating_add(1));
+                        if let Some(cb) = upd.callback_query {
+                            let chat_id = rt.notifications_config().telegram_chat_id;
+                            let _ = process_telegram_poller_callback(
+                                &rt,
+                                &client,
+                                &token,
+                                &chat_id,
+                                &cb,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        retry_in_secs = backoff_secs,
+                        "Telegram getUpdates poll error; backing off"
+                    );
+                    let wait = Duration::from_secs(backoff_secs);
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
+        info!("Telegram outbound long-polling stopped");
+    });
 }
 
 #[cfg(test)]
@@ -1103,6 +1322,66 @@ mod tests {
         assert_eq!(channels[0]["channel"], "teams");
         assert_eq!(channels[1]["channel"], "slack");
         assert_eq!(channels[2]["channel"], "telegram");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn telegram_poller_authorizes_chat_and_resolves_approval() {
+        let (_app, rt, dir) = make_relay_test_app();
+        let (approval, rx) = seed_pending_approval(&rt, "appr-tg-poll-1");
+        let secret = relay::resolve_relay_signing_secret(&rt.secrets, "JARVIS_RELAY_SECRET");
+        let minted =
+            relay::mint_telegram_approval_callbacks(&rt.db, &secret, &approval.id, 3600).unwrap();
+
+        let client = reqwest::Client::new();
+        // 1. Unauthorized chat is rejected WITHOUT consuming the single-use token
+        let unauth_cb = relay::TelegramPollCallbackQuery {
+            id: "cb-unauth".to_string(),
+            from: Some(relay::TelegramPollUser { id: 999_999 }),
+            message: Some(relay::TelegramPollMessage {
+                message_id: 1,
+                chat: relay::TelegramPollChat { id: 999_999 },
+                text: Some("Approval needed".to_string()),
+            }),
+            data: Some(minted.approve_callback_data.clone()),
+        };
+        let err = process_telegram_poller_callback(&rt, &client, "", "123456", &unauth_cb)
+            .await
+            .unwrap_err();
+        assert!(err.contains("unauthorized"));
+        assert_eq!(
+            rt.db.get_approval(&approval.id).unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
+
+        // 2. Authorized chat resolves approval, wakes the paused harness turn, and revokes sibling token
+        let auth_cb = relay::TelegramPollCallbackQuery {
+            id: "cb-auth".to_string(),
+            from: Some(relay::TelegramPollUser { id: 123_456 }),
+            message: Some(relay::TelegramPollMessage {
+                message_id: 2,
+                chat: relay::TelegramPollChat { id: 123_456 },
+                text: Some("Approval needed".to_string()),
+            }),
+            data: Some(minted.approve_callback_data.clone()),
+        };
+        let (resolved_id, action) =
+            process_telegram_poller_callback(&rt, &client, "", "123456", &auth_cb)
+                .await
+                .expect("authorized callback succeeds");
+        assert_eq!(resolved_id, approval.id);
+        assert_eq!(action, RelayAction::Approve);
+        assert_eq!(
+            rt.db.get_approval(&approval.id).unwrap().unwrap().status,
+            ApprovalStatus::Approved
+        );
+        let decision = rx.await.expect("harness wakeup delivered");
+        assert!(decision.approved);
+
+        // 3. Replay on the same token is rejected
+        let replay = process_telegram_poller_callback(&rt, &client, "", "123456", &auth_cb).await;
+        assert!(replay.is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

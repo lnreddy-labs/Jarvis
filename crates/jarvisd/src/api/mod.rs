@@ -4,7 +4,7 @@ mod health;
 mod inbox;
 mod memory;
 mod missions;
-mod relay;
+pub mod relay;
 mod settings;
 mod threads;
 mod workforce;

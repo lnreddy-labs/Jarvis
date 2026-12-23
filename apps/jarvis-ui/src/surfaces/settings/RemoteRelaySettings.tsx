@@ -197,19 +197,20 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
       <div className="settings-copilot-card" style={{ marginTop: 10 }}>
         <div className="settings-byok-grid">
           <label className="settings-byok-field settings-byok-field-full">
-            <span>Public Callback Base URL</span>
+            <span>Public Callback Base URL (optional — only for Teams / Slack buttons)</span>
             <input
               type="text"
               className="settings-input secrets-mono-input"
               value={callbackBaseUrl}
               disabled={!connected || savingRelay}
-              placeholder="https://jarvis.your-tailnet.ts.net"
+              placeholder="Leave blank for Telegram Long-Polling (no tunnel needed)"
               spellCheck={false}
               onChange={(e) => setCallbackBaseUrl(e.target.value)}
             />
             <span className="settings-copilot-footnote">
-              HTTPS endpoint reaching <code>jarvisd</code> (e.g. Tailscale Funnel or Cloudflare
-              Tunnel). Link clicks open a scanner-safe confirmation page before deciding.
+              <strong>Telegram works out of the box with no public URL</strong> via outbound
+              Long-Polling. Only set an HTTPS URL (e.g. Tailscale Funnel) if you want clickable
+              Approve / Reject links in Microsoft Teams or Slack.
             </span>
           </label>
 
@@ -246,9 +247,11 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
 
         <div className="settings-byok-actions" style={{ marginTop: 12 }}>
           <div className="settings-copilot-footnote">
-            {relayEnabled && !hasPublicCallback
-              ? "Set a Public Callback Base URL to activate interactive Approve / Reject buttons."
-              : "Tokens are HMAC-SHA256 signed and stored only as SHA-256 hashes in SQLite."}
+            {relayEnabled && telegramReady && !hasPublicCallback
+              ? "Telegram outbound Long-Polling active — 1-tap Approve / Reject works with zero public URL."
+              : relayEnabled && !hasPublicCallback
+                ? "Configure Telegram Bot Token + Chat ID for zero-tunnel Long-Polling, or set a Public Callback Base URL for Teams / Slack."
+                : "Tokens are HMAC-SHA256 signed and stored only as SHA-256 hashes in SQLite."}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -396,14 +399,17 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
         <div className="settings-row-info">
           <div className="settings-row-title">Telegram Bot</div>
           <div className="settings-row-desc">
-            Inline keyboard Approve / Reject via <code>{telegramEnv}</code>
+            1-tap Approve / Reject via <code>{telegramEnv}</code> (
+            {hasPublicCallback ? "Webhook mode" : "Outbound Long-Polling — no public URL needed"})
           </div>
         </div>
         <div className="settings-env-status">
           <span className={`settings-status-dot ${telegramReady ? "is-ok" : "is-muted"}`} />
           <span className="settings-env-label">
             {telegramReady
-              ? "Ready"
+              ? hasPublicCallback
+                ? "Ready (Webhook)"
+                : "Ready (Long-Poll)"
               : telegramTokenReady
                 ? "Chat ID needed"
                 : "Not set"}

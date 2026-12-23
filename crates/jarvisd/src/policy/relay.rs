@@ -684,8 +684,69 @@ fn escape_telegram_html(raw: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Returns `true` only for non-loopback `https://` URLs that Telegram accepts in
+/// `inline_keyboard` `url` buttons (Telegram returns HTTP 400 for `localhost` / `127.0.0.1`).
+pub fn is_public_telegram_button_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .last()
+        .unwrap_or("");
+    let host_no_port = if host.starts_with('[') {
+        host.trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if host_no_port.is_empty()
+        || host_no_port == "localhost"
+        || host_no_port == "127.0.0.1"
+        || host_no_port == "0.0.0.0"
+        || host_no_port == "::1"
+        || host_no_port.ends_with(".local")
+    {
+        return false;
+    }
+    host_no_port.contains('.')
+}
+
+/// Returns `true` when an incoming Telegram callback belongs to the configured `telegram_chat_id`.
+pub fn is_authorized_telegram_chat(
+    configured_chat_id: &str,
+    message_chat_id: Option<i64>,
+    from_user_id: Option<i64>,
+) -> bool {
+    let expected = configured_chat_id.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    if let Some(cid) = message_chat_id {
+        if cid.to_string() == expected {
+            return true;
+        }
+    }
+    // Private chat fallback when message object is omitted by Telegram
+    if message_chat_id.is_none() {
+        if let Some(uid) = from_user_id {
+            if uid.to_string() == expected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Builds a Telegram Bot API `sendMessage` payload with optional Approve / Reject
-/// `inline_keyboard` callback buttons + an `Open in Jarvis` URL button.
+/// `inline_keyboard` callback buttons + an `Open in Jarvis` URL button (when public HTTPS).
 pub fn build_telegram_payload(
     chat_id: &str,
     title: &str,
@@ -730,9 +791,10 @@ pub fn build_telegram_payload(
         }
     }
 
-    if let Some(url) = action_url.map(str::trim).filter(|u| {
-        !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://"))
-    }) {
+    if let Some(url) = action_url
+        .map(str::trim)
+        .filter(|u| is_public_telegram_button_url(u))
+    {
         keyboard.push(vec![json!({
             "text": "Open in Jarvis",
             "url": url
@@ -847,6 +909,173 @@ pub async fn answer_telegram_callback_query(
             "Telegram answerCallbackQuery returned {status}: {body}"
         ));
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Telegram Outbound Long-Polling (`deleteWebhook`, `getUpdates`, `editMessageReplyMarkup`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramPollChat {
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramPollUser {
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramPollMessage {
+    pub message_id: i64,
+    pub chat: TelegramPollChat,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramPollCallbackQuery {
+    pub id: String,
+    #[serde(default)]
+    pub from: Option<TelegramPollUser>,
+    #[serde(default)]
+    pub message: Option<TelegramPollMessage>,
+    #[serde(default)]
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramPollUpdate {
+    pub update_id: i64,
+    #[serde(default)]
+    pub callback_query: Option<TelegramPollCallbackQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TelegramGetUpdatesResponse {
+    ok: bool,
+    #[serde(default)]
+    result: Vec<TelegramPollUpdate>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Clears any previously registered Telegram webhook so outbound `getUpdates` long-polling
+/// never fails with HTTP 409 Conflict. Preserves pending updates (`drop_pending_updates: false`).
+pub async fn delete_telegram_webhook(client: &reqwest::Client, bot_token: &str) -> Result<()> {
+    let trimmed = bot_token.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let url = format!("{TELEGRAM_API_BASE}/bot{trimmed}/deleteWebhook");
+    let resp = client
+        .post(&url)
+        .json(&json!({ "drop_pending_updates": false }))
+        .send()
+        .await
+        .map_err(|err| anyhow!("failed to call Telegram deleteWebhook: {}", err.without_url()))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Telegram deleteWebhook returned {status}: {body}"));
+    }
+    Ok(())
+}
+
+/// Polls Telegram Bot API `getUpdates` for interactive `callback_query` button taps.
+pub async fn get_telegram_updates(
+    client: &reqwest::Client,
+    bot_token: &str,
+    offset: Option<i64>,
+    timeout_secs: u64,
+) -> Result<Vec<TelegramPollUpdate>> {
+    let trimmed = bot_token.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Telegram bot token is empty"));
+    }
+    let url = format!("{TELEGRAM_API_BASE}/bot{trimmed}/getUpdates");
+    let mut body = json!({
+        "timeout": timeout_secs.clamp(1, 50),
+        "allowed_updates": ["callback_query"],
+    });
+    if let Some(off) = offset {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("offset".to_string(), json!(off));
+        }
+    }
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|err| anyhow!("failed to poll Telegram getUpdates: {}", err.without_url()))?;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!("Telegram getUpdates returned {status}: {raw}"));
+    }
+    let parsed: TelegramGetUpdatesResponse = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse Telegram getUpdates response: {raw}"))?;
+    if !parsed.ok {
+        return Err(anyhow!(
+            "Telegram getUpdates error: {}",
+            parsed.description.unwrap_or_else(|| "unknown error".to_string())
+        ));
+    }
+    Ok(parsed.result)
+}
+
+/// Removes the Approve / Reject inline keyboard buttons after a decision and optionally appends
+/// a concise decision badge to the original Telegram alert message.
+pub async fn mark_telegram_approval_decided(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: i64,
+    message_id: i64,
+    original_text: Option<&str>,
+    status_line: &str,
+) -> Result<()> {
+    let trimmed = bot_token.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(orig) = original_text.map(str::trim).filter(|s| !s.is_empty()) {
+        let updated_text = format!(
+            "{}\n\n<b>{}</b>",
+            escape_telegram_html(orig),
+            escape_telegram_html(status_line)
+        );
+        let edit_url = format!("{TELEGRAM_API_BASE}/bot{trimmed}/editMessageText");
+        let resp = client
+            .post(&edit_url)
+            .json(&json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": updated_text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": true,
+                "reply_markup": { "inline_keyboard": [] }
+            }))
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                return Ok(());
+            }
+        }
+    }
+    // Fallback: just clear the inline keyboard buttons.
+    let url = format!("{TELEGRAM_API_BASE}/bot{trimmed}/editMessageReplyMarkup");
+    let _ = client
+        .post(&url)
+        .json(&json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": { "inline_keyboard": [] }
+        }))
+        .send()
+        .await;
     Ok(())
 }
 
@@ -1089,5 +1318,39 @@ mod tests {
         assert_eq!(actions[1]["title"], "Reject");
         assert_eq!(actions[1]["style"], "destructive");
         assert_eq!(actions[2]["title"], "Open in Jarvis");
+    }
+
+    #[test]
+    fn telegram_strips_loopback_urls_and_authorizes_configured_chat_only() {
+        assert!(!is_public_telegram_button_url("http://127.0.0.1:3000/?tab=approvals"));
+        assert!(!is_public_telegram_button_url("http://localhost:1420/"));
+        assert!(!is_public_telegram_button_url("https://localhost:4789/"));
+        assert!(!is_public_telegram_button_url("https://127.0.0.1:4789/"));
+        assert!(is_public_telegram_button_url("https://jarvis.tailnet.ts.net/?tab=approvals"));
+
+        let tg_buttons = vec![
+            ("✅ Approve", "approve:tg.abc.def".to_string()),
+            ("❌ Reject", "reject:tg.xyz.uvw".to_string()),
+        ];
+        let payload = build_telegram_payload(
+            "123456",
+            "Approval required",
+            "Run command",
+            "warning",
+            Some("http://127.0.0.1:3000/?tab=approvals"),
+            &[],
+            Some(&tg_buttons),
+        );
+        let kb = payload["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .expect("inline_keyboard");
+        // Only the Approve/Reject row is present; loopback URL button is omitted!
+        assert_eq!(kb.len(), 1);
+        assert_eq!(kb[0].as_array().unwrap().len(), 2);
+
+        assert!(is_authorized_telegram_chat("123456", Some(123456), Some(123456)));
+        assert!(is_authorized_telegram_chat("-100999888", Some(-100999888), Some(42)));
+        assert!(!is_authorized_telegram_chat("123456", Some(999999), Some(999999)));
+        assert!(!is_authorized_telegram_chat("", Some(123456), Some(123456)));
     }
 }

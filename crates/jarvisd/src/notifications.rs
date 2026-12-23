@@ -218,15 +218,23 @@ impl NotificationRouter {
         bus.publish_ephemeral(dispatched);
 
         let public_base = cfg.public_callback_base_url.trim();
-        let should_mint_relay = cfg.relay_enabled
-            && !public_base.is_empty()
-            && event.kind == EventKind::ApprovalRequested
-            && approval_id.is_some();
-        let signing_secret = if should_mint_relay {
+        let is_approval_event =
+            event.kind == EventKind::ApprovalRequested && approval_id.is_some();
+        // Teams & Slack use HTTPS callback URLs (require public_callback_base_url).
+        let should_mint_url_relay = cfg.relay_enabled && !public_base.is_empty() && is_approval_event;
+        // Telegram uses compact inline `callback_data` delivered via outbound Long-Polling
+        // (or webhook when configured), so it works with zero public URL!
+        let should_mint_telegram_relay = cfg.relay_enabled && is_approval_event;
+        let signing_secret = if should_mint_url_relay || should_mint_telegram_relay {
             Some(relay::resolve_relay_signing_secret(
                 secrets,
                 &cfg.relay_signing_secret_env,
             ))
+        } else {
+            None
+        };
+        let url_signing_secret = if should_mint_url_relay {
+            signing_secret.as_ref()
         } else {
             None
         };
@@ -236,8 +244,8 @@ impl NotificationRouter {
         let teams_env = cfg.teams_webhook_url_env.trim();
         if !teams_env.is_empty() {
             if let Some(webhook_url) = secrets.get_non_placeholder(teams_env) {
-                let relay_actions = if let (Some(ref appr_id), Some(ref secret)) =
-                    (&approval_id, &signing_secret)
+                let relay_actions = if let (Some(ref appr_id), Some(secret)) =
+                    (&approval_id, url_signing_secret)
                 {
                     match relay::mint_approval_relay_pair(
                         &db,
@@ -291,8 +299,8 @@ impl NotificationRouter {
         let slack_env = cfg.slack_webhook_url_env.trim();
         if !slack_env.is_empty() {
             if let Some(slack_url) = secrets.get_non_placeholder(slack_env) {
-                let relay_actions = if let (Some(ref appr_id), Some(ref secret)) =
-                    (&approval_id, &signing_secret)
+                let relay_actions = if let (Some(ref appr_id), Some(secret)) =
+                    (&approval_id, url_signing_secret)
                 {
                     match relay::mint_approval_relay_pair(
                         &db,
