@@ -631,7 +631,15 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+}
+
+.calm-controls-left .provider-switcher {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
 }
 
 .calm-controls-right {
@@ -650,6 +658,16 @@
   background: transparent;
   color: var(--text-2);
   font-size: 12px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.calm-controls-left .provider-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .calm-controls-left .provider-pill:hover,
