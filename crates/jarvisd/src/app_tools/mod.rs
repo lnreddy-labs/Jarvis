@@ -70,6 +70,8 @@ impl crate::execution::ports::ToolExecutor for AppToolRegistry {
                 let allowed = spec.allowed_app_tools.contains(&t.name)
                     || t.name == "jarvis_ask_user_choices"
                     || t.name == "jarvis_browser_open"
+                    || t.name == "jarvis_browser_screenshot"
+                    || t.name == "jarvis_show_image"
                     || t.name == "jarvis_browser_request_handoff"
                     || (t.name == "jarvis_mission_record_deliverable"
                         && spec.allowed_app_tools.contains("jarvis_mission_add_deliverable"));
@@ -116,6 +118,9 @@ pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomTool
                     "jarvis_mission_record_deliverable"
                         | "jarvis_workforce_list_templates"
                         | "jarvis_ask_user_choices"
+                        | "jarvis_browser_open"
+                        | "jarvis_browser_screenshot"
+                        | "jarvis_show_image"
                         | "jarvis_browser_request_handoff"
                 )
                 || agent.meta.tools.iter().any(|t| {
@@ -298,6 +303,8 @@ pub async fn execute_app_tool(
         "jarvis_delete_thread" => threads::tool_delete_thread(rt, ctx, args).await,
         "jarvis_ask_user_choices" => threads::tool_ask_user_choices(rt, ctx, args).await,
         "jarvis_browser_open" => threads::tool_browser_open(rt, ctx, args).await,
+        "jarvis_browser_screenshot" => threads::tool_browser_screenshot(rt, ctx, args).await,
+        "jarvis_show_image" => threads::tool_show_image(rt, ctx, args),
         "jarvis_browser_request_handoff" => {
             threads::tool_browser_request_handoff(rt, ctx, args).await
         }

@@ -398,6 +398,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         // Workspace Explorer & Git Diff
         .route("/api/workspace/tree", get(workspace::workspace_tree))
         .route("/api/workspace/file", get(workspace::workspace_file))
+        .route("/api/workspace/image", get(workspace::workspace_image))
         .route("/api/workspace/diff", get(workspace::workspace_diff))
         .route(
             "/api/workspace/pick-folder",

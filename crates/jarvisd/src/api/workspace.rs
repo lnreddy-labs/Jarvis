@@ -340,6 +340,159 @@ pub(super) async fn workspace_file(
         .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct WorkspaceImageQuery {
+    path: String,
+    #[serde(default)]
+    root: Option<String>,
+}
+
+fn image_mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn normalize_local_image_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        // Handle file:///D:/foo.png (Windows) and file:///Users/foo.png (macOS/Linux)
+        let without_host = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode_path(without_host);
+        #[cfg(windows)]
+        {
+            let win_path = decoded.strip_prefix('/').unwrap_or(&decoded);
+            if win_path.len() >= 2 && win_path.as_bytes()[1] == b':' {
+                return PathBuf::from(win_path.replace('/', "\\"));
+            }
+        }
+        return PathBuf::from(decoded);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn percent_decode_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Serves a local image file (strictly image extensions only, <= 20 MiB) so Markdown
+/// image references like `![Render](file:///D:/TestJarvis/screenshot.png)` render inline in Chat.
+pub(super) async fn workspace_image(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<WorkspaceImageQuery>,
+) -> impl IntoResponse {
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    let candidate = normalize_local_image_path(&q.path);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        match resolve_workspace_root(&rt, q.root.as_deref()) {
+            Ok(root) => root.join(&candidate),
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+            }
+        }
+    };
+
+    let canon = match fs::canonicalize(&resolved) {
+        Ok(p) if p.is_file() => p,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "target path is not a file" })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "image file not found" })),
+            )
+                .into_response();
+        }
+    };
+
+    let Some(ext) = canon.extension().and_then(|e| e.to_str()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "only image files may be served by this endpoint" })),
+        )
+            .into_response();
+    };
+    let Some(mime) = image_mime_for_extension(ext) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("unsupported image extension `.{ext}`") })),
+        )
+            .into_response();
+    };
+
+    let meta = match fs::metadata(&canon) {
+        Ok(m) => m,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to stat image: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    if meta.len() > crate::attachments::MAX_ATTACHMENT_BYTES as u64 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "image exceeds 20 MB limit" })),
+        )
+            .into_response();
+    }
+
+    let bytes = match fs::read(&canon) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to read image: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
 pub(super) async fn workspace_diff(
     State(rt): State<Arc<AgentRuntime>>,
     Query(q): Query<WorkspaceFileQuery>,

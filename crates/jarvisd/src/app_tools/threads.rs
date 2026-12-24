@@ -171,18 +171,81 @@ pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
         ),
         spec(
             "jarvis_browser_open",
-            "Open URL in Integrated Browser",
-            "Instantly launch or focus the shared integrated Chromium browser, open or switch to `url` (if provided), and slide open the Live Browser Stage beside Chat. Returns immediately without blocking — use this whenever the user asks to open a website or show the integrated browser (do NOT use `jarvis_browser_request_handoff` for simple open requests).",
+            "Open URL or Local HTML in Integrated Browser",
+            "Instantly launch or focus the shared integrated Chromium browser, open or switch to `url` (supports web URLs like 'https://x.com', 'http://localhost:3000', or local HTML files like 'D:/TestJarvis/demo.html' / 'file:///D:/TestJarvis/demo.html'), and slide open the Live Browser Stage beside Chat. Returns immediately without blocking — use this whenever the user asks to open a website, preview an HTML file, or show the integrated browser (do NOT use `jarvis_browser_request_handoff` for simple open requests).",
             json!({
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "URL to open or focus in the shared integrated browser (e.g. 'https://x.com' or 'http://localhost:3000')."
+                        "description": "URL or local HTML file path to open in the shared integrated browser (e.g. 'https://x.com', 'http://localhost:3000', or 'D:/TestJarvis/threejs.html')."
                     },
                     "show_stage": {
                         "type": "boolean",
                         "description": "Whether to slide open the Live Browser Stage in the UI immediately (default true)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_browser_screenshot",
+            "Capture Screenshot from Integrated Browser",
+            "Capture a PNG screenshot directly from the shared integrated Chromium browser via CDP (fast, native — NEVER use PowerShell/Python to take browser screenshots!). Automatically saves the PNG as a durable thread attachment and returns a ready-to-embed `markdown` image (`![caption](/api/attachments/...)`). Always include the returned `markdown` string in your reply so the screenshot renders inline in Chat with full lightbox zoom.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Optional URL or local HTML file path to open/focus before taking the screenshot."
+                    },
+                    "tab_id": {
+                        "type": "string",
+                        "description": "Optional specific CDP tab ID to capture (defaults to active tab)."
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000,
+                        "description": "Optional milliseconds to wait before snapping so WebGL/Canvas/SPA animations finish rendering (default 600ms)."
+                    },
+                    "full_page": {
+                        "type": "boolean",
+                        "description": "Capture beyond the viewport for tall scrollable pages (default false)."
+                    },
+                    "save_path": {
+                        "type": "string",
+                        "description": "Optional local file path to ALSO save a copy of the PNG on disk (e.g. 'D:/TestJarvis/screenshot.png')."
+                    },
+                    "caption": {
+                        "type": "string",
+                        "description": "Optional human-readable caption for the inline Markdown image."
+                    },
+                    "show_stage": {
+                        "type": "boolean",
+                        "description": "If `url` is opened, whether to also slide open the Live Browser Stage (default true)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
+            "jarvis_show_image",
+            "Show Local Image Inline in Chat",
+            "Attach an existing local image file (PNG, JPG, WebP, GIF, SVG) to the current thread and return a ready-to-embed `markdown` image (`![caption](/api/attachments/...)`) so it renders inline in Chat with click-to-zoom lightbox. Use this whenever you generate a chart, diagram, render, or screenshot on disk and want to display it directly in Chat.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute or workspace-relative path (or file:/// URL) to a local image file."
+                    },
+                    "caption": {
+                        "type": "string",
+                        "description": "Optional caption / alt text shown under the image in Chat."
                     }
                 }
             }),
@@ -816,6 +879,34 @@ pub(crate) async fn tool_ask_user_choices(
     }))
 }
 
+fn normalize_browser_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") || trimmed.eq_ignore_ascii_case("about:blank") {
+        return trimmed.to_string();
+    }
+    // Windows absolute path like `D:\TestJarvis\demo.html` or `D:/TestJarvis/demo.html`
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return format!("file:///{}", trimmed.replace('\\', "/"));
+    }
+    // POSIX absolute file path like `/tmp/demo.html`
+    if trimmed.starts_with('/') {
+        return format!("file://{trimmed}");
+    }
+    if trimmed.starts_with("localhost")
+        || trimmed.starts_with("127.0.0.1")
+        || trimmed.starts_with("0.0.0.0")
+    {
+        format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
 pub(crate) async fn tool_browser_open(
     rt: &Arc<AgentRuntime>,
     ctx: &AppToolContext,
@@ -823,18 +914,7 @@ pub(crate) async fn tool_browser_open(
 ) -> Result<Value> {
     let raw_url = opt_str(args, "url").map(str::to_string);
     let show_stage = opt_bool(args, "show_stage").unwrap_or(true);
-    let normalized_url = raw_url.map(|u| {
-        if u.contains("://") || u == "about:blank" {
-            u
-        } else if u.starts_with("localhost")
-            || u.starts_with("127.0.0.1")
-            || u.starts_with("0.0.0.0")
-        {
-            format!("http://{u}")
-        } else {
-            format!("https://{u}")
-        }
-    });
+    let normalized_url = raw_url.map(|u| normalize_browser_url(&u));
 
     let initial_status = rt.browser.ensure_running().await?;
     let mut tab_id = initial_status.active_target_id.clone();
@@ -890,6 +970,269 @@ pub(crate) async fn tool_browser_open(
             }
             _ => "Opened the integrated Live Browser".to_string(),
         },
+    }))
+}
+
+pub(crate) async fn tool_browser_screenshot(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let requested_url = opt_str(args, "url").map(normalize_browser_url);
+    let mut tab_id = opt_str(args, "tab_id").map(str::to_string);
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(600)
+        .min(10_000);
+    let full_page = opt_bool(args, "full_page").unwrap_or(false);
+    let save_path = opt_str(args, "save_path").map(str::to_string);
+    let show_stage = opt_bool(args, "show_stage").unwrap_or(true);
+
+    // If a URL was provided, open or focus it first so we capture the right page cleanly.
+    if let Some(ref target_url) = requested_url {
+        let initial_status = rt.browser.ensure_running().await?;
+        let target_trimmed = target_url.trim_end_matches('/');
+        if let Some(existing) = initial_status
+            .tabs
+            .iter()
+            .find(|t| t.url.trim().trim_end_matches('/') == target_trimmed)
+        {
+            let _ = rt.browser.activate_tab(&existing.id).await;
+            tab_id = Some(existing.id.clone());
+        } else if let Ok(created) = rt.browser.new_tab(Some(target_url)).await {
+            tab_id = Some(created.id);
+        }
+        let post_open = rt.browser.status().await;
+        let _ = rt.bus.publish(BusEvent::new(
+            "browser.open_requested",
+            EventKind::CustomTopic,
+            Some(ctx.agent_id.clone()),
+            Some(ctx.thread_id.clone()),
+            Some(ctx.run_id.clone()),
+            ctx.correlation.clone(),
+            json!({
+                "url": target_url,
+                "tab_id": tab_id,
+                "show_stage": show_stage,
+                "status": post_open,
+            }),
+        ));
+    }
+
+    if wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+
+    let (png_bytes, tab) = rt
+        .browser
+        .capture_screenshot(tab_id.as_deref(), full_page)
+        .await?;
+
+    // Optionally save a copy to disk when the caller requested a specific path
+    let mut saved_path_str: Option<String> = None;
+    if let Some(ref raw_save) = save_path {
+        let target = std::path::PathBuf::from(raw_save.trim());
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            let workdir = rt
+                .db
+                .get_thread(&ctx.thread_id)
+                .ok()
+                .flatten()
+                .and_then(|t| t.working_directory)
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| rt.current_default_working_directory());
+            std::path::PathBuf::from(workdir).join(target)
+        };
+        if let Some(parent) = resolved.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&resolved, &png_bytes)
+            .map_err(|err| anyhow!("failed to save screenshot to `{}`: {err}", resolved.display()))?;
+        saved_path_str = Some(resolved.to_string_lossy().to_string());
+    }
+
+    // Persist into thread attachments store so Chat renders it natively via `/api/attachments/...`
+    let caption = opt_str(args, "caption")
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !tab.title.trim().is_empty() && tab.title != "about:blank" {
+                tab.title.clone()
+            } else {
+                "Browser screenshot".to_string()
+            }
+        });
+    let safe_caption = caption.replace(['[', ']', '\r', '\n'], " ");
+    let filename = format!("browser-screenshot-{}.png", Utc::now().format("%Y%m%d-%H%M%S"));
+    let root = crate::attachments::attachments_root_for_db(&rt.cfg.daemon.db_path);
+    let record = crate::attachments::save_attachment_bytes(
+        &root,
+        &ctx.thread_id,
+        &filename,
+        "image/png",
+        &png_bytes,
+        Some("image"),
+        Some("browser_screenshot".to_string()),
+        None,
+        None,
+    )
+    .map_err(|err| anyhow!("failed to persist screenshot attachment: {err:?}"))?;
+
+    let url = record
+        .url
+        .clone()
+        .unwrap_or_else(|| format!("/api/attachments/{}/{}", ctx.thread_id, record.id));
+    let markdown = format!("![{safe_caption}]({url})");
+
+    let _ = rt.bus.publish(BusEvent::new(
+        "browser.screenshot_captured",
+        EventKind::CustomTopic,
+        Some(ctx.agent_id.clone()),
+        Some(ctx.thread_id.clone()),
+        Some(ctx.run_id.clone()),
+        ctx.correlation.clone(),
+        json!({
+            "attachment": record,
+            "url": url,
+            "tab_id": tab.id,
+            "tab_url": tab.url,
+            "tab_title": tab.title,
+            "saved_path": saved_path_str,
+        }),
+    ));
+
+    Ok(json!({
+        "status": "captured",
+        "attachment_id": record.id,
+        "url": url,
+        "markdown": markdown,
+        "caption": safe_caption,
+        "size_bytes": png_bytes.len(),
+        "saved_path": saved_path_str,
+        "tab_id": tab.id,
+        "tab_url": tab.url,
+        "tab_title": tab.title,
+        "hint": "Embed the exact `markdown` string in your response so the screenshot renders inline in Chat.",
+        "summary": format!(
+            "Captured screenshot of {} ({} KB) — embed `{}` in your reply",
+            if tab.title.trim().is_empty() { tab.url.as_str() } else { tab.title.as_str() },
+            (png_bytes.len() + 1023) / 1024,
+            markdown
+        ),
+    }))
+}
+
+pub(crate) fn tool_show_image(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let raw_path = opt_str(args, "path")
+        .ok_or_else(|| anyhow!("`path` is required and must point to a local image file"))?;
+    let trimmed = raw_path.trim();
+    let parsed_path = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let without_host = rest.strip_prefix("localhost").unwrap_or(rest);
+        #[cfg(windows)]
+        {
+            let p = without_host.strip_prefix('/').unwrap_or(without_host);
+            std::path::PathBuf::from(p.replace('/', "\\"))
+        }
+        #[cfg(not(windows))]
+        {
+            std::path::PathBuf::from(without_host)
+        }
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+
+    let resolved = if parsed_path.is_absolute() {
+        parsed_path
+    } else {
+        let workdir = rt
+            .db
+            .get_thread(&ctx.thread_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.working_directory)
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| rt.current_default_working_directory());
+        std::path::PathBuf::from(workdir).join(parsed_path)
+    };
+
+    let canon = std::fs::canonicalize(&resolved)
+        .map_err(|err| anyhow!("image file `{}` not found: {err}", resolved.display()))?;
+    if !canon.is_file() {
+        return Err(anyhow!("`{}` is not a file", canon.display()));
+    }
+
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        _ => {
+            return Err(anyhow!(
+                "unsupported image type `.{ext}` (expected png, jpg, jpeg, webp, gif, or svg)"
+            ));
+        }
+    };
+
+    let bytes = std::fs::read(&canon)
+        .map_err(|err| anyhow!("failed to read `{}`: {err}", canon.display()))?;
+    if bytes.len() > crate::attachments::MAX_ATTACHMENT_BYTES {
+        return Err(anyhow!("image exceeds 20 MB maximum size"));
+    }
+
+    let filename = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image.png")
+        .to_string();
+    let caption = opt_str(args, "caption")
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| filename.clone())
+        .replace(['[', ']', '\r', '\n'], " ");
+
+    let root = crate::attachments::attachments_root_for_db(&rt.cfg.daemon.db_path);
+    let record = crate::attachments::save_attachment_bytes(
+        &root,
+        &ctx.thread_id,
+        &filename,
+        mime,
+        &bytes,
+        Some("image"),
+        Some("agent_image".to_string()),
+        None,
+        None,
+    )
+    .map_err(|err| anyhow!("failed to attach image: {err:?}"))?;
+
+    let url = record
+        .url
+        .clone()
+        .unwrap_or_else(|| format!("/api/attachments/{}/{}", ctx.thread_id, record.id));
+    let markdown = format!("![{caption}]({url})");
+
+    Ok(json!({
+        "status": "attached",
+        "attachment_id": record.id,
+        "url": url,
+        "markdown": markdown,
+        "caption": caption,
+        "size_bytes": bytes.len(),
+        "path": canon.to_string_lossy().to_string(),
+        "hint": "Embed the exact `markdown` string in your response so the image renders inline in Chat.",
+        "summary": format!("Attached `{filename}` for inline Chat display — embed `{markdown}`"),
     }))
 }
 

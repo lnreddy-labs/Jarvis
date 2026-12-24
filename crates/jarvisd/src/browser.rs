@@ -841,8 +841,128 @@ impl BrowserManager {
             .into_iter()
             .find(|t| t.id == target_id)
             .ok_or_else(|| anyhow!("browser tab `{target_id}` not found"))?;
-        tab.ws_debugger_url
-            .ok_or_else(|| anyhow!("tab `{target_id}` has no CDP WebSocket URL (already attached?)"))
+        Ok(tab
+            .ws_debugger_url
+            .unwrap_or_else(|| format!("ws://127.0.0.1:{}/devtools/page/{}", self.cdp_port(), tab.id)))
+    }
+
+    /// Captures a PNG screenshot directly from the shared Chromium CDP tab via
+    /// `Page.captureScreenshot` (no external tools or PowerShell required).
+    pub async fn capture_screenshot(
+        &self,
+        tab_id: Option<&str>,
+        full_page: bool,
+    ) -> Result<(Vec<u8>, BrowserTabInfo)> {
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let status = self.ensure_running().await?;
+        let active_id = status.active_target_id.as_deref();
+        let tab = if let Some(requested) = tab_id.map(str::trim).filter(|s| !s.is_empty()) {
+            status
+                .tabs
+                .iter()
+                .find(|t| t.id == requested)
+                .cloned()
+                .ok_or_else(|| anyhow!("browser tab `{requested}` not found"))?
+        } else {
+            active_id
+                .and_then(|aid| status.tabs.iter().find(|t| t.id == aid))
+                .or_else(|| {
+                    status
+                        .tabs
+                        .iter()
+                        .find(|t| !t.url.trim().is_empty() && t.url != "about:blank")
+                })
+                .or_else(|| status.tabs.first())
+                .cloned()
+                .ok_or_else(|| anyhow!("no open browser tab available to screenshot"))?
+        };
+
+        let ws_url = tab
+            .ws_debugger_url
+            .clone()
+            .unwrap_or_else(|| format!("ws://127.0.0.1:{}/devtools/page/{}", self.cdp_port(), tab.id));
+
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out connecting to browser CDP WebSocket"))?
+        .context("failed to connect to browser tab CDP WebSocket")?;
+
+        // Enable Page domain and request PNG capture (surface capture works for WebGL / Canvas / CSS)
+        let enable_cmd = serde_json::json!({
+            "id": 1,
+            "method": "Page.enable",
+            "params": {}
+        })
+        .to_string();
+        let _ = ws.send(WsMessage::Text(enable_cmd.into())).await;
+
+        let capture_cmd = serde_json::json!({
+            "id": 2,
+            "method": "Page.captureScreenshot",
+            "params": {
+                "format": "png",
+                "fromSurface": true,
+                "captureBeyondViewport": full_page
+            }
+        })
+        .to_string();
+        ws.send(WsMessage::Text(capture_cmd.into()))
+            .await
+            .context("failed to send Page.captureScreenshot over CDP")?;
+
+        let png_b64 = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(frame) = ws.next().await {
+                let msg = frame.context("CDP WebSocket read error")?;
+                let WsMessage::Text(txt) = msg else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                    continue;
+                };
+                if val.get("id").and_then(|v| v.as_u64()) == Some(2) {
+                    if let Some(err) = val.get("error") {
+                        return Err(anyhow!("CDP screenshot failed: {err}"));
+                    }
+                    let data = val
+                        .pointer("/result/data")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("CDP screenshot returned empty image data"))?;
+                    return Ok(data.to_string());
+                }
+            }
+            Err(anyhow!("CDP WebSocket closed before returning screenshot"))
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for browser screenshot from CDP"))??;
+
+        let _ = ws.close(None).await;
+
+        let png_bytes = BASE64_STANDARD
+            .decode(png_b64.as_bytes())
+            .context("failed to decode base64 PNG from CDP")?;
+
+        self.record_agent_action(
+            None,
+            "jarvis_browser_screenshot",
+            format!(
+                "Captured screenshot of {}",
+                if tab.title.trim().is_empty() {
+                    tab.url.as_str()
+                } else {
+                    tab.title.as_str()
+                }
+            ),
+            Some(tab.url.clone()),
+        );
+
+        Ok((png_bytes, tab))
     }
 }
 

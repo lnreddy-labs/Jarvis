@@ -9,7 +9,165 @@ import {
   tableToCsv,
 } from "./DeliverableActions";
 import { emitToast } from "../lib/toast";
+import { resolveAttachmentUrl } from "../lib/attachments";
 import "./Deliverables.css";
+
+const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif)(?:[?#].*)?$/i;
+
+function resolveMarkdownImageUrl(rawSrc: string): string | null {
+  const trimmed = rawSrc.trim().replace(/^<|>$/g, "");
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:")) {
+    return null;
+  }
+  if (lower.startsWith("data:image/")) {
+    return trimmed;
+  }
+  if (lower.startsWith("https://") || lower.startsWith("http://")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/api/")) {
+    return resolveAttachmentUrl({ url: trimmed }) ?? trimmed;
+  }
+  // Local file:/// URL, Windows absolute path (D:\... / D:/...), or relative image file
+  if (
+    lower.startsWith("file://") ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    LOCAL_IMAGE_EXT_RE.test(trimmed)
+  ) {
+    const apiPath = `/api/workspace/image?path=${encodeURIComponent(trimmed)}`;
+    return resolveAttachmentUrl({ url: apiPath }) ?? apiPath;
+  }
+  return null;
+}
+
+const MarkdownImageFigure: React.FC<{
+  alt: string;
+  rawSrc: string;
+  compact?: boolean;
+}> = ({ alt, rawSrc, compact = false }) => {
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const resolvedSrc = useMemo(() => resolveMarkdownImageUrl(rawSrc), [rawSrc]);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [resolvedSrc]);
+
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [lightboxOpen]);
+
+  if (!resolvedSrc) {
+    return <span className="md-image-fallback">{alt || rawSrc}</span>;
+  }
+
+  const label = alt.trim() || "Image";
+  const downloadFilename = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 48) || "jarvis-image";
+
+  if (failed) {
+    return (
+      <div className={`md-image-broken ${compact ? "is-compact" : ""}`}>
+        <span className="md-image-broken-title">{label}</span>
+        <span className="md-image-broken-meta">Image unavailable ({rawSrc})</span>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <figure className={`md-image-figure ${compact ? "is-compact" : ""}`}>
+        <button
+          type="button"
+          className="md-image-stage"
+          onClick={() => setLightboxOpen(true)}
+          title="Click to inspect full resolution"
+          aria-label={`Inspect ${label} full size`}
+        >
+          <img
+            src={resolvedSrc}
+            alt={label}
+            className="md-image-img"
+            loading="lazy"
+            onError={() => setFailed(true)}
+          />
+        </button>
+        <figcaption className="md-image-footer">
+          <span className="md-image-caption" title={label}>
+            {label}
+          </span>
+          <div className="md-image-actions">
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => setLightboxOpen(true)}
+            >
+              Zoom
+            </button>
+            <a
+              href={resolvedSrc}
+              download={`${downloadFilename}.png`}
+              className="btn-ghost btn-xs md-image-dl"
+            >
+              Download
+            </a>
+          </div>
+        </figcaption>
+      </figure>
+
+      {lightboxOpen &&
+        createPortal(
+          <div
+            className="md-image-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={label}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setLightboxOpen(false);
+            }}
+          >
+            <div className="md-image-lightbox-bar">
+              <strong className="md-image-lightbox-title">{label}</strong>
+              <span className="spacer" />
+              <a
+                href={resolvedSrc}
+                download={`${downloadFilename}.png`}
+                className="btn-ghost btn-xs md-image-dl"
+              >
+                Download
+              </a>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setLightboxOpen(false)}
+              >
+                Close ✕
+              </button>
+            </div>
+            <div
+              className="md-image-lightbox-body"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setLightboxOpen(false);
+              }}
+            >
+              <img src={resolvedSrc} alt={label} className="md-image-lightbox-img" />
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
+  );
+};
 
 interface MarkdownBodyProps {
   content: string;
@@ -24,9 +182,9 @@ function renderInline(
   onOpenWikiLink?: (target: string) => void
 ): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  // Matches `code`, **bold**, *italic*, [[wikilink]], or [label](https://...)
+  // Matches `code`, **bold**, *italic*, [[wikilink]], ![alt](src), or [label](https://...)
   const pattern =
-    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[\[[^\]]+\]\]|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)\n]+\)|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let keyIdx = 0;
@@ -66,6 +224,20 @@ function renderInline(
       }
     } else if (token.startsWith("*") && token.endsWith("*")) {
       nodes.push(<em key={keyIdx++}>{token.slice(1, -1)}</em>);
+    } else if (token.startsWith("![")) {
+      const imgMatch = token.match(/^!\[([^\]]*)\]\(([^)\n]+)\)$/);
+      if (imgMatch) {
+        nodes.push(
+          <MarkdownImageFigure
+            key={keyIdx++}
+            alt={imgMatch[1]}
+            rawSrc={imgMatch[2]}
+            compact
+          />
+        );
+      } else {
+        nodes.push(token);
+      }
     } else if (token.startsWith("[")) {
       const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
       if (linkMatch) {
@@ -725,6 +897,20 @@ export const MarkdownBody: React.FC<MarkdownBodyProps> = ({
         continue;
       }
 
+      // Standalone Markdown image block: ![caption](url)
+      const imageBlockMatch = line.match(/^\s*!\[([^\]]*)\]\(([^)\n]+)\)\s*$/);
+      if (imageBlockMatch) {
+        out.push(
+          <MarkdownImageFigure
+            key={blockKey++}
+            alt={imageBlockMatch[1]}
+            rawSrc={imageBlockMatch[2]}
+          />
+        );
+        i++;
+        continue;
+      }
+
       // Horizontal rule
       if (/^[-*_]{3,}\s*$/.test(line.trim())) {
         out.push(<hr key={blockKey++} className="md-hr" />);
@@ -827,6 +1013,7 @@ export const MarkdownBody: React.FC<MarkdownBodyProps> = ({
         i < lines.length &&
         lines[i].trim() &&
         !lines[i].startsWith("```") &&
+        !/^\s*!\[([^\]]*)\]\(([^)\n]+)\)\s*$/.test(lines[i]) &&
         !/^#{1,4}\s+/.test(lines[i]) &&
         !/^\s*[-*]\s+/.test(lines[i]) &&
         !/^\s*\d+\.\s+/.test(lines[i]) &&

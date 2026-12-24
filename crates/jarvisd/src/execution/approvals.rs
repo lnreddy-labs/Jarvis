@@ -421,11 +421,22 @@ impl AgentRuntime {
                         | "jarvis_mission_add_deliverable"
                         | "jarvis_mission_complete"
                 );
+            let is_browser_screenshot_readonly = tool_name == "jarvis_browser_screenshot"
+                && arguments
+                    .get("save_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .map(str::is_empty)
+                    .unwrap_or(true);
             let (category, risk) = if tool_name == "jarvis_browser_open"
                 || tool_name == "jarvis_browser_request_handoff"
+                || tool_name == "jarvis_show_image"
+                || is_browser_screenshot_readonly
                 || is_mission_self_report
             {
                 (ActionCategory::ControlPlaneRead, RiskLevel::Low)
+            } else if tool_name == "jarvis_browser_screenshot" {
+                (ActionCategory::WorkspaceWrite, RiskLevel::Low)
             } else {
                 classify_app_tool(tool_name, arguments)
             };
