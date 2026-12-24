@@ -1,0 +1,853 @@
+/* ============================================================================
+ * Chat Command Center: Linked-Work Right Rail, Structured Choice Cards,
+ * and Clean Comms Mode
+ * Respects Light & Dark themes via existing CSS tokens (--bg-*, --text-*,
+ * --border-*, --accent-*, --ok-*, --warn-*, --err-*).
+ * ============================================================================ */
+
+/* Command body splits Chat stage + optional right rail */
+.sf-chat-command-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.sf-chat-command-body > .threads-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Header Toggle Pills (Clean Comms + Work Rail) */
+.mc-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.mc-header-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.mc-header-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.mc-header-pill.has-input {
+  border-color: var(--warn-border);
+  background: var(--warn-tint);
+  color: var(--text-0);
+}
+
+.mc-header-pill.has-input:hover {
+  background: var(--warn-soft);
+}
+
+.mc-work-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px var(--ok-soft);
+  animation: lwr-pulse 1.8s ease-in-out infinite;
+}
+
+.mc-work-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  padding: 0 5px;
+  min-width: 18px;
+  height: 17px;
+  line-height: 17px;
+  text-align: center;
+  border-radius: 999px;
+  background: var(--bg-tint-3);
+  color: var(--text-0);
+}
+
+.mc-work-input-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+/* Linked-Work Right Rail */
+.lwr-rail {
+  width: 344px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border);
+  z-index: 20;
+}
+
+.lwr-header {
+  height: 46px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px 0 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-chrome-glass);
+}
+
+.lwr-header-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.lwr-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-0);
+  letter-spacing: -0.01em;
+}
+
+.lwr-count-pill {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-tint-3);
+  color: var(--text-1);
+}
+
+.lwr-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.lwr-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.lwr-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lwr-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lwr-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.lwr-section-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-2);
+}
+
+.lwr-section-label.is-warn {
+  color: var(--warn-text);
+}
+
+/* Rail Work Cards */
+.lwr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.lwr-card.is-needs-input {
+  border-color: var(--warn-border);
+  background: var(--bg-elevated);
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+
+.lwr-card.is-active {
+  border-color: var(--accent-border);
+}
+
+.lwr-card.is-done {
+  opacity: 0.86;
+}
+
+.lwr-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lwr-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.lwr-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-1);
+}
+
+.lwr-status-chip.tone-live {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.lwr-status-chip.tone-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.lwr-status-chip.tone-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.lwr-status-chip.tone-err {
+  border-color: var(--err-border);
+  background: var(--err-soft);
+  color: var(--err-text);
+}
+
+.lwr-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dot-idle);
+  flex-shrink: 0;
+}
+
+.lwr-dot.tone-live {
+  background: var(--accent);
+  animation: lwr-pulse 1.6s ease-in-out infinite;
+}
+
+.lwr-dot.tone-warn {
+  background: var(--warn);
+}
+
+.lwr-dot.tone-ok {
+  background: var(--ok);
+}
+
+.lwr-dot.tone-err {
+  background: var(--err);
+}
+
+.lwr-mode-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  color: var(--text-2);
+}
+
+.lwr-needs-input-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+
+.lwr-card-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 620;
+  line-height: 1.35;
+  color: var(--text-0);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lwr-card-summary {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-1);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lwr-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Nested Swarm Workers inside Rail Card */
+.lwr-worker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.lwr-worker-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: var(--bg-tint-1);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.lwr-worker-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.lwr-worker-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lwr-worker-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lwr-worker-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.lwr-worker-status {
+  font-size: 10.5px;
+  color: var(--text-2);
+  text-transform: capitalize;
+}
+
+.lwr-worker-summary {
+  font-size: 11px;
+  color: var(--text-2);
+  line-height: 1.35;
+}
+
+/* Inline Clarification & Approval Slots inside Rail */
+.lwr-inline-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.lwr-inline-slot .approval-card {
+  padding: 10px 11px;
+  border-radius: 9px;
+  font-size: 12px;
+}
+
+.lwr-inline-slot .approval-card .btn-row {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lwr-inline-slot .approval-card .btn-approve,
+.lwr-inline-slot .approval-card .btn-secondary,
+.lwr-inline-slot .approval-card .btn-reject {
+  padding: 5px 9px;
+  font-size: 11.5px;
+  min-height: 28px;
+}
+
+.lwr-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Subagent Row inside Rail */
+.lwr-subagent-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.lwr-subagent-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.lwr-subagent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lwr-subagent-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-0);
+  min-width: 0;
+}
+
+/* Rail Empty State */
+.lwr-empty {
+  padding: 20px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-tint-1);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.lwr-empty-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.lwr-empty-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+/* Mobile Drawer Overlay for Rail */
+.lwr-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--bg-scrim);
+  z-index: 44;
+}
+
+.lwr-rail.is-mobile-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(360px, 92vw);
+  z-index: 45;
+  box-shadow: var(--shadow-drawer-right);
+}
+
+/* ============================================================================
+ * Structured Clickable Choice Cards (ClarificationCard enhancements)
+ * ============================================================================ */
+
+.clarification-card.is-compact {
+  padding: 10px 11px;
+  border-radius: 9px;
+  gap: 8px;
+  background: var(--bg-canvas);
+}
+
+.clarification-card.is-compact .clarification-question {
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.clarification-card.is-compact .clarification-context {
+  font-size: 11.5px;
+}
+
+.clarification-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.clarification-choice-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-0);
+  font-size: 12.5px;
+  font-weight: 520;
+  line-height: 1.38;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+}
+
+.clarification-card.is-compact .clarification-choice-card {
+  padding: 7px 9px;
+  font-size: 12px;
+  gap: 7px;
+}
+
+.clarification-choice-card:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.clarification-choice-card:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.clarification-choice-card:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.clarification-choice-card.is-recommended {
+  border-color: var(--accent-border-strong);
+  background: var(--accent-soft);
+}
+
+.clarification-choice-card.is-recommended:hover:not(:disabled) {
+  background: var(--accent-soft-hover);
+  border-color: var(--accent);
+}
+
+.clarification-choice-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  flex-shrink: 0;
+}
+
+.clarification-choice-card.is-recommended .clarification-choice-index {
+  border-color: var(--accent-border);
+  background: var(--accent-strong);
+  color: #ffffff;
+}
+
+.clarification-choice-label {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.clarification-recommended-tag {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft-hover);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.clarification-custom-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.clarification-custom-toggle:hover {
+  color: var(--text-0);
+}
+
+.clarification-card.is-compact .clarification-reply-row input[type="text"] {
+  padding: 6px 9px;
+  font-size: 12px;
+}
+
+.clarification-card.is-compact .clarification-reply-row .btn-primary {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+
+/* ============================================================================
+ * Clean Comms Mode (Compact Collapsed Action Chips & 1-Line Live Strip)
+ * ============================================================================ */
+
+.mc-clean-steps-wrap {
+  margin-left: 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-clean-steps-chip {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 4px 10px 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.mc-clean-steps-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-1);
+}
+
+.mc-clean-steps-chip.is-open {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.mc-clean-steps-chip.has-err {
+  border-color: var(--warn-border);
+}
+
+.mc-clean-steps-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ok);
+  flex-shrink: 0;
+}
+
+.mc-clean-steps-chip.has-err .mc-clean-steps-icon {
+  color: var(--warn);
+}
+
+.mc-clean-steps-text {
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.mc-clean-steps-cta {
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.mc-clean-steps-chip:hover .mc-clean-steps-cta {
+  color: var(--accent-text-muted);
+}
+
+.mc-clean-steps-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-tool-batch-body);
+}
+
+.tool-step.tool-step-compact {
+  border-radius: 8px;
+}
+
+.tool-step.tool-step-compact .tool-step-toggle {
+  padding: 6px 9px;
+  font-size: 11.5px;
+}
+
+/* Subtle 1-line live status indicator in Clean Comms Mode */
+.mc-clean-live-strip {
+  margin-left: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.mc-clean-live-strip.is-waiting {
+  border-color: var(--warn-border);
+  background: var(--warn-tint);
+}
+
+.mc-clean-live-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mc-clean-live-text {
+  color: var(--text-0);
+  font-weight: 520;
+  min-width: 0;
+}
+
+.mc-clean-live-meta {
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mc-clean-live-toggle {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 550;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.mc-clean-live-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+@keyframes lwr-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
+@media (max-width: 900px) {
+  .mc-clean-steps-wrap,
+  .mc-clean-live-strip {
+    margin-left: 0;
+  }
+}

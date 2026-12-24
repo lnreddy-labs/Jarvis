@@ -228,6 +228,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
             get(threads::list_threads).post(threads::create_thread),
         )
         .route(
+            "/api/threads/main",
+            get(threads::get_or_create_main_stream).post(threads::get_or_create_main_stream),
+        )
+        .route(
             "/api/threads/:id",
             patch(threads::update_thread).delete(threads::delete_thread),
         )

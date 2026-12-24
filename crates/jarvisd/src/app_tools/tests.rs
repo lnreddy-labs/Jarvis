@@ -1532,3 +1532,290 @@ async fn guided_workforce_draft_dry_run_activate_and_policy_gates() {
     assert_eq!(activated["enabled"], true);
     assert_eq!(activated["autonomy_tier"], "recommend");
 }
+
+#[tokio::test]
+async fn ask_user_choices_registration_validation_and_persistence() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // 1. Tool is registered in all_app_tool_specs and available to jarvis & specialists
+    let all_specs = all_app_tool_specs();
+    assert!(
+        all_specs.iter().any(|s| s.name == "jarvis_ask_user_choices"),
+        "jarvis_ask_user_choices must be registered in all_app_tool_specs"
+    );
+    let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
+    assert!(harness_specs_for_agent(&jarvis_agent)
+        .iter()
+        .any(|s| s.name == "jarvis_ask_user_choices"));
+
+    // 2. Validation rejects empty question, <2 options, >6 options, blank option, and out-of-range recommended_index
+    assert!(execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_ask_user_choices",
+        &json!({ "question": "   ", "options": ["A", "B"] })
+    )
+    .await
+    .is_err());
+
+    assert!(execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_ask_user_choices",
+        &json!({ "question": "Pick one", "options": ["Only one"] })
+    )
+    .await
+    .is_err());
+
+    assert!(execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_ask_user_choices",
+        &json!({
+            "question": "Too many",
+            "options": ["1", "2", "3", "4", "5", "6", "7"]
+        })
+    )
+    .await
+    .is_err());
+
+    assert!(execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_ask_user_choices",
+        &json!({ "question": "Blank option", "options": ["Valid", "   "] })
+    )
+    .await
+    .is_err());
+
+    assert!(execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_ask_user_choices",
+        &json!({
+            "question": "Bad index",
+            "options": ["Option A", "Option B"],
+            "recommended_index": 2
+        })
+    )
+    .await
+    .is_err());
+
+    // 3. Valid call persists clarification + recommended_index + mission linkage and publishes bus event
+    let created_mission = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({
+            "title": "Release Prep",
+            "goal": "Prepare staging deployment",
+            "auto_start": false
+        }),
+    )
+    .await
+    .expect("create mission");
+    let mission_id = created_mission["mission"]["id"]
+        .as_str()
+        .expect("mission id")
+        .to_string();
+
+    let mut bus_rx = rt.bus.subscribe();
+    let res = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_ask_user_choices",
+        &json!({
+            "question": "Which environment should we deploy to first?",
+            "options": ["Staging (Recommended)", "Canary", "Production"],
+            "context": "Staging validates migrations with zero customer impact.",
+            "recommended_index": 1,
+            "mission_id": mission_id
+        }),
+    )
+    .await
+    .expect("ask_user_choices should succeed");
+
+    let cl_id = res["clarification_id"]
+        .as_str()
+        .expect("clarification_id")
+        .to_string();
+    assert_eq!(res["status"], "waiting_input");
+    assert_eq!(
+        res["question"],
+        "Which environment should we deploy to first?"
+    );
+    assert_eq!(res["options"].as_array().unwrap().len(), 3);
+    assert_eq!(res["recommended_index"], 1);
+    assert_eq!(res["mission_id"], mission_id);
+
+    // Persisted cleanly in SQLite with options, mission_id, and recommended_index
+    let persisted = rt
+        .db
+        .get_clarification(&cl_id)
+        .expect("db get")
+        .expect("clarification persisted");
+    assert_eq!(persisted.status, "pending");
+    assert_eq!(
+        persisted.options,
+        vec![
+            "Staging (Recommended)".to_string(),
+            "Canary".to_string(),
+            "Production".to_string()
+        ]
+    );
+    assert_eq!(persisted.mission_id.as_deref(), Some(mission_id.as_str()));
+    assert_eq!(
+        rt.db
+            .get_clarification_recommended_index(&cl_id)
+            .expect("rec index"),
+        Some(1)
+    );
+    assert_eq!(
+        rt.db
+            .find_clarifications_by_prefix(&cl_id[..8], true)
+            .expect("prefix lookup")
+            .len(),
+        1
+    );
+
+    // Bus event emitted with ClarificationRequested + recommended_index
+    let mut saw_event = false;
+    while let Ok(ev) = bus_rx.try_recv() {
+        if ev.kind == EventKind::ClarificationRequested
+            && ev.payload.pointer("/clarification/id").and_then(|v| v.as_str())
+                == Some(cl_id.as_str())
+        {
+            assert_eq!(ev.payload["recommended_index"], 1);
+            assert_eq!(ev.payload["clarification"]["recommended_index"], 1);
+            saw_event = true;
+            break;
+        }
+    }
+    assert!(saw_event, "expected ClarificationRequested bus event");
+}
+
+#[tokio::test]
+async fn mission_status_briefs_post_to_parent_thread_and_deduplicate() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // 1. Mission created from a user chat thread automatically carries parent_thread_id in metadata
+    let created = execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({
+            "title": "Quarterly Audit",
+            "goal": "Compile Q4 audit summary",
+            "auto_start": false
+        }),
+    )
+    .await
+    .expect("create mission");
+    let mission_id = created["mission"]["id"]
+        .as_str()
+        .expect("mission id")
+        .to_string();
+    assert_eq!(
+        created["mission"]["metadata"]["parent_thread_id"].as_str(),
+        Some(ctx.thread_id.as_str())
+    );
+
+    // Transition Queued -> Running -> Completed and verify concise brief lands in parent thread
+    let _ = rt.db.transition_mission_status(
+        &mission_id,
+        MissionStatus::Running,
+        None,
+        None,
+        None,
+        None,
+    );
+    execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_mission_complete",
+        &json!({
+            "mission_id": mission_id,
+            "summary": "All 12 checks passed with 0 blockers."
+        }),
+    )
+    .await
+    .expect("complete mission");
+
+    let msgs = rt.db.list_messages(&ctx.thread_id, 20).unwrap();
+    let briefs: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.role == "assistant" && m.content.contains("Mission completed"))
+        .collect();
+    assert_eq!(briefs.len(), 1, "expected exactly 1 completion brief");
+    assert!(briefs[0].content.contains("Quarterly Audit"));
+    assert!(briefs[0]
+        .content
+        .contains("All 12 checks passed with 0 blockers."));
+
+    // Repeating the same transition never appends a duplicate brief
+    let mission_rec = rt.db.get_mission(&mission_id).unwrap().unwrap();
+    let posted_dup = crate::missions::lifecycle::maybe_post_parent_thread_brief(
+        &rt,
+        &mission_rec,
+        Some(MissionStatus::Running),
+        "All 12 checks passed with 0 blockers.",
+    );
+    assert!(!posted_dup, "duplicate status brief must be suppressed");
+
+    // 2. Mission whose only thread is an internal `[Mission]` autopilot thread does NOT post briefs
+    let svc = crate::missions::MissionService::new(Arc::clone(&rt));
+    let internal_resp = svc
+        .create_mission(
+            jarvis_core::CreateMissionRequest {
+                title: Some("Background Indexer".to_string()),
+                goal: "Index internal logs".to_string(),
+                mode: jarvis_core::MissionMode::Single,
+                source: Some(jarvis_core::MissionSource::Automation),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: false,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .expect("create internal mission");
+    let internal_coord_tid = internal_resp
+        .mission
+        .coordinator_thread_id
+        .clone()
+        .expect("internal coordinator thread");
+    let _ = rt.db.transition_mission_status(
+        &internal_resp.mission.id,
+        MissionStatus::Running,
+        None,
+        None,
+        None,
+        None,
+    );
+    svc.complete_mission(
+        &internal_resp.mission.id,
+        jarvis_core::CompleteMissionRequest {
+            summary: Some("Indexed.".to_string()),
+            accept_partial: false,
+        },
+    )
+    .await
+    .expect("complete internal mission");
+    let internal_msgs = rt.db.list_messages(&internal_coord_tid, 20).unwrap();
+    assert!(
+        internal_msgs
+            .iter()
+            .all(|m| !m.content.contains("Mission completed")),
+        "internal autopilot mission threads must not receive parent chat briefs"
+    );
+}

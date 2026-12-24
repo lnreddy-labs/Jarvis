@@ -242,9 +242,14 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = format!("{CLARIFICATION_SELECT} WHERE c.id = ?1");
         let mut stmt = conn.prepare(&sql)?;
-        let res = stmt
+        let mut res = stmt
             .query_row(params![id], row_to_clarification)
             .optional()?;
+        if let Some(ref mut rec) = res {
+            if rec.mission_id.is_none() {
+                rec.mission_id = query_clarification_meta_mission(&conn, &rec.id)?;
+            }
+        }
         Ok(res)
     }
 
@@ -259,9 +264,16 @@ impl Database {
         };
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_clarification)?;
+        let meta_missions = query_clarification_meta_missions(&conn)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let mut rec = r?;
+            if rec.mission_id.is_none() {
+                if let Some(mid) = meta_missions.get(&rec.id) {
+                    rec.mission_id = Some(mid.clone());
+                }
+            }
+            out.push(rec);
         }
         Ok(out)
     }
@@ -272,20 +284,119 @@ impl Database {
         pending_only: bool,
     ) -> Result<Vec<ClarificationRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
+        ensure_clarification_meta_table(&conn)?;
         let sql = if pending_only {
             format!(
-                "{CLARIFICATION_SELECT} WHERE r.mission_id = ?1 AND c.status = 'pending' ORDER BY c.created_at DESC"
+                "{CLARIFICATION_SELECT}
+                 LEFT JOIN clarification_meta cm ON cm.clarification_id = c.id
+                 WHERE COALESCE(r.mission_id, cm.mission_id) = ?1 AND c.status = 'pending'
+                 ORDER BY c.created_at DESC"
             )
         } else {
-            format!("{CLARIFICATION_SELECT} WHERE r.mission_id = ?1 ORDER BY c.created_at DESC")
+            format!(
+                "{CLARIFICATION_SELECT}
+                 LEFT JOIN clarification_meta cm ON cm.clarification_id = c.id
+                 WHERE COALESCE(r.mission_id, cm.mission_id) = ?1
+                 ORDER BY c.created_at DESC"
+            )
         };
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![mission_id], row_to_clarification)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let mut rec = r?;
+            if rec.mission_id.is_none() {
+                rec.mission_id = Some(mission_id.to_string());
+            }
+            out.push(rec);
         }
         Ok(out)
+    }
+
+    pub fn set_clarification_meta(
+        &self,
+        clarification_id: &str,
+        recommended_index: Option<usize>,
+        mission_id: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        ensure_clarification_meta_table(&conn)?;
+        let rec_idx_i64 = recommended_index.map(|i| i as i64);
+        let clean_mid = mission_id.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "INSERT INTO clarification_meta (clarification_id, recommended_index, mission_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(clarification_id) DO UPDATE SET
+                recommended_index = COALESCE(excluded.recommended_index, clarification_meta.recommended_index),
+                mission_id = COALESCE(excluded.mission_id, clarification_meta.mission_id)",
+            params![clarification_id, rec_idx_i64, clean_mid],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_clarification_recommended_index(
+        &self,
+        clarification_id: &str,
+    ) -> Result<Option<usize>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        if !clarification_meta_table_exists(&conn)? {
+            return Ok(None);
+        }
+        let val: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT recommended_index FROM clarification_meta WHERE clarification_id = ?1",
+                params![clarification_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val.flatten().and_then(|v| usize::try_from(v).ok()))
+    }
+
+    pub fn list_clarification_recommended_indices(&self) -> Result<HashMap<String, usize>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        if !clarification_meta_table_exists(&conn)? {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT clarification_id, recommended_index
+             FROM clarification_meta
+             WHERE recommended_index IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (id, idx) = r?;
+            if let Ok(u) = usize::try_from(idx) {
+                out.insert(id, u);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn find_clarifications_by_prefix(
+        &self,
+        id_prefix: &str,
+        pending_only: bool,
+    ) -> Result<Vec<ClarificationRecord>> {
+        let trimmed = id_prefix.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let all = self.list_clarifications(pending_only)?;
+        if let Some(exact) = all
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&lower))
+            .cloned()
+        {
+            return Ok(vec![exact]);
+        }
+        Ok(all
+            .into_iter()
+            .filter(|c| c.id.to_ascii_lowercase().starts_with(&lower))
+            .collect())
     }
 
     pub fn answer_clarification(
@@ -506,4 +617,64 @@ fn row_to_clarification(row: &Row<'_>) -> rusqlite::Result<ClarificationRecord> 
         created_at: parse_dt(&row.get::<_, String>(16)?),
         answered_at: answered_str.map(|s| parse_dt(&s)),
     })
+}
+
+fn ensure_clarification_meta_table(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clarification_meta (
+            clarification_id TEXT PRIMARY KEY,
+            recommended_index INTEGER,
+            mission_id TEXT,
+            FOREIGN KEY (clarification_id) REFERENCES clarifications(id) ON DELETE CASCADE
+        );",
+    )?;
+    Ok(())
+}
+
+fn clarification_meta_table_exists(conn: &rusqlite::Connection) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'clarification_meta'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn query_clarification_meta_mission(
+    conn: &rusqlite::Connection,
+    clarification_id: &str,
+) -> Result<Option<String>> {
+    if !clarification_meta_table_exists(conn)? {
+        return Ok(None);
+    }
+    let val: Option<Option<String>> = conn
+        .query_row(
+            "SELECT mission_id FROM clarification_meta WHERE clarification_id = ?1",
+            params![clarification_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(val.flatten())
+}
+
+fn query_clarification_meta_missions(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<String, String>> {
+    if !clarification_meta_table_exists(conn)? {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT clarification_id, mission_id
+         FROM clarification_meta
+         WHERE mission_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = HashMap::new();
+    for r in rows {
+        let (id, mid) = r?;
+        out.insert(id, mid);
+    }
+    Ok(out)
 }

@@ -1,3 +1,4 @@
+use crate::db::threads::is_main_stream_thread_id;
 use crate::db::CreateThreadOptions;
 use crate::missions::MissionService;
 use crate::runtime::AgentRuntime;
@@ -5,10 +6,23 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use jarvis_core::{CreateMessageRequest, PromoteThreadToMissionRequest, UpdateThreadRequest};
+use jarvis_core::{
+    CreateMessageRequest, PromoteThreadToMissionRequest, ThreadRecord, UpdateThreadRequest,
+};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
+
+fn thread_to_json(thread: &ThreadRecord) -> Value {
+    let mut val = serde_json::to_value(thread).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "is_main_stream".to_string(),
+            Value::Bool(is_main_stream_thread_id(&thread.id)),
+        );
+    }
+    val
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateThreadRequest {
@@ -37,7 +51,34 @@ pub(super) struct CancelThreadRequest {
 
 pub(super) async fn list_threads(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
     match rt.db.list_threads() {
-        Ok(threads) => (StatusCode::OK, Json(json!(threads))).into_response(),
+        Ok(threads) => {
+            let payload: Vec<Value> = threads.iter().map(thread_to_json).collect();
+            (StatusCode::OK, Json(Value::Array(payload))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn get_or_create_main_stream(
+    State(rt): State<Arc<AgentRuntime>>,
+) -> impl IntoResponse {
+    let default_mcp = rt
+        .get_agent("jarvis")
+        .ok()
+        .filter(|a| !a.meta.mcp_servers.is_empty())
+        .map(|a| a.meta.mcp_servers)
+        .unwrap_or_else(|| rt.default_chat_mcp_names());
+    let default_dir = rt.current_default_working_directory();
+
+    match rt
+        .db
+        .get_or_create_main_stream_thread(Some(&default_dir), &default_mcp)
+    {
+        Ok(thread) => (StatusCode::OK, Json(thread_to_json(&thread))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -96,7 +137,7 @@ pub(super) async fn create_thread(
         Some(&default_dir),
         &default_mcp,
     ) {
-        Ok(thread) => (StatusCode::OK, Json(json!(thread))).into_response(),
+        Ok(thread) => (StatusCode::OK, Json(thread_to_json(&thread))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -125,7 +166,7 @@ pub(super) async fn update_thread(
                         .await;
                 }
             }
-            (StatusCode::OK, Json(json!(thread))).into_response()
+            (StatusCode::OK, Json(thread_to_json(&thread))).into_response()
         }
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -144,6 +185,18 @@ pub(super) async fn delete_thread(
     State(rt): State<Arc<AgentRuntime>>,
     Path(thread_id): Path<String>,
 ) -> impl IntoResponse {
+    if is_main_stream_thread_id(&thread_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "deleted": false,
+                "id": thread_id,
+                "error": "The Jarvis Main Stream thread is permanent and cannot be deleted.",
+            })),
+        )
+            .into_response();
+    }
+
     match rt.delete_thread(&thread_id).await {
         Ok(Some(_)) => (
             StatusCode::OK,

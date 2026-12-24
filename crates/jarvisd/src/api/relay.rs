@@ -469,13 +469,104 @@ pub(super) async fn telegram_webhook(
             .into_response();
     };
 
+    let bot_token = rt
+        .secrets
+        .get_non_placeholder(&notif_cfg.telegram_bot_token_env);
+
+    // Handle 1-tap clarification choice callbacks (`cl:<short_id>:<idx>` / `clarify:<id>:<idx>`)
+    if let Some((id_prefix, opt_idx)) = relay::parse_telegram_clarification_callback(data) {
+        let matches = match rt.db.find_clarifications_by_prefix(&id_prefix, true) {
+            Ok(m) => m,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        if matches.len() != 1 {
+            let err_msg = if matches.is_empty() {
+                "choice already answered or expired"
+            } else {
+                "ambiguous choice ID prefix"
+            };
+            if let Some(tok) = bot_token {
+                let cb_id = cb.id.clone();
+                let msg = format!("Jarvis: {err_msg}");
+                tokio::spawn(async move {
+                    let _ = relay::answer_telegram_callback_query(&tok, &cb_id, &msg, true).await;
+                });
+            }
+            return (
+                StatusCode::GONE,
+                Json(json!({ "ok": false, "error": err_msg })),
+            )
+                .into_response();
+        }
+        let target = &matches[0];
+        let Some(chosen) = target.options.get(opt_idx).cloned() else {
+            let err_msg = format!("choice option index {opt_idx} out of range");
+            if let Some(tok) = bot_token {
+                let cb_id = cb.id.clone();
+                let msg = format!("Jarvis: {err_msg}");
+                tokio::spawn(async move {
+                    let _ = relay::answer_telegram_callback_query(&tok, &cb_id, &msg, true).await;
+                });
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err_msg })),
+            )
+                .into_response();
+        };
+
+        return match rt
+            .resolve_clarification(&target.id, Some(chosen.clone()), false, false)
+            .await
+        {
+            Ok((updated, _)) => {
+                let feedback = format!("Jarvis: selected \"{}\"", truncate_inline(&chosen, 120));
+                if let Some(tok) = bot_token {
+                    let cb_id = cb.id.clone();
+                    tokio::spawn(async move {
+                        let _ = relay::answer_telegram_callback_query(&tok, &cb_id, &feedback, false)
+                            .await;
+                    });
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "clarification_id": updated.id,
+                        "option_index": opt_idx,
+                        "answer": chosen,
+                        "clarification": updated,
+                    })),
+                )
+                    .into_response()
+            }
+            Err(err) => {
+                if let Some(tok) = bot_token {
+                    let cb_id = cb.id.clone();
+                    let msg = format!("Jarvis: {err}");
+                    tokio::spawn(async move {
+                        let _ = relay::answer_telegram_callback_query(&tok, &cb_id, &msg, true).await;
+                    });
+                }
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+    }
+
     let signing_secret = relay::resolve_relay_signing_secret(
         &rt.secrets,
         &notif_cfg.relay_signing_secret_env,
     );
-    let bot_token = rt
-        .secrets
-        .get_non_placeholder(&notif_cfg.telegram_bot_token_env);
 
     let (approval_id, action, channel) =
         match relay::consume_and_verify_telegram_callback(&rt.db, &signing_secret, data, Utc::now())
@@ -825,6 +916,117 @@ pub(crate) async fn process_telegram_poller_callback(
         }
         Err(err) => {
             let _ = rt.db.revoke_relay_tokens_for_approval(&approval_id);
+            let _ = relay::answer_telegram_callback_query(
+                bot_token,
+                &cb.id,
+                &format!("Jarvis: {err}"),
+                true,
+            )
+            .await;
+            Err(err.to_string())
+        }
+    }
+}
+
+/// Processes a single Telegram 1-tap clarification choice `callback_query` (`cl:<short_id>:<idx>`)
+/// received via outbound long-polling, enforcing configured `telegram_chat_id` authorization.
+pub(crate) async fn process_telegram_clarification_callback(
+    rt: &Arc<AgentRuntime>,
+    client: &reqwest::Client,
+    bot_token: &str,
+    configured_chat_id: &str,
+    cb: &relay::TelegramPollCallbackQuery,
+) -> Result<(String, String), String> {
+    let msg_chat_id = cb.message.as_ref().map(|m| m.chat.id);
+    let from_user_id = cb.from.as_ref().map(|u| u.id);
+    if !relay::is_authorized_telegram_chat(configured_chat_id, msg_chat_id, from_user_id) {
+        warn!(
+            message_chat_id = ?msg_chat_id,
+            from_user_id = ?from_user_id,
+            "Ignored Telegram clarification choice callback from unauthorized chat"
+        );
+        let _ = relay::answer_telegram_callback_query(
+            bot_token,
+            &cb.id,
+            "Jarvis: unauthorized Telegram chat",
+            true,
+        )
+        .await;
+        return Err("unauthorized chat".to_string());
+    }
+
+    let Some(data) = cb.data.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("callback_query.data is missing".to_string());
+    };
+
+    let Some((id_prefix, opt_idx)) = relay::parse_telegram_clarification_callback(data) else {
+        return Err("malformed clarification callback data".to_string());
+    };
+
+    let matches = rt
+        .db
+        .find_clarifications_by_prefix(&id_prefix, true)
+        .map_err(|err| format!("failed to look up clarification: {err}"))?;
+    if matches.is_empty() {
+        let _ = relay::answer_telegram_callback_query(
+            bot_token,
+            &cb.id,
+            "Jarvis: choice already answered or expired",
+            true,
+        )
+        .await;
+        return Err("clarification already answered or not found".to_string());
+    }
+    if matches.len() > 1 {
+        let _ = relay::answer_telegram_callback_query(
+            bot_token,
+            &cb.id,
+            "Jarvis: ambiguous choice ID",
+            true,
+        )
+        .await;
+        return Err("ambiguous clarification ID prefix".to_string());
+    }
+
+    let target = &matches[0];
+    let Some(chosen) = target.options.get(opt_idx).cloned() else {
+        let _ = relay::answer_telegram_callback_query(
+            bot_token,
+            &cb.id,
+            "Jarvis: invalid choice option",
+            true,
+        )
+        .await;
+        return Err(format!("option index {opt_idx} out of range"));
+    };
+
+    match rt
+        .resolve_clarification(&target.id, Some(chosen.clone()), false, false)
+        .await
+    {
+        Ok((updated, _)) => {
+            let feedback = format!("Selected: {} ✅", truncate_inline(&chosen, 120));
+            let _ = relay::answer_telegram_callback_query(bot_token, &cb.id, &feedback, false).await;
+            if let Some(ref msg) = cb.message {
+                let status_line = format!("✅ Answered in Jarvis: {chosen}");
+                let _ = relay::mark_telegram_approval_decided(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    msg.message_id,
+                    msg.text.as_deref(),
+                    &status_line,
+                )
+                .await;
+            }
+            info!(
+                clarification_id = %updated.id,
+                option_index = opt_idx,
+                "Resolved clarification choice via Telegram outbound long-polling"
+            );
+            Ok((updated.id, chosen))
+        }
+        Err(err) => {
             let _ = relay::answer_telegram_callback_query(
                 bot_token,
                 &cb.id,
@@ -2141,14 +2343,30 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
                         next_offset = Some(upd.update_id.saturating_add(1));
                         if let Some(cb) = upd.callback_query {
                             let chat_id = rt.notifications_config().telegram_chat_id;
-                            let _ = process_telegram_poller_callback(
-                                &rt,
-                                &client,
-                                &token,
-                                &chat_id,
-                                &cb,
-                            )
-                            .await;
+                            let is_clarification = cb
+                                .data
+                                .as_deref()
+                                .and_then(relay::parse_telegram_clarification_callback)
+                                .is_some();
+                            if is_clarification {
+                                let _ = process_telegram_clarification_callback(
+                                    &rt,
+                                    &client,
+                                    &token,
+                                    &chat_id,
+                                    &cb,
+                                )
+                                .await;
+                            } else {
+                                let _ = process_telegram_poller_callback(
+                                    &rt,
+                                    &client,
+                                    &token,
+                                    &chat_id,
+                                    &cb,
+                                )
+                                .await;
+                            }
                         }
                         if let Some(msg) = upd.message {
                             let chat_id = rt.notifications_config().telegram_chat_id;
@@ -3134,6 +3352,91 @@ mod tests {
         .expect("chat turn 2 succeeds");
         assert_eq!(turn2.command, "chat");
         assert_eq!(turn2.thread_id.as_deref(), Some(thread_id_1.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn telegram_poller_authorizes_chat_and_resolves_clarification_choice() {
+        let (rt, dir) = make_telegram_twoway_test_rt("Proceeding with Staging.", Duration::from_millis(10));
+        let thread = rt.db.create_thread("jarvis", "Choice relay thread").unwrap();
+        let run = rt
+            .db
+            .create_run("jarvis", &thread.id, "corr-cl-1", "manual")
+            .unwrap();
+        let cl_id = "550e8400-e29b-41d4-a716-446655440099".to_string();
+        rt.db
+            .create_clarification(jarvis_core::ClarificationRecord {
+                id: cl_id.clone(),
+                run_id: run.id,
+                thread_id: thread.id,
+                mission_id: None,
+                parent_thread_id: None,
+                parent_run_id: None,
+                correlation_id: "corr-cl-1".to_string(),
+                agent_id: "jarvis".to_string(),
+                agent_name: "Jarvis".to_string(),
+                question: "Which target?".to_string(),
+                context: Some("Staging is safer.".to_string()),
+                options: vec!["Staging".to_string(), "Production".to_string()],
+                remember_key: None,
+                status: "pending".to_string(),
+                answer: None,
+                remembered: false,
+                created_at: Utc::now(),
+                answered_at: None,
+            })
+            .unwrap();
+
+        let cb_data = relay::build_telegram_clarification_callback(&cl_id, 1);
+        assert!(cb_data.len() <= 64);
+
+        let client = reqwest::Client::new();
+        // 1. Unauthorized chat is rejected without answering the clarification
+        let unauth_cb = relay::TelegramPollCallbackQuery {
+            id: "cb-cl-unauth".to_string(),
+            from: Some(relay::TelegramPollUser { id: 999_999 }),
+            message: Some(relay::TelegramPollMessage {
+                message_id: 1,
+                chat: relay::TelegramPollChat { id: 999_999 },
+                text: Some("Choice needed".to_string()),
+            }),
+            data: Some(cb_data.clone()),
+        };
+        let err = process_telegram_clarification_callback(&rt, &client, "", "123456", &unauth_cb)
+            .await
+            .unwrap_err();
+        assert!(err.contains("unauthorized"));
+        assert_eq!(
+            rt.db.get_clarification(&cl_id).unwrap().unwrap().status,
+            "pending"
+        );
+
+        // 2. Authorized chat resolves the clarification with the selected option
+        let auth_cb = relay::TelegramPollCallbackQuery {
+            id: "cb-cl-auth".to_string(),
+            from: Some(relay::TelegramPollUser { id: 123_456 }),
+            message: Some(relay::TelegramPollMessage {
+                message_id: 2,
+                chat: relay::TelegramPollChat { id: 123_456 },
+                text: Some("Choice needed".to_string()),
+            }),
+            data: Some(cb_data),
+        };
+        let (resolved_id, answer) =
+            process_telegram_clarification_callback(&rt, &client, "", "123456", &auth_cb)
+                .await
+                .expect("authorized choice callback succeeds");
+        assert_eq!(resolved_id, cl_id);
+        assert_eq!(answer, "Production");
+        let saved = rt.db.get_clarification(&cl_id).unwrap().unwrap();
+        assert_eq!(saved.status, "answered");
+        assert_eq!(saved.answer.as_deref(), Some("Production"));
+
+        // 3. Re-tapping after already answered is cleanly rejected
+        let replay =
+            process_telegram_clarification_callback(&rt, &client, "", "123456", &auth_cb).await;
+        assert!(replay.is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

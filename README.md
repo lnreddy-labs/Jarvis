@@ -131,6 +131,14 @@ Run from an **elevated (Administrator)** PowerShell prompt after building `targe
 .\scripts\uninstall-windows-service.ps1
 ```
 
+### Always-On Remote Daemon (Clamshell Mode)
+
+Run `jarvisd` 24/7 on a home desktop, mini-PC, or private VPS and connect your laptop's Jarvis desktop app to it over Tailscale or LAN — closing your laptop lid will never interrupt running Missions, scheduled Automations, or two-way Telegram bot control.
+
+1. **Expose `jarvisd` on your always-on host**: set `bind_addr = "0.0.0.0:4789"` (or your Tailscale/LAN IP) in `jarvis.toml` and restart `jarvisd`.
+2. **Protect the API with a Bearer token**: add `JARVIS_API_TOKEN` in **Settings → Secrets Vault** (or `.env`) on that host so all `/api/*` and `/ws` routes require authentication.
+3. **Connect from your laptop**: open **Settings → General → Daemon Connection**, switch to **Remote Always-On Daemon**, enter your host URL (e.g. `https://home-pc.ts.net:4789` or `http://192.168.1.50:4789`) and `JARVIS_API_TOKEN`, click **Test Connection** to verify reachability & auth, then click **Save & Reconnect** (no app restart required; use **Reset to Local** anytime to return to `127.0.0.1:4789`).
+
 ---
 
 ## Harness & Multi-Provider Support

@@ -35,6 +35,8 @@ export interface ClarificationRecord {
   question: string;
   context?: string | null;
   options: string[];
+  options_json?: string | null;
+  recommended_index?: number | null;
   remember_key?: string | null;
   status: "pending" | "answered" | "dismissed";
   answer?: string | null;

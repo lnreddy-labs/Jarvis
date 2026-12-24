@@ -20,6 +20,15 @@ import { navigationActions, navigationStore } from "./navigationStore";
 import { workforceActions, workforceStore } from "./workforceStore";
 
 const NEW_THREAD_DEFAULTS_KEY = "jarvis.newThreadDefaults.v1";
+export const MAIN_STREAM_THREAD_ID = "jarvis-main-stream";
+
+export function isMainStreamThread(
+  thread: ThreadRecord,
+  mainStreamThreadId?: string | null
+): boolean {
+  if (mainStreamThreadId && thread.id === mainStreamThreadId) return true;
+  return Boolean(thread.is_main_stream) || thread.id === MAIN_STREAM_THREAD_ID;
+}
 
 function readNewThreadDefaults(): NewThreadDefaults {
   try {
@@ -58,7 +67,8 @@ export function isLegacyOrphanedSwarmWorkerThread(thread: ThreadRecord): boolean
 export function getVisibleSidebarThreads(
   threads: ThreadRecord[],
   swarms: SwarmRecord[],
-  missions?: MissionRecord[]
+  missions?: MissionRecord[],
+  mainStreamThreadId?: string | null
 ): ThreadRecord[] {
   const workerIds = new Set(swarms.flatMap((s) => s.workers.map((w) => w.thread_id)));
   const swarmCoordinatorIds = new Set(
@@ -74,6 +84,7 @@ export function getVisibleSidebarThreads(
   );
 
   return threads.filter((t) => {
+    if (isMainStreamThread(t, mainStreamThreadId)) return false;
     if (workerIds.has(t.id)) return false;
     if (isLegacyOrphanedSwarmWorkerThread(t)) return false;
     // Internal mission/swarm threads spawned in autopilot mode belong in Missions, not Chat.
@@ -92,6 +103,7 @@ export function getVisibleSidebarThreads(
 
 export interface ChatState {
   threads: ThreadRecord[];
+  mainStreamThreadId: string | null;
   selectedThreadId: string | null;
   secondaryThreadId: string | null;
   messages: MessageRecord[];
@@ -108,6 +120,7 @@ const initialThreadFromLink = navigationStore.getState().initialDeepLink.threadI
 
 export const chatStore = createStore<ChatState>({
   threads: [],
+  mainStreamThreadId: null,
   selectedThreadId: initialThreadFromLink,
   secondaryThreadId: null,
   messages: [],
@@ -124,30 +137,85 @@ export const chatActions = {
   syncThreadsWithSelectionFallback(nextThreads: ThreadRecord[], activeSwarms?: SwarmRecord[]) {
     const { swarms, missions } = missionsStore.getState();
     const swarmList = activeSwarms ?? swarms;
-    const primaryPool = getVisibleSidebarThreads(nextThreads, swarmList, missions);
-    const candidates = primaryPool.length > 0 ? primaryPool : nextThreads;
 
     chatStore.setState((prev) => {
+      const detectedMainStream =
+        nextThreads.find((t) => isMainStreamThread(t, prev.mainStreamThreadId)) ?? null;
+      const mainStreamThreadId = detectedMainStream?.id ?? prev.mainStreamThreadId;
+      const primaryPool = getVisibleSidebarThreads(
+        nextThreads,
+        swarmList,
+        missions,
+        mainStreamThreadId
+      );
+      const candidates = primaryPool.length > 0 ? primaryPool : nextThreads;
+      const secondaryCandidates = detectedMainStream
+        ? [detectedMainStream, ...primaryPool]
+        : candidates;
+
       const selectedThreadId =
         prev.selectedThreadId && nextThreads.some((t) => t.id === prev.selectedThreadId)
           ? prev.selectedThreadId
-          : candidates.find((t) => t.agent_id === "jarvis")?.id ?? candidates[0]?.id ?? null;
+          : detectedMainStream?.id ??
+            candidates.find((t) => t.agent_id === "jarvis")?.id ??
+            candidates[0]?.id ??
+            null;
 
       const secondaryThreadId =
         prev.secondaryThreadId && nextThreads.some((t) => t.id === prev.secondaryThreadId)
           ? prev.secondaryThreadId
-          : candidates.find((t) => t.id !== selectedThreadId && t.agent_id !== "jarvis")?.id ??
-            candidates.find((t) => t.id !== selectedThreadId)?.id ??
-            candidates[0]?.id ??
+          : secondaryCandidates.find((t) => t.id !== selectedThreadId && t.agent_id !== "jarvis")
+              ?.id ??
+            secondaryCandidates.find((t) => t.id !== selectedThreadId)?.id ??
+            secondaryCandidates[0]?.id ??
             null;
 
       return {
         ...prev,
         threads: nextThreads,
+        mainStreamThreadId,
         selectedThreadId,
         secondaryThreadId,
       };
     });
+  },
+
+  async ensureMainStreamThread(selectIfEmpty = false): Promise<ThreadRecord | null> {
+    try {
+      const mainThread = await jarvisClient.ensureMainStreamThread();
+      chatStore.setState((prev) => {
+        const exists = prev.threads.some((t) => t.id === mainThread.id);
+        const nextThreads = exists
+          ? prev.threads.map((t) => (t.id === mainThread.id ? mainThread : t))
+          : [mainThread, ...prev.threads];
+        const nextSelected =
+          selectIfEmpty && !prev.selectedThreadId ? mainThread.id : prev.selectedThreadId;
+        return {
+          ...prev,
+          threads: nextThreads,
+          mainStreamThreadId: mainThread.id,
+          selectedThreadId: nextSelected,
+        };
+      });
+      return mainThread;
+    } catch {
+      return null;
+    }
+  },
+
+  async openMainStream(): Promise<void> {
+    const state = chatStore.getState();
+    let targetId =
+      state.mainStreamThreadId ??
+      state.threads.find((t) => isMainStreamThread(t, state.mainStreamThreadId))?.id ??
+      null;
+    if (!targetId || !state.threads.some((t) => t.id === targetId)) {
+      const ensured = await chatActions.ensureMainStreamThread(false);
+      targetId = ensured?.id ?? targetId;
+    }
+    if (targetId) {
+      chatActions.selectThread(targetId, true);
+    }
   },
 
   async refreshThreads() {
@@ -310,6 +378,10 @@ export const chatActions = {
   },
 
   async deleteThread(threadId: string) {
+    const { mainStreamThreadId } = chatStore.getState();
+    if (threadId === mainStreamThreadId || threadId === MAIN_STREAM_THREAD_ID) {
+      return;
+    }
     await jarvisClient.deleteThread(threadId);
     chatActions.clearThreadStreams(threadId);
     const remaining = chatStore.getState().threads.filter((t) => t.id !== threadId);

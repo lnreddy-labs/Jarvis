@@ -1,4 +1,15 @@
 import { jarvisClient } from "../api";
+import { reconnectDaemonWebSockets } from "../api/http";
+import {
+  getDaemonBaseUrl,
+  getDaemonConnection,
+  resetDaemonConnection,
+  saveDaemonConnection,
+  testDaemonConnection,
+  type DaemonConnectionProfile,
+  type DaemonConnectionTestResult,
+  type DaemonMode,
+} from "../lib/daemonConnection";
 import type {
   AccountQuotaResponse,
   GlobalUsageResponse,
@@ -17,7 +28,16 @@ export interface ConnectionState {
   todayUsage: GlobalUsageResponse | null;
   accountQuota: AccountQuotaResponse | null;
   voiceRevision: number;
+  daemonMode: DaemonMode;
+  daemonUrl: string;
+  isRemoteDaemon: boolean;
+  daemonHasToken: boolean;
+  reconnectingDaemon: boolean;
+  connectionRevision: number;
 }
+
+const initialProfile = getDaemonConnection();
+const initialDaemonUrl = getDaemonBaseUrl(initialProfile);
 
 export const connectionStore = createStore<ConnectionState>({
   connected: false,
@@ -29,6 +49,12 @@ export const connectionStore = createStore<ConnectionState>({
   todayUsage: null,
   accountQuota: null,
   voiceRevision: 0,
+  daemonMode: initialProfile.mode,
+  daemonUrl: initialDaemonUrl,
+  isRemoteDaemon: initialProfile.mode === "remote",
+  daemonHasToken: Boolean(initialProfile.apiToken.trim()),
+  reconnectingDaemon: false,
+  connectionRevision: 0,
 });
 
 export function selectAvailableModels(providersStatus: ProvidersStatusResponse | null): string[] {
@@ -52,9 +78,97 @@ export function selectAvailableModels(providersStatus: ProvidersStatusResponse |
   return models;
 }
 
+async function applyAndReconnect(
+  saved: DaemonConnectionProfile
+): Promise<{
+  connected: boolean;
+  profile: DaemonConnectionProfile;
+  url: string;
+  testResult: DaemonConnectionTestResult;
+}> {
+  const nextUrl = getDaemonBaseUrl(saved);
+
+  connectionStore.setState((prev) => ({
+    ...prev,
+    connected: false,
+    reconnectingDaemon: true,
+    daemonMode: saved.mode,
+    daemonUrl: nextUrl,
+    isRemoteDaemon: saved.mode === "remote",
+    daemonHasToken: Boolean(saved.apiToken.trim()),
+    providerName: "...",
+    providersStatus: null,
+    harnessStatus: null,
+    todayUsage: null,
+    accountQuota: null,
+    connectionRevision: prev.connectionRevision + 1,
+    voiceRevision: prev.voiceRevision + 1,
+  }));
+
+  // Tear down any open WebSockets bound to the previous daemon so auto-reconnect picks up the new URL/token.
+  reconnectDaemonWebSockets();
+
+  // Brief yield so close events from previous sockets settle before fresh hydration updates `connected`.
+  if (typeof window !== "undefined") {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
+  }
+
+  let testResult: DaemonConnectionTestResult;
+  try {
+    testResult = await testDaemonConnection(nextUrl, saved.apiToken);
+    if (testResult.ok) {
+      const { hydrateCriticalShell } = await import("./bootstrap");
+      await hydrateCriticalShell();
+    } else {
+      connectionStore.setState({ connected: false });
+    }
+  } catch (err) {
+    connectionStore.setState({ connected: false });
+    testResult = {
+      ok: false,
+      reachable: false,
+      authOk: false,
+      status: "error",
+      latencyMs: null,
+      resolvedUrl: nextUrl,
+      message: err instanceof Error ? err.message : "Failed to connect to daemon",
+    };
+  } finally {
+    connectionStore.setState({ reconnectingDaemon: false });
+  }
+
+  return {
+    connected: testResult.ok && connectionStore.getState().connected,
+    profile: saved,
+    url: nextUrl,
+    testResult,
+  };
+}
+
 export const connectionActions = {
   setConnected(connected: boolean) {
     connectionStore.setState({ connected });
+  },
+
+  syncDaemonConnection() {
+    const profile = getDaemonConnection();
+    const url = getDaemonBaseUrl(profile);
+    connectionStore.setState({
+      daemonMode: profile.mode,
+      daemonUrl: url,
+      isRemoteDaemon: profile.mode === "remote",
+      daemonHasToken: Boolean(profile.apiToken.trim()),
+    });
+  },
+
+  async applyDaemonConnection(profile: Partial<DaemonConnectionProfile>) {
+    const saved = saveDaemonConnection(profile);
+    return applyAndReconnect(saved);
+  },
+
+  async resetToLocalDaemon() {
+    const clean = resetDaemonConnection();
+    return applyAndReconnect(clean);
   },
 
   async checkHealth(): Promise<boolean> {
@@ -134,6 +248,8 @@ export const connectionActions = {
     connectionStore.setState((prev) => ({ ...prev, voiceRevision: prev.voiceRevision + 1 }));
   },
 };
+
+export const applyDaemonConnection = connectionActions.applyDaemonConnection;
 
 export function useConnectionStore<S = ConnectionState>(
   selector?: (state: ConnectionState) => S

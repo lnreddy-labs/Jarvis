@@ -2,6 +2,10 @@
 # Most sections can also be updated live in Settings without restarting jarvisd.
 
 [daemon]
+# Default local-only bind address.
+# For Remote Always-On Daemon ("Clamshell Mode") over Tailscale or a private LAN,
+# set bind_addr = "0.0.0.0:4789" (or your Tailscale/LAN interface IP) and configure
+# JARVIS_API_TOKEN in Settings -> Secrets Vault (or .env) before restarting jarvisd.
 bind_addr = "127.0.0.1:4789"
 db_path = "./data/jarvis.db"
 agents_dir = "./agents"
@@ -98,6 +102,9 @@ telegram_chat_id = ""
 
 # API/WebSocket origin allowlist, optional bearer auth, webhook secret, and log redaction
 [security]
+# Tauri desktop app origins (`tauri://localhost`, `http(s)://tauri.localhost`) are allowed by default
+# so the desktop app can connect to a remote jarvisd without extra CORS config.
+# If connecting from a remote web browser origin, add it below (or set JARVIS_ALLOWED_ORIGINS).
 allowed_origins = [
   "http://127.0.0.1:3000",
   "http://localhost:3000",
@@ -111,7 +118,9 @@ allowed_origins = [
   "http://tauri.localhost",
   "https://tauri.localhost",
 ]
-# Set JARVIS_API_TOKEN in Settings -> Secrets (or .env) to require Bearer auth on /api/* and /ws
+# Strongly recommended when bind_addr is exposed on LAN/Tailscale ("Clamshell Mode"):
+# Set JARVIS_API_TOKEN in Settings -> Secrets Vault (or .env) to require Bearer auth
+# (`Authorization: Bearer <token>`, `x-jarvis-token`, or `?token=<token>` on WebSockets/SSE).
 api_token_env = "JARVIS_API_TOKEN"
 # Set JARVIS_INBOX_SECRET in Settings -> Secrets (or .env) to validate X-Jarvis-Inbox-Secret on POST /api/inbox/:source
 inbox_secret_env = "JARVIS_INBOX_SECRET"

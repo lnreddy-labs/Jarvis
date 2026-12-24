@@ -15,7 +15,9 @@ import type {
   ThreadPermissionMode,
   UpdateSettingsRequest,
 } from "../types/jarvis";
+import { DaemonConnectionSettings } from "../surfaces/settings/DaemonConnectionSettings";
 import { RemoteRelaySettings } from "../surfaces/settings/RemoteRelaySettings";
+import { connectionActions, useConnectionStore } from "../state/connectionStore";
 import { SecretsSettingsSection } from "./SecretsSettingsSection";
 
 interface SettingsModalProps {
@@ -374,6 +376,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     [onSectionChange]
   );
+  const { daemonUrl, isRemoteDaemon, connectionRevision } = useConnectionStore();
   const [focusedSecretName, setFocusedSecretName] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -593,7 +596,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setVoiceFeedback(null);
     setError(null);
     void loadSettings();
-  }, [open, preferredName, loadSettings]);
+  }, [open, preferredName, loadSettings, connectionRevision]);
+
+  const handleDaemonReconnected = useCallback(
+    (ok: boolean) => {
+      if (ok) {
+        setError(null);
+        void loadSettings();
+        onSettingsMutated?.();
+      }
+    },
+    [loadSettings, onSettingsMutated]
+  );
 
   const openSecretInVault = useCallback((secretName?: string) => {
     setFocusedSecretName(secretName?.trim() || null);
@@ -1156,9 +1170,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           ))}
         </div>
-        <div className="settings-nav-foot">
+        <div className="settings-nav-foot" title={daemonUrl}>
           <span className={`settings-conn-dot ${connected ? "is-on" : ""}`} />
-          <span>{connected ? "jarvisd online" : "jarvisd offline"}</span>
+          <span>
+            {isRemoteDaemon
+              ? connected
+                ? "Remote · online"
+                : "Remote · offline"
+              : connected
+                ? "jarvisd online"
+                : "jarvisd offline"}
+          </span>
         </div>
       </aside>
 
@@ -1189,6 +1211,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           )}
         </header>
+
+        {!connected && (section !== "general" || isRemoteDaemon) && (
+          <div className="dcs-offline-banner" role="status">
+            <div className="dcs-offline-copy">
+              <strong>
+                {isRemoteDaemon ? "Disconnected from remote daemon" : "Daemon offline"}
+              </strong>
+              <span>
+                Unable to reach <code>{daemonUrl}</code>. Update your endpoint/token or switch back
+                to local mode.
+              </span>
+            </div>
+            <div className="dcs-offline-actions">
+              {isRemoteDaemon && (
+                <button
+                  type="button"
+                  className="settings-btn"
+                  onClick={() => {
+                    void connectionActions.resetToLocalDaemon().then((res) => {
+                      handleDaemonReconnected(res.connected);
+                      flashSaved("Reset to local daemon");
+                    });
+                  }}
+                >
+                  Reset to Local
+                </button>
+              )}
+              {section !== "general" && (
+                <button
+                  type="button"
+                  className="settings-btn-primary"
+                  onClick={() => setSection("general")}
+                >
+                  Daemon Connection →
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {error && (
           <div className="settings-error-bar" role="alert">
@@ -1257,6 +1318,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 </div>
+
+                <DaemonConnectionSettings
+                  connected={connected}
+                  onReconnected={handleDaemonReconnected}
+                  onFlashSaved={flashSaved}
+                />
 
                 <div className="settings-group">
                   <div className="settings-group-label">Desktop &amp; Always-On</div>
@@ -2783,8 +2850,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="settings-group">
-                  <div className="settings-group-label">Daemon</div>
+                  <div className="settings-group-label-row">
+                    <span className="settings-group-label">Daemon</span>
+                    <button
+                      type="button"
+                      className="settings-text-btn"
+                      onClick={() => setSection("general")}
+                    >
+                      Configure Local / Remote →
+                    </button>
+                  </div>
                   <div className="settings-kv-grid">
+                    <div className="settings-kv">
+                      <span>Endpoint</span>
+                      <code title={daemonUrl}>
+                        {isRemoteDaemon ? `Remote (${daemonUrl})` : `Local (${daemonUrl})`}
+                      </code>
+                    </div>
                     <div className="settings-kv">
                       <span>Version</span>
                       <code>v{settings?.daemon.version ?? "—"}</code>

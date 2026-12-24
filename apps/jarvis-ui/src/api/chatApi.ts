@@ -14,6 +14,12 @@ export function createChatApi(http: ApiTransport) {
       return http.request("/api/threads");
     },
 
+    ensureMainStreamThread(): Promise<ThreadRecord> {
+      return http.request("/api/threads/main", {
+        method: "POST",
+      });
+    },
+
     createThread(
       agentId: string,
       options?: string | ThreadWorkspacePatch

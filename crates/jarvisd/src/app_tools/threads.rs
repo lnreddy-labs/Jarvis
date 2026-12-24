@@ -6,10 +6,14 @@ use crate::db::CreateThreadOptions;
 use crate::harness::HarnessCustomToolSpec;
 use crate::runtime::AgentRuntime;
 use anyhow::{anyhow, Result};
-use jarvis_core::{BusEvent, EventKind, RunRecord, RunStatus, UpdateThreadRequest};
+use chrono::Utc;
+use jarvis_core::{
+    BusEvent, ClarificationRecord, EventKind, RunRecord, RunStatus, UpdateThreadRequest,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tracing::warn;
 
 pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
     vec![
@@ -121,6 +125,43 @@ pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
                 "required": ["thread_id"],
                 "properties": {
                     "thread_id": { "type": "string", "description": "Thread ID to delete." }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_ask_user_choices",
+            "Ask User Structured Choices",
+            "Present a concise question with 2 to 6 crisp, selectable options to the user (with an optional recommended option index, default 0). Renders 1-tap choice buttons in Jarvis Chat and Telegram (when configured) so the user can pick an option with one click instead of reading long prose questions.",
+            json!({
+                "type": "object",
+                "required": ["question", "options"],
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Concise question for the user to decide."
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 2,
+                        "maxItems": 6,
+                        "description": "2 to 6 crisp, actionable choices (place the recommended choice first or set recommended_index)."
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional 1-2 sentence trade-off context explaining why this choice matters."
+                    },
+                    "recommended_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional 0-based index of the recommended option (default 0)."
+                    },
+                    "mission_id": {
+                        "type": "string",
+                        "description": "Optional Mission ID this decision belongs to (auto-inferred from the current run/thread when omitted)."
+                    }
                 }
             }),
             true,
@@ -519,6 +560,210 @@ pub(crate) async fn tool_delete_thread(
         "id": deleted.id,
         "title": deleted.title,
         "summary": format!("Deleted thread `{}`", deleted.title),
+    }))
+}
+
+pub(crate) async fn tool_ask_user_choices(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let question = opt_str(args, "question")
+        .ok_or_else(|| anyhow!("`question` is required and cannot be empty"))?
+        .to_string();
+
+    let raw_options = args
+        .get("options")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("`options` must be an array of 2 to 6 non-empty choices"))?;
+    let mut options: Vec<String> = Vec::with_capacity(raw_options.len());
+    for item in raw_options {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow!("every entry in `options` must be a non-empty string"))?;
+        options.push(s.to_string());
+    }
+    if options.len() < 2 || options.len() > 6 {
+        return Err(anyhow!(
+            "`options` must contain between 2 and 6 choices (got {})",
+            options.len()
+        ));
+    }
+
+    let recommended_index: usize = match args.get("recommended_index") {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let idx = v
+                .as_u64()
+                .ok_or_else(|| anyhow!("`recommended_index` must be a non-negative integer"))?
+                as usize;
+            if idx >= options.len() {
+                return Err(anyhow!(
+                    "`recommended_index` ({idx}) is out of range for {} options (expected 0..{})",
+                    options.len(),
+                    options.len() - 1
+                ));
+            }
+            idx
+        }
+    };
+
+    let context = opt_str(args, "context").map(str::to_string);
+
+    let mission_id: Option<String> = opt_str(args, "mission_id")
+        .map(str::to_string)
+        .or_else(|| {
+            rt.db
+                .get_run(&ctx.run_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.mission_id)
+        })
+        .or_else(|| {
+            rt.db
+                .get_thread(&ctx.thread_id)
+                .ok()
+                .flatten()
+                .and_then(|t| t.mission_id)
+        });
+
+    // Resolve parent_thread_id when invoked inside a Mission/worker thread so the choice
+    // bubbles naturally into the user's Main Stream / Chat thread.
+    let parent_thread_id: Option<String> = mission_id.as_deref().and_then(|mid| {
+        let mission = rt.db.get_mission(mid).ok().flatten()?;
+        let candidate = crate::missions::lifecycle::resolve_parent_thread_id(&mission)?;
+        if candidate == ctx.thread_id {
+            None
+        } else {
+            Some(candidate)
+        }
+    });
+
+    let agent_name = rt
+        .get_agent(&ctx.agent_id)
+        .map(|a| a.meta.name)
+        .unwrap_or_else(|_| {
+            if ctx.agent_id == "jarvis" {
+                "Jarvis".to_string()
+            } else {
+                ctx.agent_id.clone()
+            }
+        });
+
+    let clarification_id = uuid::Uuid::new_v4().to_string();
+    let record = ClarificationRecord {
+        id: clarification_id.clone(),
+        run_id: ctx.run_id.clone(),
+        thread_id: ctx.thread_id.clone(),
+        mission_id: mission_id.clone(),
+        parent_thread_id: parent_thread_id.clone(),
+        parent_run_id: None,
+        correlation_id: ctx.correlation.correlation_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        agent_name: agent_name.clone(),
+        question: question.clone(),
+        context: context.clone(),
+        options: options.clone(),
+        remember_key: None,
+        status: "pending".to_string(),
+        answer: None,
+        remembered: false,
+        created_at: Utc::now(),
+        answered_at: None,
+    };
+
+    let saved = rt.db.create_clarification(record)?;
+    rt.db.set_clarification_meta(
+        &saved.id,
+        Some(recommended_index),
+        saved.mission_id.as_deref(),
+    )?;
+
+    let mut clarification_json = serde_json::to_value(&saved).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = clarification_json.as_object_mut() {
+        obj.insert("recommended_index".to_string(), json!(recommended_index));
+    }
+
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            format!("clarification.requested.{}", ctx.agent_id),
+            EventKind::ClarificationRequested,
+            Some(ctx.agent_id.clone()),
+            Some(ctx.thread_id.clone()),
+            Some(ctx.run_id.clone()),
+            ctx.correlation.clone(),
+            json!({
+                "clarification": clarification_json,
+                "recommended_index": recommended_index,
+                "allow_freeform": true,
+            }),
+        )
+        .with_mission_id(saved.mission_id.clone()),
+    );
+
+    // If Telegram relay is configured, also push a 1-tap inline choice notification asynchronously.
+    let mut telegram_dispatched = false;
+    let notif = rt.notifications_config();
+    let tg_chat_id = notif.telegram_chat_id.trim().to_string();
+    let tg_env = notif.telegram_bot_token_env.trim();
+    if notif.enabled && notif.relay_enabled && !tg_chat_id.is_empty() && !tg_env.is_empty() {
+        if let Some(bot_token) = rt.secrets.get_non_placeholder(tg_env) {
+            telegram_dispatched = true;
+            let action_url = crate::notifications::build_action_url(
+                &notif.ui_base_url,
+                saved
+                    .parent_thread_id
+                    .as_deref()
+                    .or(Some(saved.thread_id.as_str())),
+                Some("chat"),
+            );
+            let tg_agent = saved.agent_name.clone();
+            let tg_question = saved.question.clone();
+            let tg_context = saved.context.clone();
+            let tg_options = saved.options.clone();
+            let tg_cl_id = saved.id.clone();
+            tokio::spawn(async move {
+                if let Err(err) = crate::policy::relay::post_telegram_clarification_choices(
+                    &bot_token,
+                    &tg_chat_id,
+                    &tg_agent,
+                    &tg_question,
+                    tg_context.as_deref(),
+                    &tg_options,
+                    Some(recommended_index),
+                    &tg_cl_id,
+                    Some(&action_url),
+                )
+                .await
+                {
+                    warn!(
+                        clarification_id = %tg_cl_id,
+                        error = %err,
+                        "Failed to post Telegram 1-tap clarification choices"
+                    );
+                }
+            });
+        }
+    }
+
+    Ok(json!({
+        "clarification_id": saved.id,
+        "status": "waiting_input",
+        "question": saved.question,
+        "options": saved.options,
+        "recommended_index": recommended_index,
+        "context": saved.context,
+        "mission_id": saved.mission_id,
+        "parent_thread_id": saved.parent_thread_id,
+        "telegram_dispatched": telegram_dispatched,
+        "summary": format!(
+            "Asked user `{}` ({} choices, recommended #{})",
+            truncate_str(&saved.question, 80),
+            saved.options.len(),
+            recommended_index + 1,
+        ),
     }))
 }
 
@@ -970,12 +1215,17 @@ pub(crate) fn tool_list_pending_gates(rt: &Arc<AgentRuntime>, args: &Value) -> R
         })
         .collect();
 
+    let rec_indices = rt
+        .db
+        .list_clarification_recommended_indices()
+        .unwrap_or_default();
     let clarifications: Vec<Value> = rt
         .db
         .list_clarifications(pending_only)?
         .into_iter()
         .take(limit)
         .map(|c| {
+            let rec_idx = rec_indices.get(&c.id).copied();
             json!({
                 "id": c.id,
                 "run_id": c.run_id,
@@ -984,7 +1234,9 @@ pub(crate) fn tool_list_pending_gates(rt: &Arc<AgentRuntime>, args: &Value) -> R
                 "agent_id": c.agent_id,
                 "agent_name": c.agent_name,
                 "question": c.question,
+                "context": c.context,
                 "options": c.options,
+                "recommended_index": rec_idx,
                 "status": c.status,
                 "answer": c.answer,
                 "created_at": c.created_at,

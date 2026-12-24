@@ -873,6 +873,189 @@ pub async fn post_telegram_notification(
     }))
 }
 
+/// Builds a compact Telegram `callback_data` string for a 1-tap clarification choice:
+/// `cl:<id_prefix>:<idx>`. Guaranteed to stay strictly `<= 64` bytes (Telegram Bot API limit).
+pub fn build_telegram_clarification_callback(clarification_id: &str, option_index: usize) -> String {
+    let idx_str = option_index.to_string();
+    let overhead = "cl:".len() + 1 + idx_str.len();
+    let max_id_bytes = 64usize.saturating_sub(overhead).min(36);
+    let trimmed = clarification_id.trim();
+    let mut end = 0usize;
+    for (byte_idx, ch) in trimmed.char_indices() {
+        let next = byte_idx + ch.len_utf8();
+        if next > max_id_bytes {
+            break;
+        }
+        end = next;
+    }
+    let short_id = &trimmed[..end];
+    format!("cl:{short_id}:{idx_str}")
+}
+
+/// Parses a Telegram clarification choice `callback_data` string (`cl:<id_prefix>:<idx>` or
+/// `clarify:<id_prefix>:<idx>`) into `(id_prefix, option_index)`.
+pub fn parse_telegram_clarification_callback(callback_data: &str) -> Option<(String, usize)> {
+    let trimmed = callback_data.trim();
+    let rest = trimmed
+        .strip_prefix("cl:")
+        .or_else(|| trimmed.strip_prefix("clarify:"))?;
+    let (id_part, idx_part) = rest.rsplit_once(':')?;
+    let id_clean = id_part.trim();
+    if id_clean.is_empty() {
+        return None;
+    }
+    let idx = idx_part.trim().parse::<usize>().ok()?;
+    Some((id_clean.to_string(), idx))
+}
+
+fn clip_telegram_button_label(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let head: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+/// Builds a Telegram Bot API `sendMessage` payload for a structured user choice prompt with
+/// 1-tap inline buttons (`cl:<short_id>:<idx>`), one choice per row for mobile clarity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_telegram_clarification_payload(
+    chat_id: &str,
+    agent_name: &str,
+    question: &str,
+    context: Option<&str>,
+    options: &[String],
+    recommended_index: Option<usize>,
+    clarification_id: &str,
+    action_url: Option<&str>,
+) -> Value {
+    let mut text = format!(
+        "❓ <b>Choice needed · {}</b>\n\n{}",
+        escape_telegram_html(agent_name),
+        escape_telegram_html(question),
+    );
+    if let Some(ctx_str) = context.map(str::trim).filter(|s| !s.is_empty()) {
+        text.push_str(&format!("\n\n<i>{}</i>", escape_telegram_html(ctx_str)));
+    }
+    if !options.is_empty() {
+        text.push('\n');
+        for (idx, opt) in options.iter().enumerate() {
+            let rec_tag = if recommended_index == Some(idx) {
+                " <i>(Recommended)</i>"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "\n{}. {}{}",
+                idx + 1,
+                escape_telegram_html(opt),
+                rec_tag
+            ));
+        }
+    }
+
+    let mut keyboard: Vec<Vec<Value>> = Vec::new();
+    for (idx, opt) in options.iter().enumerate() {
+        let cb_data = build_telegram_clarification_callback(clarification_id, idx);
+        let prefix = if recommended_index == Some(idx) {
+            format!("⭐ {}. ", idx + 1)
+        } else {
+            format!("{}. ", idx + 1)
+        };
+        let label = format!("{prefix}{}", clip_telegram_button_label(opt, 44));
+        keyboard.push(vec![json!({
+            "text": label,
+            "callback_data": cb_data,
+        })]);
+    }
+
+    if let Some(url) = action_url
+        .map(str::trim)
+        .filter(|u| is_public_telegram_button_url(u))
+    {
+        keyboard.push(vec![json!({
+            "text": "Open in Jarvis",
+            "url": url,
+        })]);
+    }
+
+    let mut payload = json!({
+        "chat_id": chat_id.trim(),
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true
+    });
+    if !keyboard.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "reply_markup".to_string(),
+                json!({ "inline_keyboard": keyboard }),
+            );
+        }
+    }
+    payload
+}
+
+/// Sends a Telegram notification with 1-tap inline choice buttons for a pending clarification.
+#[allow(clippy::too_many_arguments)]
+pub async fn post_telegram_clarification_choices(
+    bot_token: &str,
+    chat_id: &str,
+    agent_name: &str,
+    question: &str,
+    context: Option<&str>,
+    options: &[String],
+    recommended_index: Option<usize>,
+    clarification_id: &str,
+    action_url: Option<&str>,
+) -> Result<Value> {
+    let trimmed_token = bot_token.trim();
+    let trimmed_chat = chat_id.trim();
+    if trimmed_token.is_empty() {
+        return Err(anyhow!("Telegram bot token is empty"));
+    }
+    if trimmed_chat.is_empty() {
+        return Err(anyhow!("Telegram chat_id is empty"));
+    }
+
+    let payload = build_telegram_clarification_payload(
+        trimmed_chat,
+        agent_name,
+        question,
+        context,
+        options,
+        recommended_index,
+        clarification_id,
+        action_url,
+    );
+    let url = format!("{TELEGRAM_API_BASE}/bot{trimmed_token}/sendMessage");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .context("failed to initialize HTTP client for Telegram Bot API")?;
+
+    let resp = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| anyhow!("failed to send Telegram choice message: {}", err.without_url()))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!("Telegram API returned {status}: {body}"));
+    }
+
+    Ok(json!({
+        "sent": true,
+        "status": status.as_u16(),
+        "channel": "telegram"
+    }))
+}
+
 pub async fn answer_telegram_callback_query(
     bot_token: &str,
     callback_query_id: &str,
@@ -1842,5 +2025,55 @@ mod tests {
         assert_eq!(msg.chat.id, 123456);
         assert_eq!(msg.from.unwrap().id, 123456);
         assert_eq!(msg.text.as_deref(), Some("/brief"));
+    }
+
+    #[test]
+    fn telegram_clarification_callback_respects_64_byte_limit_and_parses_cleanly() {
+        let uuid_id = "550e8400-e29b-41d4-a716-446655440000";
+        let cb = build_telegram_clarification_callback(uuid_id, 2);
+        assert!(cb.len() <= 64, "callback_data exceeded 64 bytes: {}", cb.len());
+        assert_eq!(
+            parse_telegram_clarification_callback(&cb),
+            Some((uuid_id.to_string(), 2))
+        );
+
+        // Long IDs still stay strictly <= 64 bytes
+        let long_id = "x".repeat(80);
+        let long_cb = build_telegram_clarification_callback(&long_id, 5);
+        assert!(long_cb.len() <= 64);
+        let (parsed_prefix, parsed_idx) =
+            parse_telegram_clarification_callback(&long_cb).expect("parse long callback");
+        assert!(long_id.starts_with(&parsed_prefix));
+        assert_eq!(parsed_idx, 5);
+
+        // Also accepts `clarify:<id>:<idx>` prefix
+        assert_eq!(
+            parse_telegram_clarification_callback("clarify:abc123:0"),
+            Some(("abc123".to_string(), 0))
+        );
+
+        // Rejects non-clarification or malformed callbacks
+        assert_eq!(parse_telegram_clarification_callback("approve:tg.abc.def"), None);
+        assert_eq!(parse_telegram_clarification_callback("cl::0"), None);
+        assert_eq!(parse_telegram_clarification_callback("cl:abc:notanumber"), None);
+
+        // Payload includes one row per option and stars recommended_index
+        let payload = build_telegram_clarification_payload(
+            "123456",
+            "Jarvis",
+            "Pick deployment target",
+            Some("Staging is faster."),
+            &["Deploy to Staging".to_string(), "Deploy to Prod".to_string()],
+            Some(0),
+            uuid_id,
+            None,
+        );
+        let rows = payload["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .expect("inline_keyboard array");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0][0]["text"].as_str().unwrap().starts_with("⭐ 1."));
+        assert!(rows[0][0]["callback_data"].as_str().unwrap().len() <= 64);
+        assert!(rows[1][0]["text"].as_str().unwrap().starts_with("2."));
     }
 }

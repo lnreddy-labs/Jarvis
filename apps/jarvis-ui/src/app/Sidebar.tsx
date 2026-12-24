@@ -1,7 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatCompactNumber, getCreditBadgeText } from "../lib/usage";
 import { useActivityStore } from "../state/activityStore";
-import { chatActions, getVisibleSidebarThreads, useChatStore } from "../state/chatStore";
+import {
+  chatActions,
+  getVisibleSidebarThreads,
+  isMainStreamThread,
+  MAIN_STREAM_THREAD_ID,
+  useChatStore,
+} from "../state/chatStore";
 import { useConnectionStore } from "../state/connectionStore";
 import {
   isActiveMissionStatus,
@@ -10,8 +16,19 @@ import {
 } from "../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../state/navigationStore";
 import { useWorkforceStore } from "../state/workforceStore";
-import type { SurfaceId, ThreadRecord } from "../types/jarvis";
+import type {
+  A2ATaskRecord,
+  ApprovalRecord,
+  ClarificationRecord,
+  MissionRecord,
+  RunRecord,
+  SubagentRunRecord,
+  SurfaceId,
+  SwarmRecord,
+  ThreadRecord,
+} from "../types/jarvis";
 import "../components/Attachments.css";
+import "./MainStreamSidebar.css";
 
 type ThreadFilterKind = "all" | "chats" | "auto";
 type ThreadGroupMode = "workspace" | "time";
@@ -74,12 +91,233 @@ interface ThreadGroup {
   threads: ThreadRecord[];
 }
 
+interface ThreadAttentionRollup {
+  pendingApprovals: number;
+  pendingClarifications: number;
+  needsInputCount: number;
+  needsInput: boolean;
+  needsAuth: boolean;
+  isAttention: boolean;
+  isRunning: boolean;
+  isFailed: boolean;
+  runningSubagents: number;
+  activeLinkedMissions: number;
+  latestRunStatus: RunRecord["status"] | null;
+}
+
+function missionLinkedToThread(m: MissionRecord, threadId: string): boolean {
+  if (m.coordinator_thread_id === threadId) return true;
+  if (m.source_ref === threadId || m.source_ref === `thread:${threadId}`) return true;
+  const meta = m.metadata;
+  if (meta) {
+    if (meta.parent_thread_id === threadId) return true;
+    if (meta.promoted_from_thread === threadId) return true;
+    if (meta.thread_id === threadId) return true;
+  }
+  return false;
+}
+
+function computeThreadAttentionRollup(
+  thread: ThreadRecord | null,
+  threadId: string,
+  allThreads: ThreadRecord[],
+  missions: MissionRecord[],
+  swarms: SwarmRecord[],
+  runs: RunRecord[],
+  approvals: ApprovalRecord[],
+  clarifications: ClarificationRecord[],
+  subagents: SubagentRunRecord[],
+  a2aTasks: A2ATaskRecord[]
+): ThreadAttentionRollup {
+  const relatedThreadIds = new Set<string>([threadId]);
+  const linkedMissionIds = new Set<string>();
+  const linkedSwarmIds = new Set<string>();
+  const relatedRunIds = new Set<string>();
+
+  if (thread?.mission_id) {
+    linkedMissionIds.add(thread.mission_id);
+  }
+
+  for (const m of missions) {
+    if (missionLinkedToThread(m, threadId) || linkedMissionIds.has(m.id)) {
+      linkedMissionIds.add(m.id);
+      if (m.coordinator_thread_id) relatedThreadIds.add(m.coordinator_thread_id);
+      if (m.swarm_id) linkedSwarmIds.add(m.swarm_id);
+    }
+  }
+
+  for (const s of swarms) {
+    const matchesThread =
+      s.coordinator_thread_id === threadId ||
+      s.workers.some((w) => w.thread_id === threadId) ||
+      (s.mission_id ? linkedMissionIds.has(s.mission_id) : false) ||
+      linkedSwarmIds.has(s.id);
+    if (matchesThread) {
+      linkedSwarmIds.add(s.id);
+      if (s.mission_id) linkedMissionIds.add(s.mission_id);
+      if (s.coordinator_thread_id) relatedThreadIds.add(s.coordinator_thread_id);
+      for (const w of s.workers) {
+        if (w.thread_id) relatedThreadIds.add(w.thread_id);
+        if (w.active_run_id) relatedRunIds.add(w.active_run_id);
+      }
+    }
+  }
+
+  // Second pass on missions in case a swarm matched first and revealed a mission_id
+  if (linkedMissionIds.size > 0) {
+    for (const m of missions) {
+      if (linkedMissionIds.has(m.id)) {
+        if (m.coordinator_thread_id) relatedThreadIds.add(m.coordinator_thread_id);
+        if (m.swarm_id) linkedSwarmIds.add(m.swarm_id);
+      }
+    }
+    for (const t of allThreads) {
+      if (t.mission_id && linkedMissionIds.has(t.mission_id)) {
+        relatedThreadIds.add(t.id);
+      }
+    }
+  }
+
+  // Collect runs directly on related threads or linked missions
+  for (const r of runs) {
+    if (
+      relatedThreadIds.has(r.thread_id) ||
+      (r.mission_id && linkedMissionIds.has(r.mission_id))
+    ) {
+      relatedRunIds.add(r.id);
+      relatedThreadIds.add(r.thread_id);
+    }
+  }
+
+  // Expand child runs & A2A delegated child threads (up to 3 hops)
+  for (let hop = 0; hop < 3; hop += 1) {
+    let grew = false;
+    for (const r of runs) {
+      if (r.parent_run_id && relatedRunIds.has(r.parent_run_id)) {
+        if (!relatedRunIds.has(r.id)) {
+          relatedRunIds.add(r.id);
+          grew = true;
+        }
+        if (!relatedThreadIds.has(r.thread_id)) {
+          relatedThreadIds.add(r.thread_id);
+          grew = true;
+        }
+      }
+    }
+    for (const task of a2aTasks) {
+      const linked =
+        (task.parent_thread_id && relatedThreadIds.has(task.parent_thread_id)) ||
+        (task.parent_run_id && relatedRunIds.has(task.parent_run_id));
+      if (linked) {
+        if (task.target_thread_id && !relatedThreadIds.has(task.target_thread_id)) {
+          relatedThreadIds.add(task.target_thread_id);
+          grew = true;
+        }
+        if (task.child_run_id && !relatedRunIds.has(task.child_run_id)) {
+          relatedRunIds.add(task.child_run_id);
+          grew = true;
+        }
+      }
+    }
+    if (!grew) break;
+  }
+
+  const matchedApprovals = approvals.filter(
+    (a) =>
+      a.status === "pending" &&
+      (relatedThreadIds.has(a.thread_id) ||
+        (a.parent_thread_id ? relatedThreadIds.has(a.parent_thread_id) : false) ||
+        (a.mission_id ? linkedMissionIds.has(a.mission_id) : false) ||
+        relatedRunIds.has(a.run_id))
+  );
+
+  const matchedClarifications = clarifications.filter(
+    (c) =>
+      c.status === "pending" &&
+      (relatedThreadIds.has(c.thread_id) ||
+        (c.parent_thread_id ? relatedThreadIds.has(c.parent_thread_id) : false) ||
+        (c.mission_id ? linkedMissionIds.has(c.mission_id) : false) ||
+        relatedRunIds.has(c.run_id) ||
+        (c.parent_run_id ? relatedRunIds.has(c.parent_run_id) : false))
+  );
+
+  let missionReportedApprovals = 0;
+  let missionReportedClarifications = 0;
+  let activeLinkedMissions = 0;
+  let hasWaitingMissionGate = false;
+
+  for (const m of missions) {
+    if (!linkedMissionIds.has(m.id)) continue;
+    missionReportedApprovals += m.pending_approval_count ?? 0;
+    missionReportedClarifications += m.pending_clarification_count ?? 0;
+    if (isActiveMissionStatus(m.status) || isAttentionMissionStatus(m.status)) {
+      activeLinkedMissions += 1;
+    }
+    if (m.status === "waiting_approval" || m.status === "waiting_input") {
+      hasWaitingMissionGate = true;
+    }
+  }
+
+  const pendingApprovals = Math.max(matchedApprovals.length, missionReportedApprovals);
+  const pendingClarifications = Math.max(
+    matchedClarifications.length,
+    missionReportedClarifications
+  );
+  const needsInputCount = pendingApprovals + pendingClarifications;
+
+  const latestDirectRun = runs.find((r) => r.thread_id === threadId) ?? null;
+  const hasWaitingRunInput = runs.some(
+    (r) =>
+      relatedRunIds.has(r.id) &&
+      (r.status === "waiting_approval" || r.status === "waiting_input")
+  );
+  const hasWaitingA2A = a2aTasks.some(
+    (task) =>
+      task.state === "input-required" &&
+      ((task.parent_thread_id && relatedThreadIds.has(task.parent_thread_id)) ||
+        (task.target_thread_id && relatedThreadIds.has(task.target_thread_id)))
+  );
+  const needsAuth = runs.some(
+    (r) => relatedRunIds.has(r.id) && r.status === "waiting_auth"
+  );
+
+  const runningSubagents = subagents.filter(
+    (s) =>
+      s.status.toLowerCase() === "running" &&
+      (relatedThreadIds.has(s.thread_id) || relatedRunIds.has(s.run_id))
+  ).length;
+
+  const isRunning =
+    latestDirectRun?.status === "running" ||
+    runningSubagents > 0 ||
+    runs.some((r) => relatedRunIds.has(r.id) && r.status === "running");
+
+  const needsInput =
+    needsInputCount > 0 || hasWaitingRunInput || hasWaitingMissionGate || hasWaitingA2A;
+  const isAttention = needsInput || needsAuth;
+  const isFailed = !isAttention && !isRunning && latestDirectRun?.status === "failed";
+
+  return {
+    pendingApprovals,
+    pendingClarifications,
+    needsInputCount,
+    needsInput,
+    needsAuth,
+    isAttention,
+    isRunning,
+    isFailed,
+    runningSubagents,
+    activeLinkedMissions,
+    latestRunStatus: latestDirectRun?.status ?? null,
+  };
+}
+
 export const Sidebar: React.FC = () => {
   const { activeSurface, activitySubTab } = useNavigationStore();
-  const { threads, selectedThreadId } = useChatStore();
+  const { threads, mainStreamThreadId, selectedThreadId } = useChatStore();
   const { connected, providerName, todayUsage, accountQuota } = useConnectionStore();
   const agents = useWorkforceStore((s) => s.agents);
-  const { approvals, clarifications, runs, subagents } = useActivityStore();
+  const { approvals, clarifications, runs, subagents, a2aTasks } = useActivityStore();
   const { missions, swarms, automations } = useMissionsStore();
 
   const [searchOpen, setSearchOpen] = useState(false);
@@ -110,10 +348,68 @@ export const Sidebar: React.FC = () => {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const agentPickerRef = useRef<HTMLDivElement>(null);
 
-  const sidebarThreads = useMemo(
-    () => getVisibleSidebarThreads(threads, swarms, missions),
-    [threads, swarms, missions]
+  const mainStreamThread = useMemo(
+    () => threads.find((t) => isMainStreamThread(t, mainStreamThreadId)) ?? null,
+    [threads, mainStreamThreadId]
   );
+
+  const resolvedMainStreamId = mainStreamThread?.id ?? mainStreamThreadId ?? MAIN_STREAM_THREAD_ID;
+
+  const sidebarThreads = useMemo(
+    () => getVisibleSidebarThreads(threads, swarms, missions, resolvedMainStreamId),
+    [threads, swarms, missions, resolvedMainStreamId]
+  );
+
+  const threadRollupById = useMemo(() => {
+    const map = new Map<string, ThreadAttentionRollup>();
+    map.set(
+      resolvedMainStreamId,
+      computeThreadAttentionRollup(
+        mainStreamThread,
+        resolvedMainStreamId,
+        threads,
+        missions,
+        swarms,
+        runs,
+        approvals,
+        clarifications,
+        subagents,
+        a2aTasks
+      )
+    );
+    for (const t of sidebarThreads) {
+      map.set(
+        t.id,
+        computeThreadAttentionRollup(
+          t,
+          t.id,
+          threads,
+          missions,
+          swarms,
+          runs,
+          approvals,
+          clarifications,
+          subagents,
+          a2aTasks
+        )
+      );
+    }
+    return map;
+  }, [
+    resolvedMainStreamId,
+    mainStreamThread,
+    sidebarThreads,
+    threads,
+    missions,
+    swarms,
+    runs,
+    approvals,
+    clarifications,
+    subagents,
+    a2aTasks,
+  ]);
+
+  const mainStreamRollup = threadRollupById.get(resolvedMainStreamId);
 
   const specialistAgents = useMemo(
     () =>
@@ -248,23 +544,8 @@ export const Sidebar: React.FC = () => {
     const regular: ThreadRecord[] = [];
 
     for (const thread of sorted) {
-      const pendingApp = approvals.filter(
-        (a) =>
-          a.status === "pending" &&
-          (a.thread_id === thread.id || a.parent_thread_id === thread.id)
-      ).length;
-      const pendingClar = clarifications.filter(
-        (c) =>
-          c.status === "pending" &&
-          (c.thread_id === thread.id || c.parent_thread_id === thread.id)
-      ).length;
-      const latestRun = runs.find((r) => r.thread_id === thread.id);
-      const needsAttention =
-        pendingApp > 0 ||
-        pendingClar > 0 ||
-        latestRun?.status === "waiting_approval" ||
-        latestRun?.status === "waiting_input" ||
-        latestRun?.status === "waiting_auth";
+      const rollup = threadRollupById.get(thread.id);
+      const needsAttention = Boolean(rollup?.isAttention);
 
       if (needsAttention) attention.push(thread);
       else if (pinnedSet.has(thread.id)) pinned.push(thread);
@@ -321,9 +602,7 @@ export const Sidebar: React.FC = () => {
     filter,
     filterKind,
     groupMode,
-    approvals,
-    clarifications,
-    runs,
+    threadRollupById,
     pinnedSet,
     agentNameById,
     nowMs,
@@ -354,29 +633,16 @@ export const Sidebar: React.FC = () => {
     const isSelected = activeSurface === "chat" && thread.id === selectedThreadId;
     const isPinned = pinnedSet.has(thread.id);
     const isAutomationThread = thread.agent_id !== "jarvis";
-    const latestRun = runs.find((r) => r.thread_id === thread.id);
-    const pendingAppCount = approvals.filter(
-      (a) =>
-        a.status === "pending" &&
-        (a.thread_id === thread.id || a.parent_thread_id === thread.id)
-    ).length;
-    const pendingClarCount = clarifications.filter(
-      (c) =>
-        c.status === "pending" &&
-        (c.thread_id === thread.id || c.parent_thread_id === thread.id)
-    ).length;
-    const attentionCount = pendingAppCount + pendingClarCount;
-    const threadRunningSubagents = subagents.filter(
-      (s) => s.thread_id === thread.id && s.status.toLowerCase() === "running"
-    ).length;
+    const rollup = threadRollupById.get(thread.id);
+    const pendingAppCount = rollup?.pendingApprovals ?? 0;
+    const pendingClarCount = rollup?.pendingClarifications ?? 0;
+    const needsInputCount = rollup?.needsInputCount ?? 0;
+    const needsInput = Boolean(rollup?.needsInput);
+    const threadRunningSubagents = rollup?.runningSubagents ?? 0;
 
-    const isRunning = latestRun?.status === "running";
-    const isAttention =
-      attentionCount > 0 ||
-      latestRun?.status === "waiting_approval" ||
-      latestRun?.status === "waiting_input" ||
-      latestRun?.status === "waiting_auth";
-    const isFailed = latestRun?.status === "failed";
+    const isRunning = Boolean(rollup?.isRunning);
+    const isAttention = Boolean(rollup?.isAttention);
+    const isFailed = Boolean(rollup?.isFailed);
 
     let subtitleText: string | null = null;
     let subtitleTone: "default" | "running" | "warn" | "err" = "default";
@@ -384,9 +650,9 @@ export const Sidebar: React.FC = () => {
     if (isAttention) {
       subtitleTone = "warn";
       subtitleText =
-        pendingAppCount > 0 || latestRun?.status === "waiting_approval"
+        pendingAppCount > 0 || rollup?.latestRunStatus === "waiting_approval"
           ? "Needs approval"
-          : pendingClarCount > 0 || latestRun?.status === "waiting_input"
+          : pendingClarCount > 0 || needsInput
             ? "Waiting for input"
             : "Needs sign-in";
     } else if (isRunning) {
@@ -411,12 +677,26 @@ export const Sidebar: React.FC = () => {
       if (parts.length > 0) subtitleText = parts.join(" · ");
     }
 
+    const inputTooltipParts: string[] = [];
+    if (pendingClarCount > 0) {
+      inputTooltipParts.push(
+        `${pendingClarCount} pending clarification${pendingClarCount === 1 ? "" : "s"}`
+      );
+    }
+    if (pendingAppCount > 0) {
+      inputTooltipParts.push(
+        `${pendingAppCount} pending approval${pendingAppCount === 1 ? "" : "s"}`
+      );
+    }
+    const inputTooltip =
+      inputTooltipParts.length > 0 ? inputTooltipParts.join(" · ") : "Needs input";
+
     return (
       <div
         key={thread.id}
         role="button"
         tabIndex={0}
-        className={`sb-thread-row ${isSelected ? "active" : ""} ${isAttention ? "is-attention" : ""}`}
+        className={`sb-thread-row ${isSelected ? "active" : ""} ${isAttention ? "is-attention" : ""} ${needsInput ? "has-input-badge" : ""}`}
         onClick={() => chatActions.selectThread(thread.id, true)}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -448,8 +728,14 @@ export const Sidebar: React.FC = () => {
         </div>
 
         <div className="sb-thread-right">
-          {attentionCount > 0 ? (
-            <span className="sb-badge-warn">{attentionCount}</span>
+          {needsInput ? (
+            <span className="sb-input-badge" title={inputTooltip}>
+              <span className="sb-input-badge-dot" aria-hidden="true" />
+              <span>Input</span>
+              {needsInputCount > 1 && (
+                <span className="sb-input-badge-count">{needsInputCount}</span>
+              )}
+            </span>
           ) : (
             <span className="sb-thread-time">{formatCompactTime(thread.updated_at, nowMs)}</span>
           )}
@@ -718,6 +1004,129 @@ export const Sidebar: React.FC = () => {
         </button>
       </nav>
 
+      {/* Pinned Jarvis Main Stream */}
+      {(() => {
+        const isMainSelected =
+          activeSurface === "chat" && selectedThreadId === resolvedMainStreamId;
+        const msNeedsInput = Boolean(mainStreamRollup?.needsInput);
+        const msNeedsInputCount = mainStreamRollup?.needsInputCount ?? 0;
+        const msActiveMissions = mainStreamRollup?.activeLinkedMissions ?? 0;
+        const msIsRunning = Boolean(mainStreamRollup?.isRunning);
+        const msIsFailed = Boolean(mainStreamRollup?.isFailed);
+        const msPendingApp = mainStreamRollup?.pendingApprovals ?? 0;
+        const msPendingClar = mainStreamRollup?.pendingClarifications ?? 0;
+        const msSubagents = mainStreamRollup?.runningSubagents ?? 0;
+
+        let msSubtitle = "Continuous stream";
+        let msSubtitleTone: "default" | "running" | "warn" | "err" = "default";
+        if (msNeedsInput) {
+          msSubtitleTone = "warn";
+          msSubtitle =
+            msPendingApp > 0 && msPendingClar === 0
+              ? "Needs approval"
+              : msPendingClar > 0
+                ? "Waiting for input"
+                : "Needs your input";
+        } else if (mainStreamRollup?.needsAuth) {
+          msSubtitleTone = "warn";
+          msSubtitle = "Needs sign-in";
+        } else if (msIsRunning) {
+          msSubtitleTone = "running";
+          msSubtitle =
+            msSubagents > 0
+              ? `Running · ${msSubagents} subagent${msSubagents === 1 ? "" : "s"}`
+              : "Running…";
+        } else if (msIsFailed) {
+          msSubtitleTone = "err";
+          msSubtitle = "Last run failed";
+        } else {
+          const folder = getFolderBasename(mainStreamThread?.working_directory);
+          if (folder) msSubtitle = folder;
+        }
+
+        const msStatusClass = msNeedsInput || mainStreamRollup?.needsAuth
+          ? "status-warn"
+          : msIsRunning
+            ? "status-running"
+            : msIsFailed
+              ? "status-err"
+              : "status-idle";
+
+        const msInputTitleParts: string[] = [];
+        if (msPendingClar > 0) {
+          msInputTitleParts.push(
+            `${msPendingClar} pending clarification${msPendingClar === 1 ? "" : "s"}`
+          );
+        }
+        if (msPendingApp > 0) {
+          msInputTitleParts.push(
+            `${msPendingApp} pending approval${msPendingApp === 1 ? "" : "s"}`
+          );
+        }
+        const msInputTitle =
+          msInputTitleParts.length > 0 ? msInputTitleParts.join(" · ") : "Needs input";
+
+        return (
+          <div className="sb-main-stream-section">
+            <button
+              type="button"
+              className={`sb-main-stream-card ${isMainSelected ? "active" : ""} ${
+                msNeedsInput || mainStreamRollup?.needsAuth ? "is-attention" : ""
+              }`}
+              onClick={() => void chatActions.openMainStream()}
+              title={
+                mainStreamThread?.working_directory
+                  ? `Jarvis · Main Stream\n${mainStreamThread.working_directory}`
+                  : "Jarvis · Main Stream — your permanent, continuous Jarvis conversation"
+              }
+            >
+              <span className="sb-main-stream-emblem" aria-hidden="true">
+                <img
+                  src="/jarvis-icon.png"
+                  alt=""
+                  width={18}
+                  height={18}
+                  className="sb-main-stream-emblem-img"
+                />
+                <span className={`sb-main-stream-status-dot ${msStatusClass}`} />
+              </span>
+
+              <span className="sb-main-stream-body">
+                <span className="sb-main-stream-title-row">
+                  <span className="sb-main-stream-title truncate">Jarvis · Main Stream</span>
+                </span>
+                <span className={`sb-main-stream-sub truncate tone-${msSubtitleTone}`}>
+                  {msSubtitle}
+                </span>
+              </span>
+
+              {(msNeedsInput || msActiveMissions > 0) && (
+                <span className="sb-main-stream-badges">
+                  {msNeedsInput && (
+                    <span className="sb-input-badge" title={msInputTitle}>
+                      <span className="sb-input-badge-dot" aria-hidden="true" />
+                      <span>Input</span>
+                      {msNeedsInputCount > 1 && (
+                        <span className="sb-input-badge-count">{msNeedsInputCount}</span>
+                      )}
+                    </span>
+                  )}
+                  {msActiveMissions > 0 && (
+                    <span
+                      className="sb-main-stream-active-pill"
+                      title={`${msActiveMissions} active linked mission${msActiveMissions === 1 ? "" : "s"}`}
+                    >
+                      <span className="sb-main-stream-active-dot" aria-hidden="true" />
+                      <span>{msActiveMissions} active</span>
+                    </span>
+                  )}
+                </span>
+              )}
+            </button>
+          </div>
+        );
+      })()}
+
       {/* Threads Filter & Grouping */}
       <div className="sb-threads-bar">
         <div className="sb-filter-seg" role="tablist" aria-label="Filter thread type">
@@ -855,7 +1264,7 @@ export const Sidebar: React.FC = () => {
             {filter.trim() ? (
               <span>No threads match &ldquo;{filter.trim()}&rdquo;</span>
             ) : (
-              <span>No threads yet. Click New chat to start.</span>
+              <span>No separate threads yet. Use Main Stream above or click New chat.</span>
             )}
           </div>
         )}

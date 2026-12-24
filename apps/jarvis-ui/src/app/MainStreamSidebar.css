@@ -1,0 +1,286 @@
+/* Pinned Jarvis Main Stream & Sidebar Needs Input Badges */
+
+.sb-main-stream-section {
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.sb-main-stream-card {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-0);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.sb-main-stream-card:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.sb-main-stream-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sb-main-stream-card.active {
+  background: var(--bg-elevated);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-sm);
+}
+
+.sb-main-stream-card.active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.sb-main-stream-card.is-attention {
+  background: var(--warn-tint);
+  border-color: var(--warn-border);
+}
+
+.sb-main-stream-card.is-attention::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--warn);
+}
+
+.sb-main-stream-emblem {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--emblem-bg);
+  border: 1px solid var(--accent-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.sb-main-stream-card.is-attention .sb-main-stream-emblem {
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.sb-main-stream-emblem-img {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  object-fit: cover;
+  display: block;
+}
+
+.sb-main-stream-status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 1.5px solid var(--bg-sidebar);
+  background: var(--accent);
+}
+
+.sb-main-stream-status-dot.status-running {
+  background: var(--accent);
+  animation: sb-stream-live-pulse 1.8s ease-in-out infinite;
+}
+
+.sb-main-stream-status-dot.status-warn {
+  background: var(--warn);
+  animation: sb-input-dot-pulse 1.5s ease-in-out infinite;
+}
+
+.sb-main-stream-status-dot.status-err {
+  background: var(--err);
+}
+
+.sb-main-stream-status-dot.status-idle {
+  background: var(--ok);
+}
+
+.sb-main-stream-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sb-main-stream-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sb-main-stream-title {
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--text-0);
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.sb-main-stream-sub {
+  font-size: 11px;
+  color: var(--text-2);
+  line-height: 1.25;
+}
+
+.sb-main-stream-sub.tone-running {
+  color: var(--accent-text-muted);
+}
+
+.sb-main-stream-sub.tone-warn {
+  color: var(--warn-text);
+}
+
+.sb-main-stream-sub.tone-err {
+  color: var(--err-text);
+}
+
+.sb-main-stream-badges {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sb-main-stream-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.sb-main-stream-active-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+  animation: sb-stream-live-pulse 1.8s ease-in-out infinite;
+}
+
+/* Crisp pulsing amber "Input" pill badge (Main Stream & regular thread rows) */
+.sb-input-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 6.5px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0 var(--warn-soft);
+  animation: sb-input-pill-pulse 2s ease-in-out infinite;
+  transition: opacity 0.1s ease;
+}
+
+.sb-input-badge-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  background: var(--warn);
+  flex-shrink: 0;
+  animation: sb-input-dot-pulse 1.4s ease-in-out infinite;
+}
+
+.sb-input-badge-count {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  opacity: 0.92;
+}
+
+/* Ensure thread rows with an Input badge never clip and still crossfade cleanly on hover */
+.sb-thread-row.has-input-badge .sb-thread-right {
+  min-width: 52px;
+}
+
+.sb-thread-row:hover .sb-input-badge,
+.sb-thread-row:focus-within .sb-input-badge {
+  opacity: 0;
+}
+
+@keyframes sb-input-pill-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0);
+  }
+}
+
+@keyframes sb-input-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+@keyframes sb-stream-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sb-input-badge,
+  .sb-input-badge-dot,
+  .sb-main-stream-status-dot.status-running,
+  .sb-main-stream-status-dot.status-warn,
+  .sb-main-stream-active-dot {
+    animation: none;
+  }
+}

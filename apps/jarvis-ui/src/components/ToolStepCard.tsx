@@ -4,9 +4,10 @@ import type { ImageAttachment, MessageRecord } from "../types/jarvis";
 interface ToolStepCardProps {
   message: MessageRecord;
   onPreviewImage?: (attachment: ImageAttachment) => void;
+  compact?: boolean;
 }
 
-type ToolOutcomeStatus = "ok" | "err" | "dry";
+export type ToolOutcomeStatus = "ok" | "err" | "dry";
 
 const PRIMARY_ARG_KEYS = [
   "url",
@@ -38,7 +39,7 @@ function truncateInline(value: string, maxLen = 48): string {
   return `${singleLine.slice(0, maxLen - 1)}…`;
 }
 
-function extractPrimaryArgPreview(toolArgs: unknown): string | null {
+export function extractPrimaryArgPreview(toolArgs: unknown): string | null {
   if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs)) {
     if (typeof toolArgs === "string" && toolArgs.trim()) {
       return truncateInline(toolArgs);
@@ -85,7 +86,7 @@ function formatJsonOutput(content: string): string {
   return content;
 }
 
-function summarizeToolOutcome(content: string): { status: ToolOutcomeStatus; summary: string } {
+export function summarizeToolOutcome(content: string): { status: ToolOutcomeStatus; summary: string } {
   const lower = content.toLowerCase();
   if (lower.includes('"dry_run": true') || lower.includes("[dry-run]")) {
     return { status: "dry", summary: "dry-run simulated" };
@@ -253,7 +254,11 @@ const ChevronIcon: React.FC<{ expanded: boolean }> = ({ expanded }) => (
   </svg>
 );
 
-export const ToolStepCard: React.FC<ToolStepCardProps> = ({ message, onPreviewImage }) => {
+export const ToolStepCard: React.FC<ToolStepCardProps> = ({
+  message,
+  onPreviewImage,
+  compact = false,
+}) => {
   const [expanded, setExpanded] = useState(false);
   const [copiedField, setCopiedField] = useState<"args" | "output" | null>(null);
 
@@ -296,7 +301,11 @@ export const ToolStepCard: React.FC<ToolStepCardProps> = ({ message, onPreviewIm
   };
 
   return (
-    <div className={`tool-step tool-step-${outcome.status} tool-card`}>
+    <div
+      className={`tool-step tool-step-${outcome.status} tool-card${
+        compact ? " tool-step-compact" : ""
+      }`}
+    >
       <button
         type="button"
         className="tool-step-toggle tool-card-header"

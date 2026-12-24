@@ -165,12 +165,33 @@ pub(super) async fn decide_approval(
     }
 }
 
+fn clarification_to_json(
+    item: &jarvis_core::ClarificationRecord,
+    recommended_index: Option<usize>,
+) -> serde_json::Value {
+    let mut val = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
+    if let (Some(idx), Some(obj)) = (recommended_index, val.as_object_mut()) {
+        obj.insert("recommended_index".to_string(), json!(idx));
+    }
+    val
+}
+
 pub(super) async fn list_clarifications(
     State(rt): State<Arc<AgentRuntime>>,
     Query(q): Query<ApprovalQuery>,
 ) -> impl IntoResponse {
     match rt.db.list_clarifications(q.pending_only) {
-        Ok(items) => (StatusCode::OK, Json(json!(items))).into_response(),
+        Ok(items) => {
+            let rec_indices = rt
+                .db
+                .list_clarification_recommended_indices()
+                .unwrap_or_default();
+            let enriched: Vec<serde_json::Value> = items
+                .iter()
+                .map(|c| clarification_to_json(c, rec_indices.get(&c.id).copied()))
+                .collect();
+            (StatusCode::OK, Json(json!(enriched))).into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -188,15 +209,22 @@ pub(super) async fn answer_clarification(
         .resolve_clarification(&clarification_id, req.answer, req.remember, req.dismissed)
         .await
     {
-        Ok((clarification, memory_key)) => (
-            StatusCode::OK,
-            Json(json!({
-                "clarification": clarification,
-                "memory_key": memory_key,
-                "resumed_run": serde_json::Value::Null,
-            })),
-        )
-            .into_response(),
+        Ok((clarification, memory_key)) => {
+            let rec_idx = rt
+                .db
+                .get_clarification_recommended_index(&clarification.id)
+                .ok()
+                .flatten();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "clarification": clarification_to_json(&clarification, rec_idx),
+                    "memory_key": memory_key,
+                    "resumed_run": serde_json::Value::Null,
+                })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),

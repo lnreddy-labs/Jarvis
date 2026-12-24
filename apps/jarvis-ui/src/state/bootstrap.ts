@@ -19,7 +19,8 @@ export async function hydrateCriticalShell(): Promise<void> {
   const ok = await connectionActions.checkHealth();
   if (!ok) return;
 
-  await Promise.all([
+  const [mainThread] = await Promise.all([
+    chatActions.ensureMainStreamThread(true),
     settingsActions.loadSettings(),
     connectionActions.refreshProviders(false),
     connectionActions.refreshHarnessStatus(),
@@ -34,6 +35,10 @@ export async function hydrateCriticalShell(): Promise<void> {
   ]);
 
   await chatActions.refreshThreads();
+
+  if (mainThread && !chatStore.getState().selectedThreadId) {
+    chatStore.setState({ selectedThreadId: mainThread.id });
+  }
 
   const { selectedThreadId, secondaryThreadId } = chatStore.getState();
   const { splitMode, activeSurface } = navigationStore.getState();
@@ -64,6 +69,9 @@ export async function hydrateForSurface(surface: SurfaceId): Promise<void> {
       void missionsActions.refreshDeliverables();
       break;
     case "chat":
+      if (!chatStore.getState().mainStreamThreadId) {
+        void chatActions.ensureMainStreamThread(true);
+      }
       void chatActions.refreshThreads();
       void activityActions.refreshA2ATasks();
       break;

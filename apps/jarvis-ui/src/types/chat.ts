@@ -14,6 +14,7 @@ export interface ThreadRecord {
   agent_mode?: ThreadAgentMode;
   enabled_mcp_servers?: string[];
   model?: string | null;
+  is_main_stream?: boolean;
   created_at: string;
   updated_at: string;
 }

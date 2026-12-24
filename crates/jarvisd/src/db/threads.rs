@@ -1,6 +1,13 @@
 use super::*;
 use rusqlite::{params, OptionalExtension, Row};
 
+pub const MAIN_STREAM_THREAD_ID: &str = "jarvis-main-stream";
+pub const MAIN_STREAM_THREAD_TITLE: &str = "Jarvis · Main Stream";
+
+pub fn is_main_stream_thread_id(thread_id: &str) -> bool {
+    thread_id == MAIN_STREAM_THREAD_ID
+}
+
 impl Database {
     #[allow(dead_code)]
     pub fn create_thread(&self, agent_id: &str, title: &str) -> Result<ThreadRecord> {
@@ -150,6 +157,101 @@ impl Database {
         )
     }
 
+    /// Idempotently find or create the single canonical Jarvis Main Stream thread.
+    /// Uses a deterministic thread ID (`jarvis-main-stream`) so it is never duplicated,
+    /// never hidden by internal autopilot filtering, and survives restarts cleanly.
+    pub fn get_or_create_main_stream_thread(
+        &self,
+        default_workdir: Option<&str>,
+        default_mcp_servers: &[String],
+    ) -> Result<ThreadRecord> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let working_directory = default_workdir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            });
+        let mcp_json = serde_json::to_string(default_mcp_servers)?;
+
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let existing = {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, title, status, harness, harness_session_id,
+                        working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                        created_at, updated_at, mission_id
+                 FROM threads
+                 WHERE id = ?1",
+            )?;
+            stmt.query_row(params![MAIN_STREAM_THREAD_ID], row_to_thread)
+                .optional()?
+        };
+
+        if let Some(mut thread) = existing {
+            let needs_revive = thread.status == "deleted";
+            let needs_mode_fix = thread.agent_mode == "autopilot";
+            if needs_revive || needs_mode_fix {
+                if needs_revive {
+                    thread.status = "active".to_string();
+                }
+                if needs_mode_fix {
+                    thread.agent_mode = "interactive".to_string();
+                }
+                thread.updated_at = now;
+                conn.execute(
+                    "UPDATE threads
+                     SET status = ?1, agent_mode = ?2, updated_at = ?3
+                     WHERE id = ?4",
+                    params![
+                        thread.status,
+                        thread.agent_mode,
+                        now_str,
+                        MAIN_STREAM_THREAD_ID,
+                    ],
+                )?;
+            }
+            return Ok(thread);
+        }
+
+        conn.execute(
+            "INSERT OR IGNORE INTO threads (
+                id, agent_id, title, status, harness, harness_session_id,
+                working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                MAIN_STREAM_THREAD_ID,
+                "jarvis",
+                MAIN_STREAM_THREAD_TITLE,
+                "active",
+                "copilot",
+                Option::<String>::None,
+                working_directory,
+                "manual",
+                "interactive",
+                mcp_json,
+                Option::<String>::None,
+                now_str,
+                now_str,
+            ],
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, status, harness, harness_session_id,
+                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                    created_at, updated_at, mission_id
+             FROM threads
+             WHERE id = ?1",
+        )?;
+        let record = stmt.query_row(params![MAIN_STREAM_THREAD_ID], row_to_thread)?;
+        Ok(record)
+    }
+
     /// Fetch a visible (non-deleted) thread. Soft-deleted threads return `None`.
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -189,10 +291,10 @@ impl Database {
                     created_at, updated_at, mission_id
              FROM threads
              WHERE status != 'deleted'
-             ORDER BY updated_at DESC
+             ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, updated_at DESC
              LIMIT 100",
         )?;
-        let rows = stmt.query_map([], row_to_thread)?;
+        let rows = stmt.query_map(params![MAIN_STREAM_THREAD_ID], row_to_thread)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -274,6 +376,9 @@ impl Database {
     /// never disappears. Returns the thread as it was before deletion (including its harness
     /// session id so callers can tear the session down).
     pub fn delete_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
+        if is_main_stream_thread_id(thread_id) {
+            anyhow::bail!("The Jarvis Main Stream thread is permanent and cannot be deleted.");
+        }
         let existing = self.get_thread(thread_id)?;
         if existing.is_none() {
             return Ok(None);
@@ -332,6 +437,9 @@ impl Database {
         thread_id: &str,
         title: &str,
     ) -> Result<bool> {
+        if is_main_stream_thread_id(thread_id) {
+            return Ok(false);
+        }
         let clean = title.trim();
         if clean.is_empty() {
             return Ok(false);
@@ -351,9 +459,12 @@ impl Database {
             let conn = self.conn.lock().expect("db mutex poisoned");
             let mut stmt = conn.prepare(
                 "SELECT id, title FROM threads
-                 WHERE LOWER(TRIM(title)) IN ('jarvis', 'jarvis session', 'new thread', 'new chat', 'new session')",
+                 WHERE id != ?1
+                   AND LOWER(TRIM(title)) IN ('jarvis', 'jarvis session', 'new thread', 'new chat', 'new session')",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map(params![MAIN_STREAM_THREAD_ID], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);

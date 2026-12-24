@@ -27,10 +27,22 @@ use jarvis_core::{
     RunRecord, RunStatus, ThreadRecord, UpdateTaskRequest,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
+
+static LAST_BRIEFED_STATUS: OnceLock<StdMutex<HashMap<String, MissionStatus>>> = OnceLock::new();
+static ACTIVE_BRIEF_OBSERVERS: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+
+fn last_briefed_status() -> &'static StdMutex<HashMap<String, MissionStatus>> {
+    LAST_BRIEFED_STATUS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn active_brief_observers() -> &'static StdMutex<HashSet<String>> {
+    ACTIVE_BRIEF_OBSERVERS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
 
 /// Spawns an execution run bound directly to `mission_id` and optional `mission_step_id`,
 /// registering `ActiveRunCancel.mission_id` so Stage 2 `MissionBudgetWatchdog` and
@@ -560,6 +572,8 @@ async fn start_or_dispatch_mission(
 
     // Spawn Stage 2 Live MissionBudgetWatchdog
     spawn_mission_budget_watchdog(Arc::clone(rt), running.id.clone());
+    // Watch mission bus transitions (including budget pauses & human waits) for parent-chat briefs
+    spawn_parent_brief_observer(Arc::clone(rt), running.id.clone());
 
     match running.mode {
         MissionMode::Single => {
@@ -1446,6 +1460,352 @@ fn truncate_chars(raw: &str, max: usize) -> String {
     out
 }
 
+pub(crate) fn resolve_parent_thread_id(mission: &MissionRecord) -> Option<String> {
+    for key in ["parent_thread_id", "promoted_from_thread", "thread_id"] {
+        if let Some(tid) = mission
+            .metadata
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(tid.to_string());
+        }
+    }
+    if let Some(src) = mission
+        .source_ref
+        .as_deref()
+        .map(str::trim)
+        .and_then(|s| s.strip_prefix("thread:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(src.to_string());
+    }
+    mission
+        .coordinator_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn is_internal_mission_or_worker_thread(rt: &AgentRuntime, thread: &ThreadRecord) -> bool {
+    let title = thread.title.trim();
+    if title.starts_with("[Swarm]")
+        || title.starts_with("Swarm:")
+        || title.starts_with("[Mission]")
+        || title.starts_with("[Autopilot]")
+    {
+        return true;
+    }
+
+    let swarms = rt.db.list_swarms().unwrap_or_default();
+    if swarms
+        .iter()
+        .any(|s| s.workers.iter().any(|w| w.thread_id == thread.id))
+    {
+        return true;
+    }
+
+    if thread.agent_mode == "autopilot" {
+        let is_swarm_coord = swarms
+            .iter()
+            .any(|s| s.coordinator_thread_id.as_deref() == Some(thread.id.as_str()));
+        if thread.mission_id.is_some() || is_swarm_coord {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn collapse_single_line(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, max_chars)
+}
+
+fn format_parent_thread_mission_brief(
+    rt: &AgentRuntime,
+    mission: &MissionRecord,
+    reason: &str,
+) -> Option<String> {
+    let title = collapse_single_line(&mission.title, 90);
+    let clean_reason = collapse_single_line(reason, 220);
+
+    match mission.status {
+        MissionStatus::Completed => {
+            let detail_src = mission
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(reason);
+            let detail = collapse_single_line(detail_src, 220);
+            if detail.is_empty() {
+                Some(format!("✅ **Mission completed:** {title}"))
+            } else {
+                Some(format!("✅ **Mission completed:** {title}\n{detail}"))
+            }
+        }
+        MissionStatus::Failed => {
+            let detail_src = mission
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(reason);
+            let detail = collapse_single_line(detail_src, 220);
+            if detail.is_empty() {
+                Some(format!("❌ **Mission failed:** {title}"))
+            } else {
+                Some(format!("❌ **Mission failed:** {title}\n{detail}"))
+            }
+        }
+        MissionStatus::PausedBudget => {
+            let detail_src = mission
+                .pause_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(reason);
+            let detail = collapse_single_line(detail_src, 220);
+            if detail.is_empty() {
+                Some(format!(
+                    "⏸️ **Mission paused (budget limit):** {title}\nReview its budget in Missions to resume or accept partial results."
+                ))
+            } else {
+                Some(format!(
+                    "⏸️ **Mission paused (budget limit):** {title}\n{detail}"
+                ))
+            }
+        }
+        MissionStatus::WaitingInput => {
+            let question = rt
+                .db
+                .list_clarifications_for_mission(&mission.id, true)
+                .ok()
+                .and_then(|list| list.into_iter().next())
+                .map(|c| collapse_single_line(&c.question, 200))
+                .filter(|s| !s.is_empty());
+            let detail = question.unwrap_or_else(|| {
+                if clean_reason.is_empty() {
+                    "Respond to the pending question to continue.".to_string()
+                } else {
+                    clean_reason
+                }
+            });
+            Some(format!("❓ **Mission needs your input:** {title}\n{detail}"))
+        }
+        MissionStatus::WaitingApproval => {
+            let approval_detail = rt
+                .db
+                .list_approvals_for_mission(&mission.id, true)
+                .ok()
+                .and_then(|list| list.into_iter().next())
+                .map(|a| {
+                    collapse_single_line(
+                        &format!("Pending approval for `{}`: {}", a.tool_name, a.reason),
+                        200,
+                    )
+                })
+                .filter(|s| !s.is_empty());
+            let detail = approval_detail.unwrap_or_else(|| {
+                if clean_reason.is_empty() {
+                    "Approve or reject the pending action to continue.".to_string()
+                } else {
+                    clean_reason
+                }
+            });
+            Some(format!(
+                "🔐 **Mission waiting for approval:** {title}\n{detail}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Appends a concise 1–2 line assistant status brief into the mission's parent user chat thread
+/// (skipping internal autopilot / swarm-worker threads and deduplicating identical state transitions).
+pub(crate) fn maybe_post_parent_thread_brief(
+    rt: &AgentRuntime,
+    mission: &MissionRecord,
+    from_status: Option<MissionStatus>,
+    reason: &str,
+) -> bool {
+    if mission.status == MissionStatus::Running {
+        if let Ok(mut map) = last_briefed_status().lock() {
+            map.remove(&mission.id);
+        }
+        return false;
+    }
+
+    if !matches!(
+        mission.status,
+        MissionStatus::Completed
+            | MissionStatus::Failed
+            | MissionStatus::PausedBudget
+            | MissionStatus::WaitingInput
+            | MissionStatus::WaitingApproval
+    ) {
+        return false;
+    }
+
+    if from_status == Some(mission.status) {
+        return false;
+    }
+
+    let Some(parent_thread_id) = resolve_parent_thread_id(mission) else {
+        return false;
+    };
+
+    let Ok(Some(parent_thread)) = rt.db.get_thread(&parent_thread_id) else {
+        return false;
+    };
+
+    if is_internal_mission_or_worker_thread(rt, &parent_thread) {
+        return false;
+    }
+
+    {
+        let mut map = last_briefed_status()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.get(&mission.id) == Some(&mission.status) {
+            return false;
+        }
+        map.insert(mission.id.clone(), mission.status);
+    }
+
+    let Some(brief) = format_parent_thread_mission_brief(rt, mission, reason) else {
+        return false;
+    };
+
+    // Guard against duplicate posts across restarts if the latest assistant message matches verbatim.
+    if let Ok(recent) = rt.db.list_messages(&parent_thread_id, 4) {
+        if recent
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.content == brief)
+        {
+            return false;
+        }
+    }
+
+    match rt.db.append_message_with_agent(
+        &parent_thread_id,
+        "assistant",
+        &brief,
+        Some("jarvis".to_string()),
+        None,
+        None,
+        None,
+    ) {
+        Ok(msg) => {
+            let _ = rt.bus.publish(
+                BusEvent::new(
+                    format!("thread.{parent_thread_id}.message"),
+                    EventKind::MessagePosted,
+                    Some("jarvis".to_string()),
+                    Some(parent_thread_id),
+                    None,
+                    CorrelationContext {
+                        correlation_id: mission.correlation_id.clone(),
+                        hop_count: 0,
+                        causation_event_id: None,
+                    },
+                    json!({
+                        "message": msg,
+                        "mission_status_brief": true,
+                        "mission_id": mission.id,
+                        "mission_status": mission.status.as_str(),
+                    }),
+                )
+                .with_mission_id(Some(mission.id.clone())),
+            );
+            true
+        }
+        Err(err) => {
+            warn!(
+                mission_id = %mission.id,
+                parent_thread_id = %parent_thread_id,
+                %err,
+                "Failed to append mission status brief to parent thread"
+            );
+            false
+        }
+    }
+}
+
+/// Lightweight per-mission EventBus observer that forwards `budget.rs` status transitions
+/// (`paused_budget`, `waiting_approval`, `waiting_input`) to `maybe_post_parent_thread_brief`
+/// until the mission reaches a terminal state.
+fn spawn_parent_brief_observer(rt: Arc<AgentRuntime>, mission_id: String) {
+    {
+        let mut observers = active_brief_observers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !observers.insert(mission_id.clone()) {
+            return;
+        }
+    }
+
+    let mut bus_rx = rt.bus.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match bus_rx.recv().await {
+                Ok(ev)
+                    if ev.kind == EventKind::MissionUpdated
+                        && ev.mission_id.as_deref() == Some(mission_id.as_str()) =>
+                {
+                    let from_status = ev
+                        .payload
+                        .get("from_status")
+                        .and_then(|v| v.as_str())
+                        .map(MissionStatus::from_db);
+                    let reason = ev
+                        .payload
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let mission = rt
+                        .db
+                        .get_mission(&mission_id)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            ev.payload
+                                .get("mission")
+                                .and_then(|v| serde_json::from_value::<MissionRecord>(v.clone()).ok())
+                        });
+                    if let Some(m) = mission {
+                        maybe_post_parent_thread_brief(&rt, &m, from_status, reason);
+                        if m.status.is_terminal() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok(Some(m)) = rt.db.get_mission(&mission_id) {
+                        maybe_post_parent_thread_brief(&rt, &m, None, "");
+                        if m.status.is_terminal() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        if let Ok(mut observers) = active_brief_observers().lock() {
+            observers.remove(&mission_id);
+        }
+    });
+}
+
 pub(crate) fn emit_mission_updated(
     rt: &AgentRuntime,
     mission: &MissionRecord,
@@ -1473,6 +1833,7 @@ pub(crate) fn emit_mission_updated(
         )
         .with_mission_id(Some(mission.id.clone())),
     );
+    maybe_post_parent_thread_brief(rt, mission, from_status, reason);
 }
 
 pub(crate) fn emit_mission_step_updated(

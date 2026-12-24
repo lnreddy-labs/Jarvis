@@ -68,6 +68,7 @@ impl crate::execution::ports::ToolExecutor for AppToolRegistry {
         all.into_iter()
             .filter(|t| {
                 let allowed = spec.allowed_app_tools.contains(&t.name)
+                    || t.name == "jarvis_ask_user_choices"
                     || (t.name == "jarvis_mission_record_deliverable"
                         && spec.allowed_app_tools.contains("jarvis_mission_add_deliverable"));
                 allowed
@@ -110,7 +111,9 @@ pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomTool
             READ_AND_MEMORY_APP_TOOLS.contains(&spec.name.as_str())
                 || matches!(
                     spec.name.as_str(),
-                    "jarvis_mission_record_deliverable" | "jarvis_workforce_list_templates"
+                    "jarvis_mission_record_deliverable"
+                        | "jarvis_workforce_list_templates"
+                        | "jarvis_ask_user_choices"
                 )
                 || agent.meta.tools.iter().any(|t| {
                     t == &spec.name
@@ -290,6 +293,7 @@ pub async fn execute_app_tool(
         "jarvis_get_thread_messages" => threads::tool_get_thread_messages(rt, args),
         "jarvis_manage_thread" => threads::tool_manage_thread(rt, ctx, args).await,
         "jarvis_delete_thread" => threads::tool_delete_thread(rt, ctx, args).await,
+        "jarvis_ask_user_choices" => threads::tool_ask_user_choices(rt, ctx, args).await,
         "jarvis_list_subagents" => threads::tool_list_subagents(rt, args),
         "jarvis_review_traces" => threads::tool_review_traces(rt, args),
         "jarvis_manage_run" => threads::tool_manage_run(rt, ctx, args).await,
@@ -326,7 +330,24 @@ pub async fn execute_app_tool(
         "jarvis_kb_delete" => memory_kb::tool_kb_delete(rt, ctx, args),
 
         // Missions Control Plane (Phase 2)
-        "jarvis_mission_create" => missions::tool_mission_create(rt, ctx, args).await,
+        "jarvis_mission_create" => {
+            // Preserve parent chat thread linkage in metadata so mission status briefs and
+            // choice prompts naturally bubble back to the user's Main Stream / Chat thread.
+            let mut enriched = args.clone();
+            if !ctx.thread_id.trim().is_empty() {
+                if let Some(root) = enriched.as_object_mut() {
+                    let meta = root
+                        .entry("metadata".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(meta_obj) = meta.as_object_mut() {
+                        meta_obj
+                            .entry("parent_thread_id".to_string())
+                            .or_insert_with(|| json!(ctx.thread_id));
+                    }
+                }
+            }
+            missions::tool_mission_create(rt, ctx, &enriched).await
+        }
         "jarvis_mission_get" => missions::tool_mission_get(rt, args),
         "jarvis_mission_list" => missions::tool_mission_list(rt, args),
         "jarvis_mission_resume" => missions::tool_mission_resume(rt, ctx, args).await,

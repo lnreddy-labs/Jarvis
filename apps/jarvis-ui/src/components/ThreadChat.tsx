@@ -57,7 +57,8 @@ import { DeliverableActions } from "./DeliverableActions";
 import { InlineSubagentStrip } from "./SubagentMonitor";
 import { ThemeToggleButton } from "./ThemeToggleButton";
 import { ThreadUsagePill } from "./ThreadUsagePill";
-import { ToolStepCard } from "./ToolStepCard";
+import { ToolStepCard, summarizeToolOutcome } from "./ToolStepCard";
+import "../surfaces/chat/LinkedWorkRail.css";
 import { DictationMicButton, VoiceModeOverlay } from "./VoiceModeOverlay";
 import {
   WorkspaceMentionPopover,
@@ -131,6 +132,11 @@ interface ThreadChatProps {
   voiceRevision?: number;
   onSaveToWiki?: (content: string, title: string, threadId?: string) => Promise<void> | void;
   onOpenWikiLink?: (target: string) => void;
+  linkedWorkCount?: number;
+  linkedWorkActiveCount?: number;
+  linkedWorkPendingInputCount?: number;
+  linkedWorkOpen?: boolean;
+  onToggleLinkedWork?: () => void;
 }
 
 const MAX_ATTACHMENTS = 10;
@@ -266,7 +272,31 @@ function shouldPromoteLegacyTaskComplete(
   return true;
 }
 
-function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
+const CLEAN_COMMS_STORAGE_KEY = "jarvis.chat.cleanComms.v1";
+const CLEAN_COMMS_EVENT = "jarvis-clean-comms-change";
+
+function readCleanCommsPreference(): boolean {
+  try {
+    const raw = window.localStorage.getItem(CLEAN_COMMS_STORAGE_KEY);
+    return raw !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function writeCleanCommsPreference(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(CLEAN_COMMS_STORAGE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage failures in restricted contexts
+  }
+  window.dispatchEvent(new CustomEvent(CLEAN_COMMS_EVENT, { detail: enabled }));
+}
+
+function groupMessagesForCanvas(
+  messages: MessageRecord[],
+  cleanComms: boolean
+): StreamSegment[] {
   const segments: StreamSegment[] = [];
   let i = 0;
   while (i < messages.length) {
@@ -294,14 +324,18 @@ function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
       group.push(messages[j]);
       j += 1;
     }
-    if (group.length === 1) {
-      segments.push({ kind: "message", message: cur });
-    } else {
+    if (cleanComms) {
+      // In Clean Comms Mode, compact 1 or more consecutive completed tool steps into a muted chip
       segments.push({
         kind: "tool-group",
         id: `tg-${group[0].id}`,
         tools: group,
       });
+    } else {
+      // Verbose / Show Steps mode expands full ToolStepCards immediately
+      for (const toolMsg of group) {
+        segments.push({ kind: "message", message: toolMsg });
+      }
     }
     i = j;
   }
@@ -310,23 +344,95 @@ function groupMessagesForCanvas(messages: MessageRecord[]): StreamSegment[] {
 
 const ToolBatchGroup: React.FC<{
   tools: MessageRecord[];
+  cleanComms: boolean;
   onPreviewImage: (att: AttachmentRecord) => void;
-}> = ({ tools, onPreviewImage }) => {
+}> = ({ tools, cleanComms, onPreviewImage }) => {
   const [open, setOpen] = useState(false);
 
-  const uniqueNames = useMemo(() => {
+  const meta = useMemo(() => {
+    let errCount = 0;
+    let imgCount = 0;
     const names: string[] = [];
     for (const t of tools) {
+      const outcome = summarizeToolOutcome(t.content);
+      if (outcome.status === "err") errCount += 1;
+      if (t.attachments && t.attachments.length > 0) imgCount += t.attachments.length;
       const n = (t.tool_name || "tool").replace(/^tool\./, "");
       if (!names.includes(n)) names.push(n);
     }
-    return names;
+    return { errCount, imgCount, names };
   }, [tools]);
 
+  if (cleanComms) {
+    const actionLabel =
+      tools.length === 1 ? "Completed 1 action" : `Completed ${tools.length} actions`;
+    return (
+      <div className="mc-clean-steps-wrap">
+        <button
+          type="button"
+          className={`mc-clean-steps-chip ${open ? "is-open" : ""} ${
+            meta.errCount > 0 ? "has-err" : ""
+          }`}
+          aria-expanded={open}
+          title={meta.names.join(", ")}
+          onClick={() => setOpen((prev) => !prev)}
+        >
+          <span className="mc-clean-steps-icon" aria-hidden="true">
+            {meta.errCount > 0 ? (
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" />
+                <path
+                  d="M8 5.2V8.4M8 10.8H8.01"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+            ) : (
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M3.5 8.4L6.6 11.4L12.6 4.8"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
+          </span>
+          <span className="mc-clean-steps-text">
+            {actionLabel}
+            {meta.errCount > 0
+              ? ` · ${meta.errCount} ${meta.errCount === 1 ? "issue" : "issues"}`
+              : ""}
+            {meta.imgCount > 0
+              ? ` · ${meta.imgCount} ${meta.imgCount === 1 ? "image" : "images"}`
+              : ""}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="mc-clean-steps-cta">{open ? "Hide steps" : "View steps"}</span>
+        </button>
+
+        {open && (
+          <div className="mc-clean-steps-body">
+            {tools.map((m) => (
+              <ToolStepCard
+                key={m.id}
+                message={m}
+                compact
+                onPreviewImage={onPreviewImage}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const previewNames =
-    uniqueNames.length <= 3
-      ? uniqueNames.join(", ")
-      : `${uniqueNames.slice(0, 3).join(", ")} +${uniqueNames.length - 3}`;
+    meta.names.length <= 3
+      ? meta.names.join(", ")
+      : `${meta.names.slice(0, 3).join(", ")} +${meta.names.length - 3}`;
 
   return (
     <div className={`mc-tool-batch ${open ? "is-open" : ""}`}>
@@ -351,6 +457,127 @@ const ToolBatchGroup: React.FC<{
           ))}
         </div>
       )}
+    </div>
+  );
+};
+
+const CleanLiveStatusStrip: React.FC<{
+  activeRun: RunRecord;
+  agentTitle: string;
+  tasks: A2ATaskRecord[];
+  threadEvents: BusEvent[];
+  onExpandTrace: () => void;
+}> = ({ activeRun, agentTitle, tasks, threadEvents, onExpandTrace }) => {
+  const [elapsedMs, setElapsedMs] = useState(() =>
+    Math.max(0, Date.now() - Date.parse(activeRun.started_at))
+  );
+
+  useEffect(() => {
+    const startMs = Date.parse(activeRun.started_at);
+    const update = () => setElapsedMs(Math.max(0, Date.now() - startMs));
+    update();
+    const timer = window.setInterval(update, 500);
+    return () => window.clearInterval(timer);
+  }, [activeRun.id, activeRun.started_at]);
+
+  const statusText = useMemo(() => {
+    if (activeRun.status === "waiting_approval") {
+      return `${agentTitle} · awaiting your approval`;
+    }
+    if (activeRun.status === "waiting_input") {
+      return `${agentTitle} · awaiting your input`;
+    }
+    if (activeRun.status === "waiting_auth") {
+      return `${agentTitle} · awaiting sign-in`;
+    }
+
+    const activeTasks = tasks.filter(
+      (t) =>
+        t.correlation_id === activeRun.correlation_id &&
+        t.child_run_id !== activeRun.id &&
+        (t.state === "submitted" || t.state === "working")
+    );
+    if (activeTasks.length === 1) {
+      return `${agentTitle} · working with ${activeTasks[0].to_agent_name}…`;
+    }
+    if (activeTasks.length > 1) {
+      return `${agentTitle} · running ${activeTasks.length} background tasks…`;
+    }
+
+    // Find latest currently running tool event for this run
+    const runStartMs = Date.parse(activeRun.started_at);
+    const ordered = threadEvents
+      .filter((e) => {
+        if (e.kind !== "tool_call_started" && e.kind !== "tool_call_completed") return false;
+        if (e.run_id && e.run_id === activeRun.id) return true;
+        return (
+          !e.run_id &&
+          e.thread_id === activeRun.thread_id &&
+          !Number.isNaN(runStartMs) &&
+          Date.parse(e.created_at) >= runStartMs - 2000
+        );
+      })
+      .slice()
+      .reverse();
+
+    const runningStack: string[] = [];
+    for (const evt of ordered) {
+      const payload = (evt.payload ?? {}) as {
+        tool?: string;
+        tool_name?: string;
+        name?: string;
+      };
+      const name = (payload.tool || payload.tool_name || payload.name || "action").replace(
+        /^tool\./,
+        ""
+      );
+      if (evt.kind === "tool_call_started") {
+        runningStack.push(name);
+      } else {
+        const idx = runningStack.lastIndexOf(name);
+        if (idx >= 0) runningStack.splice(idx, 1);
+      }
+    }
+    const activeTool = runningStack[runningStack.length - 1];
+    if (activeTool) {
+      return `${agentTitle} · running ${activeTool}…`;
+    }
+    return `${agentTitle} · working…`;
+  }, [activeRun, agentTitle, tasks, threadEvents]);
+
+  const isWaiting =
+    activeRun.status === "waiting_approval" ||
+    activeRun.status === "waiting_input" ||
+    activeRun.status === "waiting_auth";
+
+  const totalSec = elapsedMs / 1000;
+  const elapsedLabel =
+    totalSec < 60
+      ? `${totalSec.toFixed(0)}s`
+      : `${Math.floor(totalSec / 60)}m ${String(Math.floor(totalSec % 60)).padStart(2, "0")}s`;
+
+  return (
+    <div
+      className={`mc-clean-live-strip ${isWaiting ? "is-waiting" : ""}`}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="mc-clean-live-left">
+        <span
+          className="live-pulse-dot"
+          aria-hidden="true"
+          style={isWaiting ? { background: "var(--warn)", animation: "none" } : undefined}
+        />
+        <span className="mc-clean-live-text truncate">{statusText}</span>
+        <span className="mc-clean-live-meta">{elapsedLabel}</span>
+      </div>
+      <button
+        type="button"
+        className="mc-clean-live-toggle"
+        onClick={onExpandTrace}
+      >
+        View trace
+      </button>
     </div>
   );
 };
@@ -489,8 +716,15 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   voiceRevision = 0,
   onSaveToWiki,
   onOpenWikiLink,
+  linkedWorkCount = 0,
+  linkedWorkActiveCount = 0,
+  linkedWorkPendingInputCount = 0,
+  linkedWorkOpen = false,
+  onToggleLinkedWork,
 }) => {
   const [draft, setDraft] = useState("");
+  const [cleanComms, setCleanComms] = useState<boolean>(() => readCleanCommsPreference());
+  const [liveTraceExpanded, setLiveTraceExpanded] = useState(false);
   const [dryRunMode, setDryRunMode] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<ComposerAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
@@ -574,6 +808,29 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     const timer = window.setTimeout(() => setStopArmed(true), 200);
     return () => window.clearTimeout(timer);
   }, [activeRun?.id, sending]);
+
+  const toggleCleanComms = useCallback(() => {
+    setCleanComms((prev) => {
+      const next = !prev;
+      writeCleanCommsPreference(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onSync = (e: Event) => {
+      const custom = e as CustomEvent<boolean>;
+      if (typeof custom.detail === "boolean") {
+        setCleanComms(custom.detail);
+      }
+    };
+    window.addEventListener(CLEAN_COMMS_EVENT, onSync);
+    return () => window.removeEventListener(CLEAN_COMMS_EVENT, onSync);
+  }, []);
+
+  useEffect(() => {
+    setLiveTraceExpanded(false);
+  }, [activeRun?.id, thread?.id]);
 
   // Reset transient UI state on thread switch
   useEffect(() => {
@@ -1220,7 +1477,10 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     }
   };
 
-  const streamSegments = useMemo(() => groupMessagesForCanvas(messages), [messages]);
+  const streamSegments = useMemo(
+    () => groupMessagesForCanvas(messages, cleanComms),
+    [messages, cleanComms]
+  );
 
   const latestAssistantMessage = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1542,6 +1802,71 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </button>
           ) : null}
 
+          <button
+            type="button"
+            className={`mc-header-pill ${cleanComms ? "is-active" : ""}`}
+            aria-pressed={cleanComms}
+            title={
+              cleanComms
+                ? "Clean Comms ON — completed tool steps are compacted into summary chips. Click to show full steps."
+                : "Show Steps ON — showing full tool step cards. Click for Clean Comms."
+            }
+            onClick={toggleCleanComms}
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              {cleanComms ? (
+                <>
+                  <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+                </>
+              ) : (
+                <>
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <line x1="3" y1="6" x2="3.01" y2="6" />
+                  <line x1="3" y1="12" x2="3.01" y2="12" />
+                  <line x1="3" y1="18" x2="3.01" y2="18" />
+                </>
+              )}
+            </svg>
+            <span>{cleanComms ? "Clean Comms" : "Show Steps"}</span>
+          </button>
+
+          {!isSecondaryPane && onToggleLinkedWork && (
+            <button
+              type="button"
+              className={`mc-header-pill ${linkedWorkOpen ? "is-active" : ""} ${
+                linkedWorkPendingInputCount > 0 ? "has-input" : ""
+              }`}
+              aria-pressed={linkedWorkOpen}
+              title="Toggle Linked Work rail (Missions, Swarms & Subagents for this thread)"
+              onClick={onToggleLinkedWork}
+            >
+              {linkedWorkActiveCount > 0 && (
+                <span className="mc-work-live-dot" aria-hidden="true" />
+              )}
+              <span>Work</span>
+              {linkedWorkCount > 0 && (
+                <span className="mc-work-count">{linkedWorkCount}</span>
+              )}
+              {linkedWorkPendingInputCount > 0 && (
+                <span className="mc-work-input-badge">
+                  {linkedWorkPendingInputCount} Input
+                </span>
+              )}
+            </button>
+          )}
+
           {!isSecondaryPane && onToggleSplit && (
             <button
               type="button"
@@ -1798,6 +2123,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                       <ToolBatchGroup
                         key={seg.id}
                         tools={seg.tools}
+                        cleanComms={cleanComms}
                         onPreviewImage={setLightboxImage}
                       />
                     );
@@ -2078,24 +2404,66 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 );
               })()}
 
-              {subagents.length > 0 && onInspectSubagent && onOpenSubagentMonitor && (
-                <InlineSubagentStrip
-                  subagents={subagents}
-                  onInspectSubagent={onInspectSubagent}
-                  onOpenFullMonitor={onOpenSubagentMonitor}
-                />
-              )}
+              {subagents.length > 0 &&
+                onInspectSubagent &&
+                onOpenSubagentMonitor &&
+                (!cleanComms ? (
+                  <InlineSubagentStrip
+                    subagents={subagents}
+                    onInspectSubagent={onInspectSubagent}
+                    onOpenFullMonitor={onOpenSubagentMonitor}
+                  />
+                ) : (
+                  (() => {
+                    const runningSubs = subagents.filter(
+                      (s) => s.status.toLowerCase() === "running"
+                    );
+                    if (runningSubs.length === 0) return null;
+                    return (
+                      <div className="mc-clean-live-strip" role="status" aria-live="polite">
+                        <div className="mc-clean-live-left">
+                          <span className="live-pulse-dot" aria-hidden="true" />
+                          <span className="mc-clean-live-text truncate">
+                            {runningSubs.length === 1
+                              ? `Subagent ${runningSubs[0].display_name || runningSubs[0].name} running…`
+                              : `${runningSubs.length} subagents running in background…`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="mc-clean-live-toggle"
+                          onClick={() =>
+                            onToggleLinkedWork
+                              ? onToggleLinkedWork()
+                              : onInspectSubagent(runningSubs[0].id)
+                          }
+                        >
+                          Inspect
+                        </button>
+                      </div>
+                    );
+                  })()
+                ))}
 
-              {activeRun && (
-                <LiveActivityCard
-                  activeRun={activeRun}
-                  agentTitle={streamingDisplayName}
-                  tasks={liveTasks}
-                  threadEvents={liveEvents}
-                  reasoningText={reasoningText}
-                  onOpenThread={onOpenThread}
-                />
-              )}
+              {activeRun &&
+                (cleanComms && !liveTraceExpanded ? (
+                  <CleanLiveStatusStrip
+                    activeRun={activeRun}
+                    agentTitle={streamingDisplayName}
+                    tasks={liveTasks}
+                    threadEvents={liveEvents}
+                    onExpandTrace={() => setLiveTraceExpanded(true)}
+                  />
+                ) : (
+                  <LiveActivityCard
+                    activeRun={activeRun}
+                    agentTitle={streamingDisplayName}
+                    tasks={liveTasks}
+                    threadEvents={liveEvents}
+                    reasoningText={reasoningText}
+                    onOpenThread={onOpenThread}
+                  />
+                ))}
             </>
           )}
           <div ref={bottomRef} />

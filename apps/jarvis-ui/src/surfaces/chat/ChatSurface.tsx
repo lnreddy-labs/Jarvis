@@ -15,6 +15,7 @@ import { navigationActions, useNavigationStore } from "../../state/navigationSto
 import { selectBudgetsEnabled, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore, workforceActions } from "../../state/workforceStore";
 import { MissionBudgetMeter, MissionStatusBadge } from "../missions/MissionBudgetMeter";
+import { LinkedWorkRail, computeLinkedWorkForThread } from "./LinkedWorkRail";
 import { PromoteToMissionModal } from "./PromoteToMissionModal";
 
 export const ChatSurface: React.FC = () => {
@@ -56,6 +57,9 @@ export const ChatSurface: React.FC = () => {
   const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
 
   const [promoteOpen, setPromoteOpen] = useState(false);
+  const [manualRailByThread, setManualRailByThread] = useState<
+    Record<string, "open" | "closed">
+  >({});
 
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
   const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
@@ -91,6 +95,66 @@ export const ChatSurface: React.FC = () => {
     () => findMissionForThread(missions, swarms, selectedThread?.id),
     [missions, swarms, selectedThread?.id]
   );
+
+  const linkedWork = useMemo(
+    () =>
+      computeLinkedWorkForThread({
+        thread: selectedThread,
+        missions,
+        swarms,
+        subagents,
+        runs,
+        pendingApprovals,
+        pendingClarifications,
+      }),
+    [
+      selectedThread,
+      missions,
+      swarms,
+      subagents,
+      runs,
+      pendingApprovals,
+      pendingClarifications,
+    ]
+  );
+
+  const railThreadKey = selectedThreadId ?? "__default__";
+  const railManualChoice = manualRailByThread[railThreadKey];
+  const shouldAutoOpenRail =
+    !isMobile &&
+    !splitMode &&
+    (linkedWork.activeWorkCount > 0 ||
+      linkedWork.pendingInputCount > 0 ||
+      linkedWork.missions.some((m) => m.needsInput));
+  const railOpen = railManualChoice ? railManualChoice === "open" : shouldAutoOpenRail;
+
+  const handleToggleLinkedWork = () => {
+    setManualRailByThread((prev) => ({
+      ...prev,
+      [railThreadKey]: railOpen ? "closed" : "open",
+    }));
+  };
+
+  const handleCloseLinkedWork = () => {
+    setManualRailByThread((prev) => ({
+      ...prev,
+      [railThreadKey]: "closed",
+    }));
+  };
+
+  const handleOpenMission = (missionId: string) => {
+    missionsActions.setSelectedMissionId(missionId);
+    navigationActions.openSurface("missions", { subTab: "active" });
+  };
+
+  const handleStopMission = async (missionId: string) => {
+    try {
+      await missionsActions.cancelMission(missionId, { reason: "Stopped from Chat" });
+      emitToast({ kind: "info", title: "Mission stopped" });
+    } catch {
+      // handled by store/toast
+    }
+  };
 
   const suggestedGoal = useMemo(() => {
     const lastUser = [...messages].reverse().find((m) => m.role === "user");
@@ -229,106 +293,36 @@ export const ChatSurface: React.FC = () => {
         </div>
       )}
 
-      <div className={`threads-stage ${splitMode && !isMobile ? "split-active" : ""}`}>
-        <ThreadChat
-          thread={selectedThread}
-          messages={messages}
-          threadUsage={selectedThread ? threadUsageById[selectedThread.id] ?? null : null}
-          pendingApprovals={primaryPending}
-          pendingClarifications={primaryClarifications}
-          streamingText={selectedThreadId ? streamingByThread[selectedThreadId] ?? null : null}
-          reasoningText={selectedThreadId ? reasoningByThread[selectedThreadId] ?? null : null}
-          sending={Boolean(sendingThreadId && sendingThreadId === selectedThread?.id)}
-          activeRun={primaryActiveRun}
-          liveTasks={a2aTasks}
-          liveEvents={events}
-          subagents={
-            selectedThread ? subagents.filter((s) => s.thread_id === selectedThread.id) : []
-          }
-          onInspectSubagent={handleInspectSubagent}
-          onOpenSubagentMonitor={handleOpenSubagentMonitor}
-          linkedSwarm={findSwarmForThread(swarms, selectedThread?.id)}
-          onOpenSwarmBoard={handleOpenSwarmBoard}
-          onStopSwarm={missionsActions.stopSwarm}
-          harnessStatus={harnessStatus}
-          integrations={integrations}
-          agents={agents}
-          cancelling={Boolean(
-            cancellingRunId &&
-              (cancellingRunId === primaryActiveRun?.id ||
-                cancellingRunId === selectedThread?.id)
-          )}
-          onCancelRun={chatActions.cancelRun}
-          onOpenThread={(tid) => chatActions.selectThread(tid, true)}
-          onSendMessage={chatActions.sendMessage}
-          onTriggerAgent={chatActions.triggerAgent}
-          onDecideApproval={activityActions.decideApproval}
-          onAnswerClarification={async (id, payload) => {
-            await activityActions.answerClarification(id, payload);
-            chatActions.refreshVisibleThreads(selectedThreadId);
-          }}
-          onNewChat={async (agentId) => {
-            await chatActions.newChat(agentId);
-          }}
-          onUpdateThread={chatActions.updateThread}
-          allThreads={threads}
-          onChangeThread={(tid) => chatActions.setSelectedThreadId(tid)}
-          splitMode={splitMode}
-          onToggleSplit={isMobile ? undefined : chatActions.toggleSplitView}
-          sidebarOpen={sidebarOpen}
-          onToggleSidebar={isMobile ? undefined : navigationActions.toggleSidebar}
-          inspectorOpen={inspectorOpen}
-          onToggleInspector={isMobile ? undefined : navigationActions.toggleInspector}
-          resolvedTheme={resolvedTheme}
-          themePreference={themePreference}
-          onToggleTheme={isMobile ? undefined : navigationActions.toggleTheme}
-          connected={connected}
-          providerName={providerName}
-          providersStatus={providersStatus}
-          switchingProvider={switchingProvider}
-          refreshingProviders={refreshingProviders}
-          onSelectProvider={connectionActions.selectProvider}
-          onRefreshProviders={() => connectionActions.refreshProviders(true)}
-          preferredName={preferredName}
-          onSavePreferredName={workforceActions.savePreferredName}
-          voiceRevision={voiceRevision}
-          onSaveToWiki={chatActions.saveToWiki}
-          onOpenWikiLink={(target) => navigationActions.openMemoryPage(target)}
-        />
-
-        {splitMode && !isMobile && (
+      <div className={`sf-chat-command-body ${railOpen ? "rail-open" : ""}`}>
+        <div className={`threads-stage ${splitMode && !isMobile ? "split-active" : ""}`}>
           <ThreadChat
-            thread={secondaryThread}
-            messages={secondaryMessages}
-            threadUsage={secondaryThread ? threadUsageById[secondaryThread.id] ?? null : null}
-            pendingApprovals={secondaryPending}
-            pendingClarifications={secondaryClarifications}
-            streamingText={
-              secondaryThreadId ? streamingByThread[secondaryThreadId] ?? null : null
-            }
-            reasoningText={
-              secondaryThreadId ? reasoningByThread[secondaryThreadId] ?? null : null
-            }
-            sending={Boolean(sendingThreadId && sendingThreadId === secondaryThread?.id)}
-            activeRun={secondaryActiveRun}
+            thread={selectedThread}
+            messages={messages}
+            threadUsage={selectedThread ? threadUsageById[selectedThread.id] ?? null : null}
+            pendingApprovals={primaryPending}
+            pendingClarifications={primaryClarifications}
+            streamingText={selectedThreadId ? streamingByThread[selectedThreadId] ?? null : null}
+            reasoningText={selectedThreadId ? reasoningByThread[selectedThreadId] ?? null : null}
+            sending={Boolean(sendingThreadId && sendingThreadId === selectedThread?.id)}
+            activeRun={primaryActiveRun}
             liveTasks={a2aTasks}
             liveEvents={events}
             subagents={
-              secondaryThread ? subagents.filter((s) => s.thread_id === secondaryThread.id) : []
+              selectedThread ? subagents.filter((s) => s.thread_id === selectedThread.id) : []
             }
-            onInspectSubagent={(subId) => {
-              activityActions.setSelectedSubagentId(subId);
-              navigationActions.setRightPanelTab("tasks");
-              navigationActions.setInspectorOpen(true);
-            }}
+            onInspectSubagent={handleInspectSubagent}
             onOpenSubagentMonitor={handleOpenSubagentMonitor}
-            linkedSwarm={findSwarmForThread(swarms, secondaryThread?.id)}
+            linkedSwarm={findSwarmForThread(swarms, selectedThread?.id)}
             onOpenSwarmBoard={handleOpenSwarmBoard}
             onStopSwarm={missionsActions.stopSwarm}
             harnessStatus={harnessStatus}
             integrations={integrations}
             agents={agents}
-            cancelling={Boolean(secondaryActiveRun && cancellingRunId === secondaryActiveRun.id)}
+            cancelling={Boolean(
+              cancellingRunId &&
+                (cancellingRunId === primaryActiveRun?.id ||
+                  cancellingRunId === selectedThread?.id)
+            )}
             onCancelRun={chatActions.cancelRun}
             onOpenThread={(tid) => chatActions.selectThread(tid, true)}
             onSendMessage={chatActions.sendMessage}
@@ -336,13 +330,23 @@ export const ChatSurface: React.FC = () => {
             onDecideApproval={activityActions.decideApproval}
             onAnswerClarification={async (id, payload) => {
               await activityActions.answerClarification(id, payload);
-              chatActions.refreshVisibleThreads(secondaryThreadId);
+              chatActions.refreshVisibleThreads(selectedThreadId);
+            }}
+            onNewChat={async (agentId) => {
+              await chatActions.newChat(agentId);
             }}
             onUpdateThread={chatActions.updateThread}
-            isSecondaryPane
             allThreads={threads}
-            onChangeThread={(tid) => chatActions.setSecondaryThreadId(tid)}
-            onCloseSplit={() => navigationActions.setSplitMode(false)}
+            onChangeThread={(tid) => chatActions.setSelectedThreadId(tid)}
+            splitMode={splitMode}
+            onToggleSplit={isMobile ? undefined : chatActions.toggleSplitView}
+            sidebarOpen={sidebarOpen}
+            onToggleSidebar={isMobile ? undefined : navigationActions.toggleSidebar}
+            inspectorOpen={inspectorOpen}
+            onToggleInspector={isMobile ? undefined : navigationActions.toggleInspector}
+            resolvedTheme={resolvedTheme}
+            themePreference={themePreference}
+            onToggleTheme={isMobile ? undefined : navigationActions.toggleTheme}
             connected={connected}
             providerName={providerName}
             providersStatus={providersStatus}
@@ -355,8 +359,94 @@ export const ChatSurface: React.FC = () => {
             voiceRevision={voiceRevision}
             onSaveToWiki={chatActions.saveToWiki}
             onOpenWikiLink={(target) => navigationActions.openMemoryPage(target)}
+            linkedWorkCount={linkedWork.totalWorkCount}
+            linkedWorkActiveCount={linkedWork.activeWorkCount}
+            linkedWorkPendingInputCount={linkedWork.pendingInputCount}
+            linkedWorkOpen={railOpen}
+            onToggleLinkedWork={handleToggleLinkedWork}
           />
-        )}
+
+          {splitMode && !isMobile && (
+            <ThreadChat
+              thread={secondaryThread}
+              messages={secondaryMessages}
+              threadUsage={secondaryThread ? threadUsageById[secondaryThread.id] ?? null : null}
+              pendingApprovals={secondaryPending}
+              pendingClarifications={secondaryClarifications}
+              streamingText={
+                secondaryThreadId ? streamingByThread[secondaryThreadId] ?? null : null
+              }
+              reasoningText={
+                secondaryThreadId ? reasoningByThread[secondaryThreadId] ?? null : null
+              }
+              sending={Boolean(sendingThreadId && sendingThreadId === secondaryThread?.id)}
+              activeRun={secondaryActiveRun}
+              liveTasks={a2aTasks}
+              liveEvents={events}
+              subagents={
+                secondaryThread ? subagents.filter((s) => s.thread_id === secondaryThread.id) : []
+              }
+              onInspectSubagent={(subId) => {
+                activityActions.setSelectedSubagentId(subId);
+                navigationActions.setRightPanelTab("tasks");
+                navigationActions.setInspectorOpen(true);
+              }}
+              onOpenSubagentMonitor={handleOpenSubagentMonitor}
+              linkedSwarm={findSwarmForThread(swarms, secondaryThread?.id)}
+              onOpenSwarmBoard={handleOpenSwarmBoard}
+              onStopSwarm={missionsActions.stopSwarm}
+              harnessStatus={harnessStatus}
+              integrations={integrations}
+              agents={agents}
+              cancelling={Boolean(secondaryActiveRun && cancellingRunId === secondaryActiveRun.id)}
+              onCancelRun={chatActions.cancelRun}
+              onOpenThread={(tid) => chatActions.selectThread(tid, true)}
+              onSendMessage={chatActions.sendMessage}
+              onTriggerAgent={chatActions.triggerAgent}
+              onDecideApproval={activityActions.decideApproval}
+              onAnswerClarification={async (id, payload) => {
+                await activityActions.answerClarification(id, payload);
+                chatActions.refreshVisibleThreads(secondaryThreadId);
+              }}
+              onUpdateThread={chatActions.updateThread}
+              isSecondaryPane
+              allThreads={threads}
+              onChangeThread={(tid) => chatActions.setSecondaryThreadId(tid)}
+              onCloseSplit={() => navigationActions.setSplitMode(false)}
+              connected={connected}
+              providerName={providerName}
+              providersStatus={providersStatus}
+              switchingProvider={switchingProvider}
+              refreshingProviders={refreshingProviders}
+              onSelectProvider={connectionActions.selectProvider}
+              onRefreshProviders={() => connectionActions.refreshProviders(true)}
+              preferredName={preferredName}
+              onSavePreferredName={workforceActions.savePreferredName}
+              voiceRevision={voiceRevision}
+              onSaveToWiki={chatActions.saveToWiki}
+              onOpenWikiLink={(target) => navigationActions.openMemoryPage(target)}
+            />
+          )}
+        </div>
+
+        <LinkedWorkRail
+          open={railOpen}
+          isMobile={isMobile}
+          summary={linkedWork}
+          onClose={handleCloseLinkedWork}
+          onOpenMission={handleOpenMission}
+          onOpenSwarmBoard={handleOpenSwarmBoard}
+          onInspectSubagent={handleInspectSubagent}
+          onOpenThread={(tid) => chatActions.selectThread(tid, true)}
+          onStopMission={handleStopMission}
+          onStopSwarm={missionsActions.stopSwarm}
+          onDecideApproval={activityActions.decideApproval}
+          onAnswerClarification={async (id, payload) => {
+            await activityActions.answerClarification(id, payload);
+            chatActions.refreshVisibleThreads(selectedThreadId);
+          }}
+          onPromoteToMission={selectedThread ? () => setPromoteOpen(true) : undefined}
+        />
       </div>
 
       {promoteOpen && selectedThread && (
