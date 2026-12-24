@@ -12,6 +12,8 @@ import {
   generateAttachmentId,
   inferAttachmentKind,
   inferMimeType,
+  isImageAttachment,
+  normalizeAttachment,
   parseDataUrl,
   readTextPreviewAndLines,
   resolveAttachmentUrl,
@@ -20,6 +22,7 @@ import {
   uploadAttachment,
   type ComposerAttachment,
 } from "../lib/attachments";
+import { browserActions, useBrowserStore } from "../state/browserStore";
 import { fetchVoiceStatus, type VoiceStatusResponse } from "../lib/voice";
 import { cleanReasoningForDisplay, stripSeenThoughtSections } from "../lib/reasoning";
 import type {
@@ -343,25 +346,250 @@ function groupMessagesForCanvas(
   return segments;
 }
 
+interface VisualEvidenceItem {
+  attachment: AttachmentRecord;
+  caption: string;
+}
+
+const GlobeIcon: React.FC<{ size?: number }> = ({ size = 15 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <circle cx="12" cy="12" r="10" />
+    <line x1="2" y1="12" x2="22" y2="12" />
+    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+  </svg>
+);
+
+const VisualEvidenceStrip: React.FC<{
+  items: VisualEvidenceItem[];
+  className?: string;
+  onPreviewImage: (att: AttachmentRecord) => void;
+  onOpenBrowser: () => void;
+}> = ({ items, className, onPreviewImage, onOpenBrowser }) => {
+  if (items.length === 0) return null;
+  return (
+    <div
+      className={`calm-evidence-strip ${className ?? ""}`.trim()}
+      aria-label="Browser visual evidence"
+    >
+      {items.map(({ attachment, caption }) => {
+        const src = resolveAttachmentUrl(attachment);
+        if (!src) return null;
+        return (
+          <div key={attachment.id || src} className="calm-evidence-card">
+            <button
+              type="button"
+              className="calm-evidence-thumb-btn"
+              title={`${caption} — click to zoom`}
+              onClick={() => onPreviewImage(attachment)}
+            >
+              <img
+                src={src}
+                alt={caption}
+                className="calm-evidence-img"
+                loading="lazy"
+              />
+              <span className="calm-evidence-zoom-badge" aria-hidden="true">
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <circle cx="11" cy="11" r="7" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  <line x1="11" y1="8" x2="11" y2="14" />
+                  <line x1="8" y1="11" x2="14" y2="11" />
+                </svg>
+                <span>Inspect</span>
+              </span>
+            </button>
+            <div className="calm-evidence-footer">
+              <div className="calm-evidence-meta">
+                <span className="calm-evidence-icon" aria-hidden="true">
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect x="3" y="4" width="18" height="14" rx="2" />
+                    <line x1="3" y1="9" x2="21" y2="9" />
+                  </svg>
+                </span>
+                <span className="calm-evidence-caption" title={caption}>
+                  {caption}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="calm-evidence-open-btn"
+                title="Open Live Browser"
+                aria-label="Open Live Browser"
+                onClick={onOpenBrowser}
+              >
+                <GlobeIcon size={13} />
+              </button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+const BrowserHeaderTrigger: React.FC<{
+  stageOpen: boolean;
+  running: boolean;
+  isAgentBrowsing: boolean;
+  activeDomain: string | null;
+  liveActionLabel: string | null;
+  needsHumanControl: boolean;
+  handoffReason: string | null;
+  controlOwner: "agent" | "human";
+}> = ({
+  stageOpen,
+  running,
+  isAgentBrowsing,
+  activeDomain,
+  liveActionLabel,
+  needsHumanControl,
+  handoffReason,
+  controlOwner,
+}) => {
+  // State 1 — Handoff Needed
+  if (needsHumanControl) {
+    return (
+      <button
+        type="button"
+        className="calm-browser-pill is-handoff"
+        title={
+          handoffReason
+            ? `Browser input needed: ${handoffReason}`
+            : "Browser input needed — click to take control"
+        }
+        aria-label={
+          handoffReason
+            ? `Browser input needed: ${handoffReason}`
+            : "Browser input needed — click to take control"
+        }
+        onClick={() => browserActions.openStage()}
+      >
+        <span className="calm-browser-dot is-amber" aria-hidden="true" />
+        <span className="calm-browser-pill-text">Browser Input</span>
+        <span className="calm-browser-pill-cta" aria-hidden="true">
+          · Take Control
+        </span>
+      </button>
+    );
+  }
+
+  // State 2 — Agent Actively Browsing (Ambient Background Pill)
+  if (isAgentBrowsing && !stageOpen) {
+    const browsingLabel = activeDomain ? `Browsing ${activeDomain}` : "Browsing";
+    const tooltip = liveActionLabel
+      ? `${liveActionLabel} — click to watch live`
+      : activeDomain
+        ? `Jarvis is browsing ${activeDomain} — click to watch live`
+        : "Jarvis is browsing — click to watch live";
+    return (
+      <button
+        type="button"
+        className="calm-browser-pill is-browsing"
+        title={tooltip}
+        aria-label={`${browsingLabel} — Watch live browser`}
+        onClick={() => browserActions.openStage()}
+      >
+        <span className="calm-browser-dot is-live" aria-hidden="true" />
+        <span className="calm-browser-pill-label truncate">{browsingLabel}</span>
+        <span className="calm-browser-pill-sep" aria-hidden="true">
+          ·
+        </span>
+        <span className="calm-browser-pill-watch">Watch</span>
+      </button>
+    );
+  }
+
+  // State 3 — Idle / Stage Open
+  const title = stageOpen
+    ? "Close Live Browser (Ctrl+Shift+B)"
+    : running
+      ? "Open Live Browser — session active (Ctrl+Shift+B)"
+      : "Open Live Browser (Ctrl+Shift+B)";
+
+  return (
+    <button
+      type="button"
+      className={`calm-browser-icon-btn ${stageOpen ? "is-open" : ""}`}
+      title={title}
+      aria-label={stageOpen ? "Close Live Browser" : "Open Live Browser"}
+      aria-pressed={stageOpen}
+      onClick={() => browserActions.toggleStage()}
+    >
+      <GlobeIcon size={15} />
+      {!stageOpen && running && (
+        <span
+          className={`calm-browser-icon-dot ${
+            controlOwner === "human" ? "is-amber" : "is-live"
+          }`}
+          aria-hidden="true"
+        />
+      )}
+    </button>
+  );
+};
+
 const ToolBatchGroup: React.FC<{
   tools: MessageRecord[];
   cleanComms: boolean;
   onPreviewImage: (att: AttachmentRecord) => void;
-}> = ({ tools, cleanComms, onPreviewImage }) => {
+  onOpenBrowser: () => void;
+}> = ({ tools, cleanComms, onPreviewImage, onOpenBrowser }) => {
   const [open, setOpen] = useState(false);
 
   const meta = useMemo(() => {
     let errCount = 0;
     let imgCount = 0;
     const names: string[] = [];
+    const evidenceImages: VisualEvidenceItem[] = [];
+    const seenImgs = new Set<string>();
     for (const t of tools) {
       const outcome = summarizeToolOutcome(t.content);
       if (outcome.status === "err") errCount += 1;
-      if (t.attachments && t.attachments.length > 0) imgCount += t.attachments.length;
+      if (t.attachments && t.attachments.length > 0) {
+        imgCount += t.attachments.length;
+        for (const att of t.attachments) {
+          if (!isImageAttachment(att) || !resolveAttachmentUrl(att)) continue;
+          const dedupeKey = att.id || att.url || att.data_url || "";
+          if (dedupeKey && seenImgs.has(dedupeKey)) continue;
+          if (dedupeKey) seenImgs.add(dedupeKey);
+          evidenceImages.push({
+            attachment: att,
+            caption: (att.label || att.name || "").trim() || "Browser snapshot",
+          });
+        }
+      }
       const n = (t.tool_name || "tool").replace(/^tool\./, "");
       if (!names.includes(n)) names.push(n);
     }
-    return { errCount, imgCount, names };
+    return { errCount, imgCount, names, evidenceImages };
   }, [tools]);
 
   if (cleanComms) {
@@ -413,6 +641,14 @@ const ToolBatchGroup: React.FC<{
           <span aria-hidden="true">·</span>
           <span className="mc-clean-steps-cta">{open ? "Hide steps" : "View steps"}</span>
         </button>
+
+        {!open && meta.evidenceImages.length > 0 && (
+          <VisualEvidenceStrip
+            items={meta.evidenceImages}
+            onPreviewImage={onPreviewImage}
+            onOpenBrowser={onOpenBrowser}
+          />
+        )}
 
         {open && (
           <div className="mc-clean-steps-body">
@@ -758,6 +994,20 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
 
+  // Reactive Live Browser state for contextual header trigger, `+` menu & Snap-to-Chat intake
+  const browserStageOpen = useBrowserStore((s) => s.stageOpen);
+  const browserRunning = useBrowserStore((s) => Boolean(s.status?.running));
+  const browserIsAgentBrowsing = useBrowserStore((s) => s.isAgentBrowsing);
+  const browserActiveDomain = useBrowserStore((s) => s.activeDomain);
+  const browserLiveActionLabel = useBrowserStore((s) => s.liveActionLabel);
+  const browserNeedsHumanControl = useBrowserStore((s) => s.needsHumanControl);
+  const browserHandoffReason = useBrowserStore((s) => s.handoffReason);
+  const browserControlOwner = useBrowserStore((s) => s.controlOwner);
+  const pendingChatScreenshot = useBrowserStore((s) => s.pendingChatScreenshot);
+
+  const pendingAttachmentsRef = useRef<ComposerAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -955,6 +1205,85 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightboxImage]);
+
+  // Seamless `Snap to Chat` screenshot intake from Live Browser
+  useEffect(() => {
+    if (isSecondaryPane || !pendingChatScreenshot || !thread) return;
+    const { attachment, prompt } = pendingChatScreenshot;
+    browserActions.consumePendingChatScreenshot();
+
+    if (pendingAttachmentsRef.current.length >= MAX_ATTACHMENTS) {
+      setAttachmentError(`You can attach up to ${MAX_ATTACHMENTS} items per message.`);
+      return;
+    }
+
+    const normalized = normalizeAttachment({
+      ...attachment,
+      kind: "image",
+      source: attachment.source || "browser_snap",
+      name: attachment.name || attachment.label || "browser-snapshot.png",
+      mime_type: attachment.mime_type || "image/png",
+    });
+
+    setAttachmentError(null);
+    const tempId = normalized.id || generateAttachmentId();
+    const targetThreadId = thread.id;
+    const hasPersistedUrl = Boolean(normalized.url);
+    const parsedData = normalized.data_url ? parseDataUrl(normalized.data_url) : null;
+
+    if (prompt && prompt.trim().length > 0) {
+      setDraft((prev) => (prev.trim().length === 0 ? prompt.trim() : prev));
+    }
+
+    if (hasPersistedUrl || !parsedData) {
+      setPendingAttachments((prev) => {
+        if (prev.length >= MAX_ATTACHMENTS) return prev;
+        return [...prev, { ...normalized, id: tempId, uploading: false }];
+      });
+    } else {
+      setPendingAttachments((prev) => {
+        if (prev.length >= MAX_ATTACHMENTS) return prev;
+        return [...prev, { ...normalized, id: tempId, uploading: true }];
+      });
+
+      void uploadAttachment(targetThreadId, {
+        name: normalized.name,
+        mime_type: parsedData.mimeType || normalized.mime_type || "image/png",
+        data_base64: parsedData.base64,
+        kind: "image",
+        source: normalized.source || "browser_snap",
+      })
+        .then((uploaded) => {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === tempId
+                ? {
+                    ...uploaded,
+                    data_url: uploaded.url
+                      ? undefined
+                      : uploaded.data_url || normalized.data_url,
+                    uploading: false,
+                  }
+                : item
+            )
+          );
+        })
+        .catch(() => {
+          // Fall back cleanly to inline data_url so Snap to Chat still works
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === tempId
+                ? { ...item, uploading: false, error: undefined }
+                : item
+            )
+          );
+        });
+    }
+
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [isSecondaryPane, pendingChatScreenshot, thread]);
 
   const addFiles = async (files: FileList | File[]) => {
     if (!thread) return;
@@ -1684,7 +2013,20 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             )}
             <span className="mc-title">Jarvis</span>
           </div>
-          <div className="mc-header-right" />
+          <div className="mc-header-right">
+            {!isSecondaryPane && (
+              <BrowserHeaderTrigger
+                stageOpen={browserStageOpen}
+                running={browserRunning}
+                isAgentBrowsing={browserIsAgentBrowsing}
+                activeDomain={browserActiveDomain}
+                liveActionLabel={browserLiveActionLabel}
+                needsHumanControl={browserNeedsHumanControl}
+                handoffReason={browserHandoffReason}
+                controlOwner={browserControlOwner}
+              />
+            )}
+          </div>
         </header>
         <div className="empty-center">
           <p>Select a thread or start a new one from the sidebar.</p>
@@ -1893,6 +2235,19 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 <line x1="6" y1="6" x2="18" y2="18" />
               </svg>
             </button>
+          )}
+
+          {!isSecondaryPane && (
+            <BrowserHeaderTrigger
+              stageOpen={browserStageOpen}
+              running={browserRunning}
+              isAgentBrowsing={browserIsAgentBrowsing}
+              activeDomain={browserActiveDomain}
+              liveActionLabel={browserLiveActionLabel}
+              needsHumanControl={browserNeedsHumanControl}
+              handoffReason={browserHandoffReason}
+              controlOwner={browserControlOwner}
+            />
           )}
 
           <div className="calm-overflow-wrap" ref={headerMenuRef}>
@@ -2254,6 +2609,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                         tools={seg.tools}
                         cleanComms={cleanComms}
                         onPreviewImage={setLightboxImage}
+                        onOpenBrowser={() => browserActions.openStage()}
                       />
                     );
                   }
@@ -2376,12 +2732,39 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                       </div>
                     )}
 
-                    {m.attachments && m.attachments.length > 0 && (
-                      <MessageAttachments
-                        attachments={m.attachments}
-                        className="mc-assistant-indent"
-                      />
-                    )}
+                    {m.attachments && m.attachments.length > 0 && (() => {
+                      const evidenceImages: VisualEvidenceItem[] = [];
+                      const nonImageAttachments: AttachmentRecord[] = [];
+                      for (const att of m.attachments) {
+                        if (isImageAttachment(att) && resolveAttachmentUrl(att)) {
+                          evidenceImages.push({
+                            attachment: att,
+                            caption:
+                              (att.label || att.name || "").trim() || "Browser snapshot",
+                          });
+                        } else {
+                          nonImageAttachments.push(att);
+                        }
+                      }
+                      return (
+                        <>
+                          {evidenceImages.length > 0 && (
+                            <VisualEvidenceStrip
+                              items={evidenceImages}
+                              className="mc-assistant-indent"
+                              onPreviewImage={setLightboxImage}
+                              onOpenBrowser={() => browserActions.openStage()}
+                            />
+                          )}
+                          {nonImageAttachments.length > 0 && (
+                            <MessageAttachments
+                              attachments={nonImageAttachments}
+                              className="mc-assistant-indent"
+                            />
+                          )}
+                        </>
+                      );
+                    })()}
 
                     {displayReasoning.length > 0 && (
                       <div className="mc-assistant-indent">
@@ -2960,6 +3343,57 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
                         <button
                           type="button"
+                          role="menuitem"
+                          className={`calm-menu-item ${browserStageOpen ? "is-active" : ""}`}
+                          onClick={() => {
+                            setOpenPopover(null);
+                            setPlusView("root");
+                            if (browserNeedsHumanControl && !browserStageOpen) {
+                              browserActions.openStage();
+                            } else {
+                              browserActions.toggleStage();
+                            }
+                          }}
+                        >
+                          <span className="calm-menu-item-left">
+                            <span className="calm-menu-item-icon" aria-hidden="true">
+                              <GlobeIcon size={14} />
+                            </span>
+                            <span>Live Browser</span>
+                          </span>
+                          <span className="calm-menu-item-right">
+                            {browserNeedsHumanControl ? (
+                              <>
+                                <span
+                                  className="calm-menu-status-dot is-warn"
+                                  aria-hidden="true"
+                                />
+                                <span className="calm-menu-value is-warn">Needs input</span>
+                              </>
+                            ) : browserIsAgentBrowsing ? (
+                              <>
+                                <span
+                                  className="calm-menu-status-dot is-live"
+                                  aria-hidden="true"
+                                />
+                                <span className="calm-menu-value is-live">Live</span>
+                              </>
+                            ) : browserStageOpen ? (
+                              <span className="calm-menu-check" aria-hidden="true">✓</span>
+                            ) : browserRunning ? (
+                              <>
+                                <span
+                                  className="calm-menu-status-dot is-live"
+                                  aria-hidden="true"
+                                />
+                                <span className="calm-menu-value">Running</span>
+                              </>
+                            ) : null}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
                           role="menuitemcheckbox"
                           aria-checked={swarmMode}
                           className={`calm-menu-item ${swarmMode ? "is-active" : ""}`}
@@ -3275,13 +3709,25 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
             <div className="lightbox-header">
               <span>{lightboxImage.label || lightboxImage.name || "Screenshot"}</span>
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                onClick={() => setLightboxImage(null)}
-              >
-                Close (Esc)
-              </button>
+              <div className="calm-lightbox-actions">
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => {
+                    setLightboxImage(null);
+                    browserActions.openStage();
+                  }}
+                >
+                  Open Browser
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => setLightboxImage(null)}
+                >
+                  Close (Esc)
+                </button>
+              </div>
             </div>
             <img
               src={resolveAttachmentUrl(lightboxImage)}

@@ -69,6 +69,7 @@ impl crate::execution::ports::ToolExecutor for AppToolRegistry {
             .filter(|t| {
                 let allowed = spec.allowed_app_tools.contains(&t.name)
                     || t.name == "jarvis_ask_user_choices"
+                    || t.name == "jarvis_browser_request_handoff"
                     || (t.name == "jarvis_mission_record_deliverable"
                         && spec.allowed_app_tools.contains("jarvis_mission_add_deliverable"));
                 allowed
@@ -114,6 +115,7 @@ pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomTool
                     "jarvis_mission_record_deliverable"
                         | "jarvis_workforce_list_templates"
                         | "jarvis_ask_user_choices"
+                        | "jarvis_browser_request_handoff"
                 )
                 || agent.meta.tools.iter().any(|t| {
                     t == &spec.name
@@ -294,6 +296,9 @@ pub async fn execute_app_tool(
         "jarvis_manage_thread" => threads::tool_manage_thread(rt, ctx, args).await,
         "jarvis_delete_thread" => threads::tool_delete_thread(rt, ctx, args).await,
         "jarvis_ask_user_choices" => threads::tool_ask_user_choices(rt, ctx, args).await,
+        "jarvis_browser_request_handoff" => {
+            threads::tool_browser_request_handoff(rt, ctx, args).await
+        }
         "jarvis_list_subagents" => threads::tool_list_subagents(rt, args),
         "jarvis_review_traces" => threads::tool_review_traces(rt, args),
         "jarvis_manage_run" => threads::tool_manage_run(rt, ctx, args).await,

@@ -1819,3 +1819,221 @@ async fn mission_status_briefs_post_to_parent_thread_and_deduplicate() {
         "internal autopilot mission threads must not receive parent chat briefs"
     );
 }
+
+#[tokio::test]
+async fn browser_manager_takeover_handback_lock_and_tab_ownership() {
+    use crate::browser::{BrowserManager, BrowserTabInfo, ControlWaitOutcome};
+
+    let dir = TestDir::new();
+    let mgr = Arc::new(BrowserManager::new(dir.path().join("chromium-profile")));
+
+    // Default state: agent controls browser, headless mode, no last_action
+    assert!(!mgr.is_human_in_control());
+    let init_snap = mgr.control_snapshot();
+    assert_eq!(init_snap.control_owner, "agent");
+    assert!(!init_snap.headed);
+    assert!(init_snap.handoff_reason.is_none());
+
+    // Take over sets human control + metadata
+    mgr.take_over(
+        Some("Complete Okta SSO MFA".to_string()),
+        Some("https://sso.example.com/login".to_string()),
+        Some("thread-42".to_string()),
+        Some("friday-timesheet".to_string()),
+    );
+    assert!(mgr.is_human_in_control());
+    let human_snap = mgr.control_snapshot();
+    assert_eq!(human_snap.control_owner, "human");
+    assert_eq!(
+        human_snap.handoff_reason.as_deref(),
+        Some("Complete Okta SSO MFA")
+    );
+    assert_eq!(
+        human_snap.handoff_url.as_deref(),
+        Some("https://sso.example.com/login")
+    );
+    assert_eq!(
+        human_snap.handoff_agent_id.as_deref(),
+        Some("friday-timesheet")
+    );
+    assert_eq!(human_snap.handoff_thread_id.as_deref(), Some("thread-42"));
+
+    // Timeout while human remains in control returns TimedOut
+    assert_eq!(
+        mgr.wait_for_agent_control(Duration::from_millis(35)).await,
+        ControlWaitOutcome::TimedOut
+    );
+
+    // Waiting task wakes immediately on hand_back with the user's note
+    let mgr_wait = Arc::clone(&mgr);
+    let waiter = tokio::spawn(async move {
+        mgr_wait
+            .wait_for_agent_control(Duration::from_secs(5))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    mgr.hand_back(Some("Signed in and approved MFA".to_string()));
+
+    let outcome = waiter.await.expect("waiter join");
+    assert_eq!(
+        outcome,
+        ControlWaitOutcome::HandedBack(Some("Signed in and approved MFA".to_string()))
+    );
+    assert!(!mgr.is_human_in_control());
+    let after_snap = mgr.control_snapshot();
+    assert_eq!(after_snap.control_owner, "agent");
+    assert!(after_snap.handoff_reason.is_none());
+    assert_eq!(
+        after_snap.handoff_note.as_deref(),
+        Some("Signed in and approved MFA")
+    );
+
+    // Tab ownership metadata + clear
+    mgr.claim_tab_for_agent(
+        "tab-abc",
+        "friday-timesheet",
+        "Timesheet Agent",
+        Some("mission-9".to_string()),
+    );
+    let owner = mgr.get_tab_owner("tab-abc").expect("tab owner stored");
+    assert_eq!(owner.agent_id, "friday-timesheet");
+    assert_eq!(owner.label, "Timesheet Agent");
+    assert_eq!(owner.mission_id.as_deref(), Some("mission-9"));
+
+    mgr.clear_tab_owner("tab-abc");
+    assert!(mgr.get_tab_owner("tab-abc").is_none());
+
+    // Record live action telemetry snapshot
+    let act = mgr.record_agent_action(
+        Some("jarvis".to_string()),
+        "playwright_browser_click",
+        "Clicking \"Submit\"",
+        Some("https://portal.example.com".to_string()),
+    );
+    assert_eq!(act.tool, "playwright_browser_click");
+    assert_eq!(act.label, "Clicking \"Submit\"");
+    assert_eq!(act.agent_id.as_deref(), Some("jarvis"));
+
+    // Backward-compatible BrowserTabInfo deserialization without new fields
+    let legacy_tab: BrowserTabInfo = serde_json::from_value(json!({
+        "id": "t1",
+        "title": "Portal",
+        "url": "https://portal.example.com"
+    }))
+    .expect("legacy BrowserTabInfo should deserialize");
+    assert!(!legacy_tab.is_agent_tab);
+    assert!(legacy_tab.owner_agent_id.is_none());
+    assert!(legacy_tab.owner_label.is_none());
+}
+
+#[tokio::test]
+async fn browser_request_handoff_schema_registration_and_caption_helpers() {
+    use crate::execution::approvals::{
+        format_browser_action_caption, is_playwright_or_browser_tool,
+    };
+    use crate::execution::ports::ToolExecutor;
+    use crate::workforce::resolve_for_agent;
+    use jarvis_core::{AgentFrontmatter, AgentPermissions, AutonomyTier, MissionBudget, TriggerSpec};
+
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // 1. Registered in all_app_tool_specs with expected parameters
+    let all_specs = all_app_tool_specs();
+    let handoff_spec = all_specs
+        .iter()
+        .find(|s| s.name == "jarvis_browser_request_handoff")
+        .expect("jarvis_browser_request_handoff must be registered");
+    assert_eq!(handoff_spec.parameters["required"], json!(["reason"]));
+    assert!(handoff_spec.parameters["properties"]["url"].is_object());
+    assert!(handoff_spec.parameters["properties"]["wait_secs"].is_object());
+
+    // 2. Exposed to both Jarvis AND specialist agents (including restricted specs)
+    let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
+    assert!(harness_specs_for_agent(&jarvis_agent)
+        .iter()
+        .any(|s| s.name == "jarvis_browser_request_handoff"));
+
+    let specialist = AgentDefinition {
+        meta: AgentFrontmatter {
+            id: "friday-timesheet".to_string(),
+            name: "Friday Timesheet".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Timesheet helper".to_string(),
+            enabled: true,
+            provider: None,
+            model: None,
+            working_directory: None,
+            permission_mode: None,
+            agent_mode: None,
+            fresh_thread_per_run: None,
+            max_steps: 10,
+            triggers: vec![TriggerSpec::Manual],
+            mcp_servers: vec!["playwright".to_string()],
+            tools: Vec::new(),
+            permissions: AgentPermissions::default(),
+            archived: false,
+            archived_at: None,
+            archetype: None,
+            autonomy_tier: Some(AutonomyTier::Recommend),
+            default_budget: None,
+            memory_scope: None,
+            tags: Vec::new(),
+            draft: false,
+            last_dry_run_at: None,
+            last_dry_run_passed: None,
+        },
+        instructions: String::new(),
+        source_path: PathBuf::new(),
+    };
+    assert!(harness_specs_for_agent(&specialist)
+        .iter()
+        .any(|s| s.name == "jarvis_browser_request_handoff"));
+
+    let cap_spec = resolve_for_agent(
+        &specialist,
+        Some("assisted"),
+        None,
+        &["playwright".to_string()],
+        &["playwright".to_string()],
+        PathBuf::from("."),
+        &MissionBudget::standard(),
+        false,
+        false,
+    );
+    let reg = AppToolRegistry::new(Arc::clone(&rt));
+    assert!(reg
+        .specs_for_spec(&cap_spec)
+        .iter()
+        .any(|s| s.name == "jarvis_browser_request_handoff"));
+
+    // 3. Rejects empty reason cleanly before touching Chromium
+    assert!(execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_browser_request_handoff",
+        &json!({ "reason": "   " })
+    )
+    .await
+    .is_err());
+
+    // 4. Browser tool detection & safe caption formatting (never leaks typed values)
+    assert!(is_playwright_or_browser_tool("playwright-browser_navigate"));
+    assert!(is_playwright_or_browser_tool("browser_click"));
+    assert!(is_playwright_or_browser_tool("mcp_playwright_browser_type"));
+    assert!(!is_playwright_or_browser_tool("jarvis_browser_request_handoff"));
+    assert!(!is_playwright_or_browser_tool("jarvis_list_threads"));
+
+    let (nav_label, nav_url) = format_browser_action_caption(
+        "playwright-browser_navigate",
+        &json!({ "url": "https://portal.example.com/timesheet" }),
+    );
+    assert!(nav_label.contains("Navigating to portal.example.com/timesheet"));
+    assert_eq!(nav_url.as_deref(), Some("https://portal.example.com/timesheet"));
+
+    let (fill_label, _) = format_browser_action_caption(
+        "browser_type",
+        &json!({ "element": "Hours", "text": "super-secret-value" }),
+    );
+    assert!(fill_label.contains("Hours"));
+    assert!(!fill_label.contains("super-secret-value"));
+}

@@ -1,9 +1,12 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo } from "react";
+import { BrowserPiP } from "../components/BrowserPiP";
+import { BrowserStage } from "../components/BrowserStage";
 import { CommandPalette } from "../components/CommandPalette";
 import { QuickCommandBar } from "../components/QuickCommandBar";
 import { RightPanel } from "../components/RightPanel";
 import { ToastHost } from "../components/ToastHost";
 import { activityActions, useActivityStore } from "../state/activityStore";
+import { browserActions, useBrowserStore } from "../state/browserStore";
 import { chatActions, useChatStore } from "../state/chatStore";
 import { useConnectionStore } from "../state/connectionStore";
 import { homeActions } from "../state/homeStore";
@@ -35,7 +38,8 @@ export const AppShell: React.FC = () => {
   } = useNavigationStore();
 
   const { connected, harnessStatus, voiceRevision } = useConnectionStore();
-  const { threads, selectedThreadId, messages } = useChatStore();
+  const { threads, selectedThreadId } = useChatStore();
+  const { stageOpen, stageWidth, stageMaximized } = useBrowserStore();
   const agents = useWorkforceStore((s) => s.agents);
   const {
     approvals,
@@ -58,10 +62,32 @@ export const AppShell: React.FC = () => {
   );
 
   const isSettingsFocus = activeSurface === "settings" && !isMobile;
-  const isRightPanelMaximized = inspectorOpen && rightPanelMaximized;
+  const showRightPanel = inspectorOpen && !stageOpen;
+  const hasRightDrawer = showRightPanel || stageOpen;
+  const isRightPanelMaximized = showRightPanel && rightPanelMaximized;
+  const isBrowserStageMaximized = stageOpen && stageMaximized;
+  const isAnyRightMaximized = isRightPanelMaximized || isBrowserStageMaximized;
+  const activeRightWidth = stageOpen ? stageWidth : rightPanelWidth;
   const showDrawerScrim =
-    (isMobile && (sidebarOpen || (inspectorOpen && !rightPanelMaximized))) ||
-    (isCompact && !isMobile && inspectorOpen && !rightPanelMaximized);
+    (isMobile && (sidebarOpen || (hasRightDrawer && !isAnyRightMaximized))) ||
+    (isCompact && !isMobile && hasRightDrawer && !isAnyRightMaximized);
+
+  // Global Ctrl/Cmd + Shift + B shortcut for Live Browser Stage (captured before Ctrl/Cmd + B sidebar toggle)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        browserActions.toggleStage();
+        return;
+      }
+      if (e.key === "Escape" && (isMobile || isCompact) && stageOpen) {
+        browserActions.closeStage();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
+  }, [isMobile, isCompact, stageOpen]);
 
   const handleStartRightResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -96,10 +122,12 @@ export const AppShell: React.FC = () => {
     <div
       className={`shell ${sidebarOpen && !isSettingsFocus ? "" : "sidebar-collapsed"} ${
         isSettingsFocus ? "settings-focus-mode" : ""
-      } ${inspectorOpen ? "" : "inspector-collapsed"} ${
-        isRightPanelMaximized ? "right-panel-maximized" : ""
+      } ${hasRightDrawer ? "" : "inspector-collapsed"} ${
+        stageOpen ? "browser-stage-open" : ""
+      } ${isAnyRightMaximized ? "right-panel-maximized" : ""} ${
+        isBrowserStageMaximized ? "browser-stage-maximized" : ""
       } ${isCompact ? "is-compact" : ""} ${isMobile ? "is-mobile" : ""}`}
-      style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
+      style={{ "--right-panel-width": `${activeRightWidth}px` } as React.CSSProperties}
     >
       {isMobile && (
         <header className="mobile-topbar">
@@ -159,6 +187,7 @@ export const AppShell: React.FC = () => {
           onClick={() => {
             if (isMobile) navigationActions.setSidebarOpen(false);
             navigationActions.setInspectorOpen(false);
+            browserActions.closeStage();
           }}
         />
       )}
@@ -167,7 +196,7 @@ export const AppShell: React.FC = () => {
 
       <main
         className="center-column"
-        style={isRightPanelMaximized ? { display: "none" } : undefined}
+        style={isAnyRightMaximized ? { display: "none" } : undefined}
       >
         {activeSurface === "home" && !isMobile && !sidebarOpen && (
           <button
@@ -214,7 +243,7 @@ export const AppShell: React.FC = () => {
         </div>
       </main>
 
-      {inspectorOpen && (
+      {showRightPanel && (
         <RightPanel
           activeTab={rightPanelTab}
           onSelectTab={navigationActions.setRightPanelTab}
@@ -225,7 +254,6 @@ export const AppShell: React.FC = () => {
           onToggleMaximize={navigationActions.toggleInspectorMaximized}
           thread={selectedThread}
           threads={threads}
-          messages={messages}
           defaultWorkingDirectory={harnessStatus?.default_working_directory ?? ""}
           approvals={approvals}
           rules={rules}
@@ -260,6 +288,9 @@ export const AppShell: React.FC = () => {
           }}
         />
       )}
+
+      <BrowserStage />
+      <BrowserPiP />
 
       <CommandPalette
         open={paletteOpen}

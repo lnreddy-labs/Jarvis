@@ -873,6 +873,44 @@ pub async fn post_telegram_notification(
     }))
 }
 
+/// Sends a concise Telegram notification when an agent pauses browser automation to request
+/// human input (SSO login, MFA, CAPTCHA, or OS passkey prompt).
+pub async fn post_telegram_browser_handoff_alert(
+    bot_token: &str,
+    chat_id: &str,
+    reason: &str,
+    url: Option<&str>,
+    agent_name: Option<&str>,
+    action_url: Option<&str>,
+) -> Result<Value> {
+    let clean_reason = reason.trim();
+    let title = format!("🔐 Browser input needed: {clean_reason}");
+    let summary = match agent_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!(
+            "{name} paused the shared browser and is waiting for you to complete this step and click Hand Back."
+        ),
+        None => "Jarvis paused the shared browser and is waiting for you to complete this step and click Hand Back.".to_string(),
+    };
+    let mut facts: Vec<(&str, String)> = Vec::new();
+    if let Some(name) = agent_name.map(str::trim).filter(|s| !s.is_empty()) {
+        facts.push(("Agent", name.to_string()));
+    }
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        facts.push(("URL", u.to_string()));
+    }
+    post_telegram_notification(
+        bot_token,
+        chat_id,
+        &title,
+        &summary,
+        "warning",
+        action_url,
+        &facts,
+        None,
+    )
+    .await
+}
+
 /// Builds a compact Telegram `callback_data` string for a 1-tap clarification choice:
 /// `cl:<id_prefix>:<idx>`. Guaranteed to stay strictly `<= 64` bytes (Telegram Bot API limit).
 pub fn build_telegram_clarification_callback(clarification_id: &str, option_index: usize) -> String {

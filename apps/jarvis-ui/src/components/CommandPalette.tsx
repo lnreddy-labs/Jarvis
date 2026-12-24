@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ResolvedTheme, ThemePreference } from "../lib/theme";
+import { browserActions, useBrowserStore } from "../state/browserStore";
 import type { AgentSummary, ApprovalRecord, ThreadRecord, WorkspaceTab } from "../types/jarvis";
 
 export interface CommandItem {
@@ -50,6 +51,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const {
+    stageOpen: browserStageOpen,
+    status: browserStatus,
+    controlOwner: browserControlOwner,
+    autoOpenOnAgentBrowse,
+  } = useBrowserStore();
 
   const items = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [];
@@ -148,6 +155,48 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           ]
         : []),
       {
+        id: "browser-open-stage",
+        group: "Browser",
+        label: browserStageOpen ? "Close Live Browser" : "Open Live Browser",
+        hint: "Ctrl/Cmd + Shift + B",
+        run: () => browserActions.toggleStage(),
+      },
+      ...(browserStatus?.running
+        ? [
+            browserControlOwner === "human"
+              ? {
+                  id: "browser-handback",
+                  group: "Browser",
+                  label: "Hand Back Control to Jarvis",
+                  hint: "You're in control",
+                  run: () => void browserActions.handBack(),
+                }
+              : {
+                  id: "browser-take-control",
+                  group: "Browser",
+                  label: "Take Control of Browser",
+                  hint: "Pause agent & interact",
+                  run: () => void browserActions.takeControl(),
+                },
+            {
+              id: "browser-popout",
+              group: "Browser",
+              label: browserStatus.headed
+                ? "Return Browser to Background"
+                : "Pop Out Native Browser Window",
+              hint: browserStatus.headed ? "Native window open" : "Passkeys & SSO",
+              run: () => void browserActions.togglePopout(),
+            },
+          ]
+        : []),
+      {
+        id: "browser-toggle-auto-open",
+        group: "Browser",
+        label: "Toggle Auto-Open Browser",
+        hint: autoOpenOnAgentBrowse ? "On (auto-open)" : "Off (ambient)",
+        run: () => browserActions.setAutoOpen(!autoOpenOnAgentBrowse),
+      },
+      {
         id: "layout-inspector",
         group: "Workspace",
         label: "Toggle Right Inspector Panel",
@@ -230,8 +279,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onNavigate,
     onSelectThread,
     onTriggerAgent,
+    onOpenSettings,
     onToggleInspector,
     onToggleSplitView,
+    browserStageOpen,
+    browserStatus?.running,
+    browserStatus?.headed,
+    browserControlOwner,
+    autoOpenOnAgentBrowse,
     themePreference,
     resolvedTheme,
     onSetTheme,

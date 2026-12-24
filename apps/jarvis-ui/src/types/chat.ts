@@ -146,11 +146,24 @@ export interface WorkspaceDiffResponse {
   diff: string;
 }
 
+export type BrowserControlOwner = "agent" | "human";
+
+export interface BrowserActionSnapshot {
+  tool: string;
+  label: string;
+  url?: string | null;
+  agent_id?: string | null;
+  timestamp_ms: number;
+}
+
 export interface BrowserTabInfo {
   id: string;
   title: string;
   url: string;
   ws_debugger_url?: string | null;
+  owner_agent_id?: string | null;
+  owner_label?: string | null;
+  is_agent_tab?: boolean;
 }
 
 export interface BrowserStatus {
@@ -163,4 +176,10 @@ export interface BrowserStatus {
   viewport_height: number;
   tabs: BrowserTabInfo[];
   active_target_id: string | null;
+  control_owner?: BrowserControlOwner;
+  handoff_reason?: string | null;
+  handoff_url?: string | null;
+  handoff_agent_id?: string | null;
+  last_action?: BrowserActionSnapshot | null;
+  headed?: boolean;
 }

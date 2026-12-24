@@ -86,6 +86,46 @@ export function createWorkspaceApi(http: ApiTransport) {
       });
     },
 
+    browserTakeover(payload?: {
+      reason?: string;
+      url?: string;
+      thread_id?: string;
+      agent_id?: string;
+    }): Promise<BrowserStatus> {
+      return http.request("/api/browser/takeover", {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      });
+    },
+
+    browserHandback(payload?: { note?: string }): Promise<BrowserStatus> {
+      return http.request("/api/browser/handback", {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      });
+    },
+
+    browserPopout(headed: boolean): Promise<BrowserStatus> {
+      return http.request("/api/browser/popout", {
+        method: "POST",
+        body: JSON.stringify({ headed }),
+      });
+    },
+
+    setBrowserTabOwner(
+      id: string,
+      payload: {
+        agent_id?: string | null;
+        label?: string | null;
+        mission_id?: string | null;
+      }
+    ): Promise<BrowserStatus> {
+      return http.request(`/api/browser/tabs/${encodeURIComponent(id)}/owner`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+
     getBrowserWebSocketUrl(targetId: string): string {
       const url =
         http.baseUrl.replace(/^http/, "ws") + `/ws/browser/${encodeURIComponent(targetId)}`;

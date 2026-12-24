@@ -1,11 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { isImageAttachment, resolveAttachmentUrl } from "../lib/attachments";
 import { jarvisClient, type ApprovalDecisionPayload } from "../lib/client";
 import type {
   ApprovalRecord,
-  AttachmentRecord,
   BusEvent,
-  MessageRecord,
   RightPanelTab,
   RunRecord,
   StandingRule,
@@ -17,7 +14,6 @@ import type {
 } from "../types/jarvis";
 import { ApprovalQueue } from "./ApprovalQueue";
 import { EventStream } from "./EventStream";
-import { LiveBrowserPanel } from "./LiveBrowserPanel";
 import { SubagentMonitor } from "./SubagentMonitor";
 import "./RightPanelOverrides.css";
 
@@ -31,7 +27,6 @@ interface RightPanelProps {
   onToggleMaximize?: () => void;
   thread: ThreadRecord | null;
   threads: ThreadRecord[];
-  messages: MessageRecord[];
   defaultWorkingDirectory: string;
   approvals: ApprovalRecord[];
   rules: StandingRule[];
@@ -91,7 +86,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onToggleMaximize,
   thread,
   threads,
-  messages,
   defaultWorkingDirectory,
   approvals,
   rules,
@@ -130,11 +124,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
 
-  // ---------------- BROWSER STATE ----------------
-  const [previewLightbox, setPreviewLightbox] = useState<AttachmentRecord | null>(null);
-
   // ---------------- TASKS STATE ----------------
   const [showRawEvents, setShowRawEvents] = useState(false);
+
+  const effectiveTab: RightPanelTab = activeTab === "tasks" ? "tasks" : "files";
 
   // Reset directory navigation when workspace root changes
   useEffect(() => {
@@ -161,10 +154,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   );
 
   useEffect(() => {
-    if (activeTab === "files" || !treeData) {
+    if (effectiveTab === "files" || !treeData) {
       void loadTree(relDir);
     }
-  }, [activeTab, relDir, loadTree]);
+  }, [effectiveTab, relDir, loadTree]);
 
   const openFile = async (relPath: string, preferDiff = false) => {
     setSelectedFilePath(relPath);
@@ -218,26 +211,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       // ignore
     }
   };
-
-  // Browser captures from thread messages (image attachments only)
-  const capturedScreenshots = useMemo<AttachmentRecord[]>(() => {
-    const out: AttachmentRecord[] = [];
-    for (const m of messages) {
-      if (m.attachments && m.attachments.length > 0) {
-        for (const att of m.attachments) {
-          if (!isImageAttachment(att)) continue;
-          const resolvedSrc = resolveAttachmentUrl(att);
-          if (!resolvedSrc) continue;
-          out.push({
-            ...att,
-            data_url: resolvedSrc,
-            label: att.label || att.name || "Screenshot",
-          });
-        }
-      }
-    }
-    return out.reverse();
-  }, [messages]);
 
   // Session-scoped tasks data
   const threadSubagents = useMemo(
@@ -325,8 +298,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === "files"}
-            className={`rp-tab ${activeTab === "files" ? "active" : ""}`}
+            aria-selected={effectiveTab === "files"}
+            className={`rp-tab ${effectiveTab === "files" ? "active" : ""}`}
             onClick={() => onSelectTab("files")}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -339,23 +312,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === "browser"}
-            className={`rp-tab ${activeTab === "browser" ? "active" : ""}`}
-            onClick={() => onSelectTab("browser")}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="10" />
-              <line x1="2" y1="12" x2="22" y2="12" />
-              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-            </svg>
-            <span>Browser</span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "tasks"}
-            className={`rp-tab ${activeTab === "tasks" ? "active" : ""}`}
+            aria-selected={effectiveTab === "tasks"}
+            className={`rp-tab ${effectiveTab === "tasks" ? "active" : ""}`}
             onClick={() => onSelectTab("tasks")}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -432,7 +390,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       </div>
 
       {/* ==================== TAB 1: FILES & GIT CHANGES ==================== */}
-      {activeTab === "files" && (
+      {effectiveTab === "files" && (
         <div className="rp-body">
           <div className="rp-subbar">
             <div className="rp-ws-meta">
@@ -723,18 +681,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         </div>
       )}
 
-      {/* ==================== TAB 2: SHARED LIVE CDP BROWSER ==================== */}
-      {activeTab === "browser" && (
-        <LiveBrowserPanel
-          capturedScreenshots={capturedScreenshots}
-          onSendToChat={onSendToChat}
-          onOpenLightbox={setPreviewLightbox}
-          isMaximized={Boolean(maximized)}
-        />
-      )}
-
-      {/* ==================== TAB 4: SESSION BACKGROUND TASKS ==================== */}
-      {activeTab === "tasks" && (
+      {/* ==================== TAB 2: SESSION BACKGROUND TASKS ==================== */}
+      {effectiveTab === "tasks" && (
         <div className="rp-body rp-tasks-wrap">
           {activeSubagentObj ? (
             <div className="rp-subagent-drill">
@@ -942,32 +890,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         </div>
       )}
 
-      {previewLightbox && (
-        <div
-          className="lightbox-backdrop"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setPreviewLightbox(null)}
-        >
-          <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
-            <div className="lightbox-header">
-              <span>{previewLightbox.label || previewLightbox.name || "Screenshot"}</span>
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                onClick={() => setPreviewLightbox(null)}
-              >
-                Close
-              </button>
-            </div>
-            <img
-              src={resolveAttachmentUrl(previewLightbox)}
-              alt={previewLightbox.label || previewLightbox.name || "Full screenshot"}
-              className="lightbox-img"
-            />
-          </div>
-        </div>
-      )}
     </aside>
   );
 };

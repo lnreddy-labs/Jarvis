@@ -1,16 +1,58 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 const PREFERRED_CDP_PORT_START: u16 = 9333;
 const PREFERRED_CDP_PORT_END: u16 = 9433;
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 840;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserActionSnapshot {
+    pub tool: String,
+    pub label: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserTabOwner {
+    pub agent_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub mission_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlWaitOutcome {
+    HandedBack(Option<String>),
+    TimedOut,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserControlSnapshot {
+    #[allow(dead_code)]
+    pub control_owner: String,
+    #[allow(dead_code)]
+    pub headed: bool,
+    #[allow(dead_code)]
+    pub handoff_reason: Option<String>,
+    #[allow(dead_code)]
+    pub handoff_url: Option<String>,
+    pub handoff_agent_id: Option<String>,
+    pub handoff_thread_id: Option<String>,
+    pub handoff_note: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserTabInfo {
@@ -19,6 +61,12 @@ pub struct BrowserTabInfo {
     pub url: String,
     #[serde(default)]
     pub ws_debugger_url: Option<String>,
+    #[serde(default)]
+    pub owner_agent_id: Option<String>,
+    #[serde(default)]
+    pub owner_label: Option<String>,
+    #[serde(default)]
+    pub is_agent_tab: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,6 +80,12 @@ pub struct BrowserStatus {
     pub viewport_height: u32,
     pub tabs: Vec<BrowserTabInfo>,
     pub active_target_id: Option<String>,
+    pub control_owner: String,
+    pub handoff_reason: Option<String>,
+    pub handoff_url: Option<String>,
+    pub handoff_agent_id: Option<String>,
+    pub last_action: Option<BrowserActionSnapshot>,
+    pub headed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,16 +106,30 @@ struct BrowserInner {
     child: Option<Child>,
     binary: Option<String>,
     active_target_id: Option<String>,
+    control_owner: String,
+    handoff_reason: Option<String>,
+    handoff_url: Option<String>,
+    handoff_agent_id: Option<String>,
+    handoff_thread_id: Option<String>,
+    handoff_note: Option<String>,
+    last_action: Option<BrowserActionSnapshot>,
+    headed: bool,
+    tab_owners: HashMap<String, BrowserTabOwner>,
+}
+
+fn clean_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Manages a shared Chromium instance exposing a Chrome DevTools Protocol (CDP)
 /// endpoint (`http://127.0.0.1:<port>`) with a persistent profile (`./data/chromium-profile`).
-/// Both Playwright MCP (used by running agents) and the Jarvis UI Right Panel Browser
+/// Both Playwright MCP (used by running agents) and the Jarvis UI Browser Stage
 /// connect to this exact same CDP instance so human & agent see and control the same tabs.
 pub struct BrowserManager {
     profile_dir: PathBuf,
     http: reqwest::Client,
     start_lock: tokio::sync::Mutex<()>,
+    control_tx: watch::Sender<String>,
     inner: Mutex<BrowserInner>,
 }
 
@@ -76,15 +144,26 @@ impl BrowserManager {
             .and_then(|v| v.trim().parse::<u16>().ok())
             .filter(|&p| p >= 1024)
             .unwrap_or(PREFERRED_CDP_PORT_START);
+        let (control_tx, _control_rx) = watch::channel("agent".to_string());
         Self {
             profile_dir,
             http,
             start_lock: tokio::sync::Mutex::new(()),
+            control_tx,
             inner: Mutex::new(BrowserInner {
                 cdp_port: initial_port,
                 child: None,
                 binary: detect_chromium_binary().map(|p| p.to_string_lossy().to_string()),
                 active_target_id: None,
+                control_owner: "agent".to_string(),
+                handoff_reason: None,
+                handoff_url: None,
+                handoff_agent_id: None,
+                handoff_thread_id: None,
+                handoff_note: None,
+                last_action: None,
+                headed: false,
+                tab_owners: HashMap::new(),
             }),
         }
     }
@@ -99,6 +178,169 @@ impl BrowserManager {
 
     pub fn viewport_size(&self) -> (u32, u32) {
         (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT)
+    }
+
+    pub fn is_human_in_control(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("browser mutex poisoned")
+            .control_owner
+            == "human"
+    }
+
+    pub fn control_snapshot(&self) -> BrowserControlSnapshot {
+        let guard = self.inner.lock().expect("browser mutex poisoned");
+        BrowserControlSnapshot {
+            control_owner: guard.control_owner.clone(),
+            headed: guard.headed,
+            handoff_reason: guard.handoff_reason.clone(),
+            handoff_url: guard.handoff_url.clone(),
+            handoff_agent_id: guard.handoff_agent_id.clone(),
+            handoff_thread_id: guard.handoff_thread_id.clone(),
+            handoff_note: guard.handoff_note.clone(),
+        }
+    }
+
+    pub fn take_over(
+        &self,
+        reason: Option<String>,
+        url: Option<String>,
+        thread_id: Option<String>,
+        agent_id: Option<String>,
+    ) {
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.control_owner = "human".to_string();
+        guard.handoff_reason = clean_opt(reason);
+        guard.handoff_url = clean_opt(url);
+        guard.handoff_thread_id = clean_opt(thread_id);
+        guard.handoff_agent_id = clean_opt(agent_id);
+        guard.handoff_note = None;
+        let _ = self.control_tx.send("human".to_string());
+    }
+
+    pub fn hand_back(&self, note: Option<String>) {
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.control_owner = "agent".to_string();
+        guard.handoff_note = clean_opt(note);
+        guard.handoff_reason = None;
+        guard.handoff_url = None;
+        guard.handoff_agent_id = None;
+        guard.handoff_thread_id = None;
+        let _ = self.control_tx.send("agent".to_string());
+    }
+
+    /// Suspends cleanly while `control_owner == "human"` and wakes immediately when
+    /// `hand_back(...)` is called, returning the user's optional handback note.
+    pub async fn wait_for_agent_control(&self, timeout: Duration) -> ControlWaitOutcome {
+        let mut rx = {
+            let guard = self.inner.lock().expect("browser mutex poisoned");
+            if guard.control_owner != "human" {
+                return ControlWaitOutcome::HandedBack(guard.handoff_note.clone());
+            }
+            self.control_tx.subscribe()
+        };
+
+        let wait_fut = async {
+            loop {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                let owner = rx.borrow_and_update().clone();
+                if owner != "human" {
+                    break;
+                }
+            }
+        };
+
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(()) => {
+                let note = self
+                    .inner
+                    .lock()
+                    .expect("browser mutex poisoned")
+                    .handoff_note
+                    .clone();
+                ControlWaitOutcome::HandedBack(note)
+            }
+            Err(_) => ControlWaitOutcome::TimedOut,
+        }
+    }
+
+    pub fn record_agent_action(
+        &self,
+        agent_id: Option<String>,
+        tool: impl Into<String>,
+        label: impl Into<String>,
+        url: Option<String>,
+    ) -> BrowserActionSnapshot {
+        let snapshot = BrowserActionSnapshot {
+            tool: tool.into(),
+            label: label.into(),
+            url: clean_opt(url),
+            agent_id: clean_opt(agent_id),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.last_action = Some(snapshot.clone());
+        snapshot
+    }
+
+    pub fn claim_tab_for_agent(
+        &self,
+        tab_id: &str,
+        agent_id: impl Into<String>,
+        label: impl Into<String>,
+        mission_id: Option<String>,
+    ) {
+        let clean_tab_id = tab_id.trim();
+        let clean_agent_id = agent_id.into().trim().to_string();
+        if clean_tab_id.is_empty() || clean_agent_id.is_empty() {
+            return;
+        }
+        let raw_label = label.into();
+        let clean_label = if raw_label.trim().is_empty() {
+            clean_agent_id.clone()
+        } else {
+            raw_label.trim().to_string()
+        };
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.tab_owners.insert(
+            clean_tab_id.to_string(),
+            BrowserTabOwner {
+                agent_id: clean_agent_id,
+                label: clean_label,
+                mission_id: clean_opt(mission_id),
+            },
+        );
+    }
+
+    pub fn clear_tab_owner(&self, tab_id: &str) {
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.tab_owners.remove(tab_id.trim());
+    }
+
+    pub fn get_tab_owner(&self, tab_id: &str) -> Option<BrowserTabOwner> {
+        let guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.tab_owners.get(tab_id.trim()).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub async fn open_isolated_agent_tab(
+        &self,
+        agent_id: &str,
+        label: &str,
+        url: Option<&str>,
+        mission_id: Option<String>,
+    ) -> Result<BrowserTabInfo> {
+        self.ensure_running().await?;
+        let mut tab = self.new_tab(url).await?;
+        self.claim_tab_for_agent(&tab.id, agent_id, label, mission_id);
+        if let Some(owner) = self.get_tab_owner(&tab.id) {
+            tab.owner_agent_id = Some(owner.agent_id);
+            tab.owner_label = Some(owner.label);
+            tab.is_agent_tab = true;
+        }
+        Ok(tab)
     }
 
     pub async fn is_cdp_reachable(&self) -> bool {
@@ -126,23 +368,40 @@ impl BrowserManager {
         let Ok(entries) = resp.json::<Vec<CdpListEntry>>().await else {
             return Vec::new();
         };
-        entries
+        let page_entries: Vec<CdpListEntry> = entries
             .into_iter()
             .filter(|e| e.target_type == "page")
             .filter(|e| !e.url.starts_with("devtools://"))
-            .map(|e| BrowserTabInfo {
-                id: e.id,
-                title: if e.title.trim().is_empty() {
-                    if e.url.is_empty() {
-                        "New Tab".to_string()
+            .collect();
+
+        let live_ids: HashSet<&str> = page_entries.iter().map(|e| e.id.as_str()).collect();
+        let owners_snapshot = {
+            let mut guard = self.inner.lock().expect("browser mutex poisoned");
+            guard.tab_owners.retain(|id, _| live_ids.contains(id.as_str()));
+            guard.tab_owners.clone()
+        };
+
+        page_entries
+            .into_iter()
+            .map(|e| {
+                let owner = owners_snapshot.get(&e.id);
+                BrowserTabInfo {
+                    id: e.id,
+                    title: if e.title.trim().is_empty() {
+                        if e.url.is_empty() {
+                            "New Tab".to_string()
+                        } else {
+                            e.url.clone()
+                        }
                     } else {
-                        e.url.clone()
-                    }
-                } else {
-                    e.title
-                },
-                url: e.url,
-                ws_debugger_url: e.ws_url,
+                        e.title
+                    },
+                    url: e.url,
+                    ws_debugger_url: e.ws_url,
+                    owner_agent_id: owner.map(|o| o.agent_id.clone()),
+                    owner_label: owner.map(|o| o.label.clone()),
+                    is_agent_tab: owner.is_some(),
+                }
             })
             .collect()
     }
@@ -155,7 +414,17 @@ impl BrowserManager {
             Vec::new()
         };
 
-        let (managed, binary, active_target_id) = {
+        let (
+            managed,
+            binary,
+            active_target_id,
+            control_owner,
+            handoff_reason,
+            handoff_url,
+            handoff_agent_id,
+            last_action,
+            headed,
+        ) = {
             let mut guard = self.inner.lock().expect("browser mutex poisoned");
             // Clean up exited child handle if needed
             if let Some(child) = guard.child.as_mut() {
@@ -179,6 +448,12 @@ impl BrowserManager {
                 guard.child.is_some(),
                 guard.binary.clone(),
                 guard.active_target_id.clone(),
+                guard.control_owner.clone(),
+                guard.handoff_reason.clone(),
+                guard.handoff_url.clone(),
+                guard.handoff_agent_id.clone(),
+                guard.last_action.clone(),
+                guard.headed,
             )
         };
 
@@ -192,6 +467,12 @@ impl BrowserManager {
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             tabs,
             active_target_id,
+            control_owner,
+            handoff_reason,
+            handoff_url,
+            handoff_agent_id,
+            last_action,
+            headed,
         }
     }
 
@@ -207,6 +488,130 @@ impl BrowserManager {
             return Ok(self.status().await);
         }
 
+        let desired_headed = self.inner.lock().expect("browser mutex poisoned").headed;
+        self.spawn_managed_chromium_locked(desired_headed, None, &[])
+            .await?;
+        Ok(self.status().await)
+    }
+
+    /// Switch managed Chromium between visible native headed mode (`headed = true`) and
+    /// background `--headless=new` mode (`headed = false`), preserving `--user-data-dir`,
+    /// `--remote-debugging-port`, and open non-blank tabs.
+    pub async fn set_headed_mode(&self, headed: bool) -> Result<BrowserStatus> {
+        let _guard = self.start_lock.lock().await;
+
+        let was_running = self.is_cdp_reachable().await;
+        let (current_headed, current_port, has_managed_child) = {
+            let mut guard = self.inner.lock().expect("browser mutex poisoned");
+            if let Some(child) = guard.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    guard.child = None;
+                }
+            }
+            (guard.headed, guard.cdp_port, guard.child.is_some())
+        };
+
+        if was_running && current_headed == headed {
+            return Ok(self.status().await);
+        }
+
+        let mut preserved_urls: Vec<String> = Vec::new();
+        let mut preserved_owners_by_url: HashMap<String, BrowserTabOwner> = HashMap::new();
+        let mut active_url: Option<String> = None;
+
+        if was_running {
+            if !has_managed_child {
+                return Err(anyhow!(
+                    "Cannot toggle headed mode on an externally managed Chromium CDP instance"
+                ));
+            }
+            let tabs = self.list_tabs().await;
+            let active_id = self
+                .inner
+                .lock()
+                .expect("browser mutex poisoned")
+                .active_target_id
+                .clone();
+            let owners_snapshot = self
+                .inner
+                .lock()
+                .expect("browser mutex poisoned")
+                .tab_owners
+                .clone();
+
+            for tab in &tabs {
+                let u = tab.url.trim();
+                let is_blank = u.is_empty()
+                    || u.eq_ignore_ascii_case("about:blank")
+                    || u.starts_with("chrome://newtab")
+                    || u.starts_with("edge://newtab");
+                if !is_blank {
+                    preserved_urls.push(u.to_string());
+                    if let Some(owner) = owners_snapshot.get(&tab.id) {
+                        preserved_owners_by_url.insert(u.to_string(), owner.clone());
+                    }
+                    if active_id.as_deref() == Some(tab.id.as_str()) {
+                        active_url = Some(u.to_string());
+                    }
+                }
+            }
+
+            self.kill_managed_child();
+
+            // Wait briefly for Chromium to release the CDP port and profile lock cleanly
+            for _ in 0..30 {
+                if is_port_free(current_port) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        let preferred_port = if was_running {
+            Some(current_port)
+        } else {
+            None
+        };
+
+        self.spawn_managed_chromium_locked(headed, preferred_port, &preserved_urls)
+            .await?;
+
+        // Re-associate preserved tab owners & active tab by URL best-effort
+        if !preserved_owners_by_url.is_empty() || active_url.is_some() {
+            let new_tabs = self.list_tabs().await;
+            let mut matched_active_id: Option<String> = None;
+            for tab in &new_tabs {
+                if let Some(owner) = preserved_owners_by_url.get(tab.url.trim()) {
+                    self.claim_tab_for_agent(
+                        &tab.id,
+                        owner.agent_id.clone(),
+                        owner.label.clone(),
+                        owner.mission_id.clone(),
+                    );
+                }
+                if matched_active_id.is_none()
+                    && active_url
+                        .as_deref()
+                        .map(|u| tab.url.trim() == u)
+                        .unwrap_or(false)
+                {
+                    matched_active_id = Some(tab.id.clone());
+                }
+            }
+            if let Some(tid) = matched_active_id {
+                let _ = self.activate_tab(&tid).await;
+            }
+        }
+
+        Ok(self.status().await)
+    }
+
+    async fn spawn_managed_chromium_locked(
+        &self,
+        headed: bool,
+        preferred_port: Option<u16>,
+        initial_urls: &[String],
+    ) -> Result<()> {
         // Clean up any stale previously managed child before spawning a new one
         self.kill_managed_child();
 
@@ -230,41 +635,56 @@ impl BrowserManager {
             s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
         };
 
-        // Pick a free local port so we never collide with VS Code / DevTools on 9222
-        let desired_port = std::env::var("JARVIS_CDP_PORT")
+        // Pick a free local port so we never collide with VS Code / DevTools on 9222.
+        // Prefer the previously used port (for seamless popout/headed restart) or JARVIS_CDP_PORT.
+        let env_port = std::env::var("JARVIS_CDP_PORT")
             .ok()
             .and_then(|v| v.trim().parse::<u16>().ok())
             .filter(|&p| p >= 1024);
-        let port = match desired_port {
+        let port = match preferred_port {
             Some(p) if is_port_free(p) => p,
-            _ => find_free_port(PREFERRED_CDP_PORT_START, PREFERRED_CDP_PORT_END)
-                .ok_or_else(|| anyhow!("No free local TCP port found for shared Chromium CDP"))?,
+            _ => match env_port {
+                Some(p) if is_port_free(p) => p,
+                _ => find_free_port(PREFERRED_CDP_PORT_START, PREFERRED_CDP_PORT_END)
+                    .ok_or_else(|| {
+                        anyhow!("No free local TCP port found for shared Chromium CDP")
+                    })?,
+            },
         };
 
+        let mut args: Vec<String> = Vec::with_capacity(16 + initial_urls.len());
+        if !headed {
+            args.push("--headless=new".to_string());
+        }
+        args.push(format!("--remote-debugging-port={port}"));
+        args.push("--remote-allow-origins=*".to_string());
+        args.push(format!("--user-data-dir={profile_str}"));
+        args.push(format!(
+            "--window-size={},{}",
+            DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT
+        ));
+        args.push("--no-first-run".to_string());
+        args.push("--no-default-browser-check".to_string());
+        args.push("--disable-blink-features=AutomationControlled".to_string());
+        args.push("--disable-background-timer-throttling".to_string());
+        args.push("--disable-backgrounding-occluded-windows".to_string());
+        args.push("--disable-renderer-backgrounding".to_string());
+        if initial_urls.is_empty() {
+            args.push("about:blank".to_string());
+        } else {
+            for url in initial_urls {
+                args.push(url.clone());
+            }
+        }
+
         let mut cmd = Command::new(&bin);
-        cmd.args([
-            "--headless=new",
-            &format!("--remote-debugging-port={port}"),
-            "--remote-allow-origins=*",
-            &format!("--user-data-dir={profile_str}"),
-            &format!(
-                "--window-size={},{}",
-                DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT
-            ),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "about:blank",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
         #[cfg(windows)]
-        {
+        if !headed {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -279,12 +699,14 @@ impl BrowserManager {
             guard.cdp_port = port;
             guard.child = Some(child);
             guard.binary = Some(bin.to_string_lossy().to_string());
+            guard.headed = headed;
         }
 
         info!(
             binary = %bin.display(),
             cdp = %self.cdp_endpoint(),
             profile = %profile_str,
+            headed = headed,
             "Launched shared CDP Chromium browser"
         );
 
@@ -293,7 +715,7 @@ impl BrowserManager {
             if self.is_cdp_reachable_on(port).await {
                 let tabs = self.list_tabs().await;
                 if !tabs.is_empty() {
-                    return Ok(self.status().await);
+                    return Ok(());
                 }
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -301,7 +723,7 @@ impl BrowserManager {
 
         if self.is_cdp_reachable_on(port).await {
             let _ = self.new_tab(Some("about:blank")).await;
-            return Ok(self.status().await);
+            return Ok(());
         }
 
         // Prevent zombie Chrome from holding a lock on data/chromium-profile
@@ -341,6 +763,11 @@ impl BrowserManager {
     pub async fn stop(&self) -> Result<()> {
         let _guard = self.start_lock.lock().await;
         self.kill_managed_child();
+        {
+            let mut guard = self.inner.lock().expect("browser mutex poisoned");
+            guard.headed = false;
+            guard.tab_owners.clear();
+        }
         info!("Stopped managed shared Chromium browser");
         Ok(())
     }
@@ -378,6 +805,9 @@ impl BrowserManager {
                 entry.url
             },
             ws_debugger_url: entry.ws_url,
+            owner_agent_id: None,
+            owner_label: None,
+            is_agent_tab: false,
         };
         {
             let mut guard = self.inner.lock().expect("browser mutex poisoned");
@@ -401,6 +831,7 @@ impl BrowserManager {
         if guard.active_target_id.as_deref() == Some(target_id) {
             guard.active_target_id = None;
         }
+        guard.tab_owners.remove(target_id);
         Ok(())
     }
 

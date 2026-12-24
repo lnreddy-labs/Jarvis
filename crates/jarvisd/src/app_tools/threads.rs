@@ -2,6 +2,7 @@ use super::{
     emit_ui_refresh, is_active_run_status, normalize_agent_mode, normalize_permission_mode,
     opt_bool, opt_str, opt_string_vec, opt_usize, spec, truncate_str, AppToolContext,
 };
+use crate::browser::ControlWaitOutcome;
 use crate::db::CreateThreadOptions;
 use crate::harness::HarnessCustomToolSpec;
 use crate::runtime::AgentRuntime;
@@ -13,6 +14,7 @@ use jarvis_core::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::warn;
 
 pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
@@ -161,6 +163,33 @@ pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
                     "mission_id": {
                         "type": "string",
                         "description": "Optional Mission ID this decision belongs to (auto-inferred from the current run/thread when omitted)."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_browser_request_handoff",
+            "Request Human Browser Handoff",
+            "Pause browser automation and hand control of the shared Chromium browser to the human user (for SSO login, MFA, CAPTCHA, or OS passkey prompts). Ensures the shared browser is running (opening/navigating `url` if provided), notifies the UI and Telegram (if relay is enabled), and waits cleanly until the user clicks Hand Back.",
+            json!({
+                "type": "object",
+                "required": ["reason"],
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Concise explanation of why human browser input is needed (e.g. 'Complete SSO login and MFA verification')."
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Optional URL to open or focus in the shared browser before handing control to the user."
+                    },
+                    "wait_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 900,
+                        "description": "Maximum seconds to wait for the user to click Hand Back (default 300, max 900)."
                     }
                 }
             }),
@@ -764,6 +793,151 @@ pub(crate) async fn tool_ask_user_choices(
             saved.options.len(),
             recommended_index + 1,
         ),
+    }))
+}
+
+pub(crate) async fn tool_browser_request_handoff(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let reason = opt_str(args, "reason")
+        .ok_or_else(|| anyhow!("`reason` is required and cannot be empty"))?
+        .to_string();
+    let requested_url = opt_str(args, "url").map(str::to_string);
+    let wait_secs = args
+        .get("wait_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(300)
+        .clamp(1, 900);
+
+    // Ensure shared CDP Chromium is running and open/focus requested URL when supplied.
+    let initial_status = rt.browser.ensure_running().await?;
+    if let Some(ref target_url) = requested_url {
+        if let Some(existing) = initial_status
+            .tabs
+            .iter()
+            .find(|t| t.url.trim() == target_url.trim())
+        {
+            let _ = rt.browser.activate_tab(&existing.id).await;
+        } else {
+            let _ = rt.browser.new_tab(Some(target_url)).await;
+        }
+    }
+
+    let pre_status = rt.browser.status().await;
+    let handoff_url = requested_url.clone().or_else(|| {
+        pre_status
+            .active_target_id
+            .as_deref()
+            .and_then(|aid| pre_status.tabs.iter().find(|t| t.id == aid))
+            .or_else(|| pre_status.tabs.first())
+            .map(|t| t.url.clone())
+            .filter(|u| !u.trim().is_empty())
+    });
+
+    rt.browser.take_over(
+        Some(reason.clone()),
+        handoff_url.clone(),
+        Some(ctx.thread_id.clone()),
+        Some(ctx.agent_id.clone()),
+    );
+
+    let status = rt.browser.status().await;
+    let _ = rt.bus.publish(BusEvent::new(
+        "browser.handoff_requested",
+        EventKind::CustomTopic,
+        Some(ctx.agent_id.clone()),
+        Some(ctx.thread_id.clone()),
+        Some(ctx.run_id.clone()),
+        ctx.correlation.clone(),
+        json!({
+            "reason": reason,
+            "url": handoff_url,
+            "agent_id": ctx.agent_id,
+            "thread_id": ctx.thread_id,
+            "run_id": ctx.run_id,
+            "control_owner": status.control_owner,
+            "headed": status.headed,
+            "status": status,
+        }),
+    ));
+
+    // Fire a concise non-blocking Telegram notification when Telegram relay is enabled.
+    let mut telegram_dispatched = false;
+    let notif = rt.notifications_config();
+    let tg_chat_id = notif.telegram_chat_id.trim().to_string();
+    let tg_env = notif.telegram_bot_token_env.trim();
+    if notif.enabled && notif.relay_enabled && !tg_chat_id.is_empty() && !tg_env.is_empty() {
+        if let Some(bot_token) = rt.secrets.get_non_placeholder(tg_env) {
+            telegram_dispatched = true;
+            let action_url = crate::notifications::build_action_url(
+                &notif.ui_base_url,
+                Some(ctx.thread_id.as_str()),
+                Some("browser"),
+            );
+            let agent_name = rt
+                .get_agent(&ctx.agent_id)
+                .map(|a| a.meta.name)
+                .unwrap_or_else(|_| {
+                    if ctx.agent_id == "jarvis" {
+                        "Jarvis".to_string()
+                    } else {
+                        ctx.agent_id.clone()
+                    }
+                });
+            let tg_reason = reason.clone();
+            let tg_url = handoff_url.clone();
+            tokio::spawn(async move {
+                if let Err(err) = crate::policy::relay::post_telegram_browser_handoff_alert(
+                    &bot_token,
+                    &tg_chat_id,
+                    &tg_reason,
+                    tg_url.as_deref(),
+                    Some(&agent_name),
+                    Some(&action_url),
+                )
+                .await
+                {
+                    warn!(
+                        error = %err,
+                        "Failed to post Telegram browser handoff alert"
+                    );
+                }
+            });
+        }
+    }
+
+    let wait_outcome = rt
+        .browser
+        .wait_for_agent_control(Duration::from_secs(wait_secs))
+        .await;
+
+    let post_status = rt.browser.status().await;
+    let active_url = post_status
+        .active_target_id
+        .as_deref()
+        .and_then(|aid| post_status.tabs.iter().find(|t| t.id == aid))
+        .or_else(|| post_status.tabs.first())
+        .map(|t| t.url.clone())
+        .filter(|u| !u.trim().is_empty())
+        .or(handoff_url);
+
+    let (handoff_status, note) = match wait_outcome {
+        ControlWaitOutcome::HandedBack(note) => ("handed_back", note),
+        ControlWaitOutcome::TimedOut => ("timeout", None),
+    };
+
+    Ok(json!({
+        "status": handoff_status,
+        "note": note,
+        "active_url": active_url,
+        "telegram_dispatched": telegram_dispatched,
+        "summary": if handoff_status == "handed_back" {
+            format!("User handed browser control back after `{}`", truncate_str(&reason, 80))
+        } else {
+            format!("Timed out after {}s waiting for browser hand back (`{}`)", wait_secs, truncate_str(&reason, 80))
+        },
     }))
 }
 

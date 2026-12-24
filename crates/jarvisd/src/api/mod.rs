@@ -407,6 +407,9 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/browser/status", get(browser::browser_status))
         .route("/api/browser/start", post(browser::browser_start))
         .route("/api/browser/stop", post(browser::browser_stop))
+        .route("/api/browser/takeover", post(browser::browser_takeover))
+        .route("/api/browser/handback", post(browser::browser_handback))
+        .route("/api/browser/popout", post(browser::browser_popout))
         .route(
             "/api/browser/tabs",
             get(browser::browser_tabs).post(browser::browser_new_tab),
@@ -414,6 +417,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route(
             "/api/browser/tabs/:id/activate",
             post(browser::browser_activate_tab),
+        )
+        .route(
+            "/api/browser/tabs/:id/owner",
+            post(browser::browser_set_tab_owner),
         )
         .route("/api/browser/tabs/:id", delete(browser::browser_close_tab))
         .route("/ws/browser/:id", get(browser::ws_browser_handler))

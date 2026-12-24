@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
-import type { BrowserStatus, ImageAttachment } from "../types/jarvis";
+import { emitToast } from "../lib/toast";
+import { browserActions, useBrowserStore } from "../state/browserStore";
+import type { ImageAttachment } from "../types/jarvis";
+import "./LiveBrowserPanel.css";
 
-interface LiveBrowserPanelProps {
+export interface LiveBrowserPanelProps {
   capturedScreenshots: ImageAttachment[];
   onSendToChat: (prompt: string) => void;
+  onAttachScreenshotToChat?: (attachment: ImageAttachment, prompt?: string) => void;
   onOpenLightbox: (shot: ImageAttachment) => void;
   isMaximized?: boolean;
+  onToggleMaximize?: () => void;
+  onClose?: () => void;
 }
 
 type ViewportPresetId = "fit" | "desktop" | "wide" | "tablet" | "mobile" | "custom";
@@ -23,11 +29,11 @@ interface ViewportPreset {
 
 const VIEWPORT_PRESETS: ViewportPreset[] = [
   { id: "fit", label: "Fit Panel (Responsive)", shortLabel: "Fit", width: 0, height: 0, mobile: false, dpr: 1 },
-  { id: "desktop", label: "Desktop · 1280×800", shortLabel: "1280×800", width: 1280, height: 800, mobile: false, dpr: 1 },
-  { id: "wide", label: "Wide · 1440×900", shortLabel: "1440×900", width: 1440, height: 900, mobile: false, dpr: 1 },
-  { id: "tablet", label: "Tablet · 768×1024", shortLabel: "Tablet", width: 768, height: 1024, mobile: true, dpr: 2 },
-  { id: "mobile", label: "Mobile · 390×844", shortLabel: "Mobile", width: 390, height: 844, mobile: true, dpr: 2 },
-  { id: "custom", label: "Custom Size…", shortLabel: "Custom", width: 1024, height: 768, mobile: false, dpr: 1 },
+  { id: "desktop", label: "Desktop 1280×800", shortLabel: "1280×800", width: 1280, height: 800, mobile: false, dpr: 1 },
+  { id: "wide", label: "Wide 1440×900", shortLabel: "1440×900", width: 1440, height: 900, mobile: false, dpr: 1 },
+  { id: "tablet", label: "Tablet 768×1024", shortLabel: "Tablet", width: 768, height: 1024, mobile: true, dpr: 2 },
+  { id: "mobile", label: "Mobile 390×844", shortLabel: "Mobile", width: 390, height: 844, mobile: true, dpr: 2 },
+  { id: "custom", label: "Custom", shortLabel: "Custom", width: 1024, height: 768, mobile: false, dpr: 1 },
 ];
 
 interface InspectedElement {
@@ -109,6 +115,12 @@ function shortUrlPath(raw: string): string {
   }
 }
 
+function formatAgentName(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "jarvis") return "Jarvis";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
 const SPECIAL_KEY_CODES: Record<string, number> = {
   Backspace: 8,
   Tab: 9,
@@ -133,17 +145,39 @@ function getFitDeviceScaleFactor(): number {
 export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   capturedScreenshots,
   onSendToChat,
+  onAttachScreenshotToChat,
   onOpenLightbox,
   isMaximized = false,
+  onToggleMaximize,
+  onClose,
 }) => {
-  const [status, setStatus] = useState<BrowserStatus | null>(null);
+  // Shared reactive browser state from browserStore
+  const status = useBrowserStore((s) => s.status);
+  const controlOwner = useBrowserStore((s) => s.controlOwner);
+  const isAgentBrowsing = useBrowserStore((s) => s.isAgentBrowsing);
+  const liveActionLabel = useBrowserStore((s) => s.liveActionLabel);
+  const liveActionAgent = useBrowserStore((s) => s.liveActionAgent);
+  const handoffReason = useBrowserStore((s) => s.handoffReason);
+  const autoOpenOnAgentBrowse = useBrowserStore((s) => s.autoOpenOnAgentBrowse);
+  const controlBusy = useBrowserStore((s) => s.controlBusy);
+  const popoutBusy = useBrowserStore((s) => s.popoutBusy);
+
+  const isAgentActivelyDriving = Boolean(status?.running && controlOwner === "agent" && isAgentBrowsing);
+  const isHumanInControl = Boolean(status?.running && controlOwner === "human");
+
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState("");
+  const [emptyUrlInput, setEmptyUrlInput] = useState("");
   const [urlFocused, setUrlFocused] = useState(false);
   const urlFocusedRef = useRef(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedFlag, setCopiedFlag] = useState<"url" | "selector" | null>(null);
+
+  // Handoff note + driving protection prompt + overflow menu
+  const [handoffNote, setHandoffNote] = useState("");
+  const [showDrivingPrompt, setShowDrivingPrompt] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   // Live screencast & viewport emulation state
   const [wsState, setWsState] = useState<"idle" | "connecting" | "live" | "error">("idle");
@@ -178,6 +212,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const menuWrapRef = useRef<HTMLDivElement>(null);
   const lastMoveSentRef = useRef<number>(0);
   const lastInspectSentRef = useRef<number>(0);
   const lastFitSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -185,8 +220,19 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const lastManualTabSwitchAtRef = useRef<number>(0);
   const lastServerTargetIdRef = useRef<string | null>(null);
   const pasteHandledAtRef = useRef<number>(0);
+  const drivingPromptTimerRef = useRef<number | null>(null);
+  const snapIntentRef = useRef<"chat" | "lightbox">("chat");
   const presetIdRef = useRef<ViewportPresetId>(presetId);
   presetIdRef.current = presetId;
+
+  const isAgentDrivingRef = useRef(isAgentActivelyDriving);
+  isAgentDrivingRef.current = isAgentActivelyDriving;
+
+  const onAttachScreenshotRef = useRef(onAttachScreenshotToChat);
+  onAttachScreenshotRef.current = onAttachScreenshotToChat;
+
+  const viewportDimsRef = useRef(viewportDims);
+  viewportDimsRef.current = viewportDims;
 
   const allCaptures = useMemo(
     () => [...localSnapshots, ...capturedScreenshots],
@@ -196,6 +242,40 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   useEffect(() => {
     urlFocusedRef.current = urlFocused;
   }, [urlFocused]);
+
+  // Dismiss driving protection prompt automatically once human takes control or agent stops browsing
+  useEffect(() => {
+    if (!isAgentActivelyDriving && showDrivingPrompt) {
+      setShowDrivingPrompt(false);
+    }
+  }, [isAgentActivelyDriving, showDrivingPrompt]);
+
+  useEffect(() => {
+    return () => {
+      if (drivingPromptTimerRef.current !== null) {
+        window.clearTimeout(drivingPromptTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Close overflow menu on outside click or Escape
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [menuOpen]);
 
   const sendWs = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -247,49 +327,46 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     [customH, customW, sendWs]
   );
 
-  // Keep latest applyViewportToCdp in a ref for ws.onopen
   const applyViewportRef = useRef<() => void>(() => {});
   useEffect(() => {
     applyViewportRef.current = () => applyViewportToCdp(presetId, rotated, customW, customH);
   }, [applyViewportToCdp, presetId, rotated, customW, customH]);
 
   const refreshStatus = useCallback(async () => {
-    try {
-      const s = await jarvisClient.getBrowserStatus();
-      setStatus(s);
-      const serverTarget = s.active_target_id ?? null;
-      const prevServerTarget = lastServerTargetIdRef.current;
-      lastServerTargetIdRef.current = serverTarget;
-      const recentlySwitchedManually = Date.now() - lastManualTabSwitchAtRef.current < 3500;
-
-      setActiveTabId((prev) => {
-        if (!s.running || s.tabs.length === 0) return null;
-        const serverTargetValid = Boolean(serverTarget && s.tabs.some((t) => t.id === serverTarget));
-        // Auto-follow when backend active_target_id changes (e.g. agent opens/switches tab in Playwright)
-        if (
-          serverTargetValid &&
-          serverTarget &&
-          serverTarget !== prev &&
-          serverTarget !== prevServerTarget &&
-          !recentlySwitchedManually
-        ) {
-          return serverTarget;
-        }
-        if (prev && s.tabs.some((t) => t.id === prev)) return prev;
-        return (serverTargetValid ? serverTarget : null) ?? s.tabs[0]?.id ?? null;
-      });
-    } catch {
-      // ignore transient errors
-    }
+    await browserActions.refreshStatus();
   }, []);
 
+  // Initial status fetch on mount (ongoing polling is managed centrally by browserStore)
   useEffect(() => {
     void refreshStatus();
-    const timer = window.setInterval(() => {
-      void refreshStatus();
-    }, 3000);
-    return () => window.clearInterval(timer);
   }, [refreshStatus]);
+
+  // Synchronize activeTabId whenever browserStore.status updates (handles agent tab switches, popout restarts, handoffs)
+  useEffect(() => {
+    if (!status || !status.running || status.tabs.length === 0) {
+      setActiveTabId(null);
+      return;
+    }
+    const serverTarget = status.active_target_id ?? null;
+    const prevServerTarget = lastServerTargetIdRef.current;
+    lastServerTargetIdRef.current = serverTarget;
+    const recentlySwitchedManually = Date.now() - lastManualTabSwitchAtRef.current < 3500;
+
+    setActiveTabId((prev) => {
+      const serverTargetValid = Boolean(serverTarget && status.tabs.some((t) => t.id === serverTarget));
+      if (
+        serverTargetValid &&
+        serverTarget &&
+        serverTarget !== prev &&
+        serverTarget !== prevServerTarget &&
+        !recentlySwitchedManually
+      ) {
+        return serverTarget;
+      }
+      if (prev && status.tabs.some((t) => t.id === prev)) return prev;
+      return (serverTargetValid ? serverTarget : null) ?? status.tabs[0]?.id ?? null;
+    });
+  }, [status]);
 
   const activeTab = status?.tabs.find((t) => t.id === activeTabId) ?? null;
   useEffect(() => {
@@ -299,7 +376,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   }, [activeTab?.url, urlFocused]);
 
-  // Auto-Fit ResizeObserver when presetId === "fit" (also re-syncs on wsState === "live" and isMaximized toggle)
+  // Auto-Fit ResizeObserver when presetId === "fit"
   useEffect(() => {
     if (presetId !== "fit" || wsState !== "live") return;
     const el = viewportRef.current;
@@ -327,7 +404,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       }, delayMs);
     };
 
-    // Immediate sync right after WebSocket connects or maximize state toggles
     lastFitSizeRef.current = { w: 0, h: 0 };
     scheduleFit(70, true);
 
@@ -367,7 +443,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
     ws.onopen = () => {
       setWsState("live");
-      // For fixed presets, apply viewport immediately upon attaching (fit preset syncs in the live effect above)
       if (presetIdRef.current !== "fit") {
         window.setTimeout(() => applyViewportRef.current(), 80);
       }
@@ -408,14 +483,27 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             setHoverElement(elem);
           }
         } else if (type === "snapshot" && typeof msg.data === "string") {
+          const dims = viewportDimsRef.current;
           const snap: ImageAttachment = {
             id: `snap_${Date.now()}`,
             mime_type: "image/png",
             data_url: `data:image/png;base64,${msg.data}`,
-            label: `${activeTabUrlRef.current || "Browser"} (${msg.width ?? viewportDims.width}×${msg.height ?? viewportDims.height})`,
+            label: `${activeTabUrlRef.current || "Browser"} (${msg.width ?? dims.width}×${msg.height ?? dims.height})`,
           };
           setLocalSnapshots((prev) => [snap, ...prev].slice(0, 20));
-          onOpenLightbox(snap);
+          if (snapIntentRef.current === "chat") {
+            if (onAttachScreenshotRef.current) {
+              onAttachScreenshotRef.current(snap);
+            } else {
+              browserActions.stageScreenshotForChat(snap);
+            }
+            emitToast({
+              kind: "ok",
+              title: "Screenshot attached to Chat",
+            });
+          } else {
+            onOpenLightbox(snap);
+          }
         } else if (type === "console") {
           const level = (msg.level as ConsoleEntry["level"]) || "log";
           const entry: ConsoleEntry = {
@@ -526,7 +614,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setError(null);
     try {
       const s = await jarvisClient.startSharedBrowser();
-      setStatus(s);
+      browserActions.setStatus(s);
       let targetId = s.active_target_id ?? s.tabs[0]?.id ?? null;
       if (initialUrl) {
         const cleanUrl = normalizeUrl(initialUrl);
@@ -541,6 +629,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       }
       lastServerTargetIdRef.current = targetId;
       setActiveTabId(targetId);
+      setEmptyUrlInput("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -549,19 +638,21 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleStopBrowser = async () => {
+    setMenuOpen(false);
     try {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
       const s = await jarvisClient.stopSharedBrowser();
-      setStatus(s);
+      browserActions.setStatus(s);
       setActiveTabId(null);
       setFrameSrc(null);
       setWsState("idle");
       setPickMode(false);
       setHoverElement(null);
       setPickedElement(null);
+      setDrawerTab("none");
       setConsoleLogs([]);
       setNetworkEntries([]);
     } catch (err) {
@@ -610,7 +701,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setHoverElement(null);
     setPickedElement(null);
     try {
-      await jarvisClient.activateBrowserTab(id);
+      const s = await jarvisClient.activateBrowserTab(id);
+      browserActions.setStatus(s);
     } catch {
       // ignore
     }
@@ -621,7 +713,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     try {
       lastManualTabSwitchAtRef.current = Date.now();
       const s = await jarvisClient.closeBrowserTab(id);
-      setStatus(s);
+      browserActions.setStatus(s);
       if (activeTabId === id) {
         const nextId = s.active_target_id ?? s.tabs[0]?.id ?? null;
         lastServerTargetIdRef.current = nextId;
@@ -631,6 +723,29 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     } catch {
       // ignore
     }
+  };
+
+  const handleTakeControl = async () => {
+    setShowDrivingPrompt(false);
+    await browserActions.takeControl(undefined, {
+      url: activeTab?.url && activeTab.url !== "about:blank" ? activeTab.url : undefined,
+    });
+    viewportRef.current?.focus();
+  };
+
+  const handleHandBackSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const note = handoffNote.trim();
+    const res = await browserActions.handBack(note || undefined);
+    if (res) {
+      setHandoffNote("");
+    }
+  };
+
+  const handleSnapToChat = () => {
+    if (wsState !== "live") return;
+    snapIntentRef.current = "chat";
+    sendWs({ type: "snapshot" });
   };
 
   const handlePresetChange = (nextId: ViewportPresetId) => {
@@ -662,10 +777,24 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (!text) return;
     void navigator.clipboard.writeText(text);
     setCopiedFlag(kind);
+    if (kind === "url") {
+      emitToast({ kind: "ok", title: "URL copied to clipboard" });
+    }
     window.setTimeout(() => setCopiedFlag((c) => (c === kind ? null : c)), 1400);
   };
 
-  // Compute the actual rendered frame rectangle inside <img> (accounting for object-fit: contain)
+  const triggerDrivingPrompt = useCallback(() => {
+    setShowDrivingPrompt(true);
+    if (drivingPromptTimerRef.current !== null) {
+      window.clearTimeout(drivingPromptTimerRef.current);
+    }
+    drivingPromptTimerRef.current = window.setTimeout(() => {
+      drivingPromptTimerRef.current = null;
+      setShowDrivingPrompt(false);
+    }, 5000);
+  }, []);
+
+  // Compute actual rendered frame rectangle inside <img> (accounting for object-fit: contain)
   const getRenderedImageRect = useCallback(() => {
     const img = imgRef.current;
     if (!img) return null;
@@ -701,7 +830,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     };
   }, [viewportDims.width, viewportDims.height]);
 
-  // Map mouse pointer position on the scaled <img> directly to exact CDP viewport coordinates
   const mapCoords = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
       const rect = getRenderedImageRect();
@@ -725,6 +853,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     const el = viewportRef.current;
     if (!el || !status?.running) return;
     const onNativeWheel = (e: WheelEvent) => {
+      if (isAgentDrivingRef.current) return;
       const pt = mapCoordsRef.current(e.clientX, e.clientY);
       if (!pt) return;
       e.preventDefault();
@@ -764,6 +893,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       return;
     }
 
+    // Agent-Driving Protection: gently prompt instead of silently fighting Playwright clicks
+    if (isAgentActivelyDriving) {
+      triggerDrivingPrompt();
+      return;
+    }
+
     viewportRef.current?.focus();
     sendWs({
       type: "mouse",
@@ -778,7 +913,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const handleMouseUp = (e: React.MouseEvent<HTMLImageElement>) => {
     e.preventDefault();
-    if (pickMode) return;
+    if (pickMode || isAgentActivelyDriving) return;
     const pt = mapCoords(e.clientX, e.clientY);
     if (!pt) return;
     sendWs({
@@ -804,6 +939,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       return;
     }
 
+    if (isAgentActivelyDriving) return;
+
     if (now - lastMoveSentRef.current < 36) return;
     lastMoveSentRef.current = now;
     sendWs({
@@ -818,6 +955,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (isAgentActivelyDriving) return;
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const text = e.clipboardData?.getData("text/plain") ?? "";
     if (!text) return;
@@ -832,17 +970,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setHoverElement(null);
       return;
     }
-    // Let global panel toggle/maximize shortcuts (Ctrl+\, Ctrl+Shift+\) pass through
+    // Let global panel/browser shortcuts (Ctrl+\, Ctrl+Shift+\, Ctrl+Shift+B) pass through
     if (
       (e.ctrlKey || e.metaKey) &&
-      (e.code === "Backslash" || e.key === "\\" || e.key === "|")
+      (e.code === "Backslash" ||
+        e.key === "\\" ||
+        e.key === "|" ||
+        (e.shiftKey && e.key.toLowerCase() === "b"))
     ) {
       return;
     }
+    if (isAgentActivelyDriving) return;
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const modifiers = computeModifiers(e);
 
-    // Allow native onPaste to fire on Ctrl+V / Cmd+V, with Clipboard API fallback if paste doesn't trigger
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
       const triggeredAt = performance.now();
       window.setTimeout(() => {
@@ -853,7 +994,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             if (txt) sendWs({ type: "text", text: txt });
           })
           .catch(() => {
-            // ignore permission denial when native paste already handled or unavailable
+            // ignore permission denial
           });
       }, 45);
       return;
@@ -881,6 +1022,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isAgentActivelyDriving) return;
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const vk = SPECIAL_KEY_CODES[e.key] ?? e.keyCode ?? 0;
     if (vk > 0) {
@@ -924,20 +1066,21 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const errorCount = consoleLogs.filter((l) => l.level === "error").length;
   const warnCount = consoleLogs.filter((l) => l.level === "warn").length;
   const failedNetCount = networkEntries.filter((n) => n.failed).length;
+  const hasMenuErrorDot = errorCount > 0 || failedNetCount > 0;
+  const hasMenuWarnDot = !hasMenuErrorDot && warnCount > 0;
 
   const filteredConsole = useMemo(() => {
     if (consoleFilter === "error") return consoleLogs.filter((l) => l.level === "error");
-    if (consoleFilter === "warn")
+    if (consoleFilter === "warn") {
       return consoleLogs.filter((l) => l.level === "warn" || l.level === "error");
+    }
     return consoleLogs;
   }, [consoleLogs, consoleFilter]);
 
   const filteredNetwork = useMemo(() => {
     if (networkFilter === "failed") return networkEntries.filter((n) => n.failed);
     if (networkFilter === "xhr") {
-      return networkEntries.filter((n) =>
-        ["XHR", "Fetch"].includes(n.resourceType)
-      );
+      return networkEntries.filter((n) => ["XHR", "Fetch"].includes(n.resourceType));
     }
     return networkEntries;
   }, [networkEntries, networkFilter]);
@@ -995,22 +1138,35 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     );
   };
 
+  const activeDriverName = formatAgentName(liveActionAgent);
+  const hudLabel = liveActionLabel?.trim() || "Browsing…";
+
   return (
-    <div className="rp-body rp-browser-wrap">
-      {/* Row 1: Compact Tab Strip + Live Status Dot */}
-      {status?.running && status.tabs.length > 0 && (
-        <div className="lb-tab-strip">
-          <div className="rp-btabs" role="tablist" aria-label="Shared browser tabs">
+    <div className="lb-panel">
+      {/* Row 1: Compact Tab Strip + Live Control State Pill */}
+      {status?.running && (
+        <div className="lb-calm-tabstrip">
+          <div className="lb-tabs-scroll" role="tablist" aria-label="Shared browser tabs">
             {status.tabs.map((tab) => {
               const isSel = tab.id === activeTabId;
+              const isAgentTab = Boolean(tab.is_agent_tab);
+              const ownerTooltip = tab.owner_label || tab.owner_agent_id;
+              const tabTitle = [
+                isAgentTab && ownerTooltip ? `Agent tab · ${ownerTooltip}` : isAgentTab ? "Agent tab" : "",
+                tab.title || "New Tab",
+                tab.url,
+              ]
+                .filter(Boolean)
+                .join("\n");
+
               return (
                 <div
                   key={tab.id}
                   role="tab"
                   tabIndex={0}
                   aria-selected={isSel}
-                  className={`rp-btab ${isSel ? "active" : ""}`}
-                  title={`${tab.title}\n${tab.url}`}
+                  className={`lb-tab ${isSel ? "active" : ""} ${isAgentTab ? "is-agent-tab" : ""}`}
+                  title={tabTitle}
                   onClick={() => void handleSelectTab(tab.id)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -1019,9 +1175,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                     }
                   }}
                 >
-                  <span className="lb-tab-favicon" aria-hidden="true">
+                  <span className="lb-tab-icon" aria-hidden="true">
                     {isSel ? (
-                      <span className={`rp-btab-dot ${wsState === "live" ? "on" : ""}`} />
+                      <span className={`lb-dot ${wsState === "live" ? "live" : ""}`} />
                     ) : (
                       <svg
                         width="11"
@@ -1036,13 +1192,25 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                       </svg>
                     )}
                   </span>
-                  <span className="truncate">{tab.title || "New Tab"}</span>
+
+                  <span className="lb-tab-title">{tab.title || "New Tab"}</span>
+
+                  {isAgentTab && (
+                    <span
+                      className="lb-agent-pill"
+                      title={ownerTooltip ? `Owned by ${ownerTooltip}` : "Background agent tab"}
+                    >
+                      <span className="lb-agent-pill-dot" />
+                      <span>Agent</span>
+                    </span>
+                  )}
+
                   {status.tabs.length > 1 && (
                     <button
                       type="button"
-                      className="rp-btab-close"
+                      className="lb-tab-close"
                       title="Close tab"
-                      aria-label={`Close ${tab.title}`}
+                      aria-label={`Close ${tab.title || "tab"}`}
                       onClick={(e) => void handleCloseTab(tab.id, e)}
                     >
                       ×
@@ -1053,7 +1221,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             })}
             <button
               type="button"
-              className="rp-btab-add"
+              className="lb-tab-new"
               title="Open new browser tab"
               aria-label="New tab"
               onClick={() => void handleNewTab()}
@@ -1061,73 +1229,118 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               +
             </button>
           </div>
-          <span
-            className={`lb-live-badge ${wsState === "live" ? "live" : ""}`}
-            title={`Shared Chromium CDP · ${viewportDims.width}×${viewportDims.height}`}
-          >
-            <span className={`rp-btab-dot ${wsState === "live" ? "on" : ""}`} />
-            <span>{wsState === "live" ? "Live" : wsState === "connecting" ? "Sync" : "Idle"}</span>
-          </span>
+
+          <div className="lb-control-cluster">
+            {status.headed && (
+              <span className="lb-state-pill is-headed" title="Native Chromium window is open">
+                Native
+              </span>
+            )}
+
+            {isHumanInControl ? (
+              <span className="lb-state-pill is-human" title="You are currently driving the browser">
+                <span className="lb-dot warn" />
+                <span>In Control</span>
+              </span>
+            ) : isAgentActivelyDriving ? (
+              <>
+                <span
+                  className="lb-state-pill is-driving"
+                  title={`${activeDriverName} is actively driving · ${hudLabel}`}
+                >
+                  <span className="lb-dot pulsing" />
+                  <span>Agent Driving</span>
+                </span>
+                <button
+                  type="button"
+                  className="lb-take-btn"
+                  disabled={controlBusy}
+                  onClick={() => void handleTakeControl()}
+                >
+                  Take Control
+                </button>
+              </>
+            ) : (
+              <>
+                <span
+                  className="lb-state-pill is-live"
+                  title={`Shared Chromium · ${viewportDims.width}×${viewportDims.height}`}
+                >
+                  <span className={`lb-dot ${wsState === "live" ? "live" : ""}`} />
+                  <span>{wsState === "live" ? "Live" : wsState === "connecting" ? "Sync" : "Idle"}</span>
+                </span>
+                <button
+                  type="button"
+                  className="lb-take-btn"
+                  disabled={controlBusy}
+                  title="Pause agent browsing and take exclusive control"
+                  onClick={() => void handleTakeControl()}
+                >
+                  Take Control
+                </button>
+              </>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Row 2: Unified OmniBar (Nav + URL + Viewport Preset + Pick + Snapshot + Copy URL) */}
-      <form className="lb-omnibar" onSubmit={(e) => void handleNavigateSubmit(e)}>
-        <div className="lb-nav-group">
+      {/* Row 2: Minimal Calm OmniBar (5 Essentials: Nav, URL, Snap, ⋯ Menu, Max/Close) */}
+      <form className="lb-calm-omnibar" onSubmit={(e) => void handleNavigateSubmit(e)}>
+        <div className="lb-nav-btns">
           <button
             type="button"
-            className="lb-icon-btn"
+            className="lb-btn-icon"
             title="Back"
             aria-label="Back"
             disabled={wsState !== "live"}
             onClick={() => sendWs({ type: "back" })}
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <polyline points="15 18 9 12 15 6" />
             </svg>
           </button>
           <button
             type="button"
-            className="lb-icon-btn"
+            className="lb-btn-icon"
             title="Forward"
             aria-label="Forward"
             disabled={wsState !== "live"}
             onClick={() => sendWs({ type: "forward" })}
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <polyline points="9 18 15 12 9 6" />
             </svg>
           </button>
           <button
             type="button"
-            className="lb-icon-btn"
-            title="Reload page"
+            className="lb-btn-icon"
+            title="Reload"
             aria-label="Reload page"
             disabled={wsState !== "live"}
             onClick={() => sendWs({ type: "reload" })}
           >
-            <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <polyline points="23 4 23 10 17 10" />
               <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
             </svg>
           </button>
         </div>
 
-        <div className={`lb-url-wrap ${isUrlDirty ? "has-go" : ""}`}>
+        <div className={`lb-url-box ${isUrlDirty ? "has-go" : ""}`}>
           <input
             type="text"
-            className="rp-url-input"
+            className="lb-url-input"
             value={urlInput}
             onFocus={() => setUrlFocused(true)}
             onBlur={() => setUrlFocused(false)}
             onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="Enter URL (GitHub, Jira, SSO, localhost...)"
-            aria-label="Shared browser URL"
+            placeholder="Enter URL (auto-launches browser)…"
+            aria-label="Browser URL"
           />
           {isUrlDirty && (
             <button
               type="submit"
-              className="lb-url-go-btn"
+              className="lb-url-go"
               title="Navigate (Enter)"
               aria-label="Navigate to URL"
               disabled={starting}
@@ -1140,180 +1353,473 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           )}
         </div>
 
-        {status?.running && (
-          <div className="lb-omni-controls">
-            <select
-              className="lb-vp-select"
-              value={presetId}
-              aria-label="Browser viewport preset"
-              title={`Viewport: ${viewportDims.width}×${viewportDims.height}${isMobileEmulated ? " · Touch" : ""}`}
-              disabled={wsState !== "live"}
-              onChange={(e) => handlePresetChange(e.target.value as ViewportPresetId)}
-            >
-              {VIEWPORT_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.shortLabel}
-                </option>
-              ))}
-            </select>
+        <div className="lb-omni-actions">
+          <button
+            type="button"
+            className="lb-snap-btn"
+            title="Capture screenshot and attach directly to Chat"
+            aria-label="Snap screenshot to Chat"
+            disabled={wsState !== "live"}
+            onClick={handleSnapToChat}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+              <circle cx="12" cy="13" r="4" />
+            </svg>
+            <span>Snap</span>
+          </button>
 
-            {presetId !== "fit" && (
-              <button
-                type="button"
-                className={`lb-icon-btn ${rotated ? "active-subtle" : ""}`}
-                title="Rotate orientation (Portrait / Landscape)"
-                aria-label="Rotate viewport orientation"
-                disabled={wsState !== "live"}
-                onClick={handleRotate}
-              >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <rect x="6" y="3" width="12" height="18" rx="2" />
-                  <path d="M2 12h2M20 12h2" />
-                </svg>
-              </button>
+          {/* ⋯ Power Overflow Menu */}
+          <div className="lb-menu-wrap" ref={menuWrapRef}>
+            <button
+              type="button"
+              className={`lb-btn-icon ${menuOpen ? "is-open" : ""} ${pickMode ? "is-accent" : ""}`}
+              title="Browser tools & settings"
+              aria-label="Browser tools menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((o) => !o)}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="5" cy="12" r="1.8" />
+                <circle cx="12" cy="12" r="1.8" />
+                <circle cx="19" cy="12" r="1.8" />
+              </svg>
+              {hasMenuErrorDot && <span className="lb-badge-dot" />}
+              {hasMenuWarnDot && <span className="lb-badge-dot warn" />}
+            </button>
+
+            {menuOpen && (
+              <div className="lb-overflow-menu" role="menu">
+                {/* Auto-open toggle */}
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={autoOpenOnAgentBrowse}
+                  className="lb-menu-item"
+                  onClick={() => browserActions.setAutoOpen(!autoOpenOnAgentBrowse)}
+                >
+                  <span className="lb-menu-item-left">
+                    <span className="lb-menu-item-icon">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <line x1="14" y1="4" x2="14" y2="20" />
+                      </svg>
+                    </span>
+                    <span>Auto-open when Jarvis browses</span>
+                  </span>
+                  <span className={`lb-toggle-track ${autoOpenOnAgentBrowse ? "on" : ""}`}>
+                    <span className="lb-toggle-thumb" />
+                  </span>
+                </button>
+
+                {/* Pick Element → Ask Jarvis */}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`lb-menu-item ${pickMode ? "is-active" : ""}`}
+                  disabled={wsState !== "live"}
+                  onClick={() => {
+                    setPickMode((prev) => {
+                      if (prev) setHoverElement(null);
+                      else setPickedElement(null);
+                      return !prev;
+                    });
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span className="lb-menu-item-left">
+                    <span className="lb-menu-item-icon">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <circle cx="12" cy="12" r="8" />
+                        <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+                      </svg>
+                    </span>
+                    <span>Pick Element → Ask Jarvis</span>
+                  </span>
+                  {pickMode && <span className="lb-menu-item-right">Active</span>}
+                </button>
+
+                <div className="lb-menu-sep" />
+
+                {/* Viewport inline selector */}
+                <div className="lb-menu-section-label">Viewport</div>
+                <div className="lb-menu-viewport-block">
+                  <div className="lb-vp-pills">
+                    {VIEWPORT_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`lb-vp-pill ${presetId === p.id ? "active" : ""}`}
+                        disabled={wsState !== "live"}
+                        onClick={() => handlePresetChange(p.id)}
+                      >
+                        {p.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+
+                  {status?.running && (
+                    <div className="lb-vp-extra-row">
+                      <span className="lb-vp-dim-label">
+                        {viewportDims.width}×{viewportDims.height}
+                        {isMobileEmulated ? " · Touch" : ""}
+                      </span>
+
+                      {presetId === "custom" ? (
+                        <div className="lb-vp-custom-inputs">
+                          <input
+                            type="number"
+                            min={280}
+                            max={2560}
+                            value={customW}
+                            onChange={(e) => setCustomW(e.target.value)}
+                            onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                applyViewportToCdp("custom", false, customW, customH);
+                              }
+                            }}
+                            aria-label="Custom width"
+                          />
+                          <span>×</span>
+                          <input
+                            type="number"
+                            min={280}
+                            max={2000}
+                            value={customH}
+                            onChange={(e) => setCustomH(e.target.value)}
+                            onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                applyViewportToCdp("custom", false, customW, customH);
+                              }
+                            }}
+                            aria-label="Custom height"
+                          />
+                        </div>
+                      ) : presetId !== "fit" ? (
+                        <button
+                          type="button"
+                          className={`lb-vp-pill ${rotated ? "active" : ""}`}
+                          disabled={wsState !== "live"}
+                          onClick={handleRotate}
+                        >
+                          Rotate
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+
+                <div className="lb-menu-sep" />
+
+                {/* DevTools Drawer */}
+                <div className="lb-menu-section-label">DevTools Drawer</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`lb-menu-item ${drawerTab === "console" ? "is-active" : ""}`}
+                  disabled={!status?.running}
+                  onClick={() => {
+                    setDrawerTab((t) => (t === "console" ? "none" : "console"));
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span className="lb-menu-item-left">
+                    <span className="lb-menu-item-icon">
+                      <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <polyline points="4 17 10 11 4 5" />
+                        <line x1="12" y1="19" x2="20" y2="19" />
+                      </svg>
+                    </span>
+                    <span>Console</span>
+                  </span>
+                  <span className="lb-menu-item-right">
+                    {errorCount > 0 ? (
+                      <span className="lb-count-badge err">{errorCount}</span>
+                    ) : warnCount > 0 ? (
+                      <span className="lb-count-badge warn">{warnCount}</span>
+                    ) : consoleLogs.length > 0 ? (
+                      <span className="lb-count-badge">{consoleLogs.length}</span>
+                    ) : null}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`lb-menu-item ${drawerTab === "network" ? "is-active" : ""}`}
+                  disabled={!status?.running}
+                  onClick={() => {
+                    setDrawerTab((t) => (t === "network" ? "none" : "network"));
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span className="lb-menu-item-left">
+                    <span className="lb-menu-item-icon">
+                      <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M5 12h14M12 5l7 7-7 7" />
+                      </svg>
+                    </span>
+                    <span>Network</span>
+                  </span>
+                  <span className="lb-menu-item-right">
+                    {failedNetCount > 0 ? (
+                      <span className="lb-count-badge err">{failedNetCount}</span>
+                    ) : networkEntries.length > 0 ? (
+                      <span className="lb-count-badge">{networkEntries.length}</span>
+                    ) : null}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`lb-menu-item ${drawerTab === "captures" ? "is-active" : ""}`}
+                  disabled={!status?.running}
+                  onClick={() => {
+                    setDrawerTab((t) => (t === "captures" ? "none" : "captures"));
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span className="lb-menu-item-left">
+                    <span className="lb-menu-item-icon">
+                      <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <rect x="3" y="3" width="18" height="18" rx="2" />
+                        <circle cx="8.5" cy="8.5" r="1.5" />
+                        <polyline points="21 15 16 10 5 21" />
+                      </svg>
+                    </span>
+                    <span>Captures</span>
+                  </span>
+                  <span className="lb-menu-item-right">
+                    {allCaptures.length > 0 && (
+                      <span className="lb-count-badge">{allCaptures.length}</span>
+                    )}
+                  </span>
+                </button>
+
+                <div className="lb-menu-sep" />
+
+                {/* Native Pop-Out / Return to Background */}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="lb-menu-item"
+                  disabled={popoutBusy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void browserActions.togglePopout();
+                  }}
+                >
+                  <span className="lb-menu-item-left">
+                    <span className="lb-menu-item-icon">
+                      <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                        <polyline points="15 3 21 3 21 9" />
+                        <line x1="10" y1="14" x2="21" y2="3" />
+                      </svg>
+                    </span>
+                    <span>
+                      {popoutBusy
+                        ? "Switching window…"
+                        : status?.headed
+                          ? "Return to Background"
+                          : "Pop Out Native Window"}
+                    </span>
+                  </span>
+                  {status?.headed && <span className="lb-headed-pill">Open</span>}
+                </button>
+
+                {/* Copy Current URL */}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="lb-menu-item"
+                  disabled={!currentUrl || currentUrl === "about:blank"}
+                  onClick={() => {
+                    handleCopyText("url", currentUrl);
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span className="lb-menu-item-left">
+                    <span className="lb-menu-item-icon">
+                      <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <rect x="9" y="9" width="13" height="13" rx="2" />
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                      </svg>
+                    </span>
+                    <span>{copiedFlag === "url" ? "Copied URL" : "Copy Current URL"}</span>
+                  </span>
+                </button>
+
+                {/* Stop Browser */}
+                {status?.running && status.managed && (
+                  <>
+                    <div className="lb-menu-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="lb-menu-item is-danger"
+                      onClick={() => void handleStopBrowser()}
+                    >
+                      <span className="lb-menu-item-left">
+                        <span className="lb-menu-item-icon">
+                          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <rect x="6" y="6" width="12" height="12" rx="2" />
+                          </svg>
+                        </span>
+                        <span>Stop Browser</span>
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
             )}
+          </div>
 
-            <span className="lb-omni-sep" aria-hidden="true" />
+          {(onToggleMaximize || onClose) && <span className="lb-omni-divider" aria-hidden="true" />}
 
+          {onToggleMaximize && (
             <button
               type="button"
-              className={`lb-icon-btn ${pickMode ? "active" : ""}`}
-              title={
-                pickMode
-                  ? "Cancel element picker (Esc)"
-                  : "Pick an element on the page to send its selector & DOM context to Jarvis"
-              }
-              aria-label="Pick element"
-              disabled={wsState !== "live"}
-              onClick={() => {
-                setPickMode((prev) => {
-                  if (prev) setHoverElement(null);
-                  else setPickedElement(null);
-                  return !prev;
-                });
-              }}
+              className={`lb-btn-icon ${isMaximized ? "is-active" : ""}`}
+              title={isMaximized ? "Restore split view" : "Maximize browser stage"}
+              aria-label={isMaximized ? "Restore browser stage" : "Maximize browser stage"}
+              onClick={onToggleMaximize}
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="8" />
-                <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              className="lb-icon-btn"
-              title="Capture screenshot"
-              aria-label="Capture screenshot"
-              disabled={wsState !== "live"}
-              onClick={() => sendWs({ type: "snapshot" })}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-                <circle cx="12" cy="13" r="4" />
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              className={`lb-icon-btn ${copiedFlag === "url" ? "active-subtle" : ""}`}
-              title={copiedFlag === "url" ? "URL copied!" : "Copy current URL"}
-              aria-label="Copy current URL"
-              disabled={!currentUrl || currentUrl === "about:blank"}
-              onClick={() => handleCopyText("url", currentUrl)}
-            >
-              {copiedFlag === "url" ? (
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="20 6 9 17 4 12" />
+              {isMaximized ? (
+                <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="4 14 10 14 10 20" />
+                  <polyline points="20 10 14 10 14 4" />
+                  <line x1="14" y1="10" x2="21" y2="3" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
                 </svg>
               ) : (
-                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <rect x="9" y="9" width="13" height="13" rx="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="15 3 21 3 21 9" />
+                  <polyline points="9 21 3 21 3 15" />
+                  <line x1="21" y1="3" x2="14" y2="10" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
                 </svg>
               )}
             </button>
-          </div>
-        )}
+          )}
+
+          {onClose && (
+            <button
+              type="button"
+              className="lb-btn-icon"
+              title="Close browser stage"
+              aria-label="Close browser stage"
+              onClick={onClose}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          )}
+        </div>
       </form>
 
-      {/* Inline Custom Viewport Inputs (only shown when Custom preset is selected) */}
-      {status?.running && presetId === "custom" && (
-        <div className="lb-vp-custom-row">
-          <span>Custom viewport</span>
-          <form
-            className="rp-vp-custom"
-            onSubmit={(e) => {
-              e.preventDefault();
-              applyViewportToCdp("custom", false, customW, customH);
-            }}
-          >
+      {/* Amber "You're in control" Banner (right below OmniBar when human has control) */}
+      {isHumanInControl && (
+        <div className="lb-handoff-banner" role="status">
+          <div className="lb-handoff-top">
+            <div className="lb-handoff-info">
+              <span className="lb-handoff-title">
+                <span className="lb-dot warn" />
+                <span>You&apos;re in control</span>
+              </span>
+              {handoffReason && (
+                <span className="lb-handoff-reason">— {handoffReason}</span>
+              )}
+            </div>
+          </div>
+          <form className="lb-handoff-form" onSubmit={(e) => void handleHandBackSubmit(e)}>
             <input
-              type="number"
-              min={280}
-              max={2560}
-              value={customW}
-              onChange={(e) => setCustomW(e.target.value)}
-              onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
-              aria-label="Custom viewport width"
+              type="text"
+              className="lb-handoff-input"
+              value={handoffNote}
+              onChange={(e) => setHandoffNote(e.target.value)}
+              placeholder="Optional note for Jarvis…"
+              aria-label="Optional note for Jarvis when handing back control"
             />
-            <span>×</span>
-            <input
-              type="number"
-              min={280}
-              max={2000}
-              value={customH}
-              onChange={(e) => setCustomH(e.target.value)}
-              onBlur={() => applyViewportToCdp("custom", false, customW, customH)}
-              aria-label="Custom viewport height"
-            />
+            <button
+              type="submit"
+              className="lb-handback-btn"
+              disabled={controlBusy}
+            >
+              {controlBusy ? "Handing back…" : "Hand Back to Jarvis"}
+            </button>
           </form>
         </div>
       )}
 
-      {error && <div className="rp-error-box">{error}</div>}
-
-      {/* Main Content: Empty Launcher OR Live Shared CDP Viewport */}
-      {!status?.running ? (
-        <div className="rp-browser-empty">
-          <div className="rp-shared-badge">Shared CDP · Agent + You</div>
-          <div className="rp-browser-empty-title">Launch Jarvis Shared Browser</div>
-          <p className="muted" style={{ margin: 0, textAlign: "center", maxWidth: 300 }}>
-            One real Chromium session shared with your running agent via Playwright MCP — watch it browse live, switch device viewports, pick elements, or click in for SSO &amp; MFA.
-          </p>
+      {error && (
+        <div className="lb-error-strip">
+          <span>{error}</span>
           <button
             type="button"
-            className="btn-primary"
-            disabled={starting}
-            onClick={() => void handleLaunchBrowser()}
+            className="lb-error-dismiss"
+            aria-label="Dismiss error"
+            onClick={() => setError(null)}
           >
-            {starting ? "Launching Chromium…" : "Launch Shared Browser"}
+            ×
           </button>
-          <div className="rp-preset-urls">
-            {[
-              { label: "GitHub", url: "https://github.com" },
-              { label: "localhost:3000", url: "http://localhost:3000" },
-              { label: "localhost:5173", url: "http://localhost:5173" },
-            ].map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                className="rp-mini-btn"
-                disabled={starting}
-                onClick={() => void handleLaunchBrowser(preset.url)}
-              >
-                {preset.label}
-              </button>
-            ))}
+        </div>
+      )}
+
+      {/* Main Content: Calm Stopped State OR Live Co-Browsing Stage */}
+      {!status?.running ? (
+        <div className="lb-empty-stage">
+          <div className="lb-empty-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="9.5" />
+              <path d="M2.5 12h19" />
+              <path d="M12 2.5a14.5 14.5 0 0 1 0 19" />
+              <path d="M12 2.5a14.5 14.5 0 0 0 0 19" />
+            </svg>
           </div>
+          <div className="lb-empty-copy">
+            <h3 className="lb-empty-title">Live Browser</h3>
+            <p className="lb-empty-sub">
+              Shared persistent browser — logins stay saved across runs
+            </p>
+          </div>
+          <form
+            className="lb-empty-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleLaunchBrowser(emptyUrlInput.trim() || undefined);
+            }}
+          >
+            <input
+              type="text"
+              className="lb-empty-url"
+              value={emptyUrlInput}
+              onChange={(e) => setEmptyUrlInput(e.target.value)}
+              placeholder="https://… (optional)"
+              aria-label="Initial URL to open"
+            />
+            <button type="submit" className="lb-launch-btn" disabled={starting}>
+              {starting ? "Launching…" : "Launch Browser"}
+            </button>
+          </form>
         </div>
       ) : (
         <>
           <div
             ref={viewportRef}
             tabIndex={0}
-            className={`rp-cdp-stage ${presetId === "fit" ? "fit-mode" : ""} ${
-              viewportFocused ? "focused" : ""
-            } ${pickMode ? "picking" : ""}`}
+            className={`lb-stage ${viewportFocused ? "focused" : ""} ${
+              pickMode ? "picking" : ""
+            } ${isAgentActivelyDriving ? "is-agent-driving" : ""} ${
+              isHumanInControl ? "is-human-control" : ""
+            }`}
             onFocus={() => setViewportFocused(true)}
             onBlur={() => setViewportFocused(false)}
             onKeyDown={handleKeyDown}
@@ -1328,7 +1834,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 ref={imgRef}
                 src={frameSrc}
                 alt="Live shared browser viewport"
-                className={`rp-cdp-img ${presetId === "fit" ? "rp-cdp-img-fit" : ""}`}
+                className={`lb-stage-img ${presetId === "fit" ? "fit-mode" : ""}`}
                 draggable={false}
                 onContextMenu={(e) => e.preventDefault()}
                 onMouseDown={handleMouseDown}
@@ -1336,10 +1842,27 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 onMouseMove={handleMouseMove}
               />
             ) : (
-              <div className="rp-empty-state">
+              <div className="lb-stage-placeholder">
                 {wsState === "connecting"
-                  ? "Connecting to shared Chromium CDP stream…"
-                  : "Waiting for browser frame… Enter a URL above or ask Jarvis to browse."}
+                  ? "Connecting to shared browser…"
+                  : "Enter a URL above or ask Jarvis to browse."}
+              </div>
+            )}
+
+            {/* Element Picker Active Banner */}
+            {pickMode && (
+              <div className="lb-pick-hint">
+                <span>Click any element to inspect · Esc to cancel</span>
+                <button
+                  type="button"
+                  className="lb-pick-cancel"
+                  onClick={() => {
+                    setPickMode(false);
+                    setHoverElement(null);
+                  }}
+                >
+                  Cancel
+                </button>
               </div>
             )}
 
@@ -1352,6 +1875,39 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   {activeHighlight.classes.length > 0 ? `.${activeHighlight.classes[0]}` : ""}&gt;{" "}
                   {activeHighlight.rect.width}×{activeHighlight.rect.height}
                 </span>
+              </div>
+            )}
+
+            {/* Gentle 1-Click Driving Protection Prompt */}
+            {showDrivingPrompt && isAgentActivelyDriving && (
+              <div className="lb-driving-prompt" role="alert">
+                <span>Jarvis is driving · Click &ldquo;Take Control&rdquo; to interact</span>
+                <button
+                  type="button"
+                  className="lb-driving-prompt-btn"
+                  disabled={controlBusy}
+                  onClick={() => void handleTakeControl()}
+                >
+                  Take Control
+                </button>
+                <button
+                  type="button"
+                  className="lb-driving-prompt-close"
+                  aria-label="Dismiss notice"
+                  onClick={() => setShowDrivingPrompt(false)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Translucent Live Action HUD */}
+            {isAgentActivelyDriving && (
+              <div className="lb-action-hud" aria-live="polite">
+                <span className="lb-dot pulsing" />
+                <span className="lb-action-hud-agent">{activeDriverName}</span>
+                <span className="lb-action-hud-sep">·</span>
+                <span className="lb-action-hud-label">{hudLabel}</span>
               </div>
             )}
           </div>
@@ -1403,9 +1959,63 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             </form>
           )}
 
-          {/* Collapsible DevTools Drawer: Console | Network | Captures */}
+          {/* Collapsible DevTools Drawer: Console | Network | Captures (toggled from ⋯ menu) */}
           {drawerTab !== "none" && (
-            <div className="rp-devtools-drawer">
+            <div className="lb-drawer-shell">
+              <div className="lb-drawer-bar">
+                <div className="lb-drawer-tabs">
+                  <button
+                    type="button"
+                    className={`lb-drawer-tab ${drawerTab === "console" ? "active" : ""}`}
+                    onClick={() => setDrawerTab("console")}
+                  >
+                    <span>Console</span>
+                    {errorCount > 0 ? (
+                      <span className="lb-count-badge err">{errorCount}</span>
+                    ) : warnCount > 0 ? (
+                      <span className="lb-count-badge warn">{warnCount}</span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    className={`lb-drawer-tab ${drawerTab === "network" ? "active" : ""}`}
+                    onClick={() => setDrawerTab("network")}
+                  >
+                    <span>Network</span>
+                    {failedNetCount > 0 ? (
+                      <span className="lb-count-badge err">{failedNetCount}</span>
+                    ) : networkEntries.length > 0 ? (
+                      <span className="lb-count-badge">{networkEntries.length}</span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    className={`lb-drawer-tab ${drawerTab === "captures" ? "active" : ""}`}
+                    onClick={() => setDrawerTab("captures")}
+                  >
+                    <span>Captures</span>
+                    {allCaptures.length > 0 && (
+                      <span className="lb-count-badge">{allCaptures.length}</span>
+                    )}
+                  </button>
+                </div>
+
+                <div className="lb-drawer-right">
+                  <span className="lb-vp-dim-label">
+                    {viewportDims.width}×{viewportDims.height}
+                  </span>
+                  <button
+                    type="button"
+                    className="lb-drawer-close"
+                    title="Close DevTools drawer"
+                    aria-label="Close DevTools drawer"
+                    onClick={() => setDrawerTab("none")}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
               {drawerTab === "console" && (
                 <>
                   <div className="rp-dt-header">
@@ -1417,7 +2027,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                           className={`rp-seg-btn ${consoleFilter === f ? "active" : ""}`}
                           onClick={() => setConsoleFilter(f)}
                         >
-                          {f === "all" ? `All (${consoleLogs.length})` : f === "error" ? `Errors (${errorCount})` : `Warns (${warnCount})`}
+                          {f === "all"
+                            ? `All (${consoleLogs.length})`
+                            : f === "error"
+                              ? `Errors (${errorCount})`
+                              : `Warns (${warnCount})`}
                         </button>
                       ))}
                     </div>
@@ -1554,7 +2168,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   </div>
                   <div className="rp-dt-list rp-captures-strip">
                     {allCaptures.length === 0 ? (
-                      <div className="rp-dt-empty">Click the camera icon to capture a snapshot.</div>
+                      <div className="rp-dt-empty">Click Snap above to capture a screenshot.</div>
                     ) : (
                       allCaptures.map((shot) => (
                         <button
@@ -1574,84 +2188,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               )}
             </div>
           )}
-
-          {/* Status & DevTools Toggle Footer */}
-          <div className="rp-cdp-statusbar">
-            <div className="rp-cdp-status-left">
-              <span className="rp-cdp-live-pill" title="Shared Chromium CDP — Agent + You">
-                <span className={`rp-btab-dot ${wsState === "live" ? "on" : ""}`} />
-                <span>Shared CDP</span>
-              </span>
-
-              <button
-                type="button"
-                className={`rp-dt-tab ${drawerTab === "console" ? "active" : ""}`}
-                onClick={() => setDrawerTab((t) => (t === "console" ? "none" : "console"))}
-              >
-                <span>Console</span>
-                {errorCount > 0 ? (
-                  <span className="rp-dt-badge err">{errorCount}</span>
-                ) : warnCount > 0 ? (
-                  <span className="rp-dt-badge warn">{warnCount}</span>
-                ) : null}
-              </button>
-
-              <button
-                type="button"
-                className={`rp-dt-tab ${drawerTab === "network" ? "active" : ""}`}
-                onClick={() => setDrawerTab((t) => (t === "network" ? "none" : "network"))}
-              >
-                <span>Network</span>
-                {failedNetCount > 0 ? (
-                  <span className="rp-dt-badge err">{failedNetCount}</span>
-                ) : networkEntries.length > 0 ? (
-                  <span className="rp-dt-badge">{networkEntries.length}</span>
-                ) : null}
-              </button>
-
-              {allCaptures.length > 0 && (
-                <button
-                  type="button"
-                  className={`rp-dt-tab ${drawerTab === "captures" ? "active" : ""}`}
-                  onClick={() => setDrawerTab((t) => (t === "captures" ? "none" : "captures"))}
-                >
-                  <span>Snaps</span>
-                  <span className="rp-dt-badge">{allCaptures.length}</span>
-                </button>
-              )}
-            </div>
-
-            <div className="rp-cdp-status-right">
-              <span className="lb-status-dim" title="Active browser viewport dimensions">
-                {viewportDims.width}×{viewportDims.height}
-                {isMobileEmulated ? " · Touch" : ""}
-              </span>
-              <button
-                type="button"
-                className="rp-link-btn"
-                title="Ask Jarvis to inspect and act on this live shared page via Playwright"
-                onClick={() =>
-                  onSendToChat(
-                    currentUrl && currentUrl !== "about:blank"
-                      ? `Inspect the currently open page in our shared browser (${currentUrl}) using Playwright and summarize what you see.`
-                      : "Inspect the currently open tab in our shared browser using Playwright and tell me what's there."
-                  )
-                }
-              >
-                Inspect
-              </button>
-              {status.managed && (
-                <button
-                  type="button"
-                  className="rp-link-btn"
-                  title="Stop shared Chromium process"
-                  onClick={() => void handleStopBrowser()}
-                >
-                  Stop
-                </button>
-              )}
-            </div>
-          </div>
         </>
       )}
     </div>

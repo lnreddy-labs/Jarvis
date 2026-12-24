@@ -16,6 +16,7 @@ import type {
   WorkspaceTab,
 } from "../types/jarvis";
 import { createStore, useStore } from "./createStore";
+import { browserActions } from "./browserStore";
 
 export const SURFACE_LABELS: Record<SurfaceId, string> = {
   home: "Home",
@@ -207,11 +208,10 @@ export function parseInitialDeepLink(): DeepLinkTarget {
   };
 }
 
-function readInitialRightPanelTab(openBrowser?: boolean): RightPanelTab {
-  if (openBrowser) return "browser";
+function readInitialRightPanelTab(): RightPanelTab {
   try {
     const saved = window.localStorage.getItem("jarvis.rightPanel.tab");
-    if (saved === "files" || saved === "browser" || saved === "tasks") return saved;
+    if (saved === "files" || saved === "tasks") return saved;
   } catch {
     // ignore
   }
@@ -298,8 +298,8 @@ export const navigationStore = createStore<NavigationState>({
   isMobile: initialVp.isMobile,
   isCompact: initialVp.isCompact,
   sidebarOpen: !initialVp.isMobile,
-  inspectorOpen: Boolean(initialLink.openBrowser),
-  rightPanelTab: readInitialRightPanelTab(initialLink.openBrowser),
+  inspectorOpen: false,
+  rightPanelTab: readInitialRightPanelTab(),
   rightPanelWidth: readInitialRightPanelWidth(),
   rightPanelMaximized: false,
   splitMode: false,
@@ -403,15 +403,11 @@ export const navigationActions = {
     navigationStore.setState((prev) => ({
       ...prev,
       activeSurface: "chat",
-      rightPanelTab: "browser",
-      inspectorOpen: true,
+      inspectorOpen: false,
+      rightPanelMaximized: false,
       ...(prev.isMobile ? { sidebarOpen: false } : {}),
     }));
-    try {
-      window.localStorage.setItem("jarvis.rightPanel.tab", "browser");
-    } catch {
-      // ignore
-    }
+    browserActions.openStage();
   },
 
   setRightPanelTab(tab: RightPanelTab) {
@@ -447,6 +443,10 @@ export const navigationActions = {
   },
 
   toggleInspector() {
+    const willOpen = !navigationStore.getState().inspectorOpen;
+    if (willOpen) {
+      browserActions.closeStage();
+    }
     navigationStore.setState((prev) => {
       const next = !prev.inspectorOpen;
       return {
@@ -459,6 +459,9 @@ export const navigationActions = {
   },
 
   setInspectorOpen(open: boolean) {
+    if (open) {
+      browserActions.closeStage();
+    }
     navigationStore.setState((prev) => ({
       ...prev,
       inspectorOpen: open,
@@ -467,6 +470,9 @@ export const navigationActions = {
   },
 
   toggleInspectorMaximized() {
+    if (!navigationStore.getState().inspectorOpen) {
+      browserActions.closeStage();
+    }
     navigationStore.setState((prev) => {
       if (!prev.inspectorOpen) {
         return {

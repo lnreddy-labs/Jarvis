@@ -36,7 +36,7 @@ export type SettingsSection =
   | "notifications"
   | "system";
 
-export type RightPanelTab = "files" | "browser" | "tasks";
+export type RightPanelTab = "files" | "tasks";
 
 export interface DeepLinkTarget {
   surface: SurfaceId;

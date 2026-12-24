@@ -676,6 +676,39 @@ impl AgentRuntime {
                             ));
                         }
 
+                        if crate::execution::approvals::is_playwright_or_browser_tool(&tool_name) {
+                            let (label, url) =
+                                crate::execution::approvals::format_browser_action_caption(
+                                    &tool_name,
+                                    &arguments,
+                                );
+                            let snap = consumer_runtime.browser.record_agent_action(
+                                Some(c_agent_id.clone()),
+                                tool_name.clone(),
+                                label,
+                                url,
+                            );
+                            consumer_bus.publish_ephemeral(
+                                BusEvent::new(
+                                    "browser.action",
+                                    EventKind::CustomTopic,
+                                    Some(c_agent_id.clone()),
+                                    Some(c_thread_id.clone()),
+                                    Some(c_run_id.clone()),
+                                    c_corr.clone(),
+                                    json!({
+                                        "tool": snap.tool,
+                                        "label": snap.label,
+                                        "url": snap.url,
+                                        "agent_id": snap.agent_id,
+                                        "thread_id": c_thread_id,
+                                        "timestamp_ms": snap.timestamp_ms,
+                                    }),
+                                )
+                                .with_mission_id(c_mission_id.clone()),
+                            );
+                        }
+
                         let _ = consumer_bus.publish(BusEvent::new(
                             format!("tool.{tool_name}.started"),
                             EventKind::ToolCallStarted,
@@ -1085,10 +1118,57 @@ impl AgentRuntime {
                             .await
                         {
                             PolicyDecision::Allow { source, audit_note } => {
-                                let _ = consumer_runtime
-                                    .harness
-                                    .respond_permission(&approval_id, true, "once", None)
-                                    .await;
+                                if crate::execution::approvals::is_playwright_or_browser_tool(
+                                    &tool_name,
+                                ) && consumer_runtime.browser.is_human_in_control()
+                                {
+                                    let rt_wait = Arc::clone(&consumer_runtime);
+                                    let wait_tool = tool_name.clone();
+                                    let wait_approval_id = approval_id.clone();
+                                    let wait_agent_id = c_agent_id.clone();
+                                    let wait_thread_id = c_thread_id.clone();
+                                    let wait_run_id = c_run_id.clone();
+                                    let wait_mission_id = c_mission_id.clone();
+                                    let wait_corr = c_corr.clone();
+                                    tokio::spawn(async move {
+                                        let resumed = rt_wait
+                                            .wait_if_human_controls_browser(
+                                                &wait_tool,
+                                                &wait_agent_id,
+                                                &wait_thread_id,
+                                                &wait_run_id,
+                                                wait_mission_id.as_deref(),
+                                                &wait_corr,
+                                            )
+                                            .await;
+                                        if resumed {
+                                            let _ = rt_wait
+                                                .harness
+                                                .respond_permission(
+                                                    &wait_approval_id,
+                                                    true,
+                                                    "once",
+                                                    None,
+                                                )
+                                                .await;
+                                        } else {
+                                            let _ = rt_wait
+                                                .harness
+                                                .respond_permission(
+                                                    &wait_approval_id,
+                                                    false,
+                                                    "once",
+                                                    Some("Timed out waiting for human to hand back browser control".to_string()),
+                                                )
+                                                .await;
+                                        }
+                                    });
+                                } else {
+                                    let _ = consumer_runtime
+                                        .harness
+                                        .respond_permission(&approval_id, true, "once", None)
+                                        .await;
+                                }
                                 let _ = consumer_bus.publish(
                                     BusEvent::new(
                                         format!("policy.allowed.{c_agent_id}"),

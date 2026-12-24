@@ -1,3 +1,4 @@
+use crate::browser::ControlWaitOutcome;
 use crate::execution::derive_memory_slug;
 use crate::policy::{classify_app_tool, PolicyCallSource, PolicyEvalContext, PolicyRequest};
 use crate::state::{
@@ -7,14 +8,143 @@ use crate::state::{
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
-    ApprovalDecisionRequest, ApprovalRecord, BusEvent, ClarificationRecord, CorrelationContext,
-    EventKind, PolicyDecision, RunStatus,
+    ActionCategory, ApprovalDecisionRequest, ApprovalRecord, BusEvent, ClarificationRecord,
+    CorrelationContext, EventKind, PolicyDecision, RiskLevel, RunStatus,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::error;
+use tracing::{error, info};
+
+const HUMAN_CONTROL_WAIT_TIMEOUT_SECS: u64 = 300;
+
+/// Returns `true` when `tool_name` belongs to Playwright or browser automation tools
+/// (excluding Jarvis's own `jarvis_browser_request_handoff` control-plane tool).
+pub(crate) fn is_playwright_or_browser_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let normalized = lower.strip_prefix("tool.").unwrap_or(&lower);
+    if normalized == "jarvis_browser_request_handoff" {
+        return false;
+    }
+    normalized.starts_with("playwright")
+        || normalized.starts_with("browser_")
+        || normalized.contains("_browser_")
+        || normalized.contains("-browser_")
+        || normalized.contains(":browser_")
+        || normalized.contains(".browser_")
+}
+
+fn short_url_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let clean = without_scheme.trim_end_matches('/');
+    if clean.chars().count() <= 48 {
+        clean.to_string()
+    } else {
+        let head: String = clean.chars().take(47).collect();
+        format!("{head}…")
+    }
+}
+
+fn arg_preview(args: &Value, keys: &[&str], max_chars: usize) -> Option<String> {
+    for key in keys {
+        if let Some(s) = args
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if s.chars().count() <= max_chars {
+                return Some(s.to_string());
+            }
+            let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+            return Some(format!("{head}…"));
+        }
+    }
+    None
+}
+
+/// Builds a calm, human-readable action caption + optional URL for the Live Browser Action HUD
+/// without leaking typed form values or secrets.
+pub(crate) fn format_browser_action_caption(
+    tool_name: &str,
+    args: &Value,
+) -> (String, Option<String>) {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let url = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let label = if lower.contains("navigate") || lower.contains("goto") {
+        match url.as_deref() {
+            Some(u) => format!("Navigating to {}", short_url_display(u)),
+            None => "Navigating page…".to_string(),
+        }
+    } else if lower.contains("click") {
+        match arg_preview(args, &["element", "text", "name", "selector"], 36) {
+            Some(target) => format!("Clicking \"{target}\""),
+            None => "Clicking element…".to_string(),
+        }
+    } else if lower.contains("fill") || lower.contains("type") {
+        match arg_preview(args, &["element", "field", "name", "selector"], 36) {
+            Some(field) => format!("Filling \"{field}\" field…"),
+            None => "Filling form field…".to_string(),
+        }
+    } else if lower.contains("select_option") {
+        match arg_preview(args, &["element", "name", "selector"], 36) {
+            Some(target) => format!("Selecting option in \"{target}\"…"),
+            None => "Selecting dropdown option…".to_string(),
+        }
+    } else if lower.contains("press_key") || lower.ends_with("_key") {
+        match arg_preview(args, &["key"], 20) {
+            Some(key) => format!("Pressing {key}"),
+            None => "Pressing key…".to_string(),
+        }
+    } else if lower.contains("hover") {
+        match arg_preview(args, &["element", "name", "selector"], 36) {
+            Some(target) => format!("Hovering over \"{target}\""),
+            None => "Hovering over element…".to_string(),
+        }
+    } else if lower.contains("drag") {
+        "Dragging element…".to_string()
+    } else if lower.contains("scroll") || lower.contains("wheel") {
+        "Scrolling page…".to_string()
+    } else if lower.contains("screenshot") {
+        "Capturing screenshot…".to_string()
+    } else if lower.contains("snapshot") {
+        "Reading page structure…".to_string()
+    } else if lower.contains("wait") {
+        "Waiting for page…".to_string()
+    } else if lower.contains("back") {
+        "Going back…".to_string()
+    } else if lower.contains("forward") {
+        "Going forward…".to_string()
+    } else if lower.contains("reload") {
+        "Reloading page…".to_string()
+    } else if lower.contains("tab") {
+        "Managing browser tabs…".to_string()
+    } else if lower.contains("upload") {
+        "Uploading file…".to_string()
+    } else if lower.contains("dialog") {
+        "Handling browser dialog…".to_string()
+    } else if lower.contains("evaluate") || lower.contains("run_code") {
+        "Inspecting page…".to_string()
+    } else if lower.contains("console") || lower.contains("network") {
+        "Checking browser diagnostics…".to_string()
+    } else {
+        "Browsing page…".to_string()
+    };
+
+    (label, url)
+}
 
 impl AgentRuntime {
     pub async fn resolve_approval(
@@ -159,6 +289,62 @@ impl AgentRuntime {
         Ok(decided)
     }
 
+    /// If a human currently holds control of the shared browser, pauses cleanly until they
+    /// click Hand Back (or timeout expires) so the agent never fights human clicks/typing.
+    /// Returns `true` when agent control is available, `false` if waiting timed out.
+    pub(crate) async fn wait_if_human_controls_browser(
+        self: &Arc<Self>,
+        tool_name: &str,
+        agent_id: &str,
+        thread_id: &str,
+        run_id: &str,
+        mission_id: Option<&str>,
+        correlation: &CorrelationContext,
+    ) -> bool {
+        if !is_playwright_or_browser_tool(tool_name) || !self.browser.is_human_in_control() {
+            return true;
+        }
+
+        let snap = self.browser.record_agent_action(
+            Some(agent_id.to_string()),
+            tool_name.to_string(),
+            "Paused — waiting for human hand back…",
+            None,
+        );
+        self.bus.publish_ephemeral(
+            BusEvent::new(
+                "browser.action",
+                EventKind::CustomTopic,
+                Some(agent_id.to_string()),
+                Some(thread_id.to_string()),
+                Some(run_id.to_string()),
+                correlation.clone(),
+                json!({
+                    "tool": snap.tool,
+                    "label": snap.label,
+                    "url": snap.url,
+                    "agent_id": snap.agent_id,
+                    "thread_id": thread_id,
+                    "timestamp_ms": snap.timestamp_ms,
+                }),
+            )
+            .with_mission_id(mission_id.map(str::to_string)),
+        );
+        info!(
+            agent_id = %agent_id,
+            thread_id = %thread_id,
+            tool = %tool_name,
+            "Paused browser tool because human is currently driving the shared browser"
+        );
+
+        matches!(
+            self.browser
+                .wait_for_agent_control(Duration::from_secs(HUMAN_CONTROL_WAIT_TIMEOUT_SECS))
+                .await,
+            ControlWaitOutcome::HandedBack(_)
+        )
+    }
+
     /// Executes a Jarvis control-plane app tool during a live harness turn, enforcing
     /// the unified Layer 3B `PolicyEngine` (replacing legacy hardcoded `app_tool_approval_reason`).
     pub async fn execute_harness_app_tool(
@@ -168,6 +354,26 @@ impl AgentRuntime {
         arguments: &Value,
         step_num: usize,
     ) -> (bool, String, Option<String>) {
+        // Respect human-in-control lock before running any browser automation tool
+        if is_playwright_or_browser_tool(tool_name) && self.browser.is_human_in_control() {
+            let resumed = self
+                .wait_if_human_controls_browser(
+                    tool_name,
+                    &ctx.agent_id,
+                    &ctx.thread_id,
+                    &ctx.run_id,
+                    ctx.mission_id.as_deref(),
+                    &ctx.correlation,
+                )
+                .await;
+            if !resumed {
+                let msg = format!(
+                    "Timed out waiting for human to hand back browser control before executing `{tool_name}`."
+                );
+                return (false, msg.clone(), Some(msg));
+            }
+        }
+
         let agent_def = self.get_agent(&ctx.agent_id).ok();
         let thread = self.db.get_thread(&ctx.thread_id).ok().flatten();
         let run = self.db.get_run(&ctx.run_id).ok().flatten();
@@ -200,7 +406,11 @@ impl AgentRuntime {
                 self.memory_config().proactive_wiki_recall,
                 dry_run,
             );
-            let (category, risk) = classify_app_tool(tool_name, arguments);
+            let (category, risk) = if tool_name == "jarvis_browser_request_handoff" {
+                (ActionCategory::ControlPlaneRead, RiskLevel::Low)
+            } else {
+                classify_app_tool(tool_name, arguments)
+            };
             let eval_ctx = PolicyEvalContext {
                 thread_id: ctx.thread_id.clone(),
                 run_id: ctx.run_id.clone(),

@@ -1,3 +1,4 @@
+use crate::browser::BrowserStatus;
 use crate::runtime::AgentRuntime;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -5,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
+use jarvis_core::{BusEvent, CorrelationContext, EventKind};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -18,6 +20,39 @@ use std::sync::Arc;
 pub(super) struct BrowserNewTabRequest {
     #[serde(default)]
     url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct BrowserTakeoverRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct BrowserHandbackRequest {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BrowserPopoutRequest {
+    headed: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct BrowserTabOwnerRequest {
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    mission_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,6 +189,100 @@ pub(super) async fn browser_close_tab(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let _ = rt.browser.close_tab(&id).await;
+    Json(rt.browser.status().await)
+}
+
+fn publish_browser_control_changed(
+    rt: &AgentRuntime,
+    status: &BrowserStatus,
+    thread_id: Option<String>,
+    agent_id: Option<String>,
+) {
+    let snap = rt.browser.control_snapshot();
+    let _ = rt.bus.publish(BusEvent::new(
+        "browser.control_changed",
+        EventKind::CustomTopic,
+        agent_id.or_else(|| status.handoff_agent_id.clone()),
+        thread_id.or_else(|| snap.handoff_thread_id.clone()),
+        None,
+        CorrelationContext::root(),
+        json!({
+            "control_owner": status.control_owner,
+            "headed": status.headed,
+            "handoff_reason": status.handoff_reason,
+            "handoff_url": status.handoff_url,
+            "handoff_agent_id": status.handoff_agent_id,
+            "handoff_thread_id": snap.handoff_thread_id,
+            "handoff_note": snap.handoff_note,
+            "status": status,
+        }),
+    ));
+}
+
+pub(super) async fn browser_takeover(
+    State(rt): State<Arc<AgentRuntime>>,
+    body: Option<Json<BrowserTakeoverRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let thread_id = req.thread_id.clone();
+    let agent_id = req.agent_id.clone();
+    rt.browser
+        .take_over(req.reason, req.url, req.thread_id, req.agent_id);
+    let status = rt.browser.status().await;
+    publish_browser_control_changed(&rt, &status, thread_id, agent_id);
+    Json(status)
+}
+
+pub(super) async fn browser_handback(
+    State(rt): State<Arc<AgentRuntime>>,
+    body: Option<Json<BrowserHandbackRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let prev = rt.browser.control_snapshot();
+    rt.browser.hand_back(req.note);
+    let status = rt.browser.status().await;
+    publish_browser_control_changed(&rt, &status, prev.handoff_thread_id, prev.handoff_agent_id);
+    Json(status)
+}
+
+pub(super) async fn browser_popout(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<BrowserPopoutRequest>,
+) -> impl IntoResponse {
+    match rt.browser.set_headed_mode(req.headed).await {
+        Ok(status) => {
+            publish_browser_control_changed(&rt, &status, None, None);
+            (StatusCode::OK, Json(json!(status))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn browser_set_tab_owner(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(id): Path<String>,
+    body: Option<Json<BrowserTabOwnerRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    if let Some(agent_id) = req
+        .agent_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let label = req
+            .label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| agent_id.clone());
+        rt.browser
+            .claim_tab_for_agent(&id, agent_id, label, req.mission_id);
+    } else {
+        rt.browser.clear_tab_owner(&id);
+    }
     Json(rt.browser.status().await)
 }
 

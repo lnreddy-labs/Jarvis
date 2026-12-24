@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { ThreadChat } from "../../components/ThreadChat";
 import { emitToast } from "../../lib/toast";
 import { activityActions, isActiveRunStatus, useActivityStore } from "../../state/activityStore";
+import { useBrowserStore } from "../../state/browserStore";
 import { chatActions, useChatStore } from "../../state/chatStore";
 import { connectionActions, useConnectionStore } from "../../state/connectionStore";
 import {
@@ -54,6 +55,7 @@ export const ChatSurface: React.FC = () => {
   const { approvals, clarifications, runs, a2aTasks, events, subagents } = useActivityStore();
   const { missions, swarms } = useMissionsStore();
   const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
+  const browserStageOpen = useBrowserStore((s) => s.stageOpen);
 
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [manualRailByThread, setManualRailByThread] = useState<
@@ -122,6 +124,7 @@ export const ChatSurface: React.FC = () => {
   const shouldAutoOpenRail =
     !isMobile &&
     !splitMode &&
+    !browserStageOpen &&
     (linkedWork.activeWorkCount > 0 ||
       linkedWork.pendingInputCount > 0 ||
       linkedWork.missions.some((m) => m.needsInput));

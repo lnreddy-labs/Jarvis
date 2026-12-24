@@ -1,0 +1,324 @@
+/* ==========================================================================
+   First-Class Decoupled BrowserStage & Floating BrowserPiP
+   Built on existing CSS theme tokens for crisp Dark & Light theme support.
+   ========================================================================== */
+
+.browser-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 360px;
+  min-height: 0;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border);
+  overflow: hidden;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.browser-stage.is-agent-driving {
+  border-left-color: var(--accent-border-strong);
+}
+
+.browser-stage.is-handoff,
+.browser-stage.is-human {
+  border-left-color: var(--warn-border);
+}
+
+.browser-stage-inner {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Smooth left-edge resize handle */
+.browser-stage-resize-handle {
+  position: absolute;
+  top: 0;
+  left: -3px;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+  transition: background 0.14s ease;
+}
+
+.browser-stage-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.14s ease;
+}
+
+.browser-stage-resize-handle:hover::after {
+  background: var(--accent);
+}
+
+/* Maximized full-canvas layout */
+.browser-stage.is-maximized {
+  flex: 1;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0;
+}
+
+.browser-stage.is-maximized .browser-stage-resize-handle {
+  cursor: pointer;
+}
+
+.browser-stage.is-maximized .browser-stage-resize-handle:hover {
+  background: var(--accent-soft);
+}
+
+.shell.browser-stage-maximized.sidebar-collapsed .browser-stage.is-maximized {
+  border-left: none;
+}
+
+/* Compact & Mobile drawer responsiveness */
+@media (max-width: 1099px) {
+  .browser-stage {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 42;
+    max-width: 92vw;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .shell.browser-stage-maximized:not(.is-mobile) .browser-stage.is-maximized {
+    position: relative;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    box-shadow: none;
+    width: 100% !important;
+    max-width: none !important;
+  }
+}
+
+@media (max-width: 767px) {
+  .browser-stage {
+    position: fixed;
+    inset: 0;
+    width: 100% !important;
+    max-width: none !important;
+    min-width: 0;
+    z-index: 50;
+    border-left: none;
+  }
+
+  .browser-stage-resize-handle {
+    display: none;
+  }
+}
+
+/* ==========================================================================
+   Floating BrowserPiP Mini-Card (shown only away from Chat when Stage closed)
+   ========================================================================== */
+
+.browser-pip {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 46;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(380px, calc(100vw - 32px));
+  padding: 9px 10px 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  animation: browser-pip-in 0.18s ease-out;
+}
+
+.browser-pip.is-handoff {
+  border-color: var(--warn-border);
+  box-shadow: var(--shadow-lg), 0 0 0 1px var(--warn-tint);
+}
+
+:root[data-theme="light"] .browser-pip {
+  background: var(--bg-elevated);
+}
+
+@keyframes browser-pip-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.browser-pip-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.browser-pip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: block;
+}
+
+.browser-pip-dot.green {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+  animation: browser-pip-pulse 1.8s ease-in-out infinite;
+}
+
+.browser-pip-dot.amber {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px var(--warn-tint);
+  animation: browser-pip-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes browser-pip-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.6;
+    transform: scale(0.86);
+  }
+}
+
+.browser-pip-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.browser-pip-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.browser-pip-domain {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-0);
+  line-height: 1.25;
+}
+
+.browser-pip-tag {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.browser-pip-tag.green {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+}
+
+.browser-pip-tag.amber {
+  color: var(--warn-text);
+  background: var(--warn-tint);
+  border: 1px solid var(--warn-border);
+}
+
+.browser-pip-caption {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.3;
+}
+
+.browser-pip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.browser-pip-cta {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.browser-pip-cta:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.browser-pip-cta.is-amber {
+  border-color: var(--warn-border);
+  background: var(--warn-tint);
+  color: var(--warn-text);
+}
+
+.browser-pip-cta.is-amber:hover {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: #111111;
+}
+
+.browser-pip-dismiss {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.browser-pip-dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+@media (max-width: 767px) {
+  .browser-pip {
+    left: 12px;
+    right: 12px;
+    bottom: 14px;
+    max-width: none;
+  }
+}
