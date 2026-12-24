@@ -206,6 +206,7 @@ impl AgentRuntime {
                 run_id: ctx.run_id.clone(),
                 mission_id: ctx.mission_id.clone(),
                 default_mission_budget: guardrails.default_mission_budget.clone(),
+                budgets_enabled: guardrails.budgets_enabled,
             };
             let policy_req = PolicyRequest {
                 source: PolicyCallSource::ControlPlaneAppTool,

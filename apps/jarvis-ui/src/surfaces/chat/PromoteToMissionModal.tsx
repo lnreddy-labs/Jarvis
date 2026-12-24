@@ -8,7 +8,11 @@ import { emitToast } from "../../lib/toast";
 import { chatActions } from "../../state/chatStore";
 import { missionsActions } from "../../state/missionsStore";
 import { navigationActions } from "../../state/navigationStore";
-import { settingsActions, useSettingsStore } from "../../state/settingsStore";
+import {
+  selectBudgetsEnabled,
+  settingsActions,
+  useSettingsStore,
+} from "../../state/settingsStore";
 import { useWorkforceStore } from "../../state/workforceStore";
 import type { MissionMode, ThreadRecord } from "../../types/jarvis";
 
@@ -25,6 +29,7 @@ export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
 }) => {
   const agents = useWorkforceStore((s) => s.agents);
   const settings = useSettingsStore((s) => s.settings);
+  const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
   const livePresets = useMemo(() => resolveLiveBudgetPresets(settings), [settings]);
 
   const [title, setTitle] = useState(
@@ -96,8 +101,9 @@ export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
         </div>
 
         <p className="sf-modal-subtitle">
-          Turns this conversation into a bounded, tracked Mission with safety budgets,
-          deliverables, and crash recovery.
+          {budgetsEnabled
+            ? "Turns this conversation into a bounded, tracked Mission with safety budgets, deliverables, and crash recovery."
+            : "Turns this conversation into a tracked async Mission with deliverables and crash recovery."}
         </p>
 
         <label className="sf-field">
@@ -154,20 +160,26 @@ export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
             </select>
           </label>
 
-          <label className="sf-field">
-            <span>Safety Budget</span>
-            <select
-              className="sf-select"
-              value={preset}
-              onChange={(e) => setPreset(e.target.value as NamedBudgetPreset)}
-            >
-              <option value="quick">{formatBudgetPresetOption("quick", livePresets.quick)}</option>
-              <option value="standard">
-                {formatBudgetPresetOption("standard", livePresets.standard)}
-              </option>
-              <option value="deep">{formatBudgetPresetOption("deep", livePresets.deep)}</option>
-            </select>
-          </label>
+          {budgetsEnabled && (
+            <label className="sf-field">
+              <span>Safety Budget</span>
+              <select
+                className="sf-select"
+                value={preset}
+                onChange={(e) => setPreset(e.target.value as NamedBudgetPreset)}
+              >
+                <option value="quick">
+                  {formatBudgetPresetOption("quick", livePresets.quick)}
+                </option>
+                <option value="standard">
+                  {formatBudgetPresetOption("standard", livePresets.standard)}
+                </option>
+                <option value="deep">
+                  {formatBudgetPresetOption("deep", livePresets.deep)}
+                </option>
+              </select>
+            </label>
+          )}
         </div>
 
         <div className="sf-modal-foot">

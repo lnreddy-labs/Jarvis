@@ -17,7 +17,11 @@ import {
   useMissionsStore,
 } from "../../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../../state/navigationStore";
-import { settingsActions, useSettingsStore } from "../../state/settingsStore";
+import {
+  selectBudgetsEnabled,
+  settingsActions,
+  useSettingsStore,
+} from "../../state/settingsStore";
 import { useWorkforceStore } from "../../state/workforceStore";
 import type {
   BudgetProfile,
@@ -71,6 +75,7 @@ export const MissionsSurface: React.FC = () => {
   const { providersStatus, harnessStatus } = useConnectionStore();
   const approvals = useActivityStore((s) => s.approvals);
   const settings = useSettingsStore((s) => s.settings);
+  const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
   const livePresets = useMemo(() => resolveLiveBudgetPresets(settings), [settings]);
 
   const [filter, setFilter] = useState<MissionFilter>("all");
@@ -423,12 +428,14 @@ export const MissionsSurface: React.FC = () => {
                             {m.owner_agent_id}
                           </span>
                         </div>
-                        <MissionBudgetMeter
-                          budget={m.budget}
-                          usage={m.usage}
-                          breach={m.budget_breach}
-                          compact
-                        />
+                        {budgetsEnabled && (
+                          <MissionBudgetMeter
+                            budget={m.budget}
+                            usage={m.usage}
+                            breach={m.budget_breach}
+                            compact
+                          />
+                        )}
                       </button>
                     );
                   })
@@ -635,79 +642,81 @@ export const MissionsSurface: React.FC = () => {
                   )}
 
                   {/* Live Safety Budget Strip */}
-                  <div className="sf-budget-section">
-                    <div className="sf-section-row">
-                      <span className="section-label">
-                        SAFETY BUDGET ({activeMission.budget.profile || "custom"})
-                      </span>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        onClick={() => setEditingBudget((v) => !v)}
-                      >
-                        {editingBudget ? "Close" : "Adjust Budget"}
-                      </button>
-                    </div>
-                    <MissionBudgetMeter
-                      budget={activeMission.budget}
-                      usage={activeMission.usage}
-                      breach={activeMission.budget_breach}
-                    />
-                    {editingBudget && (
-                      <div className="sf-inline-form">
-                        <label>
-                          Max tokens
-                          <input
-                            type="number"
-                            className="sf-input"
-                            value={editTokens}
-                            onChange={(e) => setEditTokens(e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          Max tool calls
-                          <input
-                            type="number"
-                            className="sf-input"
-                            value={editTools}
-                            onChange={(e) => setEditTools(e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          Max active secs
-                          <input
-                            type="number"
-                            className="sf-input"
-                            value={editWall}
-                            onChange={(e) => setEditWall(e.target.value)}
-                          />
-                        </label>
+                  {budgetsEnabled && (
+                    <div className="sf-budget-section">
+                      <div className="sf-section-row">
+                        <span className="section-label">
+                          SAFETY BUDGET ({activeMission.budget.profile || "custom"})
+                        </span>
                         <button
                           type="button"
-                          className="btn-primary btn-xs"
-                          disabled={busyAction !== null}
-                          onClick={() =>
-                            void runMissionAction(
-                              "budget",
-                              async () => {
-                                await missionsActions.updateMissionBudget(activeMission.id, {
-                                  ...activeMission.budget,
-                                  profile: "custom",
-                                  max_tokens: Number(editTokens) || undefined,
-                                  max_tool_calls: Number(editTools) || undefined,
-                                  max_wall_clock_secs: Number(editWall) || undefined,
-                                });
-                                setEditingBudget(false);
-                              },
-                              "Mission budget updated"
-                            )
-                          }
+                          className="btn-ghost btn-xs"
+                          onClick={() => setEditingBudget((v) => !v)}
                         >
-                          Save Budget
+                          {editingBudget ? "Close" : "Adjust Budget"}
                         </button>
                       </div>
-                    )}
-                  </div>
+                      <MissionBudgetMeter
+                        budget={activeMission.budget}
+                        usage={activeMission.usage}
+                        breach={activeMission.budget_breach}
+                      />
+                      {editingBudget && (
+                        <div className="sf-inline-form">
+                          <label>
+                            Max tokens
+                            <input
+                              type="number"
+                              className="sf-input"
+                              value={editTokens}
+                              onChange={(e) => setEditTokens(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            Max tool calls
+                            <input
+                              type="number"
+                              className="sf-input"
+                              value={editTools}
+                              onChange={(e) => setEditTools(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            Max active secs
+                            <input
+                              type="number"
+                              className="sf-input"
+                              value={editWall}
+                              onChange={(e) => setEditWall(e.target.value)}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="btn-primary btn-xs"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void runMissionAction(
+                                "budget",
+                                async () => {
+                                  await missionsActions.updateMissionBudget(activeMission.id, {
+                                    ...activeMission.budget,
+                                    profile: "custom",
+                                    max_tokens: Number(editTokens) || undefined,
+                                    max_tool_calls: Number(editTools) || undefined,
+                                    max_wall_clock_secs: Number(editWall) || undefined,
+                                  });
+                                  setEditingBudget(false);
+                                },
+                                "Mission budget updated"
+                              )
+                            }
+                          >
+                            Save Budget
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Detail View Switcher */}
                   <div className="sf-detail-tabs" role="tablist">
@@ -971,24 +980,30 @@ export const MissionsSurface: React.FC = () => {
                 </select>
               </label>
 
-              <label className="sf-field">
-                <span>Budget Profile</span>
-                <select
-                  className="sf-select"
-                  value={newPreset}
-                  onChange={(e) => setNewPreset(e.target.value as BudgetProfile)}
-                >
-                  <option value="quick">{formatBudgetPresetOption("quick", livePresets.quick)}</option>
-                  <option value="standard">
-                    {formatBudgetPresetOption("standard", livePresets.standard)}
-                  </option>
-                  <option value="deep">{formatBudgetPresetOption("deep", livePresets.deep)}</option>
-                  <option value="custom">Custom limits…</option>
-                </select>
-              </label>
+              {budgetsEnabled && (
+                <label className="sf-field">
+                  <span>Budget Profile</span>
+                  <select
+                    className="sf-select"
+                    value={newPreset}
+                    onChange={(e) => setNewPreset(e.target.value as BudgetProfile)}
+                  >
+                    <option value="quick">
+                      {formatBudgetPresetOption("quick", livePresets.quick)}
+                    </option>
+                    <option value="standard">
+                      {formatBudgetPresetOption("standard", livePresets.standard)}
+                    </option>
+                    <option value="deep">
+                      {formatBudgetPresetOption("deep", livePresets.deep)}
+                    </option>
+                    <option value="custom">Custom limits…</option>
+                  </select>
+                </label>
+              )}
             </div>
 
-            {newPreset === "custom" && (
+            {budgetsEnabled && newPreset === "custom" && (
               <div className="sf-field-grid-3">
                 <label className="sf-field">
                   <span>Max Tokens</span>

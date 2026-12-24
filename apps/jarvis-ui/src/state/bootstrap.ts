@@ -20,6 +20,7 @@ export async function hydrateCriticalShell(): Promise<void> {
   if (!ok) return;
 
   await Promise.all([
+    settingsActions.loadSettings(),
     connectionActions.refreshProviders(false),
     connectionActions.refreshHarnessStatus(),
     workforceActions.refreshAgents(),

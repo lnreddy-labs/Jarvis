@@ -16,6 +16,7 @@ import type {
   GlobalUsageResponse,
   UsageRange,
 } from "../types/jarvis";
+import { selectBudgetsEnabled, useSettingsStore } from "../state/settingsStore";
 
 interface UsageDashboardProps {
   quota: AccountQuotaResponse | null;
@@ -93,6 +94,7 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({
   onOpenSettings,
 }) => {
   const [range, setRange] = useState<UsageRange>("7d");
+  const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
   const [data, setData] = useState<GlobalUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
@@ -512,7 +514,7 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({
         <section className="usage-card-panel">
           <div className="usage-panel-head">
             <span className="section-label" style={{ marginBottom: 0 }}>
-              BY MISSION &amp; BUDGET TELEMETRY
+              {budgetsEnabled ? "BY MISSION & BUDGET TELEMETRY" : "BY MISSION"}
             </span>
             <span className="muted" style={{ fontSize: 11 }}>
               {data.by_mission.length} {data.by_mission.length === 1 ? "mission" : "missions"}
@@ -533,7 +535,7 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({
                   <div className="usage-thread-main">
                     <span className="usage-thread-title truncate">
                       {ms.title}
-                      {ms.budget_paused_count > 0 && (
+                      {budgetsEnabled && ms.budget_paused_count > 0 && (
                         <span className="mission-budget-pause-tag" style={{ marginLeft: 8 }}>
                           {ms.budget_paused_count}× budget paused
                         </span>

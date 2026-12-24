@@ -48,6 +48,10 @@ export const settingsActions = {
   },
 };
 
+export function selectBudgetsEnabled(state: SettingsState): boolean {
+  return state.settings?.guardrails?.budgets_enabled ?? true;
+}
+
 export function useSettingsStore<S = SettingsState>(
   selector?: (state: SettingsState) => S
 ): S {

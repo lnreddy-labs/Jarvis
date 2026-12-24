@@ -47,6 +47,7 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
 }) => {
   const notif = settings?.notifications;
   const sec = settings?.security;
+  const budgetsEnabled = settings?.guardrails?.budgets_enabled ?? true;
 
   const [callbackBaseUrl, setCallbackBaseUrl] = useState("");
   const [tokenTtlSecs, setTokenTtlSecs] = useState(3600);
@@ -157,22 +158,24 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
     <div className="settings-group">
       <div className="settings-group-label">Remote Approval Relays &amp; Mission Alerts</div>
 
-      <div className="settings-row">
-        <div className="settings-row-info">
-          <div className="settings-row-title">Mission budget paused</div>
-          <div className="settings-row-desc">
-            Alert when a Mission pauses automatically after hitting a hard budget cap
+      {budgetsEnabled && (
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <div className="settings-row-title">Mission budget paused</div>
+            <div className="settings-row-desc">
+              Alert when a Mission pauses automatically after hitting a hard budget cap
+            </div>
           </div>
+          <RelaySwitch
+            label="Mission budget paused notifications"
+            checked={notif?.notify_on_mission_budget_paused ?? true}
+            disabled={!notif || !notif.enabled || !connected}
+            onChange={(notify_on_mission_budget_paused) =>
+              void onPatchSettings({ notifications: { notify_on_mission_budget_paused } })
+            }
+          />
         </div>
-        <RelaySwitch
-          label="Mission budget paused notifications"
-          checked={notif?.notify_on_mission_budget_paused ?? true}
-          disabled={!notif || !notif.enabled || !connected}
-          onChange={(notify_on_mission_budget_paused) =>
-            void onPatchSettings({ notifications: { notify_on_mission_budget_paused } })
-          }
-        />
-      </div>
+      )}
 
       <div className="settings-row">
         <div className="settings-row-info">

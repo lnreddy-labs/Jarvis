@@ -12,6 +12,7 @@ import {
   useMissionsStore,
 } from "../../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../../state/navigationStore";
+import { selectBudgetsEnabled, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore } from "../../state/workforceStore";
 import { MissionBudgetMeter, MissionStatusBadge } from "../missions/MissionBudgetMeter";
 import { HomeVoiceDock } from "./HomeVoiceDock";
@@ -21,6 +22,7 @@ export const HomeSurface: React.FC = () => {
   const todayRevision = useHomeStore((s) => s.todayRevision);
   const homeVoiceOpen = useNavigationStore((s) => s.homeVoiceOpen);
   const { missions, deliverables } = useMissionsStore();
+  const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
   const approvals = useActivityStore((s) => s.approvals);
   const livePendingApprovals = useMemo(
     () => approvals.filter((a) => a.status === "pending"),
@@ -113,12 +115,14 @@ export const HomeSurface: React.FC = () => {
                         </button>
                         <MissionStatusBadge status={m.status} />
                       </div>
-                      <MissionBudgetMeter
-                        budget={m.budget}
-                        usage={m.usage}
-                        breach={m.budget_breach}
-                        compact
-                      />
+                      {budgetsEnabled && (
+                        <MissionBudgetMeter
+                          budget={m.budget}
+                          usage={m.usage}
+                          breach={m.budget_breach}
+                          compact
+                        />
+                      )}
                       {(m.status === "paused_budget" || m.status === "interrupted") && (
                         <div className="sf-btn-group sf-home-mission-actions">
                           <button
@@ -129,7 +133,9 @@ export const HomeSurface: React.FC = () => {
                               navigationActions.openSurface("missions", { subTab: "active" });
                             }}
                           >
-                            {m.status === "paused_budget" ? "Extend & Resume →" : "Resume →"}
+                            {m.status === "paused_budget" && budgetsEnabled
+                              ? "Extend & Resume →"
+                              : "Resume →"}
                           </button>
                         </div>
                       )}

@@ -184,6 +184,10 @@ pub async fn check_preflight_budget(
         .ok_or_else(|| anyhow!("mission `{mission_id}` not found"))?;
     let usage = rt.db.recompute_mission_usage(mission_id)?;
 
+    if !rt.guardrails_config().budgets_enabled {
+        return Ok(usage);
+    }
+
     if let Some(breach) = evaluate_budget_breach(&mission.budget, &usage, None, Utc::now()) {
         let _ = enforce_budget_pause(rt, mission_id, breach.clone(), "preflight").await;
         return Err(anyhow!(
@@ -541,11 +545,13 @@ pub fn spawn_mission_budget_watchdog_with_tick(
 
                     let _ = rt.db.update_mission_usage_snapshot(&mission_id, &usage);
                     emit_usage_snapshot(&rt, &mission, &usage);
-                    emit_new_budget_warnings(&rt, &mission, &usage, &mut warned_dims);
+                    if rt.guardrails_config().budgets_enabled {
+                        emit_new_budget_warnings(&rt, &mission, &usage, &mut warned_dims);
 
-                    if let Some(breach) = evaluate_budget_breach(&mission.budget, &usage, trigger_run_id, Utc::now()) {
-                        let _ = enforce_budget_pause(&rt, &mission_id, breach, "watchdog").await;
-                        break;
+                        if let Some(breach) = evaluate_budget_breach(&mission.budget, &usage, trigger_run_id, Utc::now()) {
+                            let _ = enforce_budget_pause(&rt, &mission_id, breach, "watchdog").await;
+                            break;
+                        }
                     }
                 }
                 bus_res = bus_rx.recv() => {
@@ -608,10 +614,12 @@ pub fn spawn_mission_budget_watchdog_with_tick(
                                 if let Ok(reconciled) = rt.db.recompute_mission_usage(&mission_id) {
                                     usage = reconciled;
                                     emit_usage_snapshot(&rt, &mission, &usage);
-                                    emit_new_budget_warnings(&rt, &mission, &usage, &mut warned_dims);
-                                    if let Some(breach) = evaluate_budget_breach(&mission.budget, &usage, None, Utc::now()) {
-                                        let _ = enforce_budget_pause(&rt, &mission_id, breach, "watchdog").await;
-                                        break;
+                                    if rt.guardrails_config().budgets_enabled {
+                                        emit_new_budget_warnings(&rt, &mission, &usage, &mut warned_dims);
+                                        if let Some(breach) = evaluate_budget_breach(&mission.budget, &usage, None, Utc::now()) {
+                                            let _ = enforce_budget_pause(&rt, &mission_id, breach, "watchdog").await;
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -657,12 +665,14 @@ pub fn spawn_mission_budget_watchdog_with_tick(
                         last_checkpoint_instant = Instant::now();
                     }
 
-                    emit_new_budget_warnings(&rt, &mission, &usage, &mut warned_dims);
+                    if rt.guardrails_config().budgets_enabled {
+                        emit_new_budget_warnings(&rt, &mission, &usage, &mut warned_dims);
 
-                    if let Some(breach) = evaluate_budget_breach(&mission.budget, &usage, None, Utc::now()) {
-                        let _ = rt.db.update_mission_usage_snapshot(&mission_id, &usage);
-                        let _ = enforce_budget_pause(&rt, &mission_id, breach, "watchdog").await;
-                        break;
+                        if let Some(breach) = evaluate_budget_breach(&mission.budget, &usage, None, Utc::now()) {
+                            let _ = rt.db.update_mission_usage_snapshot(&mission_id, &usage);
+                            let _ = enforce_budget_pause(&rt, &mission_id, breach, "watchdog").await;
+                            break;
+                        }
                     }
                 }
             }

@@ -268,6 +268,8 @@ struct MemoryPatch {
 #[derive(Debug, Default, Deserialize)]
 struct GuardrailsPatch {
     #[serde(default)]
+    budgets_enabled: Option<bool>,
+    #[serde(default)]
     max_event_hops: Option<u8>,
     #[serde(default)]
     default_max_steps: Option<usize>,
@@ -843,6 +845,9 @@ pub(super) async fn update_settings(
 
     if let Some(patch) = req.guardrails {
         let mut next = rt.guardrails_config();
+        if let Some(v) = patch.budgets_enabled {
+            next.budgets_enabled = v;
+        }
         if let Some(v) = patch.max_event_hops {
             next.max_event_hops = v.clamp(1, 16);
         }

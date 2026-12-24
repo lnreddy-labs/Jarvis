@@ -12,6 +12,7 @@ import {
   useMissionsStore,
 } from "../../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../../state/navigationStore";
+import { selectBudgetsEnabled, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore, workforceActions } from "../../state/workforceStore";
 import { MissionBudgetMeter, MissionStatusBadge } from "../missions/MissionBudgetMeter";
 import { PromoteToMissionModal } from "./PromoteToMissionModal";
@@ -52,6 +53,7 @@ export const ChatSurface: React.FC = () => {
   const { agents, integrations, preferredName } = useWorkforceStore();
   const { approvals, clarifications, runs, a2aTasks, events, subagents } = useActivityStore();
   const { missions, swarms } = useMissionsStore();
+  const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
 
   const [promoteOpen, setPromoteOpen] = useState(false);
 
@@ -146,14 +148,16 @@ export const ChatSurface: React.FC = () => {
                   {linkedMission.mode === "swarm" ? "Swarm" : "Single"}
                 </span>
               </div>
-              <div className="sf-chat-mission-meter">
-                <MissionBudgetMeter
-                  budget={linkedMission.budget}
-                  usage={linkedMission.usage}
-                  breach={linkedMission.budget_breach}
-                  compact
-                />
-              </div>
+              {budgetsEnabled && (
+                <div className="sf-chat-mission-meter">
+                  <MissionBudgetMeter
+                    budget={linkedMission.budget}
+                    usage={linkedMission.usage}
+                    breach={linkedMission.budget_breach}
+                    compact
+                  />
+                </div>
+              )}
               <div className="sf-btn-group">
                 {linkedMission.status === "paused_budget" ||
                 linkedMission.status === "interrupted" ? (

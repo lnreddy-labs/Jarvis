@@ -442,42 +442,45 @@ pub async fn resume_mission(
     }
 
     if current.status == MissionStatus::PausedBudget {
-        let Some(ref override_budget) = req.budget_override else {
+        if let Some(ref override_budget) = req.budget_override {
+            if rt.guardrails_config().budgets_enabled {
+                if let Some(ref breach) = current.budget_breach {
+                    if !override_budget.satisfies_breach_override(breach) {
+                        return Err(anyhow!(
+                            "provided `budget_override` does not strictly raise breached dimension `{}`",
+                            crate::missions::budget::dimension_label(breach.dimension)
+                        ));
+                    }
+                }
+            }
+            let _ = rt.db.update_mission_fields(
+                mission_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(override_budget),
+                None,
+                None,
+                None,
+            )?;
+            let _ = rt.db.append_mission_event(
+                mission_id,
+                "budget_override",
+                "user",
+                Some(current.status),
+                None,
+                None,
+                None,
+                "Mission budget raised for resume",
+                json!({ "budget": override_budget }),
+            );
+        } else if rt.guardrails_config().budgets_enabled {
             return Err(anyhow!(
                 "resuming a `paused_budget` mission requires `budget_override` raising the breached dimension"
             ));
-        };
-        if let Some(ref breach) = current.budget_breach {
-            if !override_budget.satisfies_breach_override(breach) {
-                return Err(anyhow!(
-                    "provided `budget_override` does not strictly raise breached dimension `{}`",
-                    crate::missions::budget::dimension_label(breach.dimension)
-                ));
-            }
         }
-        let _ = rt.db.update_mission_fields(
-            mission_id,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(override_budget),
-            None,
-            None,
-            None,
-        )?;
-        let _ = rt.db.append_mission_event(
-            mission_id,
-            "budget_override",
-            "user",
-            Some(current.status),
-            None,
-            None,
-            None,
-            "Mission budget raised for resume",
-            json!({ "budget": override_budget }),
-        );
     } else if let Some(ref override_budget) = req.budget_override {
         let _ = rt.db.update_mission_fields(
             mission_id,

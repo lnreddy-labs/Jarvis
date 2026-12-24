@@ -282,6 +282,10 @@ fn default_log_level() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardrailsConfig {
+    /// Enable per-mission token/tool-call/wall-clock budget limits and UI meters.
+    /// Set to `false` to work freely without budget caps, warnings, or budget UI chrome.
+    #[serde(default = "default_budgets_enabled")]
+    pub budgets_enabled: bool,
     #[serde(default = "default_max_hops")]
     pub max_event_hops: u8,
     #[serde(default = "default_max_steps")]
@@ -308,6 +312,7 @@ pub struct GuardrailsConfig {
 impl Default for GuardrailsConfig {
     fn default() -> Self {
         Self {
+            budgets_enabled: default_budgets_enabled(),
             max_event_hops: default_max_hops(),
             default_max_steps: default_max_steps(),
             approval_timeout_secs: default_approval_timeout(),
@@ -330,6 +335,10 @@ impl GuardrailsConfig {
         }
         MissionBudget::preset(&key).unwrap_or_else(|| self.default_mission_budget.clone())
     }
+}
+
+fn default_budgets_enabled() -> bool {
+    true
 }
 
 fn default_max_hops() -> u8 {

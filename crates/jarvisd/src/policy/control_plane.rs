@@ -357,15 +357,19 @@ pub fn evaluate_control_plane_gate(
         // budget exceeding `guardrails.default_mission_budget` or elevating autonomy to `execute`.
         "jarvis_mission_create" => {
             let mut reasons = Vec::new();
-            if let Some(budget_val) = args.get("budget") {
-                if let Ok(req_budget) = serde_json::from_value::<MissionBudget>(budget_val.clone())
-                {
-                    let exceeded = budget_exceeds_baseline(&req_budget, &ctx.default_mission_budget);
-                    if !exceeded.is_empty() {
-                        reasons.push(format!(
-                            "requested budget exceeds default limits ({})",
-                            exceeded.join(", ")
-                        ));
+            if ctx.budgets_enabled {
+                if let Some(budget_val) = args.get("budget") {
+                    if let Ok(req_budget) =
+                        serde_json::from_value::<MissionBudget>(budget_val.clone())
+                    {
+                        let exceeded =
+                            budget_exceeds_baseline(&req_budget, &ctx.default_mission_budget);
+                        if !exceeded.is_empty() {
+                            reasons.push(format!(
+                                "requested budget exceeds default limits ({})",
+                                exceeded.join(", ")
+                            ));
+                        }
                     }
                 }
             }
@@ -393,6 +397,9 @@ pub fn evaluate_control_plane_gate(
         // Phase 2 Anti-Self-Escalation: agents may NEVER silently unpause `paused_budget` or raise
         // any budget cap via `jarvis_mission_resume`.
         "jarvis_mission_resume" => {
+            if !ctx.budgets_enabled {
+                return None;
+            }
             let mission_id = opt_str(args, "mission_id")
                 .or_else(|| opt_str(args, "id"))
                 .unwrap_or("<mission>");

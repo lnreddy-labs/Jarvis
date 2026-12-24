@@ -6,6 +6,7 @@ import { formatCompactNumber } from "../../lib/usage";
 import { chatActions } from "../../state/chatStore";
 import { selectAvailableModels, useConnectionStore } from "../../state/connectionStore";
 import { navigationActions, useNavigationStore } from "../../state/navigationStore";
+import { selectBudgetsEnabled, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore, workforceActions } from "../../state/workforceStore";
 import type {
   AutonomyTier,
@@ -24,6 +25,7 @@ export const WorkforceSurface: React.FC = () => {
     useNavigationStore();
   const { agents, templates, integrations, memories, kbRevision } = useWorkforceStore();
   const providersStatus = useConnectionStore((s) => s.providersStatus);
+  const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
 
   const [specialistMode, setSpecialistMode] = useState<"roster" | "studio">(
     studioSelectedAgentId ? "studio" : "roster"
@@ -235,7 +237,9 @@ export const WorkforceSurface: React.FC = () => {
                       {agent.archetype && (
                         <span className="sf-mini-tag sf-tag-accent">{agent.archetype}</span>
                       )}
-                      <span className="sf-mini-tag">budget: {budgetLabel}</span>
+                      {budgetsEnabled && (
+                        <span className="sf-mini-tag">budget: {budgetLabel}</span>
+                      )}
                       {agent.mcp_servers.map((mcp) => (
                         <button
                           key={mcp}
@@ -359,16 +363,22 @@ export const WorkforceSurface: React.FC = () => {
                     {tpl.description}
                   </p>
                   <div className="sf-specialist-meta">
-                    <span className="sf-mini-tag">
-                      budget: {tpl.default_budget.profile || "standard"}
-                    </span>
-                    {tpl.default_budget.max_tokens && (
-                      <span className="sf-mini-tag">
-                        {formatCompactNumber(tpl.default_budget.max_tokens)} tok
-                      </span>
-                    )}
-                    {tpl.default_budget.max_tool_calls && (
-                      <span className="sf-mini-tag">{tpl.default_budget.max_tool_calls} tools</span>
+                    {budgetsEnabled && (
+                      <>
+                        <span className="sf-mini-tag">
+                          budget: {tpl.default_budget.profile || "standard"}
+                        </span>
+                        {tpl.default_budget.max_tokens && (
+                          <span className="sf-mini-tag">
+                            {formatCompactNumber(tpl.default_budget.max_tokens)} tok
+                          </span>
+                        )}
+                        {tpl.default_budget.max_tool_calls && (
+                          <span className="sf-mini-tag">
+                            {tpl.default_budget.max_tool_calls} tools
+                          </span>
+                        )}
+                      </>
                     )}
                     {tpl.recommended_tools.slice(0, 3).map((tool) => (
                       <span key={tool} className="sf-mini-tag">

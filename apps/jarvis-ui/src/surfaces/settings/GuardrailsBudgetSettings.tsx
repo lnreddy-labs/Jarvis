@@ -6,6 +6,7 @@ import type { BudgetPresetsMap, MissionBudget } from "../../types/jarvis";
 
 export const GuardrailsBudgetSettings: React.FC = () => {
   const { settings, saving } = useSettingsStore();
+  const [budgetsEnabled, setBudgetsEnabled] = useState(true);
   const [maxConcurrentRuns, setMaxConcurrentRuns] = useState(6);
   const [maxWorkersPerMission, setMaxWorkersPerMission] = useState(3);
   const [idempotencyTtlSecs, setIdempotencyTtlSecs] = useState(86_400);
@@ -24,6 +25,7 @@ export const GuardrailsBudgetSettings: React.FC = () => {
       return;
     }
     const g = settings.guardrails;
+    setBudgetsEnabled(g.budgets_enabled ?? true);
     setMaxConcurrentRuns(g.max_concurrent_runs ?? 6);
     setMaxWorkersPerMission(g.max_concurrent_workers_per_mission ?? 3);
     setIdempotencyTtlSecs(g.idempotency_ttl_secs ?? 86_400);
@@ -54,6 +56,29 @@ export const GuardrailsBudgetSettings: React.FC = () => {
     }));
   };
 
+  const handleToggleBudgetsEnabled = async (next: boolean) => {
+    setBudgetsEnabled(next);
+    try {
+      await settingsActions.patchSettings({
+        guardrails: { budgets_enabled: next },
+      });
+      emitToast({
+        kind: "ok",
+        title: next ? "Mission budgets enabled" : "Mission budgets turned off",
+        detail: next
+          ? "Budget limits and meters are now active across Jarvis."
+          : "All budget caps, warnings, and UI meters are hidden.",
+      });
+    } catch (err) {
+      setBudgetsEnabled(!next);
+      emitToast({
+        kind: "err",
+        title: "Failed to update budget setting",
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const budgetPresetsPayload: BudgetPresetsMap = {
@@ -64,6 +89,7 @@ export const GuardrailsBudgetSettings: React.FC = () => {
     try {
       await settingsActions.patchSettings({
         guardrails: {
+          budgets_enabled: budgetsEnabled,
           max_event_hops: maxEventHops,
           default_max_steps: defaultMaxSteps,
           approval_timeout_secs: approvalTimeoutSecs,
@@ -92,6 +118,31 @@ export const GuardrailsBudgetSettings: React.FC = () => {
 
   return (
     <form className="sf-settings-section" onSubmit={(e) => void handleSave(e)}>
+      <div className="settings-group">
+        <div className="settings-group-label">Mission Budgets</div>
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <div className="settings-row-title">Enable Mission Budgets &amp; Caps</div>
+            <div className="settings-row-desc">
+              Enforce per-mission token, tool-call, and wall-clock limits and display budget meters
+              across Home, Chat, Missions, Workforce, and Activity. Turn off to work freely without
+              budget limits or budget UI.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={budgetsEnabled}
+            aria-label="Enable mission budgets and caps"
+            disabled={saving}
+            className={`mcp-switch settings-switch ${budgetsEnabled ? "is-on" : ""}`}
+            onClick={() => void handleToggleBudgetsEnabled(!budgetsEnabled)}
+          >
+            <span className="mcp-switch-thumb" />
+          </button>
+        </div>
+      </div>
+
       <div className="settings-group">
         <div className="settings-group-label">Concurrency &amp; Safety Envelope</div>
 
@@ -128,23 +179,26 @@ export const GuardrailsBudgetSettings: React.FC = () => {
               onChange={(e) => setIdempotencyTtlSecs(Number(e.target.value) || 86400)}
             />
           </label>
-          <label className="sf-field">
-            <span>Default Mission Budget Profile</span>
-            <select
-              className="sf-select"
-              value={defaultProfile}
-              onChange={(e) =>
-                setDefaultProfile(e.target.value as "quick" | "standard" | "deep")
-              }
-            >
-              <option value="quick">Quick</option>
-              <option value="standard">Standard (recommended)</option>
-              <option value="deep">Deep</option>
-            </select>
-          </label>
+          {budgetsEnabled && (
+            <label className="sf-field">
+              <span>Default Mission Budget Profile</span>
+              <select
+                className="sf-select"
+                value={defaultProfile}
+                onChange={(e) =>
+                  setDefaultProfile(e.target.value as "quick" | "standard" | "deep")
+                }
+              >
+                <option value="quick">Quick</option>
+                <option value="standard">Standard (recommended)</option>
+                <option value="deep">Deep</option>
+              </select>
+            </label>
+          )}
         </div>
       </div>
 
+      {budgetsEnabled && (
       <div className="settings-group">
         <div className="settings-group-label">Live-Configurable Budget Presets</div>
 
@@ -236,6 +290,7 @@ export const GuardrailsBudgetSettings: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
 
       <div className="settings-group">
         <div className="settings-group-label">Run &amp; Event Loop Limits</div>
@@ -277,7 +332,7 @@ export const GuardrailsBudgetSettings: React.FC = () => {
 
       <div className="sf-settings-actions">
         <button type="submit" className="settings-btn-primary" disabled={saving}>
-          {saving ? "Saving…" : "Save Guardrails & Budgets"}
+          {saving ? "Saving…" : budgetsEnabled ? "Save Guardrails & Budgets" : "Save Guardrails"}
         </button>
       </div>
     </form>

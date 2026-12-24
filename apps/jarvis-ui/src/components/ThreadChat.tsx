@@ -2289,6 +2289,18 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                     setOpenPopover((cur) => (cur === "mode" ? null : "mode"))
                   }
                 >
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    {agentMode === "plan" ? (
+                      <>
+                        <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+                        <rect x="9" y="3" width="6" height="4" rx="1" />
+                      </>
+                    ) : agentMode === "autopilot" ? (
+                      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                    ) : (
+                      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                    )}
+                  </svg>
                   <span>{currentModeMeta.label}</span>
                   <span className="mc-caret" aria-hidden="true">▾</span>
                 </button>

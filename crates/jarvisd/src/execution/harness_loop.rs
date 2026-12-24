@@ -1059,6 +1059,7 @@ impl AgentRuntime {
                             run_id: c_run_id.clone(),
                             mission_id: c_mission_id.clone(),
                             default_mission_budget: c_default_budget.clone(),
+                            budgets_enabled: true,
                         };
                         let policy_req = PolicyRequest {
                             source: PolicyCallSource::HarnessPermissionRpc {

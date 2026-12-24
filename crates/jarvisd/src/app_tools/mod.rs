@@ -199,6 +199,7 @@ pub fn app_tool_approval_reason(
         run_id: ctx.run_id.clone(),
         mission_id: thread.and_then(|t| t.mission_id),
         default_mission_budget: guardrails.default_mission_budget.clone(),
+        budgets_enabled: guardrails.budgets_enabled,
     };
 
     // Normalize tool aliases & enrich preset-only mission budgets / drafted specialist tiers

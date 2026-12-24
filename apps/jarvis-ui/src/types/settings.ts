@@ -140,6 +140,7 @@ export interface GuardrailsSettings {
   default_max_steps: number;
   approval_timeout_secs: number;
   // Phase 2 live-configurable safety envelope fields
+  budgets_enabled?: boolean;
   max_concurrent_runs?: number;
   max_concurrent_workers_per_mission?: number;
   idempotency_ttl_secs?: number;
@@ -333,6 +334,7 @@ export interface UpdateSettingsRequest {
     failure_backoff_max_secs?: number;
   };
   guardrails?: {
+    budgets_enabled?: boolean;
     max_event_hops?: number;
     default_max_steps?: number;
     approval_timeout_secs?: number;

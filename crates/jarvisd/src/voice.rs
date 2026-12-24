@@ -3156,6 +3156,7 @@ fn build_voice_bridge_policy_spec(
         run_id: "voice-realtime-bridge".to_string(),
         mission_id: None,
         default_mission_budget: guardrails.default_mission_budget,
+        budgets_enabled: guardrails.budgets_enabled,
     };
     (spec, eval_ctx)
 }

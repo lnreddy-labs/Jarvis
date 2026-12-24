@@ -51,6 +51,7 @@ pub struct PolicyEvalContext {
     #[allow(dead_code)]
     pub mission_id: Option<String>,
     pub default_mission_budget: MissionBudget,
+    pub budgets_enabled: bool,
 }
 
 #[async_trait]
@@ -178,6 +179,7 @@ mod tests {
             run_id: "r-1".to_string(),
             mission_id: Some("m-1".to_string()),
             default_mission_budget: MissionBudget::standard(),
+            budgets_enabled: true,
         }
     }
 

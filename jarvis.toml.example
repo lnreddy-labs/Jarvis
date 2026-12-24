@@ -13,6 +13,8 @@ log_level = "info"
 
 # Execution guardrails, concurrency caps, idempotency, and Mission Hard Safety Envelope budgets
 [guardrails]
+# Set to false to opt out of Mission budget caps, budget alerts, and budget meters across the UI
+budgets_enabled = true
 max_event_hops = 3
 default_max_steps = 12
 approval_timeout_secs = 86400

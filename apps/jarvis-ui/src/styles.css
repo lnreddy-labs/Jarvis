@@ -9749,7 +9749,7 @@ select:focus-visible {
   max-width: 780px;
   height: min(620px, calc(100vh - 56px));
   display: grid;
-  grid-template-columns: 196px minmax(0, 1fr);
+  grid-template-columns: 224px minmax(0, 1fr);
   border-radius: 14px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
@@ -9784,7 +9784,7 @@ select:focus-visible {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   text-align: left;
   padding: 7px 10px;
   border: none;
@@ -9793,6 +9793,7 @@ select:focus-visible {
   color: var(--text-2);
   font-size: 12.5px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   outline: none;
   transition: background 0.14s ease, color 0.14s ease;
