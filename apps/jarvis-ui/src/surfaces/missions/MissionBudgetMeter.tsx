@@ -176,6 +176,27 @@ export interface MissionBudgetMeterProps {
   usage: MissionUsageSnapshot;
   breach?: BudgetBreachInfo | null;
   compact?: boolean;
+  /** Ultra-compact 1-line inline meter bar for Mission header */
+  inline?: boolean;
+  /** Optional inline action button (e.g. "Adjust") rendered at the right of the inline bar */
+  action?: React.ReactNode;
+}
+
+function formatInlineGaugeSegment(g: GaugeItem): string {
+  switch (g.key) {
+    case "tokens":
+      return `${g.usedText} / ${g.limitText} tok`;
+    case "tools":
+      return `${g.usedText}/${g.limitText} tools`;
+    case "wall":
+      return `${g.usedText}/${g.limitText}`;
+    case "credits":
+      return `${g.usedText}/${g.limitText} cr`;
+    case "prem":
+      return `${g.usedText}/${g.limitText} prem`;
+    default:
+      return `${g.usedText}/${g.limitText}`;
+  }
 }
 
 export const MissionBudgetMeter: React.FC<MissionBudgetMeterProps> = ({
@@ -183,9 +204,48 @@ export const MissionBudgetMeter: React.FC<MissionBudgetMeterProps> = ({
   usage,
   breach,
   compact = false,
+  inline = false,
+  action,
 }) => {
   const gauges = buildGauges(budget, usage, breach);
   if (gauges.length === 0) return null;
+
+  if (inline) {
+    const top = [...gauges].sort((a, b) => b.pct - a.pct)[0];
+    const tooltip = gauges
+      .map((g) => `${g.label}: ${g.usedText} / ${g.limitText} (${g.pct}%)`)
+      .join(" · ");
+
+    return (
+      <div className={`cm-budget-inline sf-tone-${top.tone}`} title={tooltip}>
+        <div className="cm-budget-inline-track" aria-hidden="true">
+          <div
+            className={`sf-budget-fill sf-tone-${top.tone}`}
+            style={{ width: `${Math.max(4, top.pct)}%` }}
+          />
+        </div>
+        <div className="cm-budget-inline-metrics">
+          {gauges.map((g, idx) => (
+            <React.Fragment key={g.key}>
+              {idx > 0 && (
+                <span className="cm-budget-inline-sep" aria-hidden="true">
+                  ·
+                </span>
+              )}
+              <span
+                className={`cm-budget-inline-seg ${
+                  g.tone !== "ok" ? `sf-tone-${g.tone}` : ""
+                }`}
+              >
+                {formatInlineGaugeSegment(g)}
+              </span>
+            </React.Fragment>
+          ))}
+        </div>
+        {action && <div className="cm-budget-inline-action">{action}</div>}
+      </div>
+    );
+  }
 
   if (compact) {
     // Show highest utilization bar compactly

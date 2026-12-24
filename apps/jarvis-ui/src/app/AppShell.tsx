@@ -2,7 +2,6 @@ import React, { useMemo } from "react";
 import { CommandPalette } from "../components/CommandPalette";
 import { QuickCommandBar } from "../components/QuickCommandBar";
 import { RightPanel } from "../components/RightPanel";
-import { ThemeToggleButton } from "../components/ThemeToggleButton";
 import { ToastHost } from "../components/ToastHost";
 import { activityActions, useActivityStore } from "../state/activityStore";
 import { chatActions, useChatStore } from "../state/chatStore";
@@ -16,6 +15,7 @@ import {
 import { useWorkforceStore, workforceActions } from "../state/workforceStore";
 import { Sidebar } from "./Sidebar";
 import { SurfaceRouter } from "./SurfaceRouter";
+import "./CalmShell.css";
 
 export const AppShell: React.FC = () => {
   const {
@@ -57,6 +57,7 @@ export const AppShell: React.FC = () => {
     [approvals]
   );
 
+  const isSettingsFocus = activeSurface === "settings" && !isMobile;
   const isRightPanelMaximized = inspectorOpen && rightPanelMaximized;
   const showDrawerScrim =
     (isMobile && (sidebarOpen || (inspectorOpen && !rightPanelMaximized))) ||
@@ -93,11 +94,11 @@ export const AppShell: React.FC = () => {
 
   return (
     <div
-      className={`shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${
-        inspectorOpen ? "" : "inspector-collapsed"
-      } ${isRightPanelMaximized ? "right-panel-maximized" : ""} ${
-        isCompact ? "is-compact" : ""
-      } ${isMobile ? "is-mobile" : ""}`}
+      className={`shell ${sidebarOpen && !isSettingsFocus ? "" : "sidebar-collapsed"} ${
+        isSettingsFocus ? "settings-focus-mode" : ""
+      } ${inspectorOpen ? "" : "inspector-collapsed"} ${
+        isRightPanelMaximized ? "right-panel-maximized" : ""
+      } ${isCompact ? "is-compact" : ""} ${isMobile ? "is-mobile" : ""}`}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
     >
       {isMobile && (
@@ -125,13 +126,6 @@ export const AppShell: React.FC = () => {
           </div>
 
           <div className="inline-actions">
-            <ThemeToggleButton
-              resolvedTheme={resolvedTheme}
-              themePreference={themePreference}
-              onToggle={navigationActions.toggleTheme}
-              className="mobile-icon-btn"
-              size={17}
-            />
             <button
               type="button"
               className="mobile-icon-btn"
@@ -169,61 +163,51 @@ export const AppShell: React.FC = () => {
         />
       )}
 
-      {sidebarOpen && <Sidebar />}
+      {sidebarOpen && !isSettingsFocus && <Sidebar />}
 
       <main
         className="center-column"
         style={isRightPanelMaximized ? { display: "none" } : undefined}
       >
-        {activeSurface !== "chat" && !isMobile && (
-          <header className="view-topbar">
-            <div className="chat-header-left">
-              {!sidebarOpen && (
-                <button
-                  type="button"
-                  className="header-icon-btn"
-                  title="Show sidebar (Cmd/Ctrl + B)"
-                  aria-label="Show sidebar"
-                  onClick={navigationActions.toggleSidebar}
-                >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <rect x="3" y="3" width="18" height="18" rx="2" />
-                    <line x1="9" y1="3" x2="9" y2="21" />
-                  </svg>
-                </button>
-              )}
-              <span className="chat-header-title-text">{SURFACE_LABELS[activeSurface]}</span>
-            </div>
-            <div className="chat-header-right">
-              <button
-                type="button"
-                className="header-ghost-btn"
-                onClick={() => navigationActions.openSurface("chat")}
-              >
-                Open Chat
-              </button>
-              <ThemeToggleButton
-                resolvedTheme={resolvedTheme}
-                themePreference={themePreference}
-                onToggle={navigationActions.toggleTheme}
-                className="header-icon-btn"
-                size={15}
-              />
-              <button
-                type="button"
-                className={`header-ghost-btn ${inspectorOpen ? "active" : ""}`}
-                title="Toggle Workspace Inspector (Cmd/Ctrl + \)"
-                onClick={navigationActions.toggleInspector}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="2" />
-                  <line x1="15" y1="3" x2="15" y2="21" />
-                </svg>
-                <span>Inspector</span>
-              </button>
-            </div>
-          </header>
+        {activeSurface === "home" && !isMobile && !sidebarOpen && (
+          <button
+            type="button"
+            className="header-icon-btn calm-floating-sidebar-btn"
+            title="Show sidebar (Cmd/Ctrl + B)"
+            aria-label="Show sidebar"
+            onClick={navigationActions.toggleSidebar}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+            </svg>
+          </button>
         )}
+
+        {activeSurface !== "chat" &&
+          activeSurface !== "home" &&
+          activeSurface !== "settings" &&
+          !isMobile && (
+            <header className="view-topbar calm-view-topbar">
+              <div className="chat-header-left">
+                {!sidebarOpen && (
+                  <button
+                    type="button"
+                    className="header-icon-btn"
+                    title="Show sidebar (Cmd/Ctrl + B)"
+                    aria-label="Show sidebar"
+                    onClick={navigationActions.toggleSidebar}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="3" y="3" width="18" height="18" rx="2" />
+                      <line x1="9" y1="3" x2="9" y2="21" />
+                    </svg>
+                  </button>
+                )}
+                <span className="chat-header-title-text">{SURFACE_LABELS[activeSurface]}</span>
+              </div>
+            </header>
+          )}
 
         <div className="workspace-body">
           <SurfaceRouter />

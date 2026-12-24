@@ -201,7 +201,7 @@ export function parseInitialDeepLink(): DeepLinkTarget {
   }
 
   return {
-    surface: threadParam ? "chat" : "home",
+    surface: "chat",
     threadId: threadParam,
     missionId: missionParam,
   };
@@ -265,7 +265,7 @@ const initialThemePref = readStoredThemePreference();
 
 export const navigationStore = createStore<NavigationState>({
   activeSurface: initialLink.surface,
-  previousSurface: initialLink.surface === "settings" ? "home" : initialLink.surface,
+  previousSurface: initialLink.surface === "settings" ? "chat" : initialLink.surface,
   missionsSubTab:
     initialLink.surface === "missions" &&
     initialLink.subTab &&
@@ -379,7 +379,7 @@ export const navigationActions = {
   toggleSettings(section?: SettingsSection) {
     const cur = navigationStore.getState();
     if (cur.activeSurface === "settings" && (!section || cur.settingsSection === section)) {
-      navigationActions.openSurface(cur.previousSurface || "home");
+      navigationActions.openSurface(cur.previousSurface || "chat");
     } else {
       navigationActions.openSurface("settings", { subTab: section ?? cur.settingsSection });
     }
@@ -388,7 +388,7 @@ export const navigationActions = {
   closeSettings() {
     const cur = navigationStore.getState();
     if (cur.activeSurface === "settings") {
-      navigationActions.openSurface(cur.previousSurface || "home");
+      navigationActions.openSurface(cur.previousSurface || "chat");
     }
   },
 

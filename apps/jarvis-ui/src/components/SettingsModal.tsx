@@ -17,8 +17,34 @@ import type {
 } from "../types/jarvis";
 import { DaemonConnectionSettings } from "../surfaces/settings/DaemonConnectionSettings";
 import { RemoteRelaySettings } from "../surfaces/settings/RemoteRelaySettings";
+import {
+  formatCompactDaemonHost,
+  getDaemonDisplayEndpoint,
+} from "../lib/daemonConnection";
 import { connectionActions, useConnectionStore } from "../state/connectionStore";
 import { SecretsSettingsSection } from "./SecretsSettingsSection";
+import "../surfaces/settings/CalmSettings.css";
+
+type SettingsGroupId = "general" | "models" | "mcp" | "autonomy" | "system";
+
+function resolveSettingsGroup(sec: SettingsSection): SettingsGroupId {
+  switch (sec) {
+    case "general":
+      return "general";
+    case "models":
+    case "voice":
+      return "models";
+    case "mcp":
+    case "secrets":
+    case "notifications":
+      return "mcp";
+    case "autonomy":
+    case "guardrails":
+      return "autonomy";
+    case "system":
+      return "system";
+  }
+}
 
 interface SettingsModalProps {
   open: boolean;
@@ -300,11 +326,8 @@ const SettingsNavIcon: React.FC<{ section: SettingsSection }> = ({ section }) =>
     case "autonomy":
       return (
         <svg {...iconProps}>
-          <path d="m3 17 2 2 4-4" />
-          <path d="m3 7 2 2 4-4" />
-          <path d="M13 6h8" />
-          <path d="M13 12h8" />
-          <path d="M13 18h8" />
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          <path d="m9 12 2 2 4-4" />
         </svg>
       );
     case "notifications":
@@ -376,12 +399,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     [onSectionChange]
   );
-  const { daemonUrl, isRemoteDaemon, connectionRevision } = useConnectionStore();
+  const { daemonMode, daemonUrl, isRemoteDaemon, connectionRevision } = useConnectionStore();
   const [focusedSecretName, setFocusedSecretName] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [savingHint, setSavingHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const displayEndpoint = useMemo(
+    () =>
+      getDaemonDisplayEndpoint(
+        {
+          mode: daemonMode,
+          remoteUrl: isRemoteDaemon ? daemonUrl : "",
+          apiToken: "",
+        },
+        settings?.daemon?.bind_addr
+      ),
+    [daemonMode, daemonUrl, isRemoteDaemon, settings?.daemon?.bind_addr]
+  );
+  const compactDaemonHost = formatCompactDaemonHost(displayEndpoint.url);
 
   // Preferred name input state
   const [nameDraft, setNameDraft] = useState(preferredName ?? "");
@@ -1049,26 +1086,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     sched?.quiet_hours_end !== null &&
     sched?.quiet_hours_end !== undefined;
 
-  const navItems: Array<{ id: SettingsSection; label: string }> = embedded
+  const activeGroup = resolveSettingsGroup(section);
+  const hasCustomSections = Boolean(embedded || renderCustomSection);
+
+  const navItems: Array<{
+    id: SettingsGroupId;
+    label: string;
+    defaultSection: SettingsSection;
+  }> = hasCustomSections
     ? [
-        { id: "general", label: "General & Desktop" },
-        { id: "models", label: "Models & Providers" },
-        { id: "voice", label: "Voice" },
-        { id: "mcp", label: "MCP Servers" },
-        { id: "secrets", label: "Secrets Vault" },
-        { id: "guardrails", label: "Guardrails & Budgets" },
-        { id: "autonomy", label: "Autonomy & Rules" },
-        { id: "notifications", label: "Notifications & Schedule" },
-        { id: "system", label: "System & Maintenance" },
+        { id: "general", label: "General", defaultSection: "general" },
+        { id: "models", label: "Models & Voice", defaultSection: "models" },
+        { id: "mcp", label: "Integrations & Vault", defaultSection: "mcp" },
+        { id: "autonomy", label: "Autonomy & Safety", defaultSection: "autonomy" },
+        { id: "system", label: "System & Remote", defaultSection: "system" },
       ]
     : [
-        { id: "general", label: "General" },
-        { id: "models", label: "Models" },
-        { id: "voice", label: "Voice" },
-        { id: "secrets", label: "Secrets" },
-        { id: "notifications", label: "Notifications & Schedule" },
-        { id: "system", label: "System & Privacy" },
+        { id: "general", label: "General", defaultSection: "general" },
+        { id: "models", label: "Models & Voice", defaultSection: "models" },
+        { id: "mcp", label: "Integrations & Vault", defaultSection: "notifications" },
+        { id: "system", label: "System & Remote", defaultSection: "system" },
       ];
+
+  const effectiveIntegrationsTab: "mcp" | "notifications" | "secrets" =
+    section === "secrets"
+      ? "secrets"
+      : section === "notifications" || !hasCustomSections
+        ? "notifications"
+        : "mcp";
 
   const effectiveVoiceSttAvailable = Boolean(
     voiceStatus?.stt_available ?? settings?.voice?.stt_available
@@ -1156,21 +1201,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const innerContent = (
     <div className={embedded ? "settings-modal settings-surface-embedded" : "settings-modal"}>
       <aside className="settings-nav" aria-label="Settings sections">
+        {embedded && (
+          <button
+            type="button"
+            className="calm-settings-back-btn"
+            onClick={onClose}
+            title={`Return to ${backLabel || "previous view"} (Esc)`}
+          >
+            <span className="calm-settings-back-arrow" aria-hidden="true">
+              ←
+            </span>
+            <span>Back{backLabel ? ` · ${backLabel}` : ""}</span>
+          </button>
+        )}
         <div className="settings-nav-title">Settings</div>
         <div className="settings-nav-list">
           {navItems.map((item) => (
             <button
               key={item.id}
               type="button"
-              className={`settings-nav-item ${section === item.id ? "is-active" : ""}`}
-              onClick={() => setSection(item.id)}
+              className={`settings-nav-item ${activeGroup === item.id ? "is-active" : ""}`}
+              onClick={() => {
+                if (activeGroup !== item.id) {
+                  setSection(item.defaultSection);
+                }
+              }}
             >
               <SettingsNavIcon section={item.id} />
               <span>{item.label}</span>
             </button>
           ))}
         </div>
-        <div className="settings-nav-foot" title={daemonUrl}>
+        <div className="settings-nav-foot" title={displayEndpoint.url}>
           <span className={`settings-conn-dot ${connected ? "is-on" : ""}`} />
           <span>
             {isRemoteDaemon
@@ -1187,19 +1249,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <div className="settings-content-wrap">
         <header className="settings-head">
           <div className="settings-head-left">
-            <h2>{navItems.find((n) => n.id === section)?.label}</h2>
+            <h2>{navItems.find((n) => n.id === activeGroup)?.label ?? "Settings"}</h2>
             {savingHint && <span className="settings-saved-pill">{savingHint}</span>}
           </div>
-          {embedded ? (
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              onClick={onClose}
-              title="Return to previous surface (Esc)"
-            >
-              ← Back{backLabel ? ` to ${backLabel}` : ""}
-            </button>
-          ) : (
+          {!embedded && (
             <button
               type="button"
               className="settings-close-btn"
@@ -1212,15 +1265,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
         </header>
 
-        {!connected && (section !== "general" || isRemoteDaemon) && (
+        {!connected && (isRemoteDaemon || activeGroup !== "system") && (
           <div className="dcs-offline-banner" role="status">
             <div className="dcs-offline-copy">
               <strong>
                 {isRemoteDaemon ? "Disconnected from remote daemon" : "Daemon offline"}
               </strong>
               <span>
-                Unable to reach <code>{daemonUrl}</code>. Update your endpoint/token or switch back
-                to local mode.
+                Unable to reach <code>{displayEndpoint.url}</code>. Update your endpoint/token or
+                switch back to local mode.
               </span>
             </div>
             <div className="dcs-offline-actions">
@@ -1238,13 +1291,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Reset to Local
                 </button>
               )}
-              {section !== "general" && (
+              {activeGroup !== "system" && (
                 <button
                   type="button"
                   className="settings-btn-primary"
-                  onClick={() => setSection("general")}
+                  onClick={() => setSection("system")}
                 >
-                  Daemon Connection →
+                  System &amp; Remote →
                 </button>
               )}
             </div>
@@ -1261,7 +1314,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         )}
 
         <div className="settings-body">
-          {(section === "mcp" || section === "guardrails" || section === "autonomy") &&
+          {activeGroup === "models" && (
+            <div className="calm-subtabs" role="tablist" aria-label="Models and Voice">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={section === "models"}
+                className={`calm-subtab-btn ${section === "models" ? "is-active" : ""}`}
+                onClick={() => setSection("models")}
+              >
+                Models
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={section === "voice"}
+                className={`calm-subtab-btn ${section === "voice" ? "is-active" : ""}`}
+                onClick={() => setSection("voice")}
+              >
+                Voice
+              </button>
+            </div>
+          )}
+
+          {activeGroup === "mcp" && (
+            <div className="calm-subtabs" role="tablist" aria-label="Integrations and Vault">
+              {hasCustomSections && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveIntegrationsTab === "mcp"}
+                  className={`calm-subtab-btn ${effectiveIntegrationsTab === "mcp" ? "is-active" : ""}`}
+                  onClick={() => setSection("mcp")}
+                >
+                  MCP Servers
+                </button>
+              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveIntegrationsTab === "notifications"}
+                className={`calm-subtab-btn ${effectiveIntegrationsTab === "notifications" ? "is-active" : ""}`}
+                onClick={() => setSection("notifications")}
+              >
+                Notifications &amp; Relay
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveIntegrationsTab === "secrets"}
+                className={`calm-subtab-btn ${effectiveIntegrationsTab === "secrets" ? "is-active" : ""}`}
+                onClick={() => setSection("secrets")}
+              >
+                Secrets Vault
+              </button>
+            </div>
+          )}
+
+          {((activeGroup === "mcp" && effectiveIntegrationsTab === "mcp") ||
+            activeGroup === "autonomy") &&
             renderCustomSection?.(section)}
             {section === "general" && (
               <>
@@ -1319,11 +1430,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                <DaemonConnectionSettings
-                  connected={connected}
-                  onReconnected={handleDaemonReconnected}
-                  onFlashSaved={flashSaved}
-                />
+                <div className="settings-group">
+                  <div className="settings-group-label">Daemon Connection</div>
+                  <div className="calm-daemon-summary">
+                    <div className="calm-daemon-summary-left">
+                      <span className={`calm-daemon-dot ${connected ? "is-ok" : ""}`} />
+                      <span className="calm-daemon-summary-text">
+                        <strong>{isRemoteDaemon ? "Remote Daemon" : "Local Daemon"}</strong>
+                        <span className="calm-daemon-sep">·</span>
+                        <span>{connected ? "Connected" : "Offline"}</span>
+                        <span className="calm-daemon-sep">·</span>
+                        <code className="calm-daemon-host" title={displayEndpoint.url}>
+                          {compactDaemonHost}
+                        </code>
+                        {displayEndpoint.viaDevProxy && (
+                          <span
+                            className="calm-proxy-tag"
+                            title={`Requests proxied through ${displayEndpoint.proxyOrigin}`}
+                          >
+                            local proxy
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="calm-daemon-config-btn"
+                      onClick={() => setSection("system")}
+                    >
+                      Configure Remote →
+                    </button>
+                  </div>
+                </div>
 
                 <div className="settings-group">
                   <div className="settings-group-label">Desktop &amp; Always-On</div>
@@ -1485,55 +1623,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </button>
                         ))}
                       </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="settings-group">
-                  <div className="settings-group-label">Memory &amp; Recall</div>
-
-                  <div className="settings-row">
-                    <div className="settings-row-info">
-                      <div className="settings-row-title">Proactive Wiki Recall</div>
-                      <div className="settings-row-desc">
-                        Automatically surface relevant Knowledge Base pages &amp; preferences during
-                        chat turns
-                      </div>
-                    </div>
-                    <div className="settings-row-control">
-                      <Switch
-                        checked={settings?.memory?.proactive_wiki_recall ?? true}
-                        disabled={!connected || loading}
-                        label="Proactive Wiki Recall"
-                        onChange={(next) =>
-                          void patchSettings(
-                            { memory: { proactive_wiki_recall: next } },
-                            "Memory settings saved"
-                          )
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div className="settings-row">
-                    <div className="settings-row-info">
-                      <div className="settings-row-title">Automatic Wiki Librarian</div>
-                      <div className="settings-row-desc">
-                        Automatically compile uncompiled raw notes into your Wiki in the background
-                      </div>
-                    </div>
-                    <div className="settings-row-control">
-                      <Switch
-                        checked={settings?.memory?.auto_librarian_enabled ?? false}
-                        disabled={!connected || loading}
-                        label="Automatic Wiki Librarian"
-                        onChange={(next) =>
-                          void patchSettings(
-                            { memory: { auto_librarian_enabled: next } },
-                            "Memory settings saved"
-                          )
-                        }
-                      />
                     </div>
                   </div>
                 </div>
@@ -2450,7 +2539,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {section === "secrets" && (
+            {activeGroup === "mcp" && effectiveIntegrationsTab === "secrets" && (
               <SecretsSettingsSection
                 connected={connected}
                 initialFocusSecret={focusedSecretName}
@@ -2462,7 +2551,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             )}
 
-            {section === "notifications" && (
+            {activeGroup === "mcp" && effectiveIntegrationsTab === "notifications" && (
               <>
                 <div className="settings-group">
                   <div className="settings-group-label">Notifications</div>
@@ -2767,6 +2856,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {section === "system" && (
               <>
+                <DaemonConnectionSettings
+                  connected={connected}
+                  daemonBindAddr={settings?.daemon?.bind_addr}
+                  onReconnected={handleDaemonReconnected}
+                  onFlashSaved={flashSaved}
+                />
+
+                <div className="settings-group">
+                  <div className="settings-group-label">Memory &amp; Recall</div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">Proactive Wiki Recall</div>
+                      <div className="settings-row-desc">
+                        Automatically surface relevant Knowledge Base pages &amp; preferences during
+                        chat turns
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <Switch
+                        checked={settings?.memory?.proactive_wiki_recall ?? true}
+                        disabled={!connected || loading}
+                        label="Proactive Wiki Recall"
+                        onChange={(next) =>
+                          void patchSettings(
+                            { memory: { proactive_wiki_recall: next } },
+                            "Memory settings saved"
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">Automatic Wiki Librarian</div>
+                      <div className="settings-row-desc">
+                        Automatically compile uncompiled raw notes into your Wiki in the background
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <Switch
+                        checked={settings?.memory?.auto_librarian_enabled ?? false}
+                        disabled={!connected || loading}
+                        label="Automatic Wiki Librarian"
+                        onChange={(next) =>
+                          void patchSettings(
+                            { memory: { auto_librarian_enabled: next } },
+                            "Memory settings saved"
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 <div className="settings-group">
                   <div className="settings-group-label">Privacy & security</div>
 
@@ -2850,21 +2995,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="settings-group">
-                  <div className="settings-group-label-row">
-                    <span className="settings-group-label">Daemon</span>
-                    <button
-                      type="button"
-                      className="settings-text-btn"
-                      onClick={() => setSection("general")}
-                    >
-                      Configure Local / Remote →
-                    </button>
-                  </div>
+                  <div className="settings-group-label">Daemon</div>
                   <div className="settings-kv-grid">
                     <div className="settings-kv">
                       <span>Endpoint</span>
-                      <code title={daemonUrl}>
-                        {isRemoteDaemon ? `Remote (${daemonUrl})` : `Local (${daemonUrl})`}
+                      <code
+                        title={
+                          displayEndpoint.viaDevProxy
+                            ? `${displayEndpoint.url} (via dev proxy ${displayEndpoint.proxyOrigin})`
+                            : displayEndpoint.url
+                        }
+                      >
+                        {isRemoteDaemon
+                          ? `Remote (${displayEndpoint.url})`
+                          : displayEndpoint.viaDevProxy
+                            ? `Local (${displayEndpoint.url} · proxy)`
+                            : `Local (${displayEndpoint.url})`}
                       </code>
                     </div>
                     <div className="settings-kv">

@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { formatCompactNumber, getCreditBadgeText } from "../lib/usage";
 import { useActivityStore } from "../state/activityStore";
 import {
   chatActions,
@@ -15,7 +14,6 @@ import {
   useMissionsStore,
 } from "../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../state/navigationStore";
-import { useWorkforceStore } from "../state/workforceStore";
 import type {
   A2ATaskRecord,
   ApprovalRecord,
@@ -30,12 +28,10 @@ import type {
 import "../components/Attachments.css";
 import "./MainStreamSidebar.css";
 
-type ThreadFilterKind = "all" | "chats" | "auto";
 type ThreadGroupMode = "workspace" | "time";
 
 const PINNED_STORAGE_KEY = "jarvis.sidebar.pinnedThreads.v1";
 const GROUP_MODE_STORAGE_KEY = "jarvis.sidebar.groupMode.v1";
-const FILTER_KIND_STORAGE_KEY = "jarvis.sidebar.filterKind.v1";
 
 function loadStringArray(key: string): string[] {
   try {
@@ -82,6 +78,27 @@ function timeBucketFor(
   if (ts >= startOfToday - 86_400_000) return "Yesterday";
   if (ts >= startOfToday - 7 * 86_400_000) return "Previous 7 Days";
   return "Earlier";
+}
+
+function isAutomatedSidebarThread(
+  thread: ThreadRecord,
+  automationIds: Set<string>,
+  automationThreadIds: Set<string>
+): boolean {
+  if (thread.agent_id !== "jarvis") return true;
+  if (automationIds.has(thread.agent_id)) return true;
+  if (automationThreadIds.has(thread.id)) return true;
+  const title = thread.title.trim().toLowerCase();
+  if (/^\[(jira|webhook|auto|schedule|cron|inbox|briefing)\]/.test(title)) {
+    return true;
+  }
+  if (
+    title === "daily morning briefing" ||
+    title.startsWith("daily morning briefing ")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface ThreadGroup {
@@ -163,7 +180,6 @@ function computeThreadAttentionRollup(
     }
   }
 
-  // Second pass on missions in case a swarm matched first and revealed a mission_id
   if (linkedMissionIds.size > 0) {
     for (const m of missions) {
       if (linkedMissionIds.has(m.id)) {
@@ -178,7 +194,6 @@ function computeThreadAttentionRollup(
     }
   }
 
-  // Collect runs directly on related threads or linked missions
   for (const r of runs) {
     if (
       relatedThreadIds.has(r.thread_id) ||
@@ -189,7 +204,6 @@ function computeThreadAttentionRollup(
     }
   }
 
-  // Expand child runs & A2A delegated child threads (up to 3 hops)
   for (let hop = 0; hop < 3; hop += 1) {
     let grew = false;
     for (const r of runs) {
@@ -315,22 +329,12 @@ function computeThreadAttentionRollup(
 export const Sidebar: React.FC = () => {
   const { activeSurface, activitySubTab } = useNavigationStore();
   const { threads, mainStreamThreadId, selectedThreadId } = useChatStore();
-  const { connected, providerName, todayUsage, accountQuota } = useConnectionStore();
-  const agents = useWorkforceStore((s) => s.agents);
+  const { connected, providerName, providersStatus } = useConnectionStore();
   const { approvals, clarifications, runs, subagents, a2aTasks } = useActivityStore();
   const { missions, swarms, automations } = useMissionsStore();
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [filter, setFilter] = useState("");
-  const [filterKind, setFilterKind] = useState<ThreadFilterKind>(() => {
-    try {
-      const saved = window.localStorage.getItem(FILTER_KIND_STORAGE_KEY);
-      if (saved === "chats" || saved === "auto" || saved === "all") return saved;
-    } catch {
-      // ignore
-    }
-    return "all";
-  });
   const [groupMode, setGroupMode] = useState<ThreadGroupMode>(() => {
     try {
       const saved = window.localStorage.getItem(GROUP_MODE_STORAGE_KEY);
@@ -343,10 +347,8 @@ export const Sidebar: React.FC = () => {
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadStringArray(PINNED_STORAGE_KEY));
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
-  const [agentPickerOpen, setAgentPickerOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const agentPickerRef = useRef<HTMLDivElement>(null);
 
   const mainStreamThread = useMemo(
     () => threads.find((t) => isMainStreamThread(t, mainStreamThreadId)) ?? null,
@@ -355,9 +357,25 @@ export const Sidebar: React.FC = () => {
 
   const resolvedMainStreamId = mainStreamThread?.id ?? mainStreamThreadId ?? MAIN_STREAM_THREAD_ID;
 
+  const { automationIds, automationThreadIds } = useMemo(() => {
+    const ids = new Set<string>();
+    const threadIds = new Set<string>();
+    for (const a of automations) {
+      ids.add(a.id);
+      if (a.last_run?.thread_id) threadIds.add(a.last_run.thread_id);
+      for (const run of a.recent_runs ?? []) {
+        if (run.thread_id) threadIds.add(run.thread_id);
+      }
+    }
+    return { automationIds: ids, automationThreadIds: threadIds };
+  }, [automations]);
+
   const sidebarThreads = useMemo(
-    () => getVisibleSidebarThreads(threads, swarms, missions, resolvedMainStreamId),
-    [threads, swarms, missions, resolvedMainStreamId]
+    () =>
+      getVisibleSidebarThreads(threads, swarms, missions, resolvedMainStreamId).filter(
+        (t) => !isAutomatedSidebarThread(t, automationIds, automationThreadIds)
+      ),
+    [threads, swarms, missions, resolvedMainStreamId, automationIds, automationThreadIds]
   );
 
   const threadRollupById = useMemo(() => {
@@ -411,14 +429,6 @@ export const Sidebar: React.FC = () => {
 
   const mainStreamRollup = threadRollupById.get(resolvedMainStreamId);
 
-  const specialistAgents = useMemo(
-    () =>
-      agents
-        .filter((a) => a.enabled && !a.archived && a.id !== "jarvis")
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [agents]
-  );
-
   const pendingApprovalsCount = useMemo(
     () => approvals.filter((a) => a.status === "pending").length,
     [approvals]
@@ -446,24 +456,6 @@ export const Sidebar: React.FC = () => {
   );
 
   useEffect(() => {
-    if (!agentPickerOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (agentPickerRef.current && !agentPickerRef.current.contains(e.target as Node)) {
-        setAgentPickerOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setAgentPickerOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [agentPickerOpen]);
-
-  useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
@@ -473,15 +465,6 @@ export const Sidebar: React.FC = () => {
       window.setTimeout(() => searchInputRef.current?.focus(), 20);
     }
   }, [searchOpen]);
-
-  const updateFilterKind = (next: ThreadFilterKind) => {
-    setFilterKind(next);
-    try {
-      window.localStorage.setItem(FILTER_KIND_STORAGE_KEY, next);
-    } catch {
-      // ignore
-    }
-  };
 
   const toggleGroupMode = () => {
     const next: ThreadGroupMode = groupMode === "workspace" ? "time" : "workspace";
@@ -512,101 +495,95 @@ export const Sidebar: React.FC = () => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const agentNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const a of agents) map.set(a.id, a.name);
-    return map;
-  }, [agents]);
-
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
-  const { attentionThreads, pinnedThreads, groupedThreads, totalFilteredCount } = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    const now = new Date(nowMs);
-
-    const sorted = [...sidebarThreads]
-      .filter((t) => {
-        const isAuto = t.agent_id !== "jarvis";
-        if (filterKind === "chats" && isAuto) return false;
-        if (filterKind === "auto" && !isAuto) return false;
-        if (!q) return true;
-        return (
-          t.title.toLowerCase().includes(q) ||
-          t.agent_id.toLowerCase().includes(q) ||
-          (agentNameById.get(t.agent_id) ?? "").toLowerCase().includes(q) ||
-          (t.working_directory ?? "").toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-
-    const attention: ThreadRecord[] = [];
-    const pinned: ThreadRecord[] = [];
-    const regular: ThreadRecord[] = [];
-
-    for (const thread of sorted) {
-      const rollup = threadRollupById.get(thread.id);
-      const needsAttention = Boolean(rollup?.isAttention);
-
-      if (needsAttention) attention.push(thread);
-      else if (pinnedSet.has(thread.id)) pinned.push(thread);
-      else regular.push(thread);
+  const hasMultipleFolders = useMemo(() => {
+    const folders = new Set<string>();
+    for (const t of sidebarThreads) {
+      const normalizedDir = t.working_directory?.trim().replace(/[\\/]+$/, "") || "";
+      folders.add(normalizedDir ? normalizedDir.toLowerCase() : "__general__");
+      if (folders.size > 1) return true;
     }
+    return false;
+  }, [sidebarThreads]);
 
-    const groups: ThreadGroup[] = [];
-    if (groupMode === "workspace") {
-      const byDir = new Map<string, ThreadGroup>();
-      for (const thread of regular) {
-        const normalizedDir = thread.working_directory?.trim().replace(/[\\/]+$/, "") || "";
-        const key = normalizedDir ? `ws:${normalizedDir.toLowerCase()}` : "ws:__general__";
-        let group = byDir.get(key);
-        if (!group) {
-          group = {
-            key,
-            label: getFolderBasename(normalizedDir) || "General",
-            workingDirectory: normalizedDir || null,
-            threads: [],
-          };
-          byDir.set(key, group);
-          groups.push(group);
-        }
-        group.threads.push(thread);
-      }
-    } else {
-      const order: Array<"Today" | "Yesterday" | "Previous 7 Days" | "Earlier"> = [
-        "Today",
-        "Yesterday",
-        "Previous 7 Days",
-        "Earlier",
-      ];
-      const buckets = new Map<string, ThreadRecord[]>();
-      for (const label of order) buckets.set(label, []);
-      for (const thread of regular) {
-        buckets.get(timeBucketFor(thread.updated_at, now))?.push(thread);
-      }
-      for (const label of order) {
-        const list = buckets.get(label) ?? [];
-        if (list.length > 0) {
-          groups.push({ key: `time:${label}`, label, threads: list });
-        }
-      }
-    }
+  const { attentionThreads, pinnedThreads, regularThreads, groupedThreads, totalFilteredCount } =
+    useMemo(() => {
+      const q = filter.trim().toLowerCase();
+      const now = new Date(nowMs);
 
-    return {
-      attentionThreads: attention,
-      pinnedThreads: pinned,
-      groupedThreads: groups,
-      totalFilteredCount: sorted.length,
-    };
-  }, [
-    sidebarThreads,
-    filter,
-    filterKind,
-    groupMode,
-    threadRollupById,
-    pinnedSet,
-    agentNameById,
-    nowMs,
-  ]);
+      const sorted = [...sidebarThreads]
+        .filter((t) => {
+          if (!q) return true;
+          return (
+            t.title.toLowerCase().includes(q) ||
+            (t.working_directory ?? "").toLowerCase().includes(q)
+          );
+        })
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+
+      const attention: ThreadRecord[] = [];
+      const pinned: ThreadRecord[] = [];
+      const regular: ThreadRecord[] = [];
+
+      for (const thread of sorted) {
+        const rollup = threadRollupById.get(thread.id);
+        const needsAttention = Boolean(rollup?.isAttention);
+
+        if (needsAttention) attention.push(thread);
+        else if (pinnedSet.has(thread.id)) pinned.push(thread);
+        else regular.push(thread);
+      }
+
+      const groups: ThreadGroup[] = [];
+      if (hasMultipleFolders) {
+        if (groupMode === "workspace") {
+          const byDir = new Map<string, ThreadGroup>();
+          for (const thread of regular) {
+            const normalizedDir = thread.working_directory?.trim().replace(/[\\/]+$/, "") || "";
+            const key = normalizedDir ? `ws:${normalizedDir.toLowerCase()}` : "ws:__general__";
+            let group = byDir.get(key);
+            if (!group) {
+              group = {
+                key,
+                label: getFolderBasename(normalizedDir) || "General",
+                workingDirectory: normalizedDir || null,
+                threads: [],
+              };
+              byDir.set(key, group);
+              groups.push(group);
+            }
+            group.threads.push(thread);
+          }
+        } else {
+          const order: Array<"Today" | "Yesterday" | "Previous 7 Days" | "Earlier"> = [
+            "Today",
+            "Yesterday",
+            "Previous 7 Days",
+            "Earlier",
+          ];
+          const buckets = new Map<string, ThreadRecord[]>();
+          for (const label of order) buckets.set(label, []);
+          for (const thread of regular) {
+            buckets.get(timeBucketFor(thread.updated_at, now))?.push(thread);
+          }
+          for (const label of order) {
+            const list = buckets.get(label) ?? [];
+            if (list.length > 0) {
+              groups.push({ key: `time:${label}`, label, threads: list });
+            }
+          }
+        }
+      }
+
+      return {
+        attentionThreads: attention,
+        pinnedThreads: pinned,
+        regularThreads: regular,
+        groupedThreads: groups,
+        totalFilteredCount: sorted.length,
+      };
+    }, [sidebarThreads, filter, groupMode, hasMultipleFolders, threadRollupById, pinnedSet, nowMs]);
 
   const handleDeleteClick = async (e: React.MouseEvent, threadId: string) => {
     e.stopPropagation();
@@ -632,7 +609,6 @@ export const Sidebar: React.FC = () => {
   const renderThreadRow = (thread: ThreadRecord, hideWorkspaceLabel: boolean) => {
     const isSelected = activeSurface === "chat" && thread.id === selectedThreadId;
     const isPinned = pinnedSet.has(thread.id);
-    const isAutomationThread = thread.agent_id !== "jarvis";
     const rollup = threadRollupById.get(thread.id);
     const pendingAppCount = rollup?.pendingApprovals ?? 0;
     const pendingClarCount = rollup?.pendingClarifications ?? 0;
@@ -666,10 +642,7 @@ export const Sidebar: React.FC = () => {
       subtitleText = "Last run failed";
     } else {
       const parts: string[] = [];
-      if (isAutomationThread) {
-        parts.push(agentNameById.get(thread.agent_id) ?? thread.agent_id);
-      }
-      if (!hideWorkspaceLabel) {
+      if (!hideWorkspaceLabel && hasMultipleFolders) {
         const folder = getFolderBasename(thread.working_directory);
         if (folder) parts.push(folder);
       }
@@ -764,27 +737,68 @@ export const Sidebar: React.FC = () => {
     );
   };
 
-  const primaryQuota =
-    accountQuota?.available && accountQuota.snapshots.length > 0
-      ? accountQuota.snapshots.find((s) => s.key === "premium_interactions") ??
-        accountQuota.snapshots[0]
-      : null;
-  const todaySummary = todayUsage?.summary ?? null;
-  const todayTokens = todaySummary?.total_tokens ?? 0;
-  const todayCredit = getCreditBadgeText(todaySummary);
-  const quotaPct = primaryQuota
-    ? primaryQuota.is_unlimited
-      ? 100
-      : Math.max(0, Math.min(100, Math.round(primaryQuota.remaining_percentage)))
-    : null;
-  const quotaToneClass =
-    primaryQuota && !primaryQuota.is_unlimited
-      ? primaryQuota.remaining_percentage <= 10
-        ? "tone-danger"
-        : primaryQuota.remaining_percentage <= 25
-          ? "tone-warn"
-          : "tone-normal"
-      : "tone-normal";
+  const activeModelLabel = providersStatus?.active_model?.trim() || providerName;
+
+  // Main Stream card state
+  const isMainSelected = activeSurface === "chat" && selectedThreadId === resolvedMainStreamId;
+  const msNeedsInput = Boolean(mainStreamRollup?.needsInput);
+  const msNeedsInputCount = mainStreamRollup?.needsInputCount ?? 0;
+  const msActiveMissions =
+    (mainStreamRollup?.activeLinkedMissions ?? 0) > 0
+      ? (mainStreamRollup?.activeLinkedMissions ?? 0)
+      : activeMissionsCount;
+  const msIsRunning = Boolean(mainStreamRollup?.isRunning);
+  const msIsFailed = Boolean(mainStreamRollup?.isFailed);
+  const msPendingApp = mainStreamRollup?.pendingApprovals ?? 0;
+  const msPendingClar = mainStreamRollup?.pendingClarifications ?? 0;
+  const msSubagents = mainStreamRollup?.runningSubagents ?? 0;
+
+  let msSubtitle = "Main Stream";
+  let msSubtitleTone: "default" | "running" | "warn" | "err" = "default";
+  if (msNeedsInput) {
+    msSubtitleTone = "warn";
+    msSubtitle =
+      msPendingApp > 0 && msPendingClar === 0
+        ? "Needs approval"
+        : msPendingClar > 0
+          ? "Waiting for input"
+          : "Needs your input";
+  } else if (mainStreamRollup?.needsAuth) {
+    msSubtitleTone = "warn";
+    msSubtitle = "Needs sign-in";
+  } else if (msIsRunning) {
+    msSubtitleTone = "running";
+    msSubtitle =
+      msSubagents > 0
+        ? `Running · ${msSubagents} subagent${msSubagents === 1 ? "" : "s"}`
+        : "Running…";
+  } else if (msIsFailed) {
+    msSubtitleTone = "err";
+    msSubtitle = "Last run failed";
+  }
+
+  const msStatusClass =
+    msNeedsInput || mainStreamRollup?.needsAuth
+      ? "status-warn"
+      : msIsRunning
+        ? "status-running"
+        : msIsFailed
+          ? "status-err"
+          : "status-idle";
+
+  const msInputTitleParts: string[] = [];
+  if (msPendingClar > 0) {
+    msInputTitleParts.push(
+      `${msPendingClar} pending clarification${msPendingClar === 1 ? "" : "s"}`
+    );
+  }
+  if (msPendingApp > 0) {
+    msInputTitleParts.push(
+      `${msPendingApp} pending approval${msPendingApp === 1 ? "" : "s"}`
+    );
+  }
+  const msInputTitle =
+    msInputTitleParts.length > 0 ? msInputTitleParts.join(" · ") : "Needs input";
 
   return (
     <aside className="sidebar" aria-label="Workspace navigation">
@@ -816,18 +830,6 @@ export const Sidebar: React.FC = () => {
         <div className="sidebar-header-actions">
           <button
             type="button"
-            className={`sidebar-icon-btn ${searchOpen || filter ? "active" : ""}`}
-            title="Filter threads"
-            aria-label="Filter threads"
-            onClick={() => (searchOpen && !filter ? setSearchOpen(false) : setSearchOpen(true))}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="11" cy="11" r="8" />
-              <line x1="21" y1="21" x2="16.65" y2="16.65" />
-            </svg>
-          </button>
-          <button
-            type="button"
             className="sidebar-kbd-btn"
             title="Command Palette (Cmd/Ctrl + K)"
             aria-label="Command Palette"
@@ -850,86 +852,67 @@ export const Sidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* Primary Action + 5 Operational Surfaces */}
-      <nav className="sb-primary-nav" aria-label="6-Surface Navigation">
-        <div className="sb-new-thread-wrap" ref={agentPickerRef}>
-          <div className={`sb-new-thread-split ${specialistAgents.length > 0 ? "has-picker" : ""}`}>
-            <button
-              type="button"
-              className="sb-new-thread-btn"
-              title="Start a fresh Jarvis chat"
-              onClick={() => {
-                setAgentPickerOpen(false);
-                chatActions.newSession();
-              }}
-            >
-              <span className="sb-new-thread-icon" aria-hidden="true">+</span>
-              <span>New chat</span>
-            </button>
+      {/* Pinned Jarvis (Main Stream) right at the top */}
+      <div className="sb-main-stream-section">
+        <button
+          type="button"
+          className={`sb-main-stream-card ${isMainSelected ? "active" : ""} ${
+            msNeedsInput || mainStreamRollup?.needsAuth ? "is-attention" : ""
+          }`}
+          onClick={() => void chatActions.openMainStream()}
+          title={
+            mainStreamThread?.working_directory
+              ? `Jarvis · Main Stream\n${mainStreamThread.working_directory}`
+              : "Jarvis · Main Stream — your continuous conversation with Jarvis"
+          }
+        >
+          <span className="sb-main-stream-emblem" aria-hidden="true">
+            <img
+              src="/jarvis-icon.png"
+              alt=""
+              width={18}
+              height={18}
+              className="sb-main-stream-emblem-img"
+            />
+            <span className={`sb-main-stream-status-dot ${msStatusClass}`} />
+          </span>
 
-            {specialistAgents.length > 0 && (
-              <button
-                type="button"
-                className={`sb-new-thread-caret-btn ${agentPickerOpen ? "open" : ""}`}
-                title="Start a direct chat with a specialist"
-                aria-label="Choose specialist for new chat"
-                aria-haspopup="menu"
-                aria-expanded={agentPickerOpen}
-                onClick={() => setAgentPickerOpen((prev) => !prev)}
-              >
-                ▾
-              </button>
-            )}
-          </div>
+          <span className="sb-main-stream-body">
+            <span className="sb-main-stream-title-row">
+              <span className="sb-main-stream-title truncate">Jarvis</span>
+            </span>
+            <span className={`sb-main-stream-sub truncate tone-${msSubtitleTone}`}>
+              {msSubtitle}
+            </span>
+          </span>
 
-          {agentPickerOpen && specialistAgents.length > 0 && (
-            <div className="sb-agent-picker-menu" role="menu">
-              <div className="sb-agent-picker-head">
-                <span>Chat directly with a specialist</span>
-                <span className="sb-agent-picker-count">{specialistAgents.length}</span>
-              </div>
-              <div className="sb-agent-picker-list">
-                {specialistAgents.map((agent) => (
-                  <button
-                    key={agent.id}
-                    type="button"
-                    role="menuitem"
-                    className="sb-agent-picker-item"
-                    onClick={() => {
-                      setAgentPickerOpen(false);
-                      void chatActions.newChat(agent.id);
-                    }}
-                  >
-                    <span className="sb-agent-picker-body">
-                      <span className="sb-agent-picker-top">
-                        <span className="sb-agent-picker-handle">@{agent.id}</span>
-                        <span className="sb-agent-picker-name truncate">{agent.name}</span>
-                      </span>
-                      {agent.description && (
-                        <span className="sb-agent-picker-desc truncate">{agent.description}</span>
-                      )}
-                    </span>
-                  </button>
-                ))}
-              </div>
-              <div className="sb-agent-picker-foot">
-                <button
-                  type="button"
-                  className="sb-agent-picker-studio-btn"
-                  onClick={() => {
-                    setAgentPickerOpen(false);
-                    navigationActions.openSurface("workforce", { subTab: "specialists" });
-                  }}
+          {(msNeedsInput || msActiveMissions > 0) && (
+            <span className="sb-main-stream-badges">
+              {msNeedsInput && (
+                <span className="sb-input-badge" title={msInputTitle}>
+                  <span className="sb-input-badge-dot" aria-hidden="true" />
+                  <span>Input</span>
+                  {msNeedsInputCount > 1 && (
+                    <span className="sb-input-badge-count">{msNeedsInputCount}</span>
+                  )}
+                </span>
+              )}
+              {msActiveMissions > 0 && (
+                <span
+                  className="sb-main-stream-active-pill"
+                  title={`${msActiveMissions} active mission${msActiveMissions === 1 ? "" : "s"}`}
                 >
-                  <span>Open Workforce</span>
-                  <span aria-hidden="true">→</span>
-                </button>
-              </div>
-            </div>
+                  <span className="sb-main-stream-active-dot" aria-hidden="true" />
+                  <span>{msActiveMissions} active</span>
+                </span>
+              )}
+            </span>
           )}
-        </div>
+        </button>
+      </div>
 
-        {/* Surface 1: Home */}
+      {/* 4 Clean Secondary Surfaces */}
+      <nav className="sb-calm-nav" aria-label="Workspace Surfaces">
         <button
           type="button"
           className={`sb-nav-row ${activeSurface === "home" ? "active" : ""}`}
@@ -942,19 +925,6 @@ export const Sidebar: React.FC = () => {
           <span>Home</span>
         </button>
 
-        {/* Surface 2: Chat */}
-        <button
-          type="button"
-          className={`sb-nav-row ${activeSurface === "chat" ? "active" : ""}`}
-          onClick={() => openSurface("chat")}
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-          </svg>
-          <span>Chat</span>
-        </button>
-
-        {/* Surface 3: Missions */}
         <button
           type="button"
           className={`sb-nav-row ${activeSurface === "missions" ? "active" : ""}`}
@@ -973,7 +943,6 @@ export const Sidebar: React.FC = () => {
           ) : null}
         </button>
 
-        {/* Surface 4: Workforce */}
         <button
           type="button"
           className={`sb-nav-row ${activeSurface === "workforce" ? "active" : ""}`}
@@ -988,7 +957,6 @@ export const Sidebar: React.FC = () => {
           <span>Workforce</span>
         </button>
 
-        {/* Surface 5: Activity */}
         <button
           type="button"
           className={`sb-nav-row ${activeSurface === "activity" ? "active" : ""}`}
@@ -1004,164 +972,63 @@ export const Sidebar: React.FC = () => {
         </button>
       </nav>
 
-      {/* Pinned Jarvis Main Stream */}
-      {(() => {
-        const isMainSelected =
-          activeSurface === "chat" && selectedThreadId === resolvedMainStreamId;
-        const msNeedsInput = Boolean(mainStreamRollup?.needsInput);
-        const msNeedsInputCount = mainStreamRollup?.needsInputCount ?? 0;
-        const msActiveMissions = mainStreamRollup?.activeLinkedMissions ?? 0;
-        const msIsRunning = Boolean(mainStreamRollup?.isRunning);
-        const msIsFailed = Boolean(mainStreamRollup?.isFailed);
-        const msPendingApp = mainStreamRollup?.pendingApprovals ?? 0;
-        const msPendingClar = mainStreamRollup?.pendingClarifications ?? 0;
-        const msSubagents = mainStreamRollup?.runningSubagents ?? 0;
-
-        let msSubtitle = "Continuous stream";
-        let msSubtitleTone: "default" | "running" | "warn" | "err" = "default";
-        if (msNeedsInput) {
-          msSubtitleTone = "warn";
-          msSubtitle =
-            msPendingApp > 0 && msPendingClar === 0
-              ? "Needs approval"
-              : msPendingClar > 0
-                ? "Waiting for input"
-                : "Needs your input";
-        } else if (mainStreamRollup?.needsAuth) {
-          msSubtitleTone = "warn";
-          msSubtitle = "Needs sign-in";
-        } else if (msIsRunning) {
-          msSubtitleTone = "running";
-          msSubtitle =
-            msSubagents > 0
-              ? `Running · ${msSubagents} subagent${msSubagents === 1 ? "" : "s"}`
-              : "Running…";
-        } else if (msIsFailed) {
-          msSubtitleTone = "err";
-          msSubtitle = "Last run failed";
-        } else {
-          const folder = getFolderBasename(mainStreamThread?.working_directory);
-          if (folder) msSubtitle = folder;
-        }
-
-        const msStatusClass = msNeedsInput || mainStreamRollup?.needsAuth
-          ? "status-warn"
-          : msIsRunning
-            ? "status-running"
-            : msIsFailed
-              ? "status-err"
-              : "status-idle";
-
-        const msInputTitleParts: string[] = [];
-        if (msPendingClar > 0) {
-          msInputTitleParts.push(
-            `${msPendingClar} pending clarification${msPendingClar === 1 ? "" : "s"}`
-          );
-        }
-        if (msPendingApp > 0) {
-          msInputTitleParts.push(
-            `${msPendingApp} pending approval${msPendingApp === 1 ? "" : "s"}`
-          );
-        }
-        const msInputTitle =
-          msInputTitleParts.length > 0 ? msInputTitleParts.join(" · ") : "Needs input";
-
-        return (
-          <div className="sb-main-stream-section">
+      {/* Quiet THREADS Section Header */}
+      <div className="sb-threads-header">
+        <span className="sb-threads-heading">Threads</span>
+        <div className="sb-threads-header-actions">
+          {hasMultipleFolders && (
             <button
               type="button"
-              className={`sb-main-stream-card ${isMainSelected ? "active" : ""} ${
-                msNeedsInput || mainStreamRollup?.needsAuth ? "is-attention" : ""
-              }`}
-              onClick={() => void chatActions.openMainStream()}
+              className="sb-threads-icon-btn"
               title={
-                mainStreamThread?.working_directory
-                  ? `Jarvis · Main Stream\n${mainStreamThread.working_directory}`
-                  : "Jarvis · Main Stream — your permanent, continuous Jarvis conversation"
+                groupMode === "workspace"
+                  ? "Grouped by folder (click to group by time)"
+                  : "Grouped by time (click to group by folder)"
               }
+              aria-label="Toggle thread grouping"
+              onClick={toggleGroupMode}
             >
-              <span className="sb-main-stream-emblem" aria-hidden="true">
-                <img
-                  src="/jarvis-icon.png"
-                  alt=""
-                  width={18}
-                  height={18}
-                  className="sb-main-stream-emblem-img"
-                />
-                <span className={`sb-main-stream-status-dot ${msStatusClass}`} />
-              </span>
-
-              <span className="sb-main-stream-body">
-                <span className="sb-main-stream-title-row">
-                  <span className="sb-main-stream-title truncate">Jarvis · Main Stream</span>
-                </span>
-                <span className={`sb-main-stream-sub truncate tone-${msSubtitleTone}`}>
-                  {msSubtitle}
-                </span>
-              </span>
-
-              {(msNeedsInput || msActiveMissions > 0) && (
-                <span className="sb-main-stream-badges">
-                  {msNeedsInput && (
-                    <span className="sb-input-badge" title={msInputTitle}>
-                      <span className="sb-input-badge-dot" aria-hidden="true" />
-                      <span>Input</span>
-                      {msNeedsInputCount > 1 && (
-                        <span className="sb-input-badge-count">{msNeedsInputCount}</span>
-                      )}
-                    </span>
-                  )}
-                  {msActiveMissions > 0 && (
-                    <span
-                      className="sb-main-stream-active-pill"
-                      title={`${msActiveMissions} active linked mission${msActiveMissions === 1 ? "" : "s"}`}
-                    >
-                      <span className="sb-main-stream-active-dot" aria-hidden="true" />
-                      <span>{msActiveMissions} active</span>
-                    </span>
-                  )}
-                </span>
+              {groupMode === "workspace" ? (
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+              ) : (
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <polyline points="12 7 12 12 15 15" />
+                </svg>
               )}
             </button>
-          </div>
-        );
-      })()}
-
-      {/* Threads Filter & Grouping */}
-      <div className="sb-threads-bar">
-        <div className="sb-filter-seg" role="tablist" aria-label="Filter thread type">
-          {(
-            [
-              ["all", "All"],
-              ["chats", "Chats"],
-              ["auto", "Auto"],
-            ] as Array<[ThreadFilterKind, string]>
-          ).map(([kind, label]) => (
-            <button
-              key={kind}
-              type="button"
-              role="tab"
-              aria-selected={filterKind === kind}
-              className={`sb-seg-btn ${filterKind === kind ? "active" : ""}`}
-              onClick={() => updateFilterKind(kind)}
-            >
-              {label}
-            </button>
-          ))}
+          )}
+          <button
+            type="button"
+            className={`sb-threads-icon-btn ${searchOpen || filter ? "active" : ""}`}
+            title="Filter threads"
+            aria-label="Filter threads"
+            onClick={() => (searchOpen && !filter ? setSearchOpen(false) : setSearchOpen(true))}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="sb-threads-icon-btn sb-threads-add-btn"
+            title="New topic thread"
+            aria-label="New topic thread"
+            onClick={() => chatActions.newSession()}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+          </button>
         </div>
-
-        <button
-          type="button"
-          className="sb-group-toggle-btn"
-          onClick={toggleGroupMode}
-          title={groupMode === "workspace" ? "Grouped by folder" : "Grouped by time"}
-        >
-          <span>{groupMode === "workspace" ? "Folder" : "Time"}</span>
-        </button>
       </div>
 
       {(searchOpen || filter.length > 0) && (
-        <div className="sb-search-bar">
+        <div className="sb-search-bar sb-calm-search-bar">
           <input
             ref={searchInputRef}
             type="text"
@@ -1173,11 +1040,12 @@ export const Sidebar: React.FC = () => {
                 setSearchOpen(false);
               }
             }}
-            placeholder="Filter threads or folders…"
+            placeholder="Filter threads…"
           />
           <button
             type="button"
             className="sb-search-clear"
+            aria-label="Clear filter"
             onClick={() => {
               setFilter("");
               setSearchOpen(false);
@@ -1188,7 +1056,7 @@ export const Sidebar: React.FC = () => {
         </div>
       )}
 
-      {/* Scrollable Threads List */}
+      {/* Human Chat Threads Only */}
       <div className="sidebar-scroll sb-threads-scroll">
         {attentionThreads.length > 0 && (
           <div className="sb-group">
@@ -1223,106 +1091,65 @@ export const Sidebar: React.FC = () => {
           </div>
         )}
 
-        {groupedThreads.map((group) => {
-          const isCollapsed = Boolean(collapsedGroups[group.key]);
-          const isWorkspaceGroup = groupMode === "workspace";
-          return (
-            <div key={group.key} className="sb-group">
-              <div className="sb-group-head-wrap">
-                <button
-                  type="button"
-                  className="sb-group-head sb-group-toggle"
-                  onClick={() => toggleCollapseGroup(group.key)}
-                  title={group.workingDirectory ?? group.label}
-                >
-                  <span className={`sb-chevron ${isCollapsed ? "collapsed" : ""}`}>▾</span>
-                  <span className="sb-group-label truncate">{group.label}</span>
-                  <span className="sb-group-count">{group.threads.length}</span>
-                </button>
-                {isWorkspaceGroup && group.workingDirectory && (
+        {hasMultipleFolders ? (
+          groupedThreads.map((group) => {
+            const isCollapsed = Boolean(collapsedGroups[group.key]);
+            const isWorkspaceGroup = groupMode === "workspace";
+            return (
+              <div key={group.key} className="sb-group">
+                <div className="sb-group-head-wrap">
                   <button
                     type="button"
-                    className="sb-group-add-btn"
-                    title={`New chat in ${group.label}`}
-                    onClick={() => chatActions.newSession(group.workingDirectory ?? undefined)}
+                    className="sb-group-head sb-group-toggle"
+                    onClick={() => toggleCollapseGroup(group.key)}
+                    title={group.workingDirectory ?? group.label}
                   >
-                    +
+                    <span className={`sb-chevron ${isCollapsed ? "collapsed" : ""}`}>▾</span>
+                    <span className="sb-group-label truncate">{group.label}</span>
+                    <span className="sb-group-count">{group.threads.length}</span>
                   </button>
+                  {isWorkspaceGroup && group.workingDirectory && (
+                    <button
+                      type="button"
+                      className="sb-group-add-btn"
+                      title={`New thread in ${group.label}`}
+                      onClick={() => chatActions.newSession(group.workingDirectory ?? undefined)}
+                    >
+                      +
+                    </button>
+                  )}
+                </div>
+                {!isCollapsed && (
+                  <div className="sb-group-list">
+                    {group.threads.map((t) => renderThreadRow(t, isWorkspaceGroup))}
+                  </div>
                 )}
               </div>
-              {!isCollapsed && (
-                <div className="sb-group-list">
-                  {group.threads.map((t) => renderThreadRow(t, isWorkspaceGroup))}
-                </div>
-              )}
-            </div>
-          );
-        })}
+            );
+          })
+        ) : regularThreads.length > 0 ? (
+          <div className="sb-flat-thread-list">
+            {regularThreads.map((t) => renderThreadRow(t, true))}
+          </div>
+        ) : null}
 
         {totalFilteredCount === 0 && (
           <div className="sb-empty">
             {filter.trim() ? (
               <span>No threads match &ldquo;{filter.trim()}&rdquo;</span>
             ) : (
-              <span>No separate threads yet. Use Main Stream above or click New chat.</span>
+              <span>No topic threads yet. Click + to start one.</span>
             )}
           </div>
         )}
       </div>
 
-      {/* Compact Usage & Quota Strip -> Activity: Usage */}
-      <button
-        type="button"
-        className={`sb-usage-strip ${
-          activeSurface === "activity" && activitySubTab === "usage" ? "active" : ""
-        }`}
-        onClick={() => navigationActions.openSurface("activity", { subTab: "usage" })}
-      >
-        <div className="sb-usage-strip-top">
-          <span className="sb-usage-strip-title">
-            {primaryQuota ? "Copilot Quota" : "Usage · Today"}
-          </span>
-          <span className={`sb-usage-strip-val ${primaryQuota ? quotaToneClass : ""}`}>
-            {primaryQuota
-              ? primaryQuota.is_unlimited
-                ? "Unlimited"
-                : `${quotaPct}% left`
-              : `${formatCompactNumber(todayTokens)} tok`}
-          </span>
-        </div>
-        {primaryQuota ? (
-          <>
-            <div className="sb-usage-bar-track" aria-hidden="true">
-              <div
-                className={`sb-usage-bar-fill ${quotaToneClass}`}
-                style={{ width: `${Math.max(3, quotaPct ?? 0)}%` }}
-              />
-            </div>
-            <div className="sb-usage-strip-sub">
-              <span>Today: {formatCompactNumber(todayTokens)} tok</span>
-              {todayCredit && <span className="mc-usage-credit-pill">{todayCredit}</span>}
-            </div>
-          </>
-        ) : (
-          <div className="sb-usage-strip-sub">
-            <span>
-              {todaySummary && todaySummary.calls > 0
-                ? `${todaySummary.calls} calls`
-                : "No calls yet"}
-            </span>
-            <span className="sb-usage-mode-pill">
-              {todayCredit ?? (accountQuota?.mode === "byok" ? "BYOK" : "Details →")}
-            </span>
-          </div>
-        )}
-      </button>
-
-      {/* Surface 6: Settings Footer */}
+      {/* Ultra-Clean Settings Footer */}
       <div className="sb-settings-footer">
         <button
           type="button"
           className={`sb-nav-row sb-settings-row ${activeSurface === "settings" ? "active" : ""}`}
-          title="Settings (Cmd/Ctrl + ,)"
+          title={`Settings (Cmd/Ctrl + ,) · ${connected ? "Online" : "Offline"} (${activeModelLabel})`}
           onClick={() => openSurface("settings")}
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -1330,9 +1157,9 @@ export const Sidebar: React.FC = () => {
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
           <span>Settings</span>
-          <span className="sb-footer-status truncate">
+          <span className="sb-footer-model" title={activeModelLabel}>
             <span className={`dot ${connected ? "online" : "offline"}`} />
-            <span className="truncate">{providerName}</span>
+            <span className="truncate">{activeModelLabel}</span>
           </span>
         </button>
       </div>

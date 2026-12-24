@@ -322,6 +322,10 @@ export interface SwarmBoardProps {
   swarmRevision?: number;
   initialSwarmId?: string | null;
   selectionNonce?: number;
+  /** When rendered inside a Mission detail pane, collapses to a 1-pane stage with horizontal roster strip */
+  embedded?: boolean;
+  /** Locks the board to a single Mission-owned swarm ID and hides the swarm switcher / + New controls */
+  lockedSwarmId?: string | null;
   onOpenThread: (threadId: string) => void;
   onSwarmsLoaded?: (swarms: SwarmRecord[]) => void;
   approvals?: ApprovalRecord[];
@@ -535,18 +539,30 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   swarmRevision = 0,
   initialSwarmId = null,
   selectionNonce = 0,
+  embedded = false,
+  lockedSwarmId = null,
   onOpenThread,
   onSwarmsLoaded,
   approvals = [],
   onDecideApproval,
   onOpenApprovals,
 }) => {
+  const isEmbedded = Boolean(embedded || lockedSwarmId);
+  const resolvedInitialId = lockedSwarmId ?? initialSwarmId ?? null;
+
   const [swarms, setSwarms] = useState<SwarmRecord[]>([]);
-  const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(initialSwarmId ?? null);
-  const initialSwarmIdRef = useRef<string | null>(initialSwarmId ?? null);
-  initialSwarmIdRef.current = initialSwarmId ?? null;
+  const swarmsRef = useRef<SwarmRecord[]>([]);
+  const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(resolvedInitialId);
+  const initialSwarmIdRef = useRef<string | null>(resolvedInitialId);
+  initialSwarmIdRef.current = resolvedInitialId;
+  const onSwarmsLoadedRef = useRef(onSwarmsLoaded);
+  onSwarmsLoadedRef.current = onSwarmsLoaded;
+
   const [detail, setDetail] = useState<SwarmDetailResponse | null>(null);
-  const [loadingList, setLoadingList] = useState(true);
+  const detailSwarmIdRef = useRef<string | null>(null);
+  detailSwarmIdRef.current = detail?.swarm.id ?? null;
+
+  const [loadingList, setLoadingList] = useState(!isEmbedded);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -587,9 +603,11 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   const [mergingWorktree, setMergingWorktree] = useState(false);
   const [mergeResult, setMergeResult] = useState<MergeSwarmWorktreeResponse | null>(null);
 
-  // Shared board composer
+  // Shared board composer + @ mention autocomplete
   const [composerText, setComposerText] = useState("");
   const [sendingMsg, setSendingMsg] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
@@ -700,13 +718,29 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     }
   }, [stageView, activeSwarm]);
 
+  const commitSwarms = useCallback(
+    (updater: (prev: SwarmRecord[]) => SwarmRecord[], notifyParent = true) => {
+      const next = updater(swarmsRef.current);
+      swarmsRef.current = next;
+      setSwarms(next);
+      if (notifyParent) {
+        onSwarmsLoadedRef.current?.(next);
+      }
+      return next;
+    },
+    []
+  );
+
   const refreshSwarmsList = useCallback(
     async (silent = false) => {
+      if (isEmbedded && initialSwarmIdRef.current) {
+        setLoadingList(false);
+        return;
+      }
       if (!silent) setLoadingList(true);
       try {
         const list = await jarvisClient.listSwarms();
-        setSwarms(list);
-        onSwarmsLoaded?.(list);
+        commitSwarms(() => list, true);
         setSelectedSwarmId((prev) => {
           if (prev && list.some((s) => s.id === prev)) return prev;
           const requestedId = initialSwarmIdRef.current;
@@ -722,7 +756,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         if (!silent) setLoadingList(false);
       }
     },
-    [onSwarmsLoaded]
+    [commitSwarms, isEmbedded]
   );
 
   const refreshActiveSwarm = useCallback(
@@ -731,14 +765,17 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       try {
         const resp = await jarvisClient.getSwarm(swarmId);
         setDetail(resp);
-        setSwarms((prev) => {
-          const exists = prev.some((s) => s.id === resp.swarm.id);
-          const next = exists
-            ? prev.map((s) => (s.id === resp.swarm.id ? resp.swarm : s))
-            : [resp.swarm, ...prev];
-          onSwarmsLoaded?.(next);
-          return next;
-        });
+        // Never invoke parent store updates inside a React setState updater, and
+        // avoid clobbering the full swarms list when embedded with a single locked swarm.
+        commitSwarms(
+          (prev) => {
+            const exists = prev.some((s) => s.id === resp.swarm.id);
+            return exists
+              ? prev.map((s) => (s.id === resp.swarm.id ? resp.swarm : s))
+              : [resp.swarm, ...prev];
+          },
+          !isEmbedded
+        );
         setError(null);
       } catch (err) {
         if (!silent) {
@@ -748,7 +785,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         if (!silent) setLoadingDetail(false);
       }
     },
-    [onSwarmsLoaded]
+    [commitSwarms, isEmbedded]
   );
 
   const refreshThreadMessages = useCallback(async (threadId: string, silent = false) => {
@@ -763,32 +800,34 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     }
   }, []);
 
-  // Sync selection whenever caller requests a specific swarm ID
+  // Sync selection whenever caller requests a specific swarm ID (or lockedSwarmId changes)
   useEffect(() => {
-    if (!initialSwarmId) return;
-    setSelectedSwarmId(initialSwarmId);
+    const targetId = lockedSwarmId ?? initialSwarmId;
+    if (!targetId) return;
+    setSelectedSwarmId(targetId);
     setStageView({ kind: "board" });
     setGoalExpanded(false);
     setConfirmDelete(false);
-  }, [initialSwarmId, selectionNonce]);
+  }, [lockedSwarmId, initialSwarmId, selectionNonce]);
 
   // Initial load + refresh on WebSocket swarmRevision changes
   useEffect(() => {
     void refreshSwarmsList(swarmRevision > 0);
   }, [refreshSwarmsList, swarmRevision]);
 
-  // Load detail when selectedSwarmId, selectionNonce, or swarmRevision changes
+  const effectiveSwarmId = lockedSwarmId ?? selectedSwarmId;
+
+  // Load detail when effectiveSwarmId, selectionNonce, or swarmRevision changes
   useEffect(() => {
-    if (!selectedSwarmId) {
+    if (!effectiveSwarmId) {
       setDetail(null);
       setStageView({ kind: "board" });
       setThreadMessages([]);
       return;
     }
     setConfirmDelete(false);
-    void refreshActiveSwarm(selectedSwarmId, detail?.swarm.id === selectedSwarmId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedSwarmId, selectionNonce, swarmRevision, refreshActiveSwarm]);
+    void refreshActiveSwarm(effectiveSwarmId, detailSwarmIdRef.current === effectiveSwarmId);
+  }, [effectiveSwarmId, selectionNonce, swarmRevision, refreshActiveSwarm]);
 
   // Reset thread view state when switching between coordinator/workers
   const activeStageKey = activeStageThread?.key ?? null;
@@ -866,21 +905,21 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
 
   const activeSwarmNormStatus = activeSwarm ? normalizeSwarmStatus(activeSwarm.status) : "active";
   const shouldPoll =
-    Boolean(selectedSwarmId) &&
+    Boolean(effectiveSwarmId) &&
     (hasActiveOrBlockedWorker ||
       swarmPendingApprovals.length > 0 ||
       (stageView.kind === "coordinator" && activeSwarmNormStatus === "active"));
 
   useEffect(() => {
-    if (!selectedSwarmId || !shouldPoll) return;
+    if (!effectiveSwarmId || !shouldPoll) return;
     const id = window.setInterval(() => {
-      void refreshActiveSwarm(selectedSwarmId, true);
+      void refreshActiveSwarm(effectiveSwarmId, true);
       if (activeStageThreadId) {
         void refreshThreadMessages(activeStageThreadId, true);
       }
     }, 2500);
     return () => window.clearInterval(id);
-  }, [selectedSwarmId, shouldPoll, activeStageThreadId, refreshActiveSwarm, refreshThreadMessages]);
+  }, [effectiveSwarmId, shouldPoll, activeStageThreadId, refreshActiveSwarm, refreshThreadMessages]);
 
   // Auto-scroll shared board feed when new messages arrive if near bottom
   useEffect(() => {
@@ -898,13 +937,13 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         setShowJumpLatest(true);
       }
     }
-  }, [messages.length, selectedSwarmId, stageView.kind]);
+  }, [messages.length, effectiveSwarmId, stageView.kind]);
 
   // Reset board scroll tracking when switching swarms or returning to board
   useEffect(() => {
     prevMsgCountRef.current = 0;
     setShowJumpLatest(false);
-  }, [selectedSwarmId, stageView.kind]);
+  }, [effectiveSwarmId, stageView.kind]);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -1008,13 +1047,11 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   };
 
   const handleAddDraftWorker = () => {
-    setLaunchWorkers((prev) => {
-      const next = [...prev, createEmptyDraft(prev.length)];
-      if (prev.length === 0) {
-        setLaunchAutoPlan(false);
-      }
-      return next;
-    });
+    const next = [...launchWorkers, createEmptyDraft(launchWorkers.length)];
+    setLaunchWorkers(next);
+    if (launchWorkers.length === 0) {
+      setLaunchAutoPlan(false);
+    }
   };
 
   const handleUpdateDraftWorker = (key: string, patch: Partial<WorkerDraft>) => {
@@ -1022,11 +1059,11 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
   };
 
   const handleRemoveDraftWorker = (key: string) => {
-    setLaunchWorkers((prev) => {
-      const next = prev.filter((w) => w.key !== key);
-      if (next.length === 0) setLaunchAutoPlan(true);
-      return next;
-    });
+    const next = launchWorkers.filter((w) => w.key !== key);
+    setLaunchWorkers(next);
+    if (next.length === 0) {
+      setLaunchAutoPlan(true);
+    }
   };
 
   const handleLaunchSwarm = async (e: React.FormEvent) => {
@@ -1065,11 +1102,10 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       setStageView({ kind: "board" });
       setGoalExpanded(false);
       setThreadMessages([]);
-      setSwarms((prev) => {
-        const next = [created.swarm, ...prev.filter((s) => s.id !== created.swarm.id)];
-        onSwarmsLoaded?.(next);
-        return next;
-      });
+      commitSwarms(
+        (prev) => [created.swarm, ...prev.filter((s) => s.id !== created.swarm.id)],
+        !isEmbedded
+      );
       setLaunchOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to launch swarm");
@@ -1085,11 +1121,10 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     try {
       const updated = await jarvisClient.updateSwarmStatus(activeSwarm.id, nextStatus);
       setDetail((prev) => (prev ? { ...prev, swarm: updated } : prev));
-      setSwarms((prev) => {
-        const next = prev.map((s) => (s.id === updated.id ? updated : s));
-        onSwarmsLoaded?.(next);
-        return next;
-      });
+      commitSwarms(
+        (prev) => prev.map((s) => (s.id === updated.id ? updated : s)),
+        !isEmbedded
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update swarm status");
     } finally {
@@ -1111,14 +1146,13 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
       setConfirmDelete(false);
       setStageView({ kind: "board" });
       setThreadMessages([]);
-      setSwarms((prev) => {
-        const next = prev.filter((s) => s.id !== removedId);
-        onSwarmsLoaded?.(next);
-        const nextSelected = next[0]?.id ?? null;
-        setSelectedSwarmId(nextSelected);
-        if (!nextSelected) setDetail(null);
-        return next;
-      });
+      const next = commitSwarms(
+        (prev) => prev.filter((s) => s.id !== removedId),
+        !isEmbedded
+      );
+      const nextSelected = next[0]?.id ?? null;
+      setSelectedSwarmId(nextSelected);
+      if (!nextSelected) setDetail(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete swarm");
     } finally {
@@ -1133,11 +1167,10 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     try {
       const updated = await jarvisClient.stopSwarm(activeSwarm.id);
       setDetail((prev) => (prev ? { ...prev, swarm: updated } : prev));
-      setSwarms((prev) => {
-        const next = prev.map((s) => (s.id === updated.id ? updated : s));
-        onSwarmsLoaded?.(next);
-        return next;
-      });
+      commitSwarms(
+        (prev) => prev.map((s) => (s.id === updated.id ? updated : s)),
+        !isEmbedded
+      );
       emitToast({
         kind: "info",
         title: "Stopped swarm",
@@ -1261,15 +1294,15 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
           },
         };
       });
-      setSwarms((prev) => {
-        const next = prev.map((sw) =>
-          sw.id === activeSwarm.id
-            ? { ...sw, workers: sw.workers.map((w) => (w.id === updated.id ? updated : w)) }
-            : sw
-        );
-        onSwarmsLoaded?.(next);
-        return next;
-      });
+      commitSwarms(
+        (prev) =>
+          prev.map((sw) =>
+            sw.id === activeSwarm.id
+              ? { ...sw, workers: sw.workers.map((w) => (w.id === updated.id ? updated : w)) }
+              : sw
+          ),
+        !isEmbedded
+      );
       showToast(`Switched @${worker.roster_name} to ${updated.model || trimmed}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to switch @${worker.roster_name} model`);
@@ -1413,6 +1446,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         kind: "user_steer",
       });
       setComposerText("");
+      setMentionQuery(null);
       setDetail((prev) => {
         if (!prev || prev.swarm.id !== activeSwarm.id) return prev;
         const already = prev.messages.some((m) => m.id === posted.id);
@@ -1433,12 +1467,108 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     }
   };
 
+  // @ mention autocomplete targets for the Shared Board Steer input
+  const mentionTargets = useMemo(() => {
+    const out: Array<{ handle: string; meta: string; isLead?: boolean }> = [
+      { handle: "all", meta: "Wake all agents" },
+      { handle: "coordinator", meta: "Lead", isLead: true },
+    ];
+    for (const w of activeSwarm?.workers ?? []) {
+      out.push({
+        handle: w.roster_name,
+        meta: w.role?.trim() || w.agent_id,
+      });
+    }
+    return out;
+  }, [activeSwarm?.workers]);
+
+  const filteredMentions = useMemo(() => {
+    if (!mentionQuery) return [];
+    const q = mentionQuery.query.toLowerCase();
+    return mentionTargets.filter(
+      (t) => t.handle.toLowerCase().startsWith(q) || t.handle.toLowerCase().includes(q)
+    );
+  }, [mentionQuery, mentionTargets]);
+
+  const updateMentionQueryFromInput = useCallback((value: string, cursorPos: number | null) => {
+    const pos = cursorPos ?? value.length;
+    const prefix = value.slice(0, pos);
+    const match = /(^|\s)@([a-zA-Z0-9_-]*)$/.exec(prefix);
+    if (match) {
+      const start = pos - match[2].length - 1;
+      setMentionQuery({ start, query: match[2] });
+      setMentionIndex(0);
+    } else {
+      setMentionQuery(null);
+    }
+  }, []);
+
+  const applyMentionSelection = useCallback(
+    (handle: string) => {
+      if (!mentionQuery) {
+        insertMentionIntoComposer(handle);
+        return;
+      }
+      const el = composerRef.current;
+      const cursorPos = el?.selectionStart ?? composerText.length;
+      const before = composerText.slice(0, mentionQuery.start);
+      const after = composerText.slice(cursorPos);
+      const inserted = `@${handle} `;
+      const next = `${before}${inserted}${after}`;
+      setComposerText(next);
+      setMentionQuery(null);
+      setMentionIndex(0);
+      window.requestAnimationFrame(() => {
+        if (!composerRef.current) return;
+        const nextCursor = before.length + inserted.length;
+        composerRef.current.focus();
+        composerRef.current.setSelectionRange(nextCursor, nextCursor);
+      });
+    },
+    [composerText, insertMentionIntoComposer, mentionQuery]
+  );
+
+  const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    setComposerText(val);
+    updateMentionQueryFromInput(val, e.target.selectionStart);
+  };
+
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionQuery && filteredMentions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMentionIndex((prev) => (prev + 1) % filteredMentions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIndex((prev) => (prev - 1 + filteredMentions.length) % filteredMentions.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        const picked = filteredMentions[mentionIndex] ?? filteredMentions[0];
+        if (picked) applyMentionSelection(picked.handle);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMentionQuery(null);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handlePostSteerMessage();
     }
   };
+
+  const steerPlaceholder = useMemo(() => {
+    const firstWorker = activeSwarm?.workers[0]?.roster_name;
+    const hint = firstWorker ? `@all, @coordinator, @${firstWorker}` : "@all or @coordinator";
+    return `Steer the swarm… type @ to mention ${hint} (Enter to send)`;
+  }, [activeSwarm?.workers]);
 
   const handleQuickSteerActiveTarget = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -1517,168 +1647,256 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
     : "";
 
   return (
-    <div className="swarm-board">
-      {/* Compact Single-Row Mission Toolbar (~44px) */}
-      <div className="swarm-toolbar">
-        <div className="swarm-toolbar-left">
-          {swarms.length > 0 && (
-            <div className="swarm-select-wrap">
-              <span
-                className={`swarm-dot swarm-select-dot status-${activeSwarmNormStatus}`}
-                aria-hidden="true"
-              />
-              <select
-                className="swarm-select"
-                value={selectedSwarmId ?? ""}
-                onChange={(e) => {
-                  setSelectedSwarmId(e.target.value || null);
-                  setStageView({ kind: "board" });
-                  setGoalExpanded(false);
-                  setConfirmDelete(false);
-                }}
-                aria-label="Select swarm"
-              >
-                {swarms.map((sw) => (
-                  <option key={sw.id} value={sw.id}>
-                    {sw.title}
-                  </option>
-                ))}
-              </select>
-              <span className="swarm-select-caret" aria-hidden="true">
-                ▾
+    <div className={`swarm-board ${isEmbedded ? "is-embedded" : ""}`}>
+      {/* Toolbar: Standalone selector + actions OR quiet single-line embedded status bar */}
+      {isEmbedded ? (
+        activeSwarm && (
+          <div className="swarm-embedded-bar">
+            <div className="swarm-inline-stats" aria-label="Swarm mission metrics">
+              <span className={`swarm-dot status-${activeSwarmNormStatus}`} aria-hidden="true" />
+              <span className={kpis.working > 0 ? "is-working" : ""}>
+                {kpis.working} working
               </span>
+              {kpis.blocked > 0 && (
+                <>
+                  <span className="swarm-stat-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="is-blocked">{kpis.blocked} blocked</span>
+                </>
+              )}
+              <span className="swarm-stat-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className={kpis.done > 0 ? "is-done" : ""}>{kpis.done} done</span>
+              <span className="swarm-stat-sep" aria-hidden="true">
+                ·
+              </span>
+              <span>
+                {kpis.messages} {kpis.messages === 1 ? "post" : "posts"}
+              </span>
+              {kpis.worktrees > 0 && (
+                <>
+                  <span className="swarm-stat-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span
+                    className="is-worktree"
+                    title={`${kpis.worktrees} isolated git worktree${kpis.worktrees === 1 ? "" : "s"}`}
+                  >
+                    {kpis.worktrees} wt
+                  </span>
+                </>
+              )}
+            </div>
+
+            <div className="swarm-toolbar-actions">
+              {hasActiveOrBlockedWorker && (
+                <button
+                  type="button"
+                  className="swarm-tb-btn is-stop-all"
+                  disabled={stoppingSwarm}
+                  onClick={() => void handleStopSwarm()}
+                  title="Cancel all active and blocked workers immediately"
+                >
+                  {stoppingSwarm ? "Stopping…" : "Stop All"}
+                </button>
+              )}
+              {activeSwarmNormStatus === "active" && (
+                <button
+                  type="button"
+                  className="swarm-tb-btn"
+                  disabled={updatingStatus}
+                  onClick={() => void handleUpdateSwarmStatus("paused")}
+                >
+                  Pause
+                </button>
+              )}
+              {(activeSwarmNormStatus === "paused" || activeSwarmNormStatus === "completed") && (
+                <button
+                  type="button"
+                  className="swarm-tb-btn"
+                  disabled={updatingStatus}
+                  onClick={() => void handleUpdateSwarmStatus("active")}
+                >
+                  Resume
+                </button>
+              )}
+              <button
+                type="button"
+                className="swarm-icon-btn"
+                disabled={loadingDetail}
+                onClick={() => void refreshActiveSwarm(activeSwarm.id, false)}
+                title="Refresh swarm board"
+                aria-label="Refresh swarm board"
+              >
+                <RefreshIcon spinning={loadingDetail} />
+              </button>
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="swarm-toolbar">
+          <div className="swarm-toolbar-left">
+            {swarms.length > 0 && (
+              <div className="swarm-select-wrap">
+                <span
+                  className={`swarm-dot swarm-select-dot status-${activeSwarmNormStatus}`}
+                  aria-hidden="true"
+                />
+                <select
+                  className="swarm-select"
+                  value={selectedSwarmId ?? ""}
+                  onChange={(e) => {
+                    setSelectedSwarmId(e.target.value || null);
+                    setStageView({ kind: "board" });
+                    setGoalExpanded(false);
+                    setConfirmDelete(false);
+                  }}
+                  aria-label="Select swarm"
+                >
+                  {swarms.map((sw) => (
+                    <option key={sw.id} value={sw.id}>
+                      {sw.title}
+                    </option>
+                  ))}
+                </select>
+                <span className="swarm-select-caret" aria-hidden="true">
+                  ▾
+                </span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="btn-primary swarm-new-btn"
+              onClick={() => handleOpenLaunchModal()}
+              title="Launch a new multi-agent swarm"
+            >
+              + New
+            </button>
+          </div>
+
+          {activeSwarm && (
+            <div className="swarm-inline-stats" aria-label="Swarm mission metrics">
+              <span className={kpis.working > 0 ? "is-working" : ""}>
+                {kpis.working} working
+              </span>
+              {kpis.blocked > 0 && (
+                <>
+                  <span className="swarm-stat-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="is-blocked">
+                    {kpis.blocked} blocked
+                  </span>
+                </>
+              )}
+              <span className="swarm-stat-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className={kpis.done > 0 ? "is-done" : ""}>
+                {kpis.done} done
+              </span>
+              <span className="swarm-stat-sep" aria-hidden="true">
+                ·
+              </span>
+              <span>
+                {kpis.messages} {kpis.messages === 1 ? "post" : "posts"}
+              </span>
+              {kpis.worktrees > 0 && (
+                <>
+                  <span className="swarm-stat-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span
+                    className="is-worktree"
+                    title={`${kpis.worktrees} isolated git worktree${kpis.worktrees === 1 ? "" : "s"}`}
+                  >
+                    {kpis.worktrees} wt
+                  </span>
+                </>
+              )}
             </div>
           )}
 
-          <button
-            type="button"
-            className="btn-primary swarm-new-btn"
-            onClick={() => handleOpenLaunchModal()}
-            title="Launch a new multi-agent swarm"
-          >
-            + New
-          </button>
+          {activeSwarm && (
+            <div className="swarm-toolbar-actions">
+              {hasActiveOrBlockedWorker && (
+                <button
+                  type="button"
+                  className="swarm-tb-btn is-stop-all"
+                  disabled={stoppingSwarm}
+                  onClick={() => void handleStopSwarm()}
+                  title="Cancel all active and blocked workers immediately"
+                >
+                  {stoppingSwarm ? "Stopping…" : "Stop All"}
+                </button>
+              )}
+              {activeSwarmNormStatus === "active" && (
+                <button
+                  type="button"
+                  className="swarm-tb-btn"
+                  disabled={updatingStatus}
+                  onClick={() => void handleUpdateSwarmStatus("paused")}
+                >
+                  Pause
+                </button>
+              )}
+              {(activeSwarmNormStatus === "paused" || activeSwarmNormStatus === "completed") && (
+                <button
+                  type="button"
+                  className="swarm-tb-btn"
+                  disabled={updatingStatus}
+                  onClick={() => void handleUpdateSwarmStatus("active")}
+                >
+                  Resume
+                </button>
+              )}
+              {activeSwarmNormStatus !== "completed" && (
+                <button
+                  type="button"
+                  className="swarm-tb-btn"
+                  disabled={updatingStatus}
+                  onClick={() => void handleUpdateSwarmStatus("completed")}
+                >
+                  Complete
+                </button>
+              )}
+              {confirmDelete ? (
+                <div className="swarm-delete-confirm">
+                  <button
+                    type="button"
+                    className="btn-stop btn-xs"
+                    disabled={deleting}
+                    onClick={() => void handleDeleteSwarm()}
+                  >
+                    {deleting ? "Deleting…" : "Confirm"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    disabled={deleting}
+                    onClick={() => setConfirmDelete(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="swarm-icon-btn is-danger"
+                  onClick={() => setConfirmDelete(true)}
+                  title="Delete swarm"
+                  aria-label="Delete swarm"
+                >
+                  <TrashIcon />
+                </button>
+              )}
+            </div>
+          )}
         </div>
-
-        {activeSwarm && (
-          <div className="swarm-inline-stats" aria-label="Swarm mission metrics">
-            <span className={kpis.working > 0 ? "is-working" : ""}>
-              {kpis.working} working
-            </span>
-            {kpis.blocked > 0 && (
-              <>
-                <span className="swarm-stat-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span className="is-blocked">
-                  {kpis.blocked} blocked
-                </span>
-              </>
-            )}
-            <span className="swarm-stat-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className={kpis.done > 0 ? "is-done" : ""}>
-              {kpis.done} done
-            </span>
-            <span className="swarm-stat-sep" aria-hidden="true">
-              ·
-            </span>
-            <span>
-              {kpis.messages} {kpis.messages === 1 ? "post" : "posts"}
-            </span>
-            {kpis.worktrees > 0 && (
-              <>
-                <span className="swarm-stat-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span
-                  className="is-worktree"
-                  title={`${kpis.worktrees} isolated git worktree${kpis.worktrees === 1 ? "" : "s"}`}
-                >
-                  {kpis.worktrees} wt
-                </span>
-              </>
-            )}
-          </div>
-        )}
-
-        {activeSwarm && (
-          <div className="swarm-toolbar-actions">
-            {hasActiveOrBlockedWorker && (
-              <button
-                type="button"
-                className="swarm-tb-btn is-stop-all"
-                disabled={stoppingSwarm}
-                onClick={() => void handleStopSwarm()}
-                title="Cancel all active and blocked workers immediately"
-              >
-                {stoppingSwarm ? "Stopping…" : "Stop All"}
-              </button>
-            )}
-            {activeSwarmNormStatus === "active" && (
-              <button
-                type="button"
-                className="swarm-tb-btn"
-                disabled={updatingStatus}
-                onClick={() => void handleUpdateSwarmStatus("paused")}
-              >
-                Pause
-              </button>
-            )}
-            {(activeSwarmNormStatus === "paused" || activeSwarmNormStatus === "completed") && (
-              <button
-                type="button"
-                className="swarm-tb-btn"
-                disabled={updatingStatus}
-                onClick={() => void handleUpdateSwarmStatus("active")}
-              >
-                Resume
-              </button>
-            )}
-            {activeSwarmNormStatus !== "completed" && (
-              <button
-                type="button"
-                className="swarm-tb-btn"
-                disabled={updatingStatus}
-                onClick={() => void handleUpdateSwarmStatus("completed")}
-              >
-                Complete
-              </button>
-            )}
-            {confirmDelete ? (
-              <div className="swarm-delete-confirm">
-                <button
-                  type="button"
-                  className="btn-stop btn-xs"
-                  disabled={deleting}
-                  onClick={() => void handleDeleteSwarm()}
-                >
-                  {deleting ? "Deleting…" : "Confirm"}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  disabled={deleting}
-                  onClick={() => setConfirmDelete(false)}
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="swarm-icon-btn is-danger"
-                onClick={() => setConfirmDelete(true)}
-                title="Delete swarm"
-                aria-label="Delete swarm"
-              >
-                <TrashIcon />
-              </button>
-            )}
-          </div>
-        )}
-      </div>
+      )}
 
       {error && (
         <div className="swarm-error-banner" role="alert">
@@ -1693,51 +1911,58 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
         </div>
       )}
 
-      {/* Main Content: Empty Hero or Spacious 2-Pane Mission Control */}
-      {loadingList && swarms.length === 0 ? (
+      {/* Main Content: Loading, Empty Hero, or Mission Control Stage */}
+      {(loadingList && swarms.length === 0) || (isEmbedded && loadingDetail && !activeSwarm) ? (
         <div className="swarm-empty-hero">
-          <p className="muted">Loading swarms…</p>
+          <p className="muted">Loading swarm board…</p>
         </div>
       ) : !activeSwarm ? (
-        <div className="swarm-empty-hero">
-          <div className="swarm-empty-icon" aria-hidden="true">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <circle cx="12" cy="5" r="2.5" />
-              <circle cx="5" cy="18" r="2.5" />
-              <circle cx="19" cy="18" r="2.5" />
-              <path d="M10.7 7.2L6.3 15.8M13.3 7.2l4.4 8.6M7.5 18h9" strokeLinecap="round" />
-            </svg>
+        isEmbedded ? (
+          <div className="swarm-empty-hero">
+            <p className="muted">Swarm board is initializing for this mission.</p>
           </div>
-          <h3 className="swarm-empty-title">Launch a Multi-Agent Swarm</h3>
-          <p className="swarm-empty-sub">
-            Coordinate specialist agents on a shared mission board with live{" "}
-            <code>@mention</code> steering, isolated git worktrees, and real-time worker
-            inspection.
-          </p>
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => handleOpenLaunchModal()}
-          >
-            + Launch Your First Swarm
-          </button>
-          <div className="swarm-presets-row">
-            {SWARM_PRESETS.map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                className="swarm-preset-btn"
-                onClick={() => handleOpenLaunchModal(preset)}
-              >
-                {preset.label} →
-              </button>
-            ))}
+        ) : (
+          <div className="swarm-empty-hero">
+            <div className="swarm-empty-icon" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <circle cx="12" cy="5" r="2.5" />
+                <circle cx="5" cy="18" r="2.5" />
+                <circle cx="19" cy="18" r="2.5" />
+                <path d="M10.7 7.2L6.3 15.8M13.3 7.2l4.4 8.6M7.5 18h9" strokeLinecap="round" />
+              </svg>
+            </div>
+            <h3 className="swarm-empty-title">Launch a Multi-Agent Swarm</h3>
+            <p className="swarm-empty-sub">
+              Coordinate specialist agents on a shared mission board with live{" "}
+              <code>@mention</code> steering, isolated git worktrees, and real-time worker
+              inspection.
+            </p>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => handleOpenLaunchModal()}
+            >
+              + Launch Your First Swarm
+            </button>
+            <div className="swarm-presets-row">
+              {SWARM_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  className="swarm-preset-btn"
+                  onClick={() => handleOpenLaunchModal(preset)}
+                >
+                  {preset.label} →
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )
       ) : (
-        <div className="swarm-layout">
-          {/* LEFT RAIL (240px): Goal Card + Primary Board Nav + Slim Roster + Add Worker */}
-          <aside className="swarm-rail" aria-label="Swarm Navigation and Roster">
+        <div className={`swarm-layout ${isEmbedded ? "is-embedded" : ""}`}>
+          {/* Standalone Left Rail (hidden when embedded inside Missions to keep 2 clean panes) */}
+          {!isEmbedded && (
+            <aside className="swarm-rail" aria-label="Swarm Navigation and Roster">
             {/* Collapsible Goal Summary Card */}
             <button
               type="button"
@@ -1905,9 +2130,111 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
               </button>
             </div>
           </aside>
+          )}
 
-          {/* WIDE MAIN STAGE (~78% width): Mode A = Shared Board, Mode B = Coordinator / Worker Thread */}
+          {/* WIDE MAIN STAGE: 100% width in embedded mode, Mode A = Shared Board, Mode B = Thread */}
           <section className="swarm-stage" aria-label="Swarm Main Stage">
+            {/* Compact Horizontal Roster Strip (replaces nested left sidebar in embedded mode) */}
+            {isEmbedded && (
+              <div className="swarm-roster-strip" role="navigation" aria-label="Swarm Roster">
+                <div className="swarm-roster-strip-scroll">
+                  <button
+                    type="button"
+                    className={`swarm-roster-pill is-board ${
+                      stageView.kind === "board" ? "is-active" : ""
+                    }`}
+                    onClick={() => setStageView({ kind: "board" })}
+                  >
+                    <span className="swarm-roster-pill-hash" aria-hidden="true">
+                      #
+                    </span>
+                    <span>Shared Board</span>
+                    <span className="swarm-roster-pill-count">{kpis.messages}</span>
+                  </button>
+
+                  <span className="swarm-roster-strip-sep" aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    className={`swarm-roster-pill is-coordinator ${
+                      stageView.kind === "coordinator" ? "is-active" : ""
+                    }`}
+                    onClick={() => setStageView({ kind: "coordinator" })}
+                    title="Inspect @coordinator thread"
+                  >
+                    <span className={`swarm-dot status-${activeSwarmNormStatus}`} />
+                    <span className="swarm-roster-pill-handle">@coordinator</span>
+                    {activeSwarm.coordinator_thread_id &&
+                    pendingApprovalThreadIds.has(activeSwarm.coordinator_thread_id) ? (
+                      <span className="swarm-compact-badge status-blocked is-pulsing">
+                        Approval
+                      </span>
+                    ) : (
+                      <span className="swarm-lead-tag">LEAD</span>
+                    )}
+                  </button>
+
+                  {activeSwarm.workers.map((worker) => {
+                    const rawStatus = normalizeWorkerStatus(worker.status);
+                    const hasPendingApproval = pendingApprovalThreadIds.has(worker.thread_id);
+                    const wStatus = hasPendingApproval ? "blocked" : rawStatus;
+                    const isSelected =
+                      stageView.kind === "worker" && stageView.workerId === worker.id;
+                    const isWorktree = worker.workspace_mode === "worktree";
+                    const titleParts = [
+                      `@${worker.roster_name}`,
+                      worker.role?.trim() || worker.agent_id,
+                      formatWorkerCompactStatus(wStatus),
+                    ];
+                    return (
+                      <button
+                        key={worker.id}
+                        type="button"
+                        className={`swarm-roster-pill status-${wStatus} ${
+                          isSelected ? "is-active" : ""
+                        }`}
+                        onClick={() => setStageView({ kind: "worker", workerId: worker.id })}
+                        title={titleParts.join(" · ")}
+                      >
+                        <span className={`swarm-dot status-${wStatus}`} />
+                        <span className="swarm-roster-pill-handle">@{worker.roster_name}</span>
+                        {(wStatus === "working" ||
+                          wStatus === "blocked" ||
+                          wStatus === "error") && (
+                          <span
+                            className={`swarm-compact-badge status-${wStatus}${
+                              wStatus === "blocked" ? " is-pulsing" : ""
+                            }`}
+                          >
+                            {formatWorkerCompactStatus(wStatus)}
+                          </span>
+                        )}
+                        {isWorktree && (
+                          <span
+                            className="swarm-wt-badge"
+                            title={worker.worktree_path || "Isolated git worktree"}
+                          >
+                            wt
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  className="swarm-roster-add-pill"
+                  onClick={() => {
+                    setError(null);
+                    setAddWorkerOpen(true);
+                  }}
+                  title="Recruit another worker into this swarm"
+                >
+                  + Worker
+                </button>
+              </div>
+            )}
             {swarmPendingApprovals.length > 0 && (
               <div
                 className="swarm-approvals-banner"
@@ -2017,28 +2344,30 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
             )}
             {stageView.kind === "board" || !activeStageThread ? (
               <>
-                {/* Slim Shared Board Stage Header (38px) */}
-                <div className="swarm-stage-head">
-                  <div className="swarm-stage-head-left">
-                    <span className="swarm-stage-hash" aria-hidden="true">
-                      #
-                    </span>
-                    <h2 className="swarm-stage-title">Shared Board</h2>
-                    <span className="swarm-pane-count">{messages.length}</span>
+                {/* Slim Shared Board Stage Header (standalone only; embedded shows # Shared Board in Roster strip) */}
+                {!isEmbedded && (
+                  <div className="swarm-stage-head">
+                    <div className="swarm-stage-head-left">
+                      <span className="swarm-stage-hash" aria-hidden="true">
+                        #
+                      </span>
+                      <h2 className="swarm-stage-title">Shared Board</h2>
+                      <span className="swarm-pane-count">{messages.length}</span>
+                    </div>
+                    <div className="swarm-stage-head-right">
+                      <button
+                        type="button"
+                        className="swarm-icon-btn"
+                        disabled={loadingDetail}
+                        onClick={() => void refreshActiveSwarm(activeSwarm.id, false)}
+                        title="Refresh swarm board"
+                        aria-label="Refresh swarm board"
+                      >
+                        <RefreshIcon spinning={loadingDetail} />
+                      </button>
+                    </div>
                   </div>
-                  <div className="swarm-stage-head-right">
-                    <button
-                      type="button"
-                      className="swarm-icon-btn"
-                      disabled={loadingDetail}
-                      onClick={() => void refreshActiveSwarm(activeSwarm.id, false)}
-                      title="Refresh swarm board"
-                      aria-label="Refresh swarm board"
-                    >
-                      <RefreshIcon spinning={loadingDetail} />
-                    </button>
-                  </div>
-                </div>
+                )}
 
                 {/* Spacious #seq-ordered Message Feed */}
                 <div className="swarm-feed-wrap">
@@ -2141,48 +2470,59 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                   )}
                 </div>
 
-                {/* Clean Full-Width Bottom Steer Bar */}
+                {/* Clean Full-Width Bottom Steer Bar with @ Mention Autocomplete */}
                 <form
                   className="swarm-composer"
                   onSubmit={(e) => void handlePostSteerMessage(e)}
                 >
                   <div className="swarm-composer-inner">
-                    <div className="swarm-quick-mentions">
-                      <span className="swarm-quick-mention-label">Wake:</span>
-                      <button
-                        type="button"
-                        className="swarm-mention-chip"
-                        onClick={() => insertMentionIntoComposer("all")}
+                    {mentionQuery && filteredMentions.length > 0 && (
+                      <div
+                        className="swarm-mention-popover"
+                        role="listbox"
+                        aria-label="Mention target"
                       >
-                        @all
-                      </button>
-                      <button
-                        type="button"
-                        className="swarm-mention-chip"
-                        onClick={() => insertMentionIntoComposer("coordinator")}
-                      >
-                        @coordinator
-                      </button>
-                      {activeSwarm.workers.map((w) => (
-                        <button
-                          key={w.id}
-                          type="button"
-                          className="swarm-mention-chip"
-                          onClick={() => insertMentionIntoComposer(w.roster_name)}
-                        >
-                          @{w.roster_name}
-                        </button>
-                      ))}
-                    </div>
+                        {filteredMentions.map((item, idx) => (
+                          <button
+                            key={item.handle}
+                            type="button"
+                            role="option"
+                            aria-selected={idx === mentionIndex}
+                            className={`swarm-mention-option ${
+                              idx === mentionIndex ? "is-active" : ""
+                            }`}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyMentionSelection(item.handle);
+                            }}
+                            onMouseEnter={() => setMentionIndex(idx)}
+                          >
+                            <span
+                              className={`swarm-mention-option-handle ${
+                                item.isLead ? "is-coordinator" : ""
+                              }`}
+                            >
+                              @{item.handle}
+                            </span>
+                            <span className="swarm-mention-option-meta truncate">
+                              {item.meta}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     <div className="swarm-composer-row">
                       <textarea
                         ref={composerRef}
                         className="swarm-composer-input"
                         value={composerText}
-                        onChange={(e) => setComposerText(e.target.value)}
+                        onChange={handleComposerChange}
                         onKeyDown={handleComposerKeyDown}
-                        placeholder="Steer the swarm… e.g. @verifier also run integration tests (Enter to send, Shift+Enter for newline)"
+                        onBlur={() => {
+                          window.setTimeout(() => setMentionQuery(null), 120);
+                        }}
+                        placeholder={steerPlaceholder}
                         rows={1}
                       />
                       <button

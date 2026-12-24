@@ -1,0 +1,563 @@
+/* ==========================================================================
+   Calm Chat Surface & Grok-Style `+` Composer (Dark & Light Themes)
+   ========================================================================== */
+
+/* ---- Ultra-Clean Chat Header ---- */
+
+.calm-chat-header {
+  border-bottom-color: var(--border-subtle);
+}
+
+.calm-folder-tag {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-1);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 190px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.calm-folder-tag:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.calm-folder-tag svg {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.calm-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.calm-overflow-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.calm-overflow-btn:hover,
+.calm-overflow-btn.open {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.calm-overflow-btn.open {
+  border-color: var(--border);
+}
+
+.calm-overflow-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 240px;
+  max-width: calc(100vw - 24px);
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-lg);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: calmPopDown 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.calm-menu-item {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-0);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.calm-menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.calm-menu-item:disabled {
+  opacity: 0.44;
+  cursor: not-allowed;
+}
+
+.calm-menu-item.is-active {
+  color: var(--text-0);
+}
+
+.calm-menu-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.calm-menu-item-icon {
+  width: 15px;
+  height: 15px;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: color 0.12s ease;
+}
+
+.calm-menu-item:hover:not(:disabled) .calm-menu-item-icon,
+.calm-menu-item.is-active .calm-menu-item-icon {
+  color: var(--text-0);
+}
+
+.calm-menu-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  flex-shrink: 0;
+  max-width: 108px;
+}
+
+.calm-menu-check {
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.calm-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+/* Quiet Work pill when linked work exists */
+.calm-work-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.calm-work-pill:hover,
+.calm-work-pill.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.calm-work-pill.has-input {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+/* ---- Calm Empty State ---- */
+
+.calm-empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 20px 16px 28px;
+  max-width: 660px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.calm-empty-heading {
+  margin: 0 0 22px;
+  max-width: 560px;
+  font-size: 27px;
+  font-weight: 580;
+  line-height: 1.26;
+  letter-spacing: -0.028em;
+  color: var(--text-0);
+  text-wrap: balance;
+}
+
+.calm-empty-name-trigger {
+  margin: -12px 0 20px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.calm-empty-name-trigger:hover {
+  color: var(--text-0);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.calm-starter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 620px;
+  width: 100%;
+}
+
+.calm-starter-pill {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-1);
+  color: var(--text-1);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.13s ease;
+}
+
+.calm-starter-pill:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+  transform: translateY(-1px);
+}
+
+.calm-starter-pill:active {
+  transform: translateY(0);
+}
+
+.calm-starter-pill-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  transition: color 0.15s ease;
+}
+
+.calm-starter-pill:hover .calm-starter-pill-icon {
+  color: var(--accent);
+}
+
+/* ---- Grok-Style Calm Composer (4 Controls) ---- */
+
+.calm-composer-card {
+  border-radius: 18px;
+}
+
+.calm-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 10px 10px;
+  gap: 8px;
+}
+
+.calm-controls-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.calm-controls-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Quiet Model Pill Styling inside Calm Composer */
+.calm-controls-left .provider-pill {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.calm-controls-left .provider-pill:hover,
+.calm-controls-left .provider-pill.open {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-0);
+}
+
+.calm-controls-left .provider-pill.open {
+  border-color: var(--accent-border);
+}
+
+/* Single `+` Trigger Button */
+.calm-plus-btn {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  color: var(--text-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease;
+}
+
+.calm-plus-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.calm-plus-btn.open {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.calm-plus-btn svg {
+  transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.calm-plus-btn.open svg {
+  transform: rotate(45deg);
+}
+
+.calm-plus-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-composer);
+  pointer-events: none;
+}
+
+.calm-plus-dot.is-warn {
+  background: var(--warn);
+}
+
+/* Unified Voice Trigger Button */
+.calm-voice-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.calm-voice-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.calm-voice-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.calm-voice-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Upward `+` Popover Menu */
+.calm-plus-popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  width: 280px;
+  max-width: calc(100vw - 28px);
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-lg);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: calmPopUp 0.13s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.calm-pop-back-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.calm-pop-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-0);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.calm-pop-back-btn:hover {
+  background: var(--bg-hover);
+}
+
+.calm-pop-back-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-2);
+  padding-right: 4px;
+}
+
+.calm-pop-scroll {
+  max-height: 230px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.calm-menu-value {
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.calm-menu-value.is-accent {
+  color: var(--accent-text);
+  font-weight: 550;
+}
+
+.calm-menu-value.is-warn {
+  color: var(--warn);
+  font-weight: 550;
+}
+
+.calm-menu-chevron {
+  color: var(--text-2);
+  opacity: 0.7;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.calm-dry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+@keyframes calmPopUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes calmPopDown {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ---- Responsive Tweaks ---- */
+@media (max-width: 640px) {
+  .calm-empty-heading {
+    font-size: 22px;
+  }
+
+  .calm-starter-pill {
+    font-size: 12px;
+    height: 32px;
+    padding: 0 12px;
+  }
+
+  .calm-controls-left .provider-pill {
+    max-width: 175px;
+  }
+}

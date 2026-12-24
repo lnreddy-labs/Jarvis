@@ -8,7 +8,12 @@ import {
   type VoiceInteractionMode,
 } from "../../lib/voice";
 import { activityActions, isActiveRunStatus, useActivityStore } from "../../state/activityStore";
-import { chatActions, useChatStore } from "../../state/chatStore";
+import {
+  chatActions,
+  chatStore,
+  isMainStreamThread,
+  useChatStore,
+} from "../../state/chatStore";
 import {
   isActiveMissionStatus,
   isAttentionMissionStatus,
@@ -155,10 +160,14 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
         onModeChange={handleModeChange}
         hideModeToggle
         onSendMessage={async (text) => {
-          let tid = selectedThreadId;
+          const state = chatStore.getState();
+          let tid =
+            state.mainStreamThreadId ??
+            state.threads.find((t) => isMainStreamThread(t, state.mainStreamThreadId))?.id ??
+            selectedThreadId;
           if (!tid) {
-            const created = await chatActions.newChat("jarvis");
-            tid = created.id;
+            const ensured = await chatActions.ensureMainStreamThread(false);
+            tid = ensured?.id ?? (await chatActions.newChat("jarvis")).id;
             navigationActions.openSurface("home");
           }
           await chatActions.sendMessage(tid, text, false);

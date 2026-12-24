@@ -55,11 +55,11 @@ import { ProviderSwitcher } from "./ProviderSwitcher";
 import { SpeakButton } from "./SpeakButton";
 import { DeliverableActions } from "./DeliverableActions";
 import { InlineSubagentStrip } from "./SubagentMonitor";
-import { ThemeToggleButton } from "./ThemeToggleButton";
 import { ThreadUsagePill } from "./ThreadUsagePill";
 import { ToolStepCard, summarizeToolOutcome } from "./ToolStepCard";
 import "../surfaces/chat/LinkedWorkRail.css";
-import { DictationMicButton, VoiceModeOverlay } from "./VoiceModeOverlay";
+import "../surfaces/chat/CalmChat.css";
+import { VoiceModeOverlay } from "./VoiceModeOverlay";
 import {
   WorkspaceMentionPopover,
   extractAtMentionQuery,
@@ -137,6 +137,7 @@ interface ThreadChatProps {
   linkedWorkPendingInputCount?: number;
   linkedWorkOpen?: boolean;
   onToggleLinkedWork?: () => void;
+  onPromoteToMission?: () => void;
 }
 
 const MAX_ATTACHMENTS = 10;
@@ -231,7 +232,7 @@ const QUICK_PROMPTS: Array<{
   },
   {
     id: "browser",
-    label: "Open browser workflow",
+    label: "Browser workflow",
     hint: "Use Playwright to inspect or fill a portal",
     prompt:
       "Use Playwright to open the browser and help me review and complete my timesheet.",
@@ -660,7 +661,8 @@ const ThinkingBlock: React.FC<{
   );
 };
 
-type ComposerPopover = null | "mode" | "permissions" | "tools" | "usage";
+type ComposerPopover = null | "plus" | "usage";
+type PlusMenuView = "root" | "tools" | "mode" | "permissions";
 
 export const ThreadChat: React.FC<ThreadChatProps> = ({
   thread,
@@ -701,9 +703,6 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   onToggleSidebar,
   inspectorOpen = false,
   onToggleInspector,
-  resolvedTheme = "dark",
-  themePreference = "dark",
-  onToggleTheme,
   connected = true,
   providerName = "...",
   providersStatus = null,
@@ -721,6 +720,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   linkedWorkPendingInputCount = 0,
   linkedWorkOpen = false,
   onToggleLinkedWork,
+  onPromoteToMission,
 }) => {
   const [draft, setDraft] = useState("");
   const [cleanComms, setCleanComms] = useState<boolean>(() => readCleanCommsPreference());
@@ -751,8 +751,10 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [preferredNameDraft, setPreferredNameDraft] = useState("");
   const preferredNameInputRef = useRef<HTMLInputElement>(null);
 
-  // Composer inline popovers
+  // Composer inline popovers & header overflow menu
   const [openPopover, setOpenPopover] = useState<ComposerPopover>(null);
+  const [plusView, setPlusView] = useState<PlusMenuView>("root");
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
 
@@ -764,6 +766,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const titleInputRef = useRef<HTMLInputElement>(null);
   const dirInputRef = useRef<HTMLInputElement>(null);
   const composerControlsRef = useRef<HTMLDivElement>(null);
+  const headerMenuRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const isBusy = sending || Boolean(activeRun);
   const hasUploadingAttachments = useMemo(
@@ -837,6 +840,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     setEditingDir(false);
     setEditingTitle(false);
     setOpenPopover(null);
+    setPlusView("root");
+    setHeaderMenuOpen(false);
     setMentionMatch(null);
     setSelectedTargetAgent(null);
     setSwarmMode(false);
@@ -871,10 +876,18 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         !composerControlsRef.current.contains(e.target as Node)
       ) {
         setOpenPopover(null);
+        setPlusView("root");
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenPopover(null);
+      if (e.key === "Escape") {
+        if (openPopover === "plus" && plusView !== "root") {
+          setPlusView("root");
+        } else {
+          setOpenPopover(null);
+          setPlusView("root");
+        }
+      }
     };
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -882,7 +895,29 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [openPopover]);
+  }, [openPopover, plusView]);
+
+  // Close header overflow menu on outside click or Escape
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        headerMenuRef.current &&
+        !headerMenuRef.current.contains(e.target as Node)
+      ) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHeaderMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [headerMenuOpen]);
 
   // Smart auto-scroll: only pull down if user hasn't scrolled up to read earlier output
   const handleScroll = () => {
@@ -1443,6 +1478,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
   const handlePermissionChange = async (mode: ThreadPermissionMode) => {
     setOpenPopover(null);
+    setPlusView("root");
     if (!onUpdateThread || !thread || permissionMode === mode) return;
     setSavingWorkspace(true);
     try {
@@ -1454,6 +1490,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
   const handleAgentModeChange = async (mode: ThreadAgentMode) => {
     setOpenPopover(null);
+    setPlusView("root");
     if (!onUpdateThread || !thread || agentMode === mode) return;
     setSavingWorkspace(true);
     try {
@@ -1586,10 +1623,50 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     };
   }, [linkedSwarm, thread]);
 
+  const displayThreadTitle =
+    thread &&
+    (thread.is_main_stream || thread.title === "Jarvis · Main Stream") &&
+    (!thread.title ||
+      thread.title === "Jarvis · Main Stream" ||
+      thread.title === "Main Stream")
+      ? "Jarvis"
+      : thread?.title ?? "New thread";
+
+  const normalizedDefaultDir = (harnessStatus?.default_working_directory ?? "")
+    .trim()
+    .replace(/[\\/]+$/, "")
+    .toLowerCase();
+  const normalizedThreadDir = (thread?.working_directory ?? "")
+    .trim()
+    .replace(/[\\/]+$/, "")
+    .toLowerCase();
+  const isCustomFolder = Boolean(
+    normalizedThreadDir &&
+      (normalizedDefaultDir
+        ? normalizedThreadDir !== normalizedDefaultDir
+        : workingDirBasename.toLowerCase() !== "jarvis" &&
+          workingDirBasename.toLowerCase() !== "default")
+  );
+
+  const hasComposerCustomizations =
+    pendingAttachments.length > 0 ||
+    agentMode !== "interactive" ||
+    permissionMode !== "manual" ||
+    enabledMcpCount > 0 ||
+    dryRunMode ||
+    swarmMode;
+  const hasWarnComposerCustomizations =
+    agentMode === "autopilot" || permissionMode === "allow-all" || dryRunMode;
+
+  const showWorkHeaderButton =
+    !isSecondaryPane &&
+    Boolean(onToggleLinkedWork) &&
+    (linkedWorkCount > 0 || linkedWorkPendingInputCount > 0);
+
   if (!thread) {
     return (
       <div className="chat-pane-inner">
-        <header className="mc-header">
+        <header className="mc-header calm-chat-header">
           <div className="mc-header-left">
             {!isSecondaryPane && !sidebarOpen && onToggleSidebar && (
               <button
@@ -1605,31 +1682,9 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 </svg>
               </button>
             )}
-            <span className="mc-title">New thread</span>
+            <span className="mc-title">Jarvis</span>
           </div>
-          <div className="mc-header-right">
-            {!isSecondaryPane && onToggleTheme && (
-              <ThemeToggleButton
-                resolvedTheme={resolvedTheme}
-                themePreference={themePreference}
-                onToggle={onToggleTheme}
-              />
-            )}
-            {!isSecondaryPane && onToggleInspector && (
-              <button
-                type="button"
-                className={`mc-icon-btn ${inspectorOpen ? "active" : ""}`}
-                title="Toggle Inspector (Cmd/Ctrl + \)"
-                aria-label="Toggle Inspector"
-                onClick={onToggleInspector}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="2" />
-                  <line x1="15" y1="3" x2="15" y2="21" />
-                </svg>
-              </button>
-            )}
-          </div>
+          <div className="mc-header-right" />
         </header>
         <div className="empty-center">
           <p>Select a thread or start a new one from the sidebar.</p>
@@ -1648,8 +1703,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      {/* Single Clean Unified 46px Top Header */}
-      <header className="mc-header">
+      {/* Ultra-Clean 46px Top Header */}
+      <header className="mc-header calm-chat-header">
         <div className="mc-header-left">
           {!isSecondaryPane && !sidebarOpen && onToggleSidebar && (
             <button
@@ -1705,11 +1760,9 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               title="Click to rename thread"
               onClick={startEditingTitle}
             >
-              <span className="mc-title truncate">{thread.title}</span>
+              <span className="mc-title truncate">{displayThreadTitle}</span>
             </button>
           )}
-
-          <span className="mc-header-sep" aria-hidden="true">/</span>
 
           {editingDir ? (
             <div className="mc-dir-editor">
@@ -1746,10 +1799,10 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 {pickingDir ? "…" : "Browse…"}
               </button>
             </div>
-          ) : (
+          ) : isCustomFolder ? (
             <button
               type="button"
-              className="mc-folder-chip"
+              className="calm-folder-tag"
               title={
                 effectiveWorkingDir
                   ? `Workspace: ${effectiveWorkingDir} (click to change)`
@@ -1758,12 +1811,12 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               disabled={!onUpdateThread || savingWorkspace}
               onClick={startEditingDir}
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
               </svg>
               <span className="truncate">{workingDirBasename}</span>
             </button>
-          )}
+          ) : null}
 
           {isAutomationThread && (
             <span
@@ -1802,54 +1855,14 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </button>
           ) : null}
 
-          <button
-            type="button"
-            className={`mc-header-pill ${cleanComms ? "is-active" : ""}`}
-            aria-pressed={cleanComms}
-            title={
-              cleanComms
-                ? "Clean Comms ON — completed tool steps are compacted into summary chips. Click to show full steps."
-                : "Show Steps ON — showing full tool step cards. Click for Clean Comms."
-            }
-            onClick={toggleCleanComms}
-          >
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              {cleanComms ? (
-                <>
-                  <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
-                </>
-              ) : (
-                <>
-                  <line x1="8" y1="6" x2="21" y2="6" />
-                  <line x1="8" y1="12" x2="21" y2="12" />
-                  <line x1="8" y1="18" x2="21" y2="18" />
-                  <line x1="3" y1="6" x2="3.01" y2="6" />
-                  <line x1="3" y1="12" x2="3.01" y2="12" />
-                  <line x1="3" y1="18" x2="3.01" y2="18" />
-                </>
-              )}
-            </svg>
-            <span>{cleanComms ? "Clean Comms" : "Show Steps"}</span>
-          </button>
-
-          {!isSecondaryPane && onToggleLinkedWork && (
+          {showWorkHeaderButton && (
             <button
               type="button"
-              className={`mc-header-pill ${linkedWorkOpen ? "is-active" : ""} ${
+              className={`calm-work-pill ${linkedWorkOpen ? "is-active" : ""} ${
                 linkedWorkPendingInputCount > 0 ? "has-input" : ""
               }`}
               aria-pressed={linkedWorkOpen}
-              title="Toggle Linked Work rail (Missions, Swarms & Subagents for this thread)"
+              title="Toggle Linked Work rail (Missions, Swarms & Subagents)"
               onClick={onToggleLinkedWork}
             >
               {linkedWorkActiveCount > 0 && (
@@ -1864,21 +1877,6 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   {linkedWorkPendingInputCount} Input
                 </span>
               )}
-            </button>
-          )}
-
-          {!isSecondaryPane && onToggleSplit && (
-            <button
-              type="button"
-              className={`mc-icon-btn ${splitMode ? "active" : ""}`}
-              title={splitMode ? "Close split view" : "Split view side-by-side"}
-              aria-label={splitMode ? "Close split view" : "Split view"}
-              onClick={onToggleSplit}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="2" />
-                <line x1="12" y1="3" x2="12" y2="21" />
-              </svg>
             </button>
           )}
 
@@ -1897,28 +1895,167 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </button>
           )}
 
-          {!isSecondaryPane && onToggleTheme && (
-            <ThemeToggleButton
-              resolvedTheme={resolvedTheme}
-              themePreference={themePreference}
-              onToggle={onToggleTheme}
-            />
-          )}
-
-          {!isSecondaryPane && onToggleInspector && (
+          <div className="calm-overflow-wrap" ref={headerMenuRef}>
             <button
               type="button"
-              className={`mc-icon-btn ${inspectorOpen ? "active" : ""}`}
-              title="Toggle Telemetry Inspector (Cmd/Ctrl + \)"
-              aria-label="Toggle Telemetry Inspector"
-              onClick={onToggleInspector}
+              className={`calm-overflow-btn ${headerMenuOpen ? "open" : ""}`}
+              aria-label="Thread options"
+              aria-haspopup="menu"
+              aria-expanded={headerMenuOpen}
+              title="Thread options"
+              onClick={() => {
+                setOpenPopover(null);
+                setPlusView("root");
+                setHeaderMenuOpen((prev) => !prev);
+              }}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="2" />
-                <line x1="15" y1="3" x2="15" y2="21" />
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="5" cy="12" r="1.75" />
+                <circle cx="12" cy="12" r="1.75" />
+                <circle cx="19" cy="12" r="1.75" />
               </svg>
             </button>
-          )}
+
+            {headerMenuOpen && (
+              <div className="calm-overflow-menu" role="menu" aria-label="Thread options">
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={!cleanComms}
+                  className={`calm-menu-item ${!cleanComms ? "is-active" : ""}`}
+                  onClick={() => {
+                    toggleCleanComms();
+                    setHeaderMenuOpen(false);
+                  }}
+                >
+                  <span className="calm-menu-item-left">
+                    <span className="calm-menu-item-icon" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <line x1="8" y1="6" x2="21" y2="6" />
+                        <line x1="8" y1="12" x2="21" y2="12" />
+                        <line x1="8" y1="18" x2="21" y2="18" />
+                        <line x1="3" y1="6" x2="3.01" y2="6" />
+                        <line x1="3" y1="12" x2="3.01" y2="12" />
+                        <line x1="3" y1="18" x2="3.01" y2="18" />
+                      </svg>
+                    </span>
+                    <span>Show raw tool steps</span>
+                  </span>
+                  {!cleanComms && <span className="calm-menu-check" aria-hidden="true">✓</span>}
+                </button>
+
+                {onPromoteToMission && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="calm-menu-item"
+                    disabled={messages.length === 0}
+                    title={
+                      messages.length === 0
+                        ? "Send a message first to promote this thread to a Mission"
+                        : "Promote this thread into a bounded async Mission"
+                    }
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      onPromoteToMission();
+                    }}
+                  >
+                    <span className="calm-menu-item-left">
+                      <span className="calm-menu-item-icon" aria-hidden="true">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <circle cx="12" cy="12" r="9" />
+                          <circle cx="12" cy="12" r="5" />
+                          <circle cx="12" cy="12" r="1.5" />
+                        </svg>
+                      </span>
+                      <span>Promote to Mission</span>
+                    </span>
+                    <span className="calm-menu-item-right" aria-hidden="true">↗</span>
+                  </button>
+                )}
+
+                {onUpdateThread && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="calm-menu-item"
+                    disabled={savingWorkspace}
+                    title={
+                      effectiveWorkingDir
+                        ? `Current folder: ${effectiveWorkingDir}`
+                        : "Change working directory"
+                    }
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      startEditingDir();
+                    }}
+                  >
+                    <span className="calm-menu-item-left">
+                      <span className="calm-menu-item-icon" aria-hidden="true">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                        </svg>
+                      </span>
+                      <span>Workspace folder</span>
+                    </span>
+                    <span className="calm-menu-item-right truncate">{workingDirBasename}</span>
+                  </button>
+                )}
+
+                {(!isSecondaryPane && (onToggleSplit || onToggleInspector)) && (
+                  <div className="calm-menu-sep" role="separator" />
+                )}
+
+                {!isSecondaryPane && onToggleSplit && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={splitMode}
+                    className={`calm-menu-item ${splitMode ? "is-active" : ""}`}
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      onToggleSplit();
+                    }}
+                  >
+                    <span className="calm-menu-item-left">
+                      <span className="calm-menu-item-icon" aria-hidden="true">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <rect x="3" y="3" width="18" height="18" rx="2" />
+                          <line x1="12" y1="3" x2="12" y2="21" />
+                        </svg>
+                      </span>
+                      <span>Split View</span>
+                    </span>
+                    {splitMode && <span className="calm-menu-check" aria-hidden="true">✓</span>}
+                  </button>
+                )}
+
+                {!isSecondaryPane && onToggleInspector && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={inspectorOpen}
+                    className={`calm-menu-item ${inspectorOpen ? "is-active" : ""}`}
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      onToggleInspector();
+                    }}
+                  >
+                    <span className="calm-menu-item-left">
+                      <span className="calm-menu-item-icon" aria-hidden="true">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <rect x="3" y="3" width="18" height="18" rx="2" />
+                          <line x1="15" y1="3" x2="15" y2="21" />
+                        </svg>
+                      </span>
+                      <span>Telemetry Inspector</span>
+                    </span>
+                    {inspectorOpen && <span className="calm-menu-check" aria-hidden="true">✓</span>}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -2002,25 +2139,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       >
         <div className="message-column mc-column">
           {isEmptyThread ? (
-            <div className="mc-empty-hero">
-              <div className="mc-empty-context">
-                <span className="mc-empty-harness">{harnessLabel}</span>
-                {onSavePreferredName && !preferredName && !editingPreferredName && (
-                  <>
-                    <span className="mc-empty-meta-dot" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      className="mc-empty-name-pill"
-                      onClick={openPreferredNameEditor}
-                      title="Set your preferred name for personalized greetings"
-                    >
-                      Set your name
-                    </button>
-                  </>
-                )}
-              </div>
-
-              <h1 className="mc-empty-heading" aria-label={dynamicGreeting.fullText}>
+            <div className="calm-empty-hero">
+              <h1 className="calm-empty-heading" aria-label={dynamicGreeting.fullText}>
                 {dynamicGreeting.beforeName}
                 {dynamicGreeting.name &&
                   (onSavePreferredName ? (
@@ -2037,6 +2157,17 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   ))}
                 {dynamicGreeting.afterName}
               </h1>
+
+              {onSavePreferredName && !preferredName && !editingPreferredName && (
+                <button
+                  type="button"
+                  className="calm-empty-name-trigger"
+                  onClick={openPreferredNameEditor}
+                  title="Set your preferred name for personalized greetings"
+                >
+                  Set your name
+                </button>
+              )}
 
               {editingPreferredName && (
                 <form className="mc-empty-name-form" onSubmit={(e) => void commitPreferredName(e)}>
@@ -2068,47 +2199,45 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 </form>
               )}
 
-              <div className="mc-starter-grid">
+              <div className="calm-starter-pills">
                 {QUICK_PROMPTS.map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    className="mc-starter-card"
+                    className="calm-starter-pill"
+                    title={item.hint}
                     onClick={() => {
                       setDraft(item.prompt);
                       textareaRef.current?.focus();
                     }}
                   >
-                    <span className="mc-starter-icon" aria-hidden="true">
+                    <span className="calm-starter-pill-icon" aria-hidden="true">
                       {item.icon === "code" ? (
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
                           <polyline points="16 18 22 12 16 6" />
                           <polyline points="8 6 2 12 8 18" />
                         </svg>
                       ) : item.icon === "git" ? (
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
                           <circle cx="18" cy="18" r="3" />
                           <circle cx="6" cy="6" r="3" />
                           <path d="M6 21V9a9 9 0 0 0 9 9" />
                         </svg>
                       ) : item.icon === "review" ? (
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
                           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                           <polyline points="14 2 14 8 20 8" />
                           <line x1="9" y1="15" x2="15" y2="15" />
                         </svg>
                       ) : (
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
                           <circle cx="12" cy="12" r="10" />
                           <line x1="2" y1="12" x2="22" y2="12" />
                           <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
                         </svg>
                       )}
                     </span>
-                    <div className="mc-starter-body">
-                      <span className="mc-starter-label">{item.label}</span>
-                      <span className="mc-starter-hint">{item.hint}</span>
-                    </div>
+                    <span>{item.label}</span>
                   </button>
                 ))}
               </div>
@@ -2488,7 +2617,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         </div>
       )}
 
-      {/* Focused Floating Composer Card with Inline Session Controls */}
+      {/* Grok-Style Calm Composer (4 Controls) */}
       <div className="composer-dock mc-composer-dock">
         {voiceModeActive && (
           <div style={{ width: "100%", maxWidth: "780px", margin: "0 auto" }}>
@@ -2507,13 +2636,20 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   ? () => onCancelRun(activeRun?.id ?? "", thread.id)
                   : undefined
               }
+              onPromoteToMission={
+                onPromoteToMission
+                  ? async () => {
+                      onPromoteToMission();
+                    }
+                  : undefined
+              }
               voiceStatus={voiceStatus}
             />
           </div>
         )}
 
         <form
-          className="composer-card mc-composer-card"
+          className="composer-card mc-composer-card calm-composer-card"
           style={{ position: "relative" }}
           onSubmit={handleSubmit}
         >
@@ -2526,7 +2662,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             onClose={() => setMentionMatch(null)}
           />
 
-          {(selectedTargetAgent || swarmMode) && (
+          {(selectedTargetAgent || swarmMode || dryRunMode) && (
             <div className="mc-target-agent-bar">
               {selectedTargetAgent && (
                 <span
@@ -2579,6 +2715,23 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   </button>
                 </span>
               )}
+              {dryRunMode && (
+                <span
+                  className="calm-dry-chip"
+                  title="Dry run enabled — mutating tools are simulated"
+                >
+                  <span>Dry run</span>
+                  <button
+                    type="button"
+                    className="mc-target-agent-clear"
+                    title="Disable dry run mode"
+                    aria-label="Disable dry run mode"
+                    onClick={() => setDryRunMode(false)}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
             </div>
           )}
 
@@ -2596,18 +2749,18 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             className="composer-textarea mc-textarea"
             placeholder={
               voiceModeActive
-                ? "Live Voice Mode active — speak or type here…"
+                ? "Voice active — speak or type…"
                 : activeRun?.status === "waiting_approval"
-                  ? "Waiting for your approval above — or press Stop to cancel…"
+                  ? "Waiting for your approval above…"
                   : activeRun?.status === "waiting_input"
-                    ? "Waiting for your answer above — or press Stop to cancel…"
+                    ? "Waiting for your answer above…"
                     : activeRun
-                      ? `${streamingDisplayName} is working — press Stop to cancel…`
+                      ? `${streamingDisplayName} is working…`
                       : swarmMode
-                        ? "Describe a multi-part requirement to launch a Swarm…"
+                        ? "Describe a goal to launch a Swarm…"
                         : selectedTargetAgent
-                          ? `Message @${selectedTargetAgent.id}… type @ for agents & files`
-                          : `Message ${assistantDisplayName}… type @ for agents & files, or /swarm <goal>`
+                          ? `Message @${selectedTargetAgent.id}…`
+                          : `Message ${assistantDisplayName}…`
             }
             value={draft}
             onChange={(e) => {
@@ -2629,8 +2782,384 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             disabled={isBusy}
           />
 
-          <div className="composer-footer mc-composer-footer" ref={composerControlsRef}>
-            <div className="composer-tools-left mc-controls-left">
+          <div className="composer-footer calm-composer-footer" ref={composerControlsRef}>
+            <div className="calm-controls-left">
+              {/* Control #1: Single `+` Popover Trigger */}
+              <div className="mc-pop-wrap">
+                <button
+                  type="button"
+                  className={`calm-plus-btn ${openPopover === "plus" ? "open" : ""}`}
+                  aria-label="Attachments, tools, and session options"
+                  aria-haspopup="menu"
+                  aria-expanded={openPopover === "plus"}
+                  title="Attach, tools, mode, permissions & swarm"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    setOpenPopover((cur) => {
+                      const next = cur === "plus" ? null : "plus";
+                      if (next === "plus") setPlusView("root");
+                      return next;
+                    });
+                  }}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <line x1="12" y1="5" x2="12" y2="19" />
+                    <line x1="5" y1="12" x2="19" y2="12" />
+                  </svg>
+                  {hasComposerCustomizations && (
+                    <span
+                      className={`calm-plus-dot ${hasWarnComposerCustomizations ? "is-warn" : ""}`}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+
+                {openPopover === "plus" && (
+                  <div
+                    className="calm-plus-popover"
+                    role="menu"
+                    aria-label="Composer options"
+                  >
+                    {plusView === "root" && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="calm-menu-item"
+                          disabled={isBusy || pendingAttachments.length >= MAX_ATTACHMENTS}
+                          onClick={() => {
+                            setOpenPopover(null);
+                            setPlusView("root");
+                            fileInputRef.current?.click();
+                          }}
+                        >
+                          <span className="calm-menu-item-left">
+                            <span className="calm-menu-item-icon" aria-hidden="true">
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                              </svg>
+                            </span>
+                            <span>Attach files or images</span>
+                          </span>
+                          {pendingAttachments.length > 0 && (
+                            <span className="calm-menu-item-right">
+                              <span className="calm-menu-value is-accent">
+                                {pendingAttachments.length} queued
+                              </span>
+                            </span>
+                          )}
+                        </button>
+
+                        <div className="calm-menu-sep" role="separator" />
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="calm-menu-item"
+                          onClick={() => setPlusView("tools")}
+                        >
+                          <span className="calm-menu-item-left">
+                            <span className="calm-menu-item-icon" aria-hidden="true">
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="3" y="3" width="7" height="7" rx="1" />
+                                <rect x="14" y="3" width="7" height="7" rx="1" />
+                                <rect x="14" y="14" width="7" height="7" rx="1" />
+                                <rect x="3" y="14" width="7" height="7" rx="1" />
+                              </svg>
+                            </span>
+                            <span>Tools & MCPs</span>
+                          </span>
+                          <span className="calm-menu-item-right">
+                            <span
+                              className={`calm-menu-value ${
+                                dryRunMode
+                                  ? "is-warn"
+                                  : enabledMcpCount > 0
+                                    ? "is-accent"
+                                    : ""
+                              }`}
+                            >
+                              {enabledMcpCount > 0 ? `${enabledMcpCount} active` : "Default"}
+                            </span>
+                            <span className="calm-menu-chevron" aria-hidden="true">›</span>
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="calm-menu-item"
+                          disabled={!onUpdateThread || savingWorkspace}
+                          onClick={() => setPlusView("mode")}
+                        >
+                          <span className="calm-menu-item-left">
+                            <span className="calm-menu-item-icon" aria-hidden="true">
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                {agentMode === "plan" ? (
+                                  <>
+                                    <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+                                    <rect x="9" y="3" width="6" height="4" rx="1" />
+                                  </>
+                                ) : agentMode === "autopilot" ? (
+                                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                                ) : (
+                                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                                )}
+                              </svg>
+                            </span>
+                            <span>Mode</span>
+                          </span>
+                          <span className="calm-menu-item-right">
+                            <span
+                              className={`calm-menu-value ${
+                                agentMode === "autopilot"
+                                  ? "is-warn"
+                                  : agentMode !== "interactive"
+                                    ? "is-accent"
+                                    : ""
+                              }`}
+                            >
+                              {currentModeMeta.label}
+                            </span>
+                            <span className="calm-menu-chevron" aria-hidden="true">›</span>
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="calm-menu-item"
+                          disabled={!onUpdateThread || savingWorkspace}
+                          onClick={() => setPlusView("permissions")}
+                        >
+                          <span className="calm-menu-item-left">
+                            <span className="calm-menu-item-icon" aria-hidden="true">
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                              </svg>
+                            </span>
+                            <span>Permissions</span>
+                          </span>
+                          <span className="calm-menu-item-right">
+                            <span
+                              className={`calm-menu-value ${
+                                permissionMode === "allow-all"
+                                  ? "is-warn"
+                                  : permissionMode !== "manual"
+                                    ? "is-accent"
+                                    : ""
+                              }`}
+                            >
+                              {currentPermMeta.label}
+                            </span>
+                            <span className="calm-menu-chevron" aria-hidden="true">›</span>
+                          </span>
+                        </button>
+
+                        <div className="calm-menu-sep" role="separator" />
+
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={swarmMode}
+                          className={`calm-menu-item ${swarmMode ? "is-active" : ""}`}
+                          disabled={isBusy}
+                          onClick={() => {
+                            setOpenPopover(null);
+                            setPlusView("root");
+                            setSwarmMode((prev) => {
+                              const next = !prev;
+                              if (next) setSelectedTargetAgent(null);
+                              return next;
+                            });
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <span className="calm-menu-item-left">
+                            <span className="calm-menu-item-icon" aria-hidden="true">
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                <circle cx="12" cy="5" r="2.5" />
+                                <circle cx="5" cy="18" r="2.5" />
+                                <circle cx="19" cy="18" r="2.5" />
+                                <line x1="10.8" y1="7.2" x2="6.2" y2="15.8" />
+                                <line x1="13.2" y1="7.2" x2="17.8" y2="15.8" />
+                                <line x1="7.5" y1="18" x2="16.5" y2="18" />
+                              </svg>
+                            </span>
+                            <span>Launch Swarm</span>
+                          </span>
+                          <span className="calm-menu-item-right">
+                            {swarmMode ? (
+                              <span className="calm-menu-check" aria-hidden="true">✓</span>
+                            ) : (
+                              <span className="calm-menu-value">/swarm</span>
+                            )}
+                          </span>
+                        </button>
+
+                        {onPromoteToMission && messages.length > 0 && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="calm-menu-item"
+                            onClick={() => {
+                              setOpenPopover(null);
+                              setPlusView("root");
+                              onPromoteToMission();
+                            }}
+                          >
+                            <span className="calm-menu-item-left">
+                              <span className="calm-menu-item-icon" aria-hidden="true">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                  <circle cx="12" cy="12" r="9" />
+                                  <circle cx="12" cy="12" r="5" />
+                                  <circle cx="12" cy="12" r="1.5" />
+                                </svg>
+                              </span>
+                              <span>Promote to Mission</span>
+                            </span>
+                            <span className="calm-menu-item-right" aria-hidden="true">↗</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+
+                    {plusView === "tools" && (
+                      <>
+                        <div className="calm-pop-back-head">
+                          <button
+                            type="button"
+                            className="calm-pop-back-btn"
+                            onClick={() => setPlusView("root")}
+                          >
+                            <span aria-hidden="true">←</span>
+                            <span>Tools & MCPs</span>
+                          </button>
+                          <span className="calm-pop-back-meta">
+                            {harnessLabel} · {harnessToolsCount}
+                          </span>
+                        </div>
+
+                        <div className="calm-pop-scroll">
+                          {integrations.length > 0 && (
+                            <div className="mc-pop-section">
+                              <div className="mc-pop-section-label">MCP Servers</div>
+                              {integrations.map((server) => {
+                                const isEnabled = enabledMcpSet.has(server.id);
+                                return (
+                                  <button
+                                    key={server.id}
+                                    type="button"
+                                    role="menuitemcheckbox"
+                                    aria-checked={isEnabled}
+                                    disabled={!onUpdateThread || savingWorkspace}
+                                    className={`mc-pop-toggle-row ${isEnabled ? "on" : ""}`}
+                                    onClick={() => void handleToggleMcpServer(server.id)}
+                                  >
+                                    <div className="mc-pop-toggle-info">
+                                      <span className="mc-pop-toggle-name">{server.name}</span>
+                                      {server.description && (
+                                        <span className="mc-pop-opt-desc truncate">
+                                          {server.description}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className={`mc-mini-switch ${isEnabled ? "on" : ""}`} />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <div className="mc-pop-section">
+                            <button
+                              type="button"
+                              role="menuitemcheckbox"
+                              aria-checked={dryRunMode}
+                              className={`mc-pop-toggle-row ${dryRunMode ? "on" : ""}`}
+                              onClick={() => setDryRunMode((prev) => !prev)}
+                            >
+                              <div className="mc-pop-toggle-info">
+                                <span className="mc-pop-toggle-name">Dry run mode</span>
+                                <span className="mc-pop-opt-desc">
+                                  Simulate mutating tools with zero side effects
+                                </span>
+                              </div>
+                              <span className={`mc-mini-switch ${dryRunMode ? "on" : ""}`} />
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {plusView === "mode" && (
+                      <>
+                        <div className="calm-pop-back-head">
+                          <button
+                            type="button"
+                            className="calm-pop-back-btn"
+                            onClick={() => setPlusView("root")}
+                          >
+                            <span aria-hidden="true">←</span>
+                            <span>Agent mode</span>
+                          </button>
+                        </div>
+
+                        {AGENT_MODE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={agentMode === opt.value}
+                            className={`mc-pop-option ${agentMode === opt.value ? "selected" : ""}`}
+                            onClick={() => void handleAgentModeChange(opt.value)}
+                          >
+                            <div className="mc-pop-opt-head">
+                              <span>{opt.label}</span>
+                              {agentMode === opt.value && <span className="mc-check">✓</span>}
+                            </div>
+                            <span className="mc-pop-opt-desc">{opt.desc}</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+
+                    {plusView === "permissions" && (
+                      <>
+                        <div className="calm-pop-back-head">
+                          <button
+                            type="button"
+                            className="calm-pop-back-btn"
+                            onClick={() => setPlusView("root")}
+                          >
+                            <span aria-hidden="true">←</span>
+                            <span>Tool permissions</span>
+                          </button>
+                        </div>
+
+                        {PERMISSION_MODE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={permissionMode === opt.value}
+                            className={`mc-pop-option ${permissionMode === opt.value ? "selected" : ""}`}
+                            onClick={() => void handlePermissionChange(opt.value)}
+                          >
+                            <div className="mc-pop-opt-head">
+                              <span>{opt.label}</span>
+                              {permissionMode === opt.value && <span className="mc-check">✓</span>}
+                            </div>
+                            <span className="mc-pop-opt-desc">{opt.desc}</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Control #2: Single Compact Model Pill */}
               {onSelectProvider && (
                 <ProviderSwitcher
                   connected={connected}
@@ -2643,241 +3172,16 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                   onRefreshProviders={onRefreshProviders}
                 />
               )}
-
-              {/* Agent Mode Compact Popover Pill */}
-              <div className="mc-pop-wrap">
-                <button
-                  type="button"
-                  className={`mc-ctrl-pill ${agentMode === "autopilot" ? "tone-warn" : ""} ${
-                    openPopover === "mode" ? "open" : ""
-                  }`}
-                  disabled={!onUpdateThread || savingWorkspace}
-                  title={`Agent mode: ${currentModeMeta.label} — ${currentModeMeta.desc}`}
-                  onClick={() =>
-                    setOpenPopover((cur) => (cur === "mode" ? null : "mode"))
-                  }
-                >
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    {agentMode === "plan" ? (
-                      <>
-                        <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
-                        <rect x="9" y="3" width="6" height="4" rx="1" />
-                      </>
-                    ) : agentMode === "autopilot" ? (
-                      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-                    ) : (
-                      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                    )}
-                  </svg>
-                  <span>{currentModeMeta.label}</span>
-                  <span className="mc-caret" aria-hidden="true">▾</span>
-                </button>
-
-                {openPopover === "mode" && (
-                  <div className="mc-popover" role="menu" aria-label="Select agent mode">
-                    <div className="mc-popover-title">Agent mode</div>
-                    {AGENT_MODE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={agentMode === opt.value}
-                        className={`mc-pop-option ${agentMode === opt.value ? "selected" : ""}`}
-                        onClick={() => void handleAgentModeChange(opt.value)}
-                      >
-                        <div className="mc-pop-opt-head">
-                          <span>{opt.label}</span>
-                          {agentMode === opt.value && <span className="mc-check">✓</span>}
-                        </div>
-                        <span className="mc-pop-opt-desc">{opt.desc}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Permission Mode Compact Popover Pill */}
-              <div className="mc-pop-wrap">
-                <button
-                  type="button"
-                  className={`mc-ctrl-pill ${permissionMode === "allow-all" ? "tone-warn" : ""} ${
-                    openPopover === "permissions" ? "open" : ""
-                  }`}
-                  disabled={!onUpdateThread || savingWorkspace}
-                  title={`Permissions: ${currentPermMeta.label} — ${currentPermMeta.desc}`}
-                  onClick={() =>
-                    setOpenPopover((cur) => (cur === "permissions" ? null : "permissions"))
-                  }
-                >
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                  </svg>
-                  <span>{currentPermMeta.label}</span>
-                  <span className="mc-caret" aria-hidden="true">▾</span>
-                </button>
-
-                {openPopover === "permissions" && (
-                  <div className="mc-popover" role="menu" aria-label="Select permission policy">
-                    <div className="mc-popover-title">Tool permissions</div>
-                    {PERMISSION_MODE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={permissionMode === opt.value}
-                        className={`mc-pop-option ${permissionMode === opt.value ? "selected" : ""}`}
-                        onClick={() => void handlePermissionChange(opt.value)}
-                      >
-                        <div className="mc-pop-opt-head">
-                          <span>{opt.label}</span>
-                          {permissionMode === opt.value && <span className="mc-check">✓</span>}
-                        </div>
-                        <span className="mc-pop-opt-desc">{opt.desc}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Tools & MCP Popover Pill */}
-              <div className="mc-pop-wrap">
-                <button
-                  type="button"
-                  className={`mc-ctrl-pill ${enabledMcpCount > 0 || dryRunMode ? "has-active" : ""} ${
-                    openPopover === "tools" ? "open" : ""
-                  }`}
-                  title="Configure MCP servers, dry-run simulation, and harness tools"
-                  onClick={() =>
-                    setOpenPopover((cur) => (cur === "tools" ? null : "tools"))
-                  }
-                >
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <rect x="3" y="3" width="7" height="7" rx="1" />
-                    <rect x="14" y="3" width="7" height="7" rx="1" />
-                    <rect x="14" y="14" width="7" height="7" rx="1" />
-                    <rect x="3" y="14" width="7" height="7" rx="1" />
-                  </svg>
-                  <span>{enabledMcpCount > 0 ? `Tools · ${enabledMcpCount}` : "Tools"}</span>
-                  {enabledMcpCount > 0 && <span className="mc-green-dot" aria-hidden="true" />}
-                </button>
-
-                {openPopover === "tools" && (
-                  <div className="mc-popover mc-popover-wide" role="menu" aria-label="Session tools and MCP">
-                    <div className="mc-popover-title">
-                      <span>{harnessLabel}</span>
-                      <span className="mc-popover-meta">{harnessToolsCount} built-in</span>
-                    </div>
-
-                    {integrations.length > 0 && (
-                      <div className="mc-pop-section">
-                        <div className="mc-pop-section-label">MCP Servers</div>
-                        {integrations.map((server) => {
-                          const isEnabled = enabledMcpSet.has(server.id);
-                          return (
-                            <button
-                              key={server.id}
-                              type="button"
-                              role="menuitemcheckbox"
-                              aria-checked={isEnabled}
-                              disabled={!onUpdateThread || savingWorkspace}
-                              className={`mc-pop-toggle-row ${isEnabled ? "on" : ""}`}
-                              onClick={() => void handleToggleMcpServer(server.id)}
-                            >
-                              <div className="mc-pop-toggle-info">
-                                <span className="mc-pop-toggle-name">{server.name}</span>
-                                {server.description && (
-                                  <span className="mc-pop-opt-desc truncate">
-                                    {server.description}
-                                  </span>
-                                )}
-                              </div>
-                              <span className={`mc-mini-switch ${isEnabled ? "on" : ""}`} />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <div className="mc-pop-section">
-                      <button
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={dryRunMode}
-                        className={`mc-pop-toggle-row ${dryRunMode ? "on" : ""}`}
-                        onClick={() => setDryRunMode((prev) => !prev)}
-                      >
-                        <div className="mc-pop-toggle-info">
-                          <span className="mc-pop-toggle-name">Dry run mode</span>
-                          <span className="mc-pop-opt-desc">
-                            Simulate mutating tools with zero side effects
-                          </span>
-                        </div>
-                        <span className={`mc-mini-switch ${dryRunMode ? "on" : ""}`} />
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 1-Click Swarm Mode Toggle */}
-              <button
-                type="button"
-                className={`mc-ctrl-pill mc-swarm-toggle ${swarmMode ? "is-active" : ""}`}
-                aria-pressed={swarmMode}
-                disabled={isBusy}
-                title="Launch a coordinated multi-agent Swarm for this prompt"
-                onClick={() => {
-                  setOpenPopover(null);
-                  setSwarmMode((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      setSelectedTargetAgent(null);
-                    }
-                    return next;
-                  });
-                  textareaRef.current?.focus();
-                }}
-              >
-                <svg
-                  width="11"
-                  height="11"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="5" r="2.5" />
-                  <circle cx="5" cy="18" r="2.5" />
-                  <circle cx="19" cy="18" r="2.5" />
-                  <line x1="10.8" y1="7.2" x2="6.2" y2="15.8" />
-                  <line x1="13.2" y1="7.2" x2="17.8" y2="15.8" />
-                  <line x1="7.5" y1="18" x2="16.5" y2="18" />
-                </svg>
-                <span>Swarm</span>
-              </button>
-
-              {dryRunMode && (
-                <button
-                  type="button"
-                  className="mc-dry-badge"
-                  title="Dry run enabled — click to disable"
-                  onClick={() => setDryRunMode(false)}
-                >
-                  Dry run ×
-                </button>
-              )}
             </div>
 
-            <div className="composer-tools-right">
+            <div className="calm-controls-right">
               <ThreadUsagePill
                 usage={threadUsage}
                 open={openPopover === "usage"}
-                onToggle={() =>
-                  setOpenPopover((cur) => (cur === "usage" ? null : "usage"))
-                }
+                onToggle={() => {
+                  setHeaderMenuOpen(false);
+                  setOpenPopover((cur) => (cur === "usage" ? null : "usage"));
+                }}
               />
 
               <input
@@ -2889,53 +3193,33 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 onChange={handleFileChange}
               />
 
+              {/* Control #3: Single Unified Voice Trigger */}
               <button
                 type="button"
-                className="composer-icon-btn"
-                title="Attach files or images (or drag & drop / paste / type @)"
-                aria-label="Attach files or images"
-                disabled={isBusy || pendingAttachments.length >= MAX_ATTACHMENTS}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                </svg>
-              </button>
-
-              <DictationMicButton
-                onTranscript={handleDictationTranscript}
-                onAutoSend={handleVoiceSendMessage}
-                disabled={isBusy || voiceModeActive}
-                voiceStatus={voiceStatus}
-                enableShortcut={!isSecondaryPane && !voiceModeActive}
-              />
-
-              <button
-                type="button"
-                className={`composer-icon-btn ${voiceModeActive ? "active" : ""}`}
-                title={voiceModeActive ? "Close Live Voice Mode" : "Open Live Voice Mode (hands-free conversation)"}
-                aria-label={voiceModeActive ? "Close Live Voice Mode" : "Open Live Voice Mode"}
+                className={`calm-voice-btn ${voiceModeActive ? "active" : ""}`}
+                title={voiceModeActive ? "Close Voice & Dictation" : "Voice & Dictation (Turn-Based or Live)"}
+                aria-label={voiceModeActive ? "Close Voice Mode" : "Open Voice Mode"}
                 aria-pressed={voiceModeActive}
                 onClick={() => setVoiceModeActive((prev) => !prev)}
-                style={
-                  voiceModeActive
-                    ? {
-                        color: "var(--accent)",
-                        background: "var(--accent-soft)",
-                        borderColor: "var(--accent-border)",
-                      }
-                    : undefined
-                }
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="4" y1="10" x2="4" y2="14" />
-                  <line x1="8" y1="6" x2="8" y2="18" />
-                  <line x1="12" y1="3" x2="12" y2="21" />
-                  <line x1="16" y1="7" x2="16" y2="17" />
-                  <line x1="20" y1="10" x2="20" y2="14" />
-                </svg>
+                {voiceModeActive ? (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <line x1="4" y1="10" x2="4" y2="14" />
+                    <line x1="8" y1="6" x2="8" y2="18" />
+                    <line x1="12" y1="3" x2="12" y2="21" />
+                    <line x1="16" y1="7" x2="16" y2="17" />
+                    <line x1="20" y1="10" x2="20" y2="14" />
+                  </svg>
+                ) : (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" y1="19" x2="12" y2="22" />
+                  </svg>
+                )}
               </button>
 
+              {/* Control #4: Send / Stop Button */}
               {(activeRun || sending) && onCancelRun ? (
                 <button
                   key="composer-stop-btn"

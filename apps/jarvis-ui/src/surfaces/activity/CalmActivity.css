@@ -1,0 +1,350 @@
+/* ==========================================================================
+   Calm Activity — Quiet Human Inbox, Consolidated Tabs & Grouped Decisions
+   ========================================================================== */
+
+.act-subbar {
+  min-height: 46px;
+}
+
+/* Inner Traces / Subagents switcher */
+.act-inner-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+}
+
+.act-inner-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.act-inner-switch-btn:hover {
+  color: var(--text-0);
+  background: var(--bg-hover);
+}
+
+.act-inner-switch-btn.active {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--text-0);
+  font-weight: 600;
+}
+
+:root[data-theme="light"] .act-inner-switch-btn.active {
+  box-shadow: var(--shadow-sm);
+}
+
+.act-inner-count {
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Calm Human Inbox container */
+.act-inbox-page {
+  gap: 20px;
+}
+
+.act-inbox-page > * {
+  max-width: 880px;
+}
+
+.act-inbox-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+/* Serene single-line all-clear banner */
+.act-clear-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.act-clear-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--ok);
+  color: var(--ok-on-solid);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+/* Quiet Inbox sections */
+.act-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.act-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.act-section-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.act-section-meta {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact Standing Rules list (only shown when rules.length > 0) */
+.act-compact-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+:root[data-theme="light"] .act-compact-list {
+  background: var(--bg-elevated);
+}
+
+.act-rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.act-rule-row:last-child {
+  border-bottom: none;
+}
+
+.act-rule-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-1);
+}
+
+.act-rule-tool {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.act-rule-meta {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* Compact Grouped Recent Decisions */
+.act-decision-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 14px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-0);
+  text-align: left;
+  font: inherit;
+  transition: background 0.12s ease;
+}
+
+.act-decision-row:last-child {
+  border-bottom: none;
+}
+
+.act-decision-row.is-clickable {
+  cursor: pointer;
+}
+
+.act-decision-row.is-clickable:hover {
+  background: var(--bg-hover);
+}
+
+.act-decision-row.is-clickable:focus-visible {
+  outline: 2px solid var(--accent-border-strong);
+  outline-offset: -2px;
+}
+
+.act-decision-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12.5px;
+  overflow: hidden;
+}
+
+.act-decision-tool {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+.act-decision-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-tint-3);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.act-decision-sep {
+  color: var(--text-2);
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+
+.act-decision-agent {
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 140px;
+}
+
+.act-decision-status {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.act-decision-status.is-approved {
+  color: var(--ok-text);
+}
+
+.act-decision-status.is-rejected {
+  color: var(--err-text);
+}
+
+.act-decision-status.is-expired {
+  color: var(--text-2);
+}
+
+.act-decision-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.act-decision-time {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.act-decision-chevron {
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-2);
+  opacity: 0.35;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.act-decision-row.is-clickable:hover .act-decision-chevron {
+  opacity: 0.9;
+  transform: translateX(2px);
+}
+
+/* Compact policy audit rows matching calm inbox */
+.act-policy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.act-policy-row:last-child {
+  border-bottom: none;
+}
+
+.act-policy-outcome {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.act-policy-outcome.is-allow {
+  color: var(--ok-text);
+}
+
+.act-policy-outcome.is-warn {
+  color: var(--warn-text);
+}
+
+.act-policy-outcome.is-deny {
+  color: var(--err-text);
+}
+
+@media (max-width: 640px) {
+  .act-decision-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .act-decision-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+}

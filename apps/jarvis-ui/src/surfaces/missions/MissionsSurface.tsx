@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AutomationsView } from "../../components/AutomationsView";
 import { ClarificationCard } from "../../components/ClarificationCard";
 import { SwarmBoard } from "../../components/SwarmBoard";
@@ -29,11 +29,13 @@ import type {
   MissionMode,
   MissionRecord,
   MissionsSubTab,
+  SwarmRecord,
 } from "../../types/jarvis";
 import { DeliverablesGallery } from "./DeliverablesGallery";
 import { MissionBudgetMeter, MissionStatusBadge } from "./MissionBudgetMeter";
+import "./CalmMissions.css";
 
-type MissionFilter = "all" | "active" | "attention" | "completed" | "failed";
+type MissionFilter = "all" | "active" | "attention" | "done";
 type MissionDetailTab = "overview" | "board" | "deliverables";
 
 function computeExtendedBudget(mission: MissionRecord): MissionBudget {
@@ -81,6 +83,7 @@ export const MissionsSurface: React.FC = () => {
   const [filter, setFilter] = useState<MissionFilter>("all");
   const [search, setSearch] = useState("");
   const [detailTab, setDetailTab] = useState<MissionDetailTab>("overview");
+  const [goalExpanded, setGoalExpanded] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   // New Mission modal state
@@ -122,19 +125,34 @@ export const MissionsSurface: React.FC = () => {
     }
   }, [subTab]);
 
+  const hasSelectedMissionDetail = selectedMissionId
+    ? Boolean(missionDetailById[selectedMissionId])
+    : true;
+
   useEffect(() => {
-    if (selectedMissionId && !missionDetailById[selectedMissionId]) {
+    if (selectedMissionId && !hasSelectedMissionDetail) {
       void missionsActions.loadMissionDetail(selectedMissionId);
     }
-  }, [selectedMissionId, missionDetailById]);
+  }, [selectedMissionId, hasSelectedMissionDetail]);
+
+  const attentionCount = useMemo(
+    () => missions.filter((m) => isAttentionMissionStatus(m.status)).length,
+    [missions]
+  );
 
   const filteredMissions = useMemo(() => {
     const q = search.trim().toLowerCase();
     return missions.filter((m) => {
       if (filter === "active" && !isActiveMissionStatus(m.status)) return false;
       if (filter === "attention" && !isAttentionMissionStatus(m.status)) return false;
-      if (filter === "completed" && m.status !== "completed") return false;
-      if (filter === "failed" && m.status !== "failed" && m.status !== "canceled") return false;
+      if (
+        filter === "done" &&
+        m.status !== "completed" &&
+        m.status !== "failed" &&
+        m.status !== "canceled"
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         m.title.toLowerCase().includes(q) ||
@@ -187,15 +205,20 @@ export const MissionsSurface: React.FC = () => {
   useEffect(() => {
     if (!activeMission) return;
     setEditingBudget(false);
+    setGoalExpanded(false);
     setEditTokens(String(activeMission.budget.max_tokens ?? 500_000));
     setEditTools(String(activeMission.budget.max_tool_calls ?? 60));
     setEditWall(String(activeMission.budget.max_wall_clock_secs ?? 900));
     if (activeMission.mode === "swarm" && activeMission.swarm_id) {
-      missionsActions.setSelectedSwarmId(activeMission.swarm_id);
+      if (selectedSwarmId !== activeMission.swarm_id) {
+        missionsActions.setSelectedSwarmId(activeMission.swarm_id);
+      }
       setDetailTab("board");
     } else {
       setDetailTab("overview");
     }
+    // Only reset tab/editor state when switching to a different mission
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMission?.id]);
 
   const handleSetSubTab = (next: MissionsSubTab) => {
@@ -262,38 +285,59 @@ export const MissionsSurface: React.FC = () => {
     }
   };
 
-  const handleSwarmsLoaded = (nextSwarms: typeof swarms) => {
+  const handleSwarmsLoaded = useCallback((nextSwarms: SwarmRecord[]) => {
     missionsActions.setSwarms(nextSwarms);
     chatActions.syncThreadsWithSelectionFallback(chatStore.getState().threads, nextSwarms);
-  };
+  }, []);
 
   const showLegacySwarmFallback = missions.length === 0 && swarms.length > 0;
+  const missionsCount = missions.length || swarms.length;
+  const activeStepCount = activeDetail?.steps.length ?? activeMission?.step_count ?? 0;
+  const activeDeliverableCount =
+    activeDetail?.deliverables.length ?? activeMission?.deliverable_count ?? 0;
+  const isBoardStage = detailTab === "board" && activeMission?.mode === "swarm";
 
   return (
-    <div className="sf-surface">
+    <div className="sf-surface cm-missions-surface">
       <div className="sf-subbar">
-        <div className="sf-subtabs" role="tablist" aria-label="Missions views">
-          {(
-            [
-              ["active", `Active & History (${missions.length || swarms.length})`],
-              ["deliverables", `Deliverables (${deliverables.length})`],
-              ["schedules", `Schedules (${automations.length})`],
-            ] as Array<[MissionsSubTab, string]>
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={subTab === id}
-              className={`sf-subtab ${subTab === id ? "active" : ""}`}
-              onClick={() => handleSetSubTab(id)}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="cm-top-tabs" role="tablist" aria-label="Missions views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "active"}
+            className={`cm-top-tab ${subTab === "active" ? "active" : ""}`}
+            onClick={() => handleSetSubTab("active")}
+          >
+            <span>Missions</span>
+            {missionsCount > 0 && <span className="cm-top-tab-count">{missionsCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "deliverables"}
+            className={`cm-top-tab ${subTab === "deliverables" ? "active" : ""}`}
+            onClick={() => handleSetSubTab("deliverables")}
+          >
+            <span>Deliverables</span>
+            {deliverables.length > 0 && (
+              <span className="cm-top-tab-count">{deliverables.length}</span>
+            )}
+          </button>
         </div>
 
-        <div className="sf-btn-group">
+        <div className="cm-subbar-right">
+          <button
+            type="button"
+            className={`cm-quiet-link ${subTab === "schedules" ? "active" : ""}`}
+            onClick={() => handleSetSubTab("schedules")}
+            title="View recurring schedules and automations"
+          >
+            <span>Schedules</span>
+            {automations.length > 0 && (
+              <span className="cm-top-tab-count">{automations.length}</span>
+            )}
+          </button>
+
           {subTab === "active" && (
             <button
               type="button"
@@ -359,35 +403,39 @@ export const MissionsSurface: React.FC = () => {
         )}
 
         {subTab === "active" && !showLegacySwarmFallback && (
-          <div className="sf-master-detail">
-            <aside className="sf-list-pane">
+          <div className="sf-master-detail cm-master-detail">
+            <aside className="sf-list-pane cm-list-pane">
               <div className="sf-filter-row">
                 <input
                   type="text"
-                  className="sf-input"
+                  className="sf-input cm-search-input"
                   placeholder="Search missions…"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
 
-              <div className="sf-pill-row">
+              <div className="cm-filter-segmented" role="tablist" aria-label="Filter missions">
                 {(
                   [
                     ["all", "All"],
                     ["active", "Active"],
-                    ["attention", "Needs Action"],
-                    ["completed", "Done"],
-                    ["failed", "Failed"],
+                    ["attention", "Input"],
+                    ["done", "Done"],
                   ] as Array<[MissionFilter, string]>
                 ).map(([id, label]) => (
                   <button
                     key={id}
                     type="button"
-                    className={`sf-chip-btn ${filter === id ? "active" : ""}`}
+                    role="tab"
+                    aria-selected={filter === id}
+                    className={`cm-filter-seg ${filter === id ? "active" : ""}`}
                     onClick={() => setFilter(id)}
                   >
-                    {label}
+                    <span>{label}</span>
+                    {id === "attention" && attentionCount > 0 && (
+                      <span className="cm-filter-dot" aria-hidden="true" />
+                    )}
                   </button>
                 ))}
               </div>
@@ -395,8 +443,14 @@ export const MissionsSurface: React.FC = () => {
               <div className="sf-list-scroll">
                 {filteredMissions.length === 0 ? (
                   <div className="sf-empty-state">
-                    No missions yet. Click <strong>+ New Mission</strong> or promote any Chat
-                    thread to launch bounded async work.
+                    {missions.length === 0 ? (
+                      <>
+                        No missions yet. Click <strong>+ New Mission</strong> or promote any Chat
+                        thread to launch bounded async work.
+                      </>
+                    ) : (
+                      "No missions match this filter."
+                    )}
                   </div>
                 ) : (
                   filteredMissions.map((m) => {
@@ -405,14 +459,14 @@ export const MissionsSurface: React.FC = () => {
                       <button
                         key={m.id}
                         type="button"
-                        className={`sf-list-card ${selected ? "active" : ""}`}
+                        className={`sf-list-card cm-list-card ${selected ? "active" : ""}`}
                         onClick={() => missionsActions.setSelectedMissionId(m.id)}
                       >
                         <div className="sf-list-card-top">
                           <span className="sf-list-card-title truncate" title={m.title}>
                             {m.title}
                           </span>
-                          <span className="sf-mini-tag">
+                          <span className="cm-list-card-mode">
                             {m.mode === "swarm" ? "Swarm" : "Single"}
                           </span>
                         </div>
@@ -443,73 +497,160 @@ export const MissionsSurface: React.FC = () => {
               </div>
             </aside>
 
-            <section className="sf-detail-pane">
+            <section className="sf-detail-pane cm-detail-pane">
               {!activeMission ? (
                 <div className="sf-empty-state">
                   Select a mission to inspect progress, live safety budgets, workers, and
                   deliverables.
                 </div>
               ) : (
-                <div className="sf-detail-inner">
-                  <header className="sf-detail-head">
-                    <div className="sf-detail-head-main">
-                      <div className="sf-title-row">
-                        <h3>{activeMission.title}</h3>
-                        <MissionStatusBadge status={activeMission.status} />
-                        <span className="sf-mini-tag">
-                          {activeMission.mode === "swarm" ? "Multi-Worker Swarm" : "Single Specialist"}
-                        </span>
-                        <span className="sf-mini-tag">{activeMission.autonomy_tier}</span>
+                <div className={`sf-detail-inner cm-detail-inner ${isBoardStage ? "is-board-view" : ""}`}>
+                  <header className="cm-detail-head">
+                    <div className="cm-detail-head-top">
+                      <div className="cm-detail-head-main">
+                        <div className="cm-title-row">
+                          <h3>{activeMission.title}</h3>
+                          <MissionStatusBadge status={activeMission.status} />
+                          <span className="cm-mode-meta">
+                            {activeMission.mode === "swarm" ? "Swarm" : "Single"} ·{" "}
+                            {activeMission.owner_agent_id}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="cm-goal-btn"
+                          onClick={() => setGoalExpanded((v) => !v)}
+                          title={goalExpanded ? "Click to collapse goal" : "Click to expand goal"}
+                        >
+                          <p className={`cm-goal-text ${goalExpanded ? "is-expanded" : ""}`}>
+                            {activeMission.goal}
+                          </p>
+                        </button>
                       </div>
-                      <p className="sf-goal-text">{activeMission.goal}</p>
-                    </div>
 
-                    <div className="sf-btn-group">
-                      {activeMission.coordinator_thread_id && (
+                      <div className="sf-btn-group">
+                        {activeMission.coordinator_thread_id && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() =>
+                              chatActions.selectThread(activeMission.coordinator_thread_id!, true)
+                            }
+                          >
+                            Open Chat ↗
+                          </button>
+                        )}
+                        {isActiveMissionStatus(activeMission.status) && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void runMissionAction(
+                                "cancel",
+                                () =>
+                                  missionsActions
+                                    .cancelMission(activeMission.id, { reason: "Stopped by user" })
+                                    .then(() => undefined),
+                                "Mission canceled"
+                              )
+                            }
+                          >
+                            Stop
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn-ghost btn-xs"
-                          onClick={() =>
-                            chatActions.selectThread(activeMission.coordinator_thread_id!, true)
-                          }
-                        >
-                          Open Chat ↗
-                        </button>
-                      )}
-                      {isActiveMissionStatus(activeMission.status) && (
-                        <button
-                          type="button"
-                          className="btn-secondary btn-xs"
                           disabled={busyAction !== null}
                           onClick={() =>
                             void runMissionAction(
-                              "cancel",
-                              () =>
-                                missionsActions
-                                  .cancelMission(activeMission.id, { reason: "Stopped by user" })
-                                  .then(() => undefined),
-                              "Mission canceled"
+                              "delete",
+                              () => missionsActions.deleteMission(activeMission.id),
+                              "Mission deleted"
                             )
                           }
                         >
-                          Stop
+                          Delete
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        disabled={busyAction !== null}
-                        onClick={() =>
-                          void runMissionAction(
-                            "delete",
-                            () => missionsActions.deleteMission(activeMission.id),
-                            "Mission deleted"
-                          )
-                        }
-                      >
-                        Delete
-                      </button>
+                      </div>
                     </div>
+
+                    {/* Compact 1-Line Inline Safety Budget Meter inside Header (hidden when !budgetsEnabled) */}
+                    {budgetsEnabled && (
+                      <>
+                        <MissionBudgetMeter
+                          budget={activeMission.budget}
+                          usage={activeMission.usage}
+                          breach={activeMission.budget_breach}
+                          inline
+                          action={
+                            <button
+                              type="button"
+                              className={`cm-budget-adjust-btn ${editingBudget ? "is-open" : ""}`}
+                              onClick={() => setEditingBudget((v) => !v)}
+                              aria-expanded={editingBudget}
+                            >
+                              {editingBudget ? "Close" : "Adjust"}
+                            </button>
+                          }
+                        />
+                        {editingBudget && (
+                          <div className="cm-budget-editor">
+                            <label>
+                              Max tokens
+                              <input
+                                type="number"
+                                className="sf-input"
+                                value={editTokens}
+                                onChange={(e) => setEditTokens(e.target.value)}
+                              />
+                            </label>
+                            <label>
+                              Max tools
+                              <input
+                                type="number"
+                                className="sf-input"
+                                value={editTools}
+                                onChange={(e) => setEditTools(e.target.value)}
+                              />
+                            </label>
+                            <label>
+                              Max active secs
+                              <input
+                                type="number"
+                                className="sf-input"
+                                value={editWall}
+                                onChange={(e) => setEditWall(e.target.value)}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="btn-primary btn-xs"
+                              disabled={busyAction !== null}
+                              onClick={() =>
+                                void runMissionAction(
+                                  "budget",
+                                  async () => {
+                                    await missionsActions.updateMissionBudget(activeMission.id, {
+                                      ...activeMission.budget,
+                                      profile: "custom",
+                                      max_tokens: Number(editTokens) || undefined,
+                                      max_tool_calls: Number(editTools) || undefined,
+                                      max_wall_clock_secs: Number(editWall) || undefined,
+                                    });
+                                    setEditingBudget(false);
+                                  },
+                                  "Mission budget updated"
+                                )
+                              }
+                            >
+                              Save
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </header>
 
                   {/* Budget-Paused Recovery Banner */}
@@ -641,100 +782,26 @@ export const MissionsSurface: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Live Safety Budget Strip */}
-                  {budgetsEnabled && (
-                    <div className="sf-budget-section">
-                      <div className="sf-section-row">
-                        <span className="section-label">
-                          SAFETY BUDGET ({activeMission.budget.profile || "custom"})
-                        </span>
-                        <button
-                          type="button"
-                          className="btn-ghost btn-xs"
-                          onClick={() => setEditingBudget((v) => !v)}
-                        >
-                          {editingBudget ? "Close" : "Adjust Budget"}
-                        </button>
-                      </div>
-                      <MissionBudgetMeter
-                        budget={activeMission.budget}
-                        usage={activeMission.usage}
-                        breach={activeMission.budget_breach}
-                      />
-                      {editingBudget && (
-                        <div className="sf-inline-form">
-                          <label>
-                            Max tokens
-                            <input
-                              type="number"
-                              className="sf-input"
-                              value={editTokens}
-                              onChange={(e) => setEditTokens(e.target.value)}
-                            />
-                          </label>
-                          <label>
-                            Max tool calls
-                            <input
-                              type="number"
-                              className="sf-input"
-                              value={editTools}
-                              onChange={(e) => setEditTools(e.target.value)}
-                            />
-                          </label>
-                          <label>
-                            Max active secs
-                            <input
-                              type="number"
-                              className="sf-input"
-                              value={editWall}
-                              onChange={(e) => setEditWall(e.target.value)}
-                            />
-                          </label>
-                          <button
-                            type="button"
-                            className="btn-primary btn-xs"
-                            disabled={busyAction !== null}
-                            onClick={() =>
-                              void runMissionAction(
-                                "budget",
-                                async () => {
-                                  await missionsActions.updateMissionBudget(activeMission.id, {
-                                    ...activeMission.budget,
-                                    profile: "custom",
-                                    max_tokens: Number(editTokens) || undefined,
-                                    max_tool_calls: Number(editTools) || undefined,
-                                    max_wall_clock_secs: Number(editWall) || undefined,
-                                  });
-                                  setEditingBudget(false);
-                                },
-                                "Mission budget updated"
-                              )
-                            }
-                          >
-                            Save Budget
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Detail View Switcher */}
-                  <div className="sf-detail-tabs" role="tablist">
+                  {/* Clean Detail View Tabs */}
+                  <div className="cm-detail-tabs" role="tablist">
                     <button
                       type="button"
                       role="tab"
                       aria-selected={detailTab === "overview"}
-                      className={`sf-subtab ${detailTab === "overview" ? "active" : ""}`}
+                      className={`cm-detail-tab ${detailTab === "overview" ? "active" : ""}`}
                       onClick={() => setDetailTab("overview")}
                     >
-                      Overview &amp; Steps ({activeDetail?.steps.length ?? activeMission.step_count})
+                      <span>Overview</span>
+                      {activeStepCount > 0 && (
+                        <span className="cm-detail-tab-count">{activeStepCount}</span>
+                      )}
                     </button>
                     {activeMission.mode === "swarm" && (
                       <button
                         type="button"
                         role="tab"
                         aria-selected={detailTab === "board"}
-                        className={`sf-subtab ${detailTab === "board" ? "active" : ""}`}
+                        className={`cm-detail-tab ${detailTab === "board" ? "active" : ""}`}
                         onClick={() => setDetailTab("board")}
                       >
                         Swarm Board
@@ -744,26 +811,45 @@ export const MissionsSurface: React.FC = () => {
                       type="button"
                       role="tab"
                       aria-selected={detailTab === "deliverables"}
-                      className={`sf-subtab ${detailTab === "deliverables" ? "active" : ""}`}
+                      className={`cm-detail-tab ${detailTab === "deliverables" ? "active" : ""} ${
+                        activeDeliverableCount === 0 && detailTab !== "deliverables"
+                          ? "is-muted"
+                          : ""
+                      }`}
                       onClick={() => setDetailTab("deliverables")}
                     >
-                      Deliverables (
-                      {activeDetail?.deliverables.length ?? activeMission.deliverable_count})
+                      <span>Deliverables</span>
+                      {activeDeliverableCount > 0 && (
+                        <span className="cm-detail-tab-count">{activeDeliverableCount}</span>
+                      )}
                     </button>
                   </div>
 
-                  <div className="sf-detail-stage">
+                  <div
+                    className={`cm-detail-stage ${
+                      detailTab === "overview" ? "is-overview" : ""
+                    }`}
+                  >
                     {detailTab === "board" && activeMission.mode === "swarm" && (
                       <SwarmBoard
+                        embedded
+                        lockedSwarmId={
+                          activeMission.swarm_id ??
+                          activeDetail?.swarm?.swarm.id ??
+                          selectedSwarmId
+                        }
                         agents={agents}
                         availableModels={availableModels}
                         defaultWorkingDirectory={
                           activeMission.working_directory || defaultWorkingDirectory
                         }
                         swarmRevision={swarmRevision}
-                        initialSwarmId={activeMission.swarm_id ?? selectedSwarmId}
+                        initialSwarmId={
+                          activeMission.swarm_id ??
+                          activeDetail?.swarm?.swarm.id ??
+                          selectedSwarmId
+                        }
                         onOpenThread={(tid) => chatActions.selectThread(tid, true)}
-                        onSwarmsLoaded={handleSwarmsLoaded}
                         approvals={approvals}
                         onDecideApproval={activityActions.decideApproval}
                       />

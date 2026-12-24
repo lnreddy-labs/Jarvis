@@ -1,0 +1,572 @@
+/* ==========================================================================
+   Calm Global Shell, Quiet Sidebar, Settings Focus Mode & Minimalist Home
+   Works cleanly in both Dark and Light themes via existing CSS variables.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. Settings Focus Mode (Full-width single-sidebar Settings, no double bar)
+   -------------------------------------------------------------------------- */
+
+.shell.settings-focus-mode {
+  grid-template-columns: 1fr var(--right-panel-width, 410px);
+}
+
+.shell.settings-focus-mode.inspector-collapsed {
+  grid-template-columns: 1fr;
+}
+
+@media (max-width: 1099px) {
+  .shell.settings-focus-mode,
+  .shell.settings-focus-mode.inspector-collapsed {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   2. Whisper-Quiet Global Shell Header
+   -------------------------------------------------------------------------- */
+
+.calm-view-topbar {
+  height: 44px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-header-glass);
+}
+
+.center-column {
+  position: relative;
+}
+
+.calm-floating-sidebar-btn {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  z-index: 15;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.calm-floating-sidebar-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+/* --------------------------------------------------------------------------
+   3. Calm Sidebar Hierarchy
+   -------------------------------------------------------------------------- */
+
+.sb-calm-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.sb-threads-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 10px 4px 12px;
+  flex-shrink: 0;
+}
+
+.sb-threads-heading {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-2);
+  user-select: none;
+}
+
+.sb-threads-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sb-threads-icon-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.sb-threads-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.sb-threads-icon-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.sb-threads-add-btn {
+  color: var(--text-1);
+}
+
+.sb-threads-add-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.sb-calm-search-bar {
+  margin: 4px 10px 4px;
+}
+
+.sb-calm-search-bar input {
+  padding-left: 10px;
+}
+
+.sb-flat-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sb-footer-model {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 132px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--text-2);
+}
+
+.sb-footer-model .dot {
+  flex-shrink: 0;
+}
+
+/* Light-theme polish for pinned Main Stream card */
+:root[data-theme="light"] .sb-main-stream-card {
+  background: var(--bg-elevated);
+}
+
+:root[data-theme="light"] .sb-main-stream-card:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+:root[data-theme="light"] .sb-main-stream-card.active {
+  background: var(--bg-picked-card);
+  border-color: var(--accent-border);
+}
+
+/* --------------------------------------------------------------------------
+   4. Minimalist Home Surface (Centered max-width: 920px Adaptive Layout)
+   -------------------------------------------------------------------------- */
+
+.calm-home-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+  background: var(--bg-canvas);
+}
+
+.calm-home-wrap .today-root {
+  background: var(--bg-canvas);
+}
+
+.calm-home-wrap .today-scroll {
+  padding: 52px 28px 64px;
+}
+
+.calm-home-inner {
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+/* Calm Greeting Hero */
+.calm-home-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.calm-home-date {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.calm-home-greeting {
+  margin: 0;
+  font-size: 32px;
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--text-0);
+}
+
+.calm-home-status-line {
+  margin-top: 2px;
+  font-size: 13.5px;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  line-height: 1.45;
+}
+
+.calm-home-status-item.tone-warn {
+  color: var(--warn-text);
+  font-weight: 500;
+}
+
+.calm-home-status-item.tone-err {
+  color: var(--err-text);
+  font-weight: 500;
+}
+
+.calm-home-status-item.tone-live {
+  color: var(--accent-text-muted);
+  font-weight: 500;
+}
+
+.calm-home-status-dot {
+  color: var(--text-2);
+  opacity: 0.55;
+}
+
+/* Sleek Inline "Ask or talk to Jarvis..." Bar */
+.calm-home-prompt-form {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+}
+
+.calm-home-prompt-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-composer);
+  box-shadow: var(--shadow-composer);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.calm-home-prompt-box:focus-within {
+  border-color: var(--accent-border-strong);
+  box-shadow: var(--shadow-composer-focus);
+}
+
+.calm-home-prompt-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: none;
+  background: transparent;
+  color: var(--text-0);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+  outline: none;
+}
+
+.calm-home-prompt-input::placeholder {
+  color: var(--text-2);
+}
+
+.calm-home-prompt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.calm-home-mic-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.calm-home-mic-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.calm-home-mic-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.calm-home-send-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 10px;
+  border: none;
+  background: var(--send-bg);
+  color: var(--send-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease, transform 0.12s ease;
+}
+
+.calm-home-send-btn:hover:not(:disabled) {
+  background: var(--send-bg-hover);
+}
+
+.calm-home-send-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.calm-home-send-btn:disabled {
+  background: var(--send-disabled-bg);
+  color: var(--text-2);
+  cursor: default;
+  opacity: 0.7;
+}
+
+/* Adaptive Sections & Cards */
+.calm-home-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.calm-home-card {
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-card-translucent);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+:root[data-theme="light"] .calm-home-card {
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.calm-home-attention {
+  padding: 16px 20px;
+  border-radius: 14px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-tint);
+}
+
+/* Briefing Compact Empty & Overflow Menu */
+.calm-briefing-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card-subtle);
+  flex-wrap: wrap;
+}
+
+.calm-briefing-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.calm-briefing-empty-title {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text-0);
+}
+
+.calm-briefing-empty-sub {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.calm-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.calm-overflow-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.calm-overflow-btn:hover,
+.calm-overflow-btn[aria-expanded="true"] {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-0);
+}
+
+.calm-overflow-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 210px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-lg);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.calm-overflow-item {
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-0);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  transition: background 0.12s ease;
+}
+
+.calm-overflow-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.calm-overflow-item:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.calm-overflow-item small {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.calm-overflow-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+/* Adaptive Secondary Cards Grid (only non-empty sections) */
+.calm-home-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.calm-home-cards-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.calm-home-missions-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+/* Quiet Single-Line Footer */
+.calm-home-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 12px 4px 4px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-2);
+  text-align: center;
+}
+
+.calm-home-footer-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 7px;
+  border-radius: 6px;
+  color: var(--accent-text-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.calm-home-footer-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+@media (max-width: 767px) {
+  .calm-home-wrap .today-scroll {
+    padding: 28px 16px 48px;
+  }
+
+  .calm-home-greeting {
+    font-size: 26px;
+  }
+
+  .calm-home-cards-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ApprovalQueue } from "../../components/ApprovalQueue";
 import { ClarificationCard } from "../../components/ClarificationCard";
 import { SubagentMonitor } from "../../components/SubagentMonitor";
@@ -15,6 +15,7 @@ import { missionsActions, useMissionsStore } from "../../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../../state/navigationStore";
 import { useWorkforceStore } from "../../state/workforceStore";
 import type { ActivitySubTab } from "../../types/jarvis";
+import "./CalmActivity.css";
 
 export const ActivitySurface: React.FC = () => {
   const subTab = useNavigationStore((s) => s.activitySubTab);
@@ -35,6 +36,10 @@ export const ActivitySurface: React.FC = () => {
   const { accountQuota, providersStatus, harnessStatus } = useConnectionStore();
   const swarmRevision = useMissionsStore((s) => s.swarmRevision);
 
+  const [lastInspectTab, setLastInspectTab] = useState<"traces" | "subagents">(
+    subTab === "subagents" ? "subagents" : "traces"
+  );
+
   const pendingApprovals = useMemo(
     () => approvals.filter((a) => a.status === "pending"),
     [approvals]
@@ -51,16 +56,18 @@ export const ActivitySurface: React.FC = () => {
   );
 
   useEffect(() => {
-    if (subTab === "traces") {
-      void activityActions.refreshTraces();
+    if (subTab === "traces" || subTab === "subagents") {
+      setLastInspectTab(subTab);
+      void Promise.all([
+        activityActions.refreshTraces(),
+        activityActions.refreshSubagents(),
+      ]);
     } else if (subTab === "approvals") {
       void Promise.all([
         activityActions.refreshApprovals(),
         activityActions.refreshClarifications(),
         activityActions.refreshRules(),
       ]);
-    } else if (subTab === "subagents") {
-      void activityActions.refreshSubagents();
     }
   }, [subTab]);
 
@@ -68,9 +75,11 @@ export const ActivitySurface: React.FC = () => {
     navigationActions.openSurface("activity", { subTab: next });
   };
 
+  const isTracesOrSubagents = subTab === "traces" || subTab === "subagents";
+
   return (
     <div className="sf-surface">
-      <div className="sf-subbar">
+      <div className="sf-subbar act-subbar">
         <div className="sf-subtabs" role="tablist" aria-label="Activity sections">
           <button
             type="button"
@@ -79,7 +88,7 @@ export const ActivitySurface: React.FC = () => {
             className={`sf-subtab ${subTab === "approvals" ? "active" : ""}`}
             onClick={() => setSubTab("approvals")}
           >
-            <span>Approvals &amp; Clarifications</span>
+            <span>Inbox</span>
             {totalPendingGates > 0 && (
               <span className="sb-nav-pill sb-nav-pill-warn">{totalPendingGates}</span>
             )}
@@ -88,21 +97,11 @@ export const ActivitySurface: React.FC = () => {
           <button
             type="button"
             role="tab"
-            aria-selected={subTab === "traces"}
-            className={`sf-subtab ${subTab === "traces" ? "active" : ""}`}
-            onClick={() => setSubTab("traces")}
+            aria-selected={isTracesOrSubagents}
+            className={`sf-subtab ${isTracesOrSubagents ? "active" : ""}`}
+            onClick={() => setSubTab(lastInspectTab)}
           >
-            Workflow Traces
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "subagents"}
-            className={`sf-subtab ${subTab === "subagents" ? "active" : ""}`}
-            onClick={() => setSubTab("subagents")}
-          >
-            Subagents ({subagents.length})
+            Traces &amp; Subagents
           </button>
 
           <button
@@ -112,18 +111,46 @@ export const ActivitySurface: React.FC = () => {
             className={`sf-subtab ${subTab === "usage" ? "active" : ""}`}
             onClick={() => setSubTab("usage")}
           >
-            Usage &amp; Quota
+            Usage
           </button>
         </div>
+
+        {isTracesOrSubagents && (
+          <div
+            className="act-inner-switch"
+            role="group"
+            aria-label="Inspect traces or subagents"
+          >
+            <button
+              type="button"
+              className={`act-inner-switch-btn ${subTab === "traces" ? "active" : ""}`}
+              onClick={() => setSubTab("traces")}
+            >
+              Workflow Traces
+            </button>
+            <button
+              type="button"
+              className={`act-inner-switch-btn ${subTab === "subagents" ? "active" : ""}`}
+              onClick={() => setSubTab("subagents")}
+            >
+              <span>Subagents</span>
+              {subagents.length > 0 && (
+                <span className="act-inner-count">{subagents.length}</span>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="sf-body">
         {subTab === "approvals" && (
-          <div className="sf-scroll-page">
+          <div className="sf-scroll-page act-inbox-page">
             {pendingClarifications.length > 0 && (
-              <section className="sf-card-block">
-                <div className="section-label">
-                  PENDING CLARIFICATIONS ({pendingClarifications.length})
+              <section className="act-section">
+                <div className="act-section-head">
+                  <span className="act-section-title">
+                    Waiting for your input ({pendingClarifications.length})
+                  </span>
                 </div>
                 <div className="stack">
                   {pendingClarifications.map((c) => (
@@ -143,43 +170,46 @@ export const ActivitySurface: React.FC = () => {
               approvals={approvals}
               rules={rules}
               fullPage
+              pendingClarificationsCount={pendingClarifications.length}
               onDecide={activityActions.decideApproval}
               onRevokeRule={activityActions.revokeRule}
               onOpenThread={(tid) => chatActions.selectThread(tid, true)}
             />
 
             {policyAuditEvents.length > 0 && (
-              <section className="sf-card-block">
-                <div className="section-label">
-                  RECENT POLICY DECISIONS ({policyAuditEvents.length})
+              <section className="act-section">
+                <div className="act-section-head">
+                  <span className="act-section-title">
+                    Recent policy decisions ({policyAuditEvents.length})
+                  </span>
                 </div>
-                <div className="sf-event-timeline">
+                <div className="act-compact-list">
                   {policyAuditEvents.slice(0, 15).map((ev, idx) => {
                     const outcome =
                       typeof ev.decision === "string"
                         ? ev.decision
                         : ((ev.decision as { outcome?: string } | undefined)?.outcome ?? "allow");
+                    const outcomeClass =
+                      outcome === "deny"
+                        ? "is-deny"
+                        : outcome === "require_approval"
+                          ? "is-warn"
+                          : "is-allow";
                     return (
-                      <div key={ev.id ?? idx} className="sf-event-row sf-policy-row">
-                        <span
-                          className={`sf-mini-tag ${
-                            outcome === "deny"
-                              ? "sf-tag-err"
-                              : outcome === "require_approval"
-                                ? "sf-tag-warn"
-                                : outcome === "allow"
-                                  ? "sf-tag-live"
-                                  : ""
-                          }`}
-                        >
-                          {outcome}
+                      <div key={ev.id ?? idx} className="act-policy-row">
+                        <span className={`act-policy-outcome ${outcomeClass}`}>{outcome}</span>
+                        <span className="act-decision-sep" aria-hidden="true">
+                          ·
                         </span>
-                        <span className="mono-id sf-policy-tool truncate" title={ev.tool_name}>
+                        <span className="act-decision-tool" title={ev.tool_name}>
                           {ev.tool_name}
                         </span>
-                        <span className="muted sf-policy-agent">{ev.agent_id}</span>
+                        <span className="act-decision-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="act-decision-agent">{ev.agent_id}</span>
                         {ev.reason && (
-                          <span className="muted sf-policy-reason truncate" title={ev.reason}>
+                          <span className="muted truncate" title={ev.reason}>
                             · {ev.reason}
                           </span>
                         )}

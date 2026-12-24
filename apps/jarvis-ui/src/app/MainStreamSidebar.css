@@ -1,8 +1,7 @@
 /* Pinned Jarvis Main Stream & Sidebar Needs Input Badges */
 
 .sb-main-stream-section {
-  padding: 6px 10px 8px;
-  border-top: 1px solid var(--border-subtle);
+  padding: 10px 8px 4px;
   flex-shrink: 0;
 }
 

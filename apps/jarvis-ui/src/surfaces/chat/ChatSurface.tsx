@@ -17,6 +17,7 @@ import { useWorkforceStore, workforceActions } from "../../state/workforceStore"
 import { MissionBudgetMeter, MissionStatusBadge } from "../missions/MissionBudgetMeter";
 import { LinkedWorkRail, computeLinkedWorkForThread } from "./LinkedWorkRail";
 import { PromoteToMissionModal } from "./PromoteToMissionModal";
+import "./CalmChat.css";
 
 export const ChatSurface: React.FC = () => {
   const {
@@ -37,8 +38,6 @@ export const ChatSurface: React.FC = () => {
     splitMode,
     sidebarOpen,
     inspectorOpen,
-    resolvedTheme,
-    themePreference,
   } = useNavigationStore();
 
   const {
@@ -189,107 +188,74 @@ export const ChatSurface: React.FC = () => {
 
   return (
     <div className="sf-chat-wrap">
-      {/* Contextual Mission Banner or 1-Click Promote Strip */}
-      {selectedThread && (
+      {/* Contextual Mission Banner — shown ONLY when a linked Mission exists */}
+      {selectedThread && linkedMission && (
         <div
           className={`sf-chat-mission-bar ${
-            linkedMission &&
-            (linkedMission.status === "paused_budget" ||
-              linkedMission.status === "interrupted" ||
-              linkedMission.status === "waiting_approval")
+            linkedMission.status === "paused_budget" ||
+            linkedMission.status === "interrupted" ||
+            linkedMission.status === "waiting_approval"
               ? "is-attention"
               : ""
           }`}
         >
-          {linkedMission ? (
-            <>
-              <div className="sf-chat-mission-left">
-                <MissionStatusBadge status={linkedMission.status} />
-                <span className="sf-chat-mission-title truncate" title={linkedMission.title}>
-                  {linkedMission.title}
-                </span>
-                <span className="sf-mini-tag">
-                  {linkedMission.mode === "swarm" ? "Swarm" : "Single"}
-                </span>
-              </div>
-              {budgetsEnabled && (
-                <div className="sf-chat-mission-meter">
-                  <MissionBudgetMeter
-                    budget={linkedMission.budget}
-                    usage={linkedMission.usage}
-                    breach={linkedMission.budget_breach}
-                    compact
-                  />
-                </div>
-              )}
-              <div className="sf-btn-group">
-                {linkedMission.status === "paused_budget" ||
-                linkedMission.status === "interrupted" ? (
-                  <button
-                    type="button"
-                    className="btn-primary btn-xs"
-                    onClick={() => {
-                      missionsActions.setSelectedMissionId(linkedMission.id);
-                      navigationActions.openSurface("missions", { subTab: "active" });
-                    }}
-                  >
-                    Resolve Pause →
-                  </button>
-                ) : isActiveMissionStatus(linkedMission.status) ? (
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    onClick={() =>
-                      void missionsActions
-                        .cancelMission(linkedMission.id, { reason: "Stopped from Chat" })
-                        .then(() => emitToast({ kind: "info", title: "Mission stopped" }))
-                        .catch(() => {})
-                    }
-                  >
-                    Stop
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs"
-                  onClick={() => {
-                    missionsActions.setSelectedMissionId(linkedMission.id);
-                    navigationActions.openSurface("missions", { subTab: "active" });
-                  }}
-                >
-                  Open Mission ↗
-                </button>
-              </div>
-            </>
-          ) : (
-            <div className="sf-chat-promote-row">
-              <span className="sf-chat-promote-hint truncate">
-                Need bounded async execution, deliverables, or a multi-worker swarm?
-              </span>
-              <button
-                type="button"
-                className="btn-secondary btn-xs sf-promote-btn"
-                onClick={() => setPromoteOpen(true)}
-              >
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="12" r="9" />
-                  <circle cx="12" cy="12" r="5" />
-                  <circle cx="12" cy="12" r="1.5" />
-                </svg>
-                <span>Promote to Mission</span>
-              </button>
+          <div className="sf-chat-mission-left">
+            <MissionStatusBadge status={linkedMission.status} />
+            <span className="sf-chat-mission-title truncate" title={linkedMission.title}>
+              {linkedMission.title}
+            </span>
+            <span className="sf-mini-tag">
+              {linkedMission.mode === "swarm" ? "Swarm" : "Single"}
+            </span>
+          </div>
+          {budgetsEnabled && (
+            <div className="sf-chat-mission-meter">
+              <MissionBudgetMeter
+                budget={linkedMission.budget}
+                usage={linkedMission.usage}
+                breach={linkedMission.budget_breach}
+                compact
+              />
             </div>
           )}
+          <div className="sf-btn-group">
+            {linkedMission.status === "paused_budget" ||
+            linkedMission.status === "interrupted" ? (
+              <button
+                type="button"
+                className="btn-primary btn-xs"
+                onClick={() => {
+                  missionsActions.setSelectedMissionId(linkedMission.id);
+                  navigationActions.openSurface("missions", { subTab: "active" });
+                }}
+              >
+                Resolve Pause →
+              </button>
+            ) : isActiveMissionStatus(linkedMission.status) ? (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() =>
+                  void missionsActions
+                    .cancelMission(linkedMission.id, { reason: "Stopped from Chat" })
+                    .then(() => emitToast({ kind: "info", title: "Mission stopped" }))
+                    .catch(() => {})
+                }
+              >
+                Stop
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => {
+                missionsActions.setSelectedMissionId(linkedMission.id);
+                navigationActions.openSurface("missions", { subTab: "active" });
+              }}
+            >
+              Open Mission ↗
+            </button>
+          </div>
         </div>
       )}
 
@@ -344,9 +310,6 @@ export const ChatSurface: React.FC = () => {
             onToggleSidebar={isMobile ? undefined : navigationActions.toggleSidebar}
             inspectorOpen={inspectorOpen}
             onToggleInspector={isMobile ? undefined : navigationActions.toggleInspector}
-            resolvedTheme={resolvedTheme}
-            themePreference={themePreference}
-            onToggleTheme={isMobile ? undefined : navigationActions.toggleTheme}
             connected={connected}
             providerName={providerName}
             providersStatus={providersStatus}
@@ -364,6 +327,7 @@ export const ChatSurface: React.FC = () => {
             linkedWorkPendingInputCount={linkedWork.pendingInputCount}
             linkedWorkOpen={railOpen}
             onToggleLinkedWork={handleToggleLinkedWork}
+            onPromoteToMission={selectedThread ? () => setPromoteOpen(true) : undefined}
           />
 
           {splitMode && !isMobile && (

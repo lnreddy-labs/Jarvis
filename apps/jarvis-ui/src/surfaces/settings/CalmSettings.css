@@ -1,0 +1,343 @@
+/* Calm Settings Redesign (Option A) — Dark & Light Theme Support */
+
+/* ── Sidebar Back Button ─────────────────────────────────────────────── */
+.calm-settings-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-tint-1);
+  color: var(--text-1);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.calm-settings-back-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.calm-settings-back-btn:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-color: var(--accent-border-strong);
+}
+
+.calm-settings-back-arrow {
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-2);
+  transition: transform 140ms ease, color 140ms ease;
+}
+
+.calm-settings-back-btn:hover .calm-settings-back-arrow {
+  color: var(--text-0);
+  transform: translateX(-2px);
+}
+
+:root[data-theme="light"] .calm-settings-back-btn {
+  background: var(--bg-surface);
+}
+
+:root[data-theme="light"] .calm-settings-back-btn:hover {
+  background: var(--bg-hover);
+}
+
+/* ── Calm 5-Category Nav Polish ──────────────────────────────────────── */
+.settings-modal.settings-surface-embedded .settings-nav {
+  padding: 16px 12px 14px;
+}
+
+.settings-modal.settings-surface-embedded .settings-nav-title {
+  padding: 0 10px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.settings-modal.settings-surface-embedded .settings-nav-list {
+  gap: 3px;
+}
+
+.settings-modal.settings-surface-embedded .settings-nav-item {
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+/* ── Inner Segmented Sub-Tab Bar (Models | Voice, MCP | Notifications | Vault) ── */
+.calm-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 18px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-2);
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.calm-subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.calm-subtab-btn:hover {
+  color: var(--text-0);
+  background: var(--bg-hover);
+}
+
+.calm-subtab-btn.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--text-0);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme="light"] .calm-subtabs {
+  background: var(--bg-tint-1);
+}
+
+:root[data-theme="light"] .calm-subtab-btn.is-active {
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+/* ── Compact 1-Row Daemon Summary Card (in General) ──────────────────── */
+.calm-daemon-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-wrap: wrap;
+}
+
+:root[data-theme="light"] .calm-daemon-summary {
+  background: var(--bg-elevated);
+}
+
+.calm-daemon-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.calm-daemon-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--err);
+}
+
+.calm-daemon-dot.is-ok {
+  background: var(--ok, #34d399);
+}
+
+.calm-daemon-summary-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-1);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.calm-daemon-summary-text strong {
+  color: var(--text-0);
+  font-weight: 600;
+}
+
+.calm-daemon-sep {
+  color: var(--text-3);
+}
+
+.calm-daemon-host {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-1);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-tint-2);
+  border: 1px solid var(--border-subtle, var(--border));
+}
+
+.calm-proxy-tag {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-1);
+  white-space: nowrap;
+}
+
+.calm-daemon-config-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.calm-daemon-config-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+/* ── Calm Stacked Section Divider (Autonomy & Safety) ────────────────── */
+.calm-stacked-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  width: 100%;
+  max-width: 840px;
+}
+
+.calm-section-divider {
+  height: 1px;
+  width: 100%;
+  background: var(--border);
+  opacity: 0.75;
+}
+
+/* ── Collapsible Advanced Caps & Presets Disclosure (Guardrails) ─────── */
+.calm-disclosure {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  overflow: hidden;
+  transition: border-color 150ms ease;
+}
+
+:root[data-theme="light"] .calm-disclosure {
+  background: var(--bg-elevated);
+}
+
+.calm-disclosure.is-open {
+  border-color: var(--border-strong);
+}
+
+.calm-disclosure-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text-0);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: background 140ms ease;
+}
+
+.calm-disclosure-trigger:hover {
+  background: var(--bg-hover);
+}
+
+.calm-disclosure-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.calm-disclosure-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  font-size: 12px;
+  transition: transform 160ms ease, color 140ms ease;
+}
+
+.calm-disclosure.is-open .calm-disclosure-chevron {
+  transform: rotate(90deg);
+  color: var(--text-0);
+}
+
+.calm-disclosure-summary {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.calm-disclosure-body {
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  background: var(--bg-tint-1);
+}
+
+:root[data-theme="light"] .calm-disclosure-body {
+  background: var(--bg-surface);
+}
+
+.calm-disclosure-body .sf-settings-actions {
+  padding-top: 10px;
+}
+
+@media (max-width: 680px) {
+  .calm-settings-back-btn {
+    width: fit-content;
+    margin-bottom: 8px;
+    padding: 5px 10px;
+  }
+
+  .calm-disclosure-summary {
+    display: none;
+  }
+}

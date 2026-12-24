@@ -1,9 +1,9 @@
-import React, { useMemo } from "react";
+import React, { useCallback, useMemo } from "react";
 import { DeliverableActions } from "../../components/DeliverableActions";
 import { TodayView } from "../../components/TodayView";
 import { emitToast } from "../../lib/toast";
 import { activityActions, useActivityStore } from "../../state/activityStore";
-import { chatActions } from "../../state/chatStore";
+import { chatActions, chatStore, isMainStreamThread } from "../../state/chatStore";
 import { useHomeStore } from "../../state/homeStore";
 import {
   isActiveMissionStatus,
@@ -16,6 +16,7 @@ import { selectBudgetsEnabled, useSettingsStore } from "../../state/settingsStor
 import { useWorkforceStore } from "../../state/workforceStore";
 import { MissionBudgetMeter, MissionStatusBadge } from "../missions/MissionBudgetMeter";
 import { HomeVoiceDock } from "./HomeVoiceDock";
+import "../../app/CalmShell.css";
 
 export const HomeSurface: React.FC = () => {
   const preferredName = useWorkforceStore((s) => s.preferredName);
@@ -39,163 +40,133 @@ export const HomeSurface: React.FC = () => {
 
   const recentDeliverables = useMemo(() => deliverables.slice(0, 4), [deliverables]);
 
-  return (
-    <div className="sf-home-wrap">
-      {/* Quick Voice & Active Missions Command Strip */}
-      <div className="sf-home-command-strip">
-        <div className="sf-home-command-actions">
+  const handleAskJarvis = useCallback(async (prompt: string) => {
+    const trimmed = prompt.trim();
+    if (!trimmed) return;
+    const state = chatStore.getState();
+    let targetId =
+      state.mainStreamThreadId ??
+      state.threads.find((t) => isMainStreamThread(t, state.mainStreamThreadId))?.id ??
+      null;
+    if (!targetId || !state.threads.some((t) => t.id === targetId)) {
+      const ensured = await chatActions.ensureMainStreamThread(false);
+      targetId = ensured?.id ?? targetId;
+    }
+    if (targetId) {
+      chatActions.selectThread(targetId, true);
+      await chatActions.sendMessage(targetId, trimmed, false);
+    } else {
+      await chatActions.quickAskNewThread(trimmed);
+    }
+  }, []);
+
+  const activeMissionsSlot =
+    highlightedMissions.length > 0 ? (
+      <section className="calm-home-card">
+        <div className="today-section-head">
+          <h2 className="today-section-title">Active missions</h2>
           <button
             type="button"
-            className={`btn-secondary btn-xs sf-home-voice-btn ${homeVoiceOpen ? "active" : ""}`}
-            onClick={() => navigationActions.setHomeVoiceOpen(!homeVoiceOpen)}
-          >
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="9" y="2" width="6" height="11" rx="3" />
-              <path d="M5 10a7 7 0 0 0 14 0" />
-              <line x1="12" y1="19" x2="12" y2="22" />
-            </svg>
-            <span>{homeVoiceOpen ? "Close Voice" : "Talk to Jarvis"}</span>
-          </button>
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
-            onClick={() => navigationActions.openSurface("chat")}
-          >
-            Open Chat
-          </button>
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
+            className="sf-section-link"
             onClick={() => navigationActions.openSurface("missions", { subTab: "active" })}
           >
-            All Missions ({missions.length})
+            All missions →
           </button>
         </div>
-
-        {(highlightedMissions.length > 0 || recentDeliverables.length > 0) && (
-          <div className="sf-home-highlights">
-            {highlightedMissions.length > 0 && (
-              <div className="sf-home-panel">
-                <div className="sf-section-row">
-                  <span className="section-label">
-                    ACTIVE &amp; PAUSED MISSIONS
-                  </span>
+        <div className="calm-home-missions-grid">
+          {highlightedMissions.map((m) => (
+            <div key={m.id} className="sf-home-mission-card">
+              <div className="sf-list-card-top">
+                <button
+                  type="button"
+                  className="sf-link-title truncate"
+                  title={m.title}
+                  onClick={() => {
+                    missionsActions.setSelectedMissionId(m.id);
+                    navigationActions.openSurface("missions", { subTab: "active" });
+                  }}
+                >
+                  {m.title}
+                </button>
+                <MissionStatusBadge status={m.status} />
+              </div>
+              {budgetsEnabled && (
+                <MissionBudgetMeter
+                  budget={m.budget}
+                  usage={m.usage}
+                  breach={m.budget_breach}
+                  compact
+                />
+              )}
+              {(m.status === "paused_budget" || m.status === "interrupted") && (
+                <div className="sf-btn-group sf-home-mission-actions">
                   <button
                     type="button"
-                    className="sf-section-link"
-                    onClick={() => navigationActions.openSurface("missions", { subTab: "active" })}
+                    className="btn-primary btn-xs"
+                    onClick={() => {
+                      missionsActions.setSelectedMissionId(m.id);
+                      navigationActions.openSurface("missions", { subTab: "active" });
+                    }}
                   >
-                    Missions →
+                    {m.status === "paused_budget" && budgetsEnabled
+                      ? "Extend & Resume →"
+                      : "Resume →"}
                   </button>
                 </div>
-                <div className="sf-home-cards">
-                  {highlightedMissions.map((m) => (
-                    <div key={m.id} className="sf-home-mission-card">
-                      <div className="sf-list-card-top">
-                        <button
-                          type="button"
-                          className="sf-link-title truncate"
-                          title={m.title}
-                          onClick={() => {
-                            missionsActions.setSelectedMissionId(m.id);
-                            navigationActions.openSurface("missions", { subTab: "active" });
-                          }}
-                        >
-                          {m.title}
-                        </button>
-                        <MissionStatusBadge status={m.status} />
-                      </div>
-                      {budgetsEnabled && (
-                        <MissionBudgetMeter
-                          budget={m.budget}
-                          usage={m.usage}
-                          breach={m.budget_breach}
-                          compact
-                        />
-                      )}
-                      {(m.status === "paused_budget" || m.status === "interrupted") && (
-                        <div className="sf-btn-group sf-home-mission-actions">
-                          <button
-                            type="button"
-                            className="btn-primary btn-xs"
-                            onClick={() => {
-                              missionsActions.setSelectedMissionId(m.id);
-                              navigationActions.openSurface("missions", { subTab: "active" });
-                            }}
-                          >
-                            {m.status === "paused_budget" && budgetsEnabled
-                              ? "Extend & Resume →"
-                              : "Resume →"}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+    ) : null;
 
-            {recentDeliverables.length > 0 && (
-              <div className="sf-home-panel">
-                <div className="sf-section-row">
-                  <span className="section-label">
-                    RECENT DELIVERABLES
-                  </span>
-                  <button
-                    type="button"
-                    className="sf-section-link"
-                    onClick={() =>
-                      navigationActions.openSurface("missions", { subTab: "deliverables" })
-                    }
-                  >
-                    Gallery →
-                  </button>
-                </div>
-                <div className="sf-home-deliv-list">
-                  {recentDeliverables.map((d) => (
-                    <div key={d.id} className="sf-home-deliv-row">
-                      <button
-                        type="button"
-                        className="sf-link-title truncate"
-                        title={d.title}
-                        onClick={() => {
-                          missionsActions.setSelectedMissionId(d.mission_id);
-                          navigationActions.openSurface("missions", { subTab: "deliverables" });
-                        }}
-                      >
-                        {d.title}
-                      </button>
-                      {d.content ? (
-                        <DeliverableActions
-                          content={d.content}
-                          title={d.title}
-                          onSaveToWiki={async () => {
-                            await missionsActions.saveDeliverableToWiki(d.id);
-                            emitToast({ kind: "ok", title: "Saved to Wiki", detail: d.title });
-                          }}
-                        />
-                      ) : (
-                        <span className="sf-mini-tag">{d.kind.replace(/_/g, " ")}</span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+  const deliverablesSlot =
+    recentDeliverables.length > 0 ? (
+      <section className="calm-home-card">
+        <div className="today-section-head">
+          <h2 className="today-section-title">Recent deliverables</h2>
+          <button
+            type="button"
+            className="sf-section-link"
+            onClick={() => navigationActions.openSurface("missions", { subTab: "deliverables" })}
+          >
+            Gallery →
+          </button>
+        </div>
+        <div className="sf-home-deliv-list">
+          {recentDeliverables.map((d) => (
+            <div key={d.id} className="sf-home-deliv-row">
+              <button
+                type="button"
+                className="sf-link-title truncate"
+                title={d.title}
+                onClick={() => {
+                  missionsActions.setSelectedMissionId(d.mission_id);
+                  navigationActions.openSurface("missions", { subTab: "deliverables" });
+                }}
+              >
+                {d.title}
+              </button>
+              {d.content ? (
+                <DeliverableActions
+                  content={d.content}
+                  title={d.title}
+                  onSaveToWiki={async () => {
+                    await missionsActions.saveDeliverableToWiki(d.id);
+                    emitToast({ kind: "ok", title: "Saved to Wiki", detail: d.title });
+                  }}
+                />
+              ) : (
+                <span className="sf-mini-tag">{d.kind.replace(/_/g, " ")}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+    ) : null;
 
+  return (
+    <div className="sf-home-wrap calm-home-wrap">
       <TodayView
         preferredName={preferredName}
         todayRevision={todayRevision}
@@ -215,6 +186,12 @@ export const HomeSurface: React.FC = () => {
         }
         livePendingApprovals={livePendingApprovals}
         onTriggerAgent={chatActions.triggerAgent}
+        onAskJarvis={handleAskJarvis}
+        voiceOpen={homeVoiceOpen}
+        onToggleVoice={() => navigationActions.setHomeVoiceOpen(!homeVoiceOpen)}
+        activeMissionsCount={highlightedMissions.length}
+        activeMissionsSlot={activeMissionsSlot}
+        deliverablesSlot={deliverablesSlot}
       />
 
       <HomeVoiceDock

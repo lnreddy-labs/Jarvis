@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   getDaemonConnection,
+  getDaemonDisplayEndpoint,
   getLocalDaemonBaseUrl,
   testDaemonConnection,
   validateDaemonUrl,
@@ -12,6 +13,7 @@ import "./DaemonConnectionSettings.css";
 
 export interface DaemonConnectionSettingsProps {
   connected: boolean;
+  daemonBindAddr?: string | null;
   onReconnected?: (ok: boolean, url: string) => void;
   onFlashSaved?: (msg: string) => void;
 }
@@ -53,6 +55,7 @@ const EyeIcon: React.FC<{ open: boolean }> = ({ open }) =>
 
 export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> = ({
   connected,
+  daemonBindAddr,
   onReconnected,
   onFlashSaved,
 }) => {
@@ -75,6 +78,14 @@ export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> =
 
   const abortRef = useRef<AbortController | null>(null);
   const localDefaultUrl = getLocalDaemonBaseUrl();
+  const displayEndpoint = getDaemonDisplayEndpoint(
+    {
+      mode: daemonMode,
+      remoteUrl: isRemoteDaemon ? daemonUrl : "",
+      apiToken: "",
+    },
+    daemonBindAddr
+  );
 
   useEffect(() => {
     const stored = getDaemonConnection();
@@ -150,14 +161,19 @@ export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> =
         apiToken: apiToken.trim(),
       });
 
+      const shownUrl = getDaemonDisplayEndpoint(
+        result.profile,
+        result.testResult.bindAddr ?? daemonBindAddr
+      ).url;
+
       if (result.connected) {
         setTestResult(result.testResult);
         setReconnectNote({
           kind: "ok",
           text:
             mode === "remote"
-              ? `Connected to remote daemon at ${result.url}`
-              : `Connected to local daemon at ${result.url}`,
+              ? `Connected to remote daemon at ${shownUrl}`
+              : `Connected to local daemon at ${shownUrl}`,
         });
         onFlashSaved?.(mode === "remote" ? "Connected to remote daemon" : "Connected to local daemon");
       } else {
@@ -166,11 +182,11 @@ export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> =
           kind: "warn",
           text:
             result.testResult.status === "unauthorized"
-              ? `Saved ${result.url}, but authentication failed — check JARVIS_API_TOKEN.`
-              : `Saved ${result.url}, but daemon did not connect. Check reachability or reset to Local.`,
+              ? `Saved ${shownUrl}, but authentication failed — check JARVIS_API_TOKEN.`
+              : `Saved ${shownUrl}, but daemon did not connect. Check reachability or reset to Local.`,
         });
       }
-      onReconnected?.(result.connected, result.url);
+      onReconnected?.(result.connected, shownUrl);
     } finally {
       setSaving(false);
     }
@@ -184,6 +200,10 @@ export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> =
     setSaving(true);
     try {
       const result = await connectionActions.resetToLocalDaemon();
+      const shownUrl = getDaemonDisplayEndpoint(
+        result.profile,
+        result.testResult.bindAddr ?? daemonBindAddr
+      ).url;
       setMode("local");
       setRemoteUrl("");
       setApiToken("");
@@ -191,11 +211,11 @@ export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> =
       setReconnectNote({
         kind: result.connected ? "ok" : "warn",
         text: result.connected
-          ? `Reset to local daemon (${result.url})`
-          : `Reset to local daemon (${result.url}), but local jarvisd is currently offline.`,
+          ? `Reset to local daemon (${shownUrl})`
+          : `Reset to local daemon (${shownUrl}), but local jarvisd is currently offline.`,
       });
       onFlashSaved?.("Reset to local daemon");
-      onReconnected?.(result.connected, result.url);
+      onReconnected?.(result.connected, shownUrl);
     } finally {
       setSaving(false);
     }
@@ -235,9 +255,24 @@ export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> =
         <div className="dcs-active-bar">
           <div className="dcs-active-endpoint">
             <span className="dcs-active-label">Active endpoint</span>
-            <code className="dcs-active-url" title={daemonUrl}>
-              {daemonUrl}
+            <code
+              className="dcs-active-url"
+              title={
+                displayEndpoint.viaDevProxy
+                  ? `${displayEndpoint.url} (via dev proxy ${displayEndpoint.proxyOrigin})`
+                  : displayEndpoint.url
+              }
+            >
+              {displayEndpoint.url}
             </code>
+            {displayEndpoint.viaDevProxy && (
+              <span
+                className="dcs-proxy-chip"
+                title={`Requests proxied through ${displayEndpoint.proxyOrigin}`}
+              >
+                local proxy
+              </span>
+            )}
           </div>
           <span className={`dcs-auth-chip ${daemonHasToken ? "is-set" : ""}`}>
             {daemonHasToken ? "Bearer token set" : "No API token"}
@@ -444,24 +479,29 @@ export const DaemonConnectionSettings: React.FC<DaemonConnectionSettingsProps> =
           </div>
         </div>
 
-        {/* Compact 3-Step Clamshell Setup Tip */}
-        <div className="dcs-tip-box">
-          <div className="dcs-tip-title">3-Step Always-On Host Setup</div>
+        {/* Collapsible 3-Step Clamshell Setup Guide */}
+        <details className="dcs-tip-details">
+          <summary className="dcs-tip-summary">
+            <span>How to set up an always-on host</span>
+            <span className="dcs-tip-chevron" aria-hidden="true">
+              ▸
+            </span>
+          </summary>
           <ol className="dcs-tip-steps">
             <li>
               Set <code>bind_addr = &quot;0.0.0.0:4789&quot;</code> in <code>jarvis.toml</code> on
               your always-on desktop / mini-PC and restart <code>jarvisd</code>.
             </li>
             <li>
-              Add <code>JARVIS_API_TOKEN</code> in <strong>Settings → Secrets Vault</strong> (or{" "}
-              <code>.env</code>) on that host to require Bearer auth.
+              Add <code>JARVIS_API_TOKEN</code> in <strong>Integrations &amp; Vault → Secrets</strong>{" "}
+              (or <code>.env</code>) on that host to require Bearer auth.
             </li>
             <li>
               Connect here over <strong>Tailscale</strong> (<code>http://host.ts.net:4789</code>) or
               your private LAN — closing your laptop lid will keep missions &amp; Telegram alive.
             </li>
           </ol>
-        </div>
+        </details>
       </div>
     </div>
   );

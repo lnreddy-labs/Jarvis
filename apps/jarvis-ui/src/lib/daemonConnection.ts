@@ -31,6 +31,17 @@ export const DAEMON_CONNECTION_STORAGE_KEY = "jarvis.daemon.connection.v1";
 const LEGACY_TOKEN_STORAGE_KEY = "jarvis_api_token";
 export const DEFAULT_LOCAL_DAEMON_URL = "http://127.0.0.1:4789";
 
+const VITE_DEV_PROXY_PORTS = new Set(["1420", "3000", "5173"]);
+
+export interface DaemonDisplayEndpoint {
+  /** User-facing daemon URL (resolves Vite dev proxy origins to the actual local daemon URL). */
+  url: string;
+  /** True when local browser requests are proxied through Vite dev server. */
+  viaDevProxy: boolean;
+  /** The dev-server origin forwarding /api and /ws when viaDevProxy is true. */
+  proxyOrigin?: string;
+}
+
 const DEFAULT_PROFILE: DaemonConnectionProfile = {
   mode: "local",
   remoteUrl: "",
@@ -250,6 +261,74 @@ export function getDaemonBaseUrl(profile?: DaemonConnectionProfile): string {
     }
   }
   return getLocalDaemonBaseUrl();
+}
+
+/**
+ * Returns true when `url` is a local Vite dev-server origin (e.g. 127.0.0.1:1420,
+ * localhost:1420, 127.0.0.1:3000, localhost:3000) that proxies `/api` and `/ws`
+ * to the local `jarvisd` daemon.
+ */
+export function isLocalDevProxyOrigin(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    return isLoopback && VITE_DEV_PROXY_PORTS.has(parsed.port);
+  } catch {
+    return false;
+  }
+}
+
+function formatLocalBindAddrAsUrl(bindAddr?: string | null): string {
+  const trimmed = bindAddr?.trim();
+  if (!trimmed) return DEFAULT_LOCAL_DAEMON_URL;
+  const hostPort = trimmed
+    .replace(/^https?:\/\//i, "")
+    .replace(/^0\.0\.0\.0(?=:|$)/, "127.0.0.1")
+    .replace(/^\[::\](?=:|$)/, "127.0.0.1");
+  return normalizeDaemonUrl(hostPort) || DEFAULT_LOCAL_DAEMON_URL;
+}
+
+/**
+ * Resolves the user-facing daemon endpoint for UI display.
+ * When in `local` mode behind the Vite dev proxy (e.g. `http://127.0.0.1:1420`),
+ * this returns `http://127.0.0.1:4789` (or the daemon's reported bind address)
+ * with `viaDevProxy: true`, while actual `fetch()` / WS calls still use `getDaemonBaseUrl()`.
+ */
+export function getDaemonDisplayEndpoint(
+  profile?: DaemonConnectionProfile,
+  daemonBindAddr?: string | null
+): DaemonDisplayEndpoint {
+  const active = profile ?? getDaemonConnection();
+  if (active.mode === "remote") {
+    const validated = validateDaemonUrl(active.remoteUrl);
+    if (validated.ok) {
+      return { url: validated.url, viaDevProxy: false };
+    }
+  }
+
+  const envUrl = readViteDefaultDaemonUrl();
+  if (envUrl) {
+    return { url: envUrl, viaDevProxy: false };
+  }
+
+  const rawLocal = getLocalDaemonBaseUrl();
+  if (!isTauriRuntime() && isLocalDevProxyOrigin(rawLocal)) {
+    return {
+      url: formatLocalBindAddrAsUrl(daemonBindAddr),
+      viaDevProxy: true,
+      proxyOrigin: rawLocal,
+    };
+  }
+
+  return { url: rawLocal, viaDevProxy: false };
+}
+
+/**
+ * Formats a daemon URL as compact `host:port` (dropping `http://` / `https://`) for status bars.
+ */
+export function formatCompactDaemonHost(url: string): string {
+  return url.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
 
 export function getDaemonAuthHeaders(profile?: DaemonConnectionProfile): Record<string, string> {

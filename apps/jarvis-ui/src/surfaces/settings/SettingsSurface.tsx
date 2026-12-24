@@ -14,6 +14,7 @@ import { useWorkforceStore, workforceActions } from "../../state/workforceStore"
 import type { SettingsSection } from "../../types/jarvis";
 import { AutonomyRulesSettings } from "./AutonomyRulesSettings";
 import { GuardrailsBudgetSettings } from "./GuardrailsBudgetSettings";
+import "./CalmSettings.css";
 
 export const SettingsSurface: React.FC = () => {
   const { settingsSection, previousSurface, themePreference } = useNavigationStore();
@@ -38,11 +39,14 @@ export const SettingsSurface: React.FC = () => {
         />
       );
     }
-    if (sec === "guardrails") {
-      return <GuardrailsBudgetSettings />;
-    }
-    if (sec === "autonomy") {
-      return <AutonomyRulesSettings />;
+    if (sec === "guardrails" || sec === "autonomy") {
+      return (
+        <div className="calm-stacked-wrap">
+          <GuardrailsBudgetSettings />
+          <div className="calm-section-divider" />
+          <AutonomyRulesSettings />
+        </div>
+      );
     }
     return null;
   };
