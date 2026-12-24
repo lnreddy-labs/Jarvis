@@ -1694,11 +1694,14 @@ pub(crate) fn maybe_post_parent_thread_brief(
         return false;
     };
 
-    // Guard against duplicate posts across restarts if the latest assistant message matches verbatim.
-    if let Ok(recent) = rt.db.list_messages(&parent_thread_id, 4) {
+    // Guard against duplicate posts across restarts or rapid observer/status-change races.
+    if let Ok(recent) = rt.db.list_messages(&parent_thread_id, 6) {
+        let trimmed_brief = brief.trim();
         if recent
-            .last()
-            .is_some_and(|m| m.role == "assistant" && m.content == brief)
+            .iter()
+            .rev()
+            .take(3)
+            .any(|m| m.role == "assistant" && m.content.trim() == trimmed_brief)
         {
             return false;
         }

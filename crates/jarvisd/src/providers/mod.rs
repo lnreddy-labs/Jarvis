@@ -140,6 +140,38 @@ impl ProviderRegistry {
                 Arc::clone(&secrets),
             )),
         );
+        if let Some(ref byok) = cfg.copilot.byok {
+            let base_url = byok.base_url.trim();
+            if !base_url.is_empty() && byok.provider_type.eq_ignore_ascii_case("openai") {
+                let byok_model = cfg.copilot.model.trim();
+                let key_env = byok
+                    .bearer_token_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| byok.api_key_env.trim())
+                    .to_string();
+                let byok_cfg = jarvis_core::config::OpenAiCompatConfig {
+                    label: Some("Copilot BYOK".to_string()),
+                    base_url: base_url.to_string(),
+                    api_key_env: key_env,
+                    model: if byok_model.is_empty() {
+                        "gpt-4o-mini".to_string()
+                    } else {
+                        byok_model.to_string()
+                    },
+                    available_models: cfg.copilot.available_models.clone(),
+                };
+                utility_providers.insert(
+                    "copilot_byok".to_string(),
+                    Arc::new(openai_compat::OpenAiCompatProvider::new(
+                        "copilot_byok".to_string(),
+                        byok_cfg,
+                        Arc::clone(&secrets),
+                    )),
+                );
+            }
+        }
         for (id, custom_cfg) in &cfg.custom {
             let trimmed = id.trim();
             if trimmed.is_empty() {
@@ -390,7 +422,7 @@ impl ProviderRegistry {
     /// Resolve a lightweight direct HTTP provider (non-sidecar) for fast background utility
     /// tasks like auto-titling threads without spinning up a full Copilot SDK session.
     pub fn resolve_fast_utility(&self) -> Option<(Arc<dyn ModelProvider>, Option<String>)> {
-        for preferred in ["gemini", "openai_compat"] {
+        for preferred in ["copilot_byok", "gemini", "openai_compat"] {
             if let Some(p) = self.utility_providers.get(preferred) {
                 if p.metadata().configured {
                     return Some((Arc::clone(p), None));

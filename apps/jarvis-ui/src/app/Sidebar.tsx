@@ -85,10 +85,14 @@ function isAutomatedSidebarThread(
   automationIds: Set<string>,
   automationThreadIds: Set<string>
 ): boolean {
+  const title = thread.title.trim().toLowerCase();
+  // Always keep user-initiated specialist Dry-Run threads reachable in the sidebar.
+  if (title.startsWith("[dry run]")) {
+    return false;
+  }
   if (thread.agent_id !== "jarvis") return true;
   if (automationIds.has(thread.agent_id)) return true;
   if (automationThreadIds.has(thread.id)) return true;
-  const title = thread.title.trim().toLowerCase();
   if (/^\[(jira|webhook|auto|schedule|cron|inbox|briefing)\]/.test(title)) {
     return true;
   }

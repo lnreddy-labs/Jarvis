@@ -873,16 +873,16 @@ pub fn derive_thread_title_from_prompt(prompt: &str) -> String {
         return "New thread".to_string();
     }
 
-    // Strip leading markdown heading / bullet / quote markers
+    // Strip leading markdown heading / bullet / quote / stray punctuation markers
     let mut s = first_line
-        .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*' | '"' | '\'' | '`'))
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '/')
         .trim()
         .to_string();
 
     // Collapse internal whitespace
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    // Strip common conversational filler prefixes (iteratively up to 2 passes)
+    // Strip common conversational filler prefixes (iteratively up to 3 passes)
     let prefixes = [
         "hey jarvis,",
         "hey jarvis ",
@@ -903,8 +903,19 @@ pub fn derive_thread_title_from_prompt(prompt: &str) -> String {
         "i need you to ",
         "i want to ",
         "i need to ",
+        "give me a quick ",
+        "give me a ",
+        "give me ",
+        "show me ",
+        "tell me ",
+        "launch a quick ",
+        "launch a ",
+        "create a quick ",
+        "create a ",
+        "add a personal ",
+        "add a ",
     ];
-    for _ in 0..2 {
+    for _ in 0..3 {
         let lower = s.to_lowercase();
         let mut stripped = false;
         for prefix in prefixes {

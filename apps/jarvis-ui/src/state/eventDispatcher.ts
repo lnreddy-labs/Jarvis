@@ -28,7 +28,7 @@ import type {
 } from "../types/jarvis";
 import { activityActions, activityStore } from "./activityStore";
 import { hydrateCriticalShell } from "./bootstrap";
-import { chatActions, chatStore } from "./chatStore";
+import { chatActions, chatStore, dedupeMessages } from "./chatStore";
 import { connectionActions } from "./connectionStore";
 import { homeActions } from "./homeStore";
 import { missionsActions, missionsStore } from "./missionsStore";
@@ -452,17 +452,13 @@ export function startEventDispatcher(): () => void {
         if (msg.thread_id === selectedThreadId) {
           chatStore.setState((prev) => ({
             ...prev,
-            messages: prev.messages.some((m) => m.id === msg.id)
-              ? prev.messages
-              : [...prev.messages, msg],
+            messages: dedupeMessages([...prev.messages, msg]),
           }));
         }
         if (splitMode && msg.thread_id === secondaryThreadId) {
           chatStore.setState((prev) => ({
             ...prev,
-            secondaryMessages: prev.secondaryMessages.some((m) => m.id === msg.id)
-              ? prev.secondaryMessages
-              : [...prev.secondaryMessages, msg],
+            secondaryMessages: dedupeMessages([...prev.secondaryMessages, msg]),
           }));
         }
       }

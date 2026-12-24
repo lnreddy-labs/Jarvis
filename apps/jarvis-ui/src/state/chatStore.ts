@@ -133,6 +133,36 @@ export const chatStore = createStore<ChatState>({
   newThreadDefaults: readNewThreadDefaults(),
 });
 
+export function dedupeMessages(list: MessageRecord[]): MessageRecord[] {
+  const seenIds = new Set<string>();
+  const out: MessageRecord[] = [];
+  for (const msg of list) {
+    if (msg.id && seenIds.has(msg.id)) continue;
+    if (msg.id) seenIds.add(msg.id);
+
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.role === "assistant" &&
+      msg.role === "assistant" &&
+      prev.content.trim().length > 0 &&
+      prev.content.trim() === msg.content.trim()
+    ) {
+      const prevTs = Date.parse(prev.created_at ?? "");
+      const curTs = Date.parse(msg.created_at ?? "");
+      const withinWindow =
+        !Number.isFinite(prevTs) ||
+        !Number.isFinite(curTs) ||
+        Math.abs(curTs - prevTs) <= 90_000;
+      if (withinWindow) {
+        continue;
+      }
+    }
+    out.push(msg);
+  }
+  return out;
+}
+
 export const chatActions = {
   syncThreadsWithSelectionFallback(nextThreads: ThreadRecord[], activeSwarms?: SwarmRecord[]) {
     const { swarms, missions } = missionsStore.getState();
@@ -246,9 +276,10 @@ export const chatActions = {
         if (expected !== threadId) {
           return { ...prev, threadUsageById: nextUsage };
         }
+        const deduped = dedupeMessages(list);
         return {
           ...prev,
-          ...(isSecondary ? { secondaryMessages: list } : { messages: list }),
+          ...(isSecondary ? { secondaryMessages: deduped } : { messages: deduped }),
           threadUsageById: nextUsage,
         };
       });

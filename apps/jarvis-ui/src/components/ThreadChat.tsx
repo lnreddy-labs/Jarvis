@@ -900,6 +900,15 @@ const ThinkingBlock: React.FC<{
 type ComposerPopover = null | "plus" | "usage";
 type PlusMenuView = "root" | "tools" | "mode" | "permissions";
 
+interface QueuedDraft {
+  id: string;
+  content: string;
+  attachments: AttachmentRecord[];
+  targetAgentId: string | null;
+  dryRun: boolean;
+  swarm: boolean;
+}
+
 export const ThreadChat: React.FC<ThreadChatProps> = ({
   thread,
   messages,
@@ -993,6 +1002,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [queuedByThread, setQueuedByThread] = useState<Record<string, QueuedDraft[]>>({});
+  const drainingQueueIdRef = useRef<string | null>(null);
 
   // Reactive Live Browser state for contextual header trigger, `+` menu & Snap-to-Chat intake
   const browserStageOpen = useBrowserStore((s) => s.stageOpen);
@@ -1019,6 +1030,10 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const headerMenuRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const isBusy = sending || Boolean(activeRun);
+  const currentQueue = useMemo(
+    () => (thread ? queuedByThread[thread.id] ?? [] : []),
+    [queuedByThread, thread]
+  );
   const hasUploadingAttachments = useMemo(
     () => pendingAttachments.some((att) => att.uploading),
     [pendingAttachments]
@@ -1614,7 +1629,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   };
 
   const submitCurrentDraft = async () => {
-    if (!thread || isBusy || hasUploadingAttachments) return;
+    if (!thread || hasUploadingAttachments) return;
     const text = draft.trim();
     const readyAttachments = pendingAttachments.filter((att) => !att.error);
     if (!text && readyAttachments.length === 0) return;
@@ -1641,7 +1656,6 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       }
     }
 
-    isNearBottomRef.current = true;
     const outgoing: AttachmentRecord[] = readyAttachments.map(
       ({ uploading: _u, error: _e, ...rest }) => rest
     );
@@ -1664,6 +1678,25 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       finalContent = `/swarm ${finalContent.trim()}`;
     }
 
+    if (isBusy) {
+      const tid = thread.id;
+      const queuedItem: QueuedDraft = {
+        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        content: finalContent,
+        attachments: outgoing,
+        targetAgentId: wasSwarmMode ? null : resolvedTargetAgentId,
+        dryRun: dryRunMode,
+        swarm: wasSwarmMode,
+      };
+      setQueuedByThread((prev) => ({
+        ...prev,
+        [tid]: [...(prev[tid] ?? []), queuedItem],
+      }));
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+
+    scrollToLatest();
     await onSendMessage(
       thread.id,
       finalContent,
@@ -1672,6 +1705,72 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
       wasSwarmMode ? null : resolvedTargetAgentId
     );
   };
+
+  const handleEditQueuedDraft = (itemId: string) => {
+    if (!thread) return;
+    const tid = thread.id;
+    const list = queuedByThread[tid] ?? [];
+    const target = list.find((item) => item.id === itemId);
+    if (!target) return;
+    setQueuedByThread((prev) => ({
+      ...prev,
+      [tid]: (prev[tid] ?? []).filter((item) => item.id !== itemId),
+    }));
+    setDraft((prev) => (prev.trim() ? `${target.content}\n${prev}` : target.content));
+    if (target.targetAgentId) {
+      const matched = agentById.get(target.targetAgentId) ?? null;
+      setSelectedTargetAgent(matched);
+    }
+    if (target.swarm) {
+      setSwarmMode(true);
+    }
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleRemoveQueuedDraft = (itemId: string) => {
+    if (!thread) return;
+    const tid = thread.id;
+    setQueuedByThread((prev) => ({
+      ...prev,
+      [tid]: (prev[tid] ?? []).filter((item) => item.id !== itemId),
+    }));
+  };
+
+  // Auto-dispatch the next queued follow-up as soon as the active run finishes
+  useEffect(() => {
+    if (!thread || isBusy || activeRun || sending) return;
+    const nextItem = currentQueue[0];
+    if (!nextItem) return;
+    if (drainingQueueIdRef.current === nextItem.id) return;
+
+    drainingQueueIdRef.current = nextItem.id;
+    const tid = thread.id;
+    setQueuedByThread((prev) => {
+      const remaining = (prev[tid] ?? []).filter((item) => item.id !== nextItem.id);
+      if (remaining.length === 0) {
+        const nextMap = { ...prev };
+        delete nextMap[tid];
+        return nextMap;
+      }
+      return { ...prev, [tid]: remaining };
+    });
+
+    isNearBottomRef.current = true;
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    void Promise.resolve(
+      onSendMessage(
+        tid,
+        nextItem.content,
+        nextItem.dryRun,
+        nextItem.attachments.length > 0 ? nextItem.attachments : undefined,
+        nextItem.swarm ? null : nextItem.targetAgentId
+      )
+    ).finally(() => {
+      if (drainingQueueIdRef.current === nextItem.id) {
+        drainingQueueIdRef.current = null;
+      }
+    });
+  }, [thread, isBusy, activeRun, sending, currentQueue, onSendMessage]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3053,6 +3152,45 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           </div>
         )}
 
+        {currentQueue.length > 0 && (
+          <div className="calm-queue-strip" aria-live="polite" aria-label="Queued follow-up messages">
+            <div className="calm-queue-header">
+              <span className="calm-queue-dot" aria-hidden="true" />
+              <span className="calm-queue-label">
+                Queued ({currentQueue.length}) · sends automatically when {streamingDisplayName} finishes
+              </span>
+            </div>
+            <div className="calm-queue-list">
+              {currentQueue.map((item) => (
+                <div key={item.id} className="calm-queue-item">
+                  <span className="calm-queue-text" title={item.content}>
+                    {item.targetAgentId ? `@${item.targetAgentId} ` : ""}
+                    {item.content}
+                  </span>
+                  <div className="calm-queue-actions">
+                    <button
+                      type="button"
+                      className="calm-queue-btn"
+                      onClick={() => handleEditQueuedDraft(item.id)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="calm-queue-btn is-remove"
+                      aria-label="Remove queued follow-up"
+                      title="Remove queued follow-up"
+                      onClick={() => handleRemoveQueuedDraft(item.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         <form
           className="composer-card mc-composer-card calm-composer-card"
           style={{ position: "relative" }}
@@ -3156,11 +3294,11 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
               voiceModeActive
                 ? "Voice active — speak or type…"
                 : activeRun?.status === "waiting_approval"
-                  ? "Waiting for your approval above…"
+                  ? "Waiting for approval above — or queue a follow-up…"
                   : activeRun?.status === "waiting_input"
-                    ? "Waiting for your answer above…"
-                    : activeRun
-                      ? `${streamingDisplayName} is working…`
+                    ? "Waiting for your answer above — or queue a follow-up…"
+                    : isBusy
+                      ? `Queue a follow-up while ${streamingDisplayName} works…`
                       : swarmMode
                         ? "Describe a goal to launch a Swarm…"
                         : selectedTargetAgent
@@ -3184,7 +3322,6 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            disabled={isBusy}
           />
 
           <div className="composer-footer calm-composer-footer" ref={composerControlsRef}>
@@ -3675,21 +3812,35 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 )}
               </button>
 
-              {/* Control #4: Send / Stop Button */}
+              {/* Control #4: Queue (when typing while busy) + Send / Stop Button */}
               {(activeRun || sending) && onCancelRun ? (
-                <button
-                  key="composer-stop-btn"
-                  type="button"
-                  className="composer-circle-btn composer-stop-btn"
-                  disabled={cancelling || !stopArmed}
-                  onClick={() => void onCancelRun(activeRun?.id ?? "", thread.id)}
-                  title={cancelling ? "Stopping..." : "Stop active run"}
-                  aria-label="Stop active run"
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                    <rect x="5" y="5" width="14" height="14" rx="2" />
-                  </svg>
-                </button>
+                <>
+                  {(draft.trim() || pendingAttachments.some((a) => !a.error)) && (
+                    <button
+                      key="composer-queue-btn"
+                      type="submit"
+                      className="calm-queue-submit-btn"
+                      disabled={hasUploadingAttachments}
+                      title="Queue follow-up to send automatically when current run finishes (Enter)"
+                      aria-label="Queue follow-up message"
+                    >
+                      Queue
+                    </button>
+                  )}
+                  <button
+                    key="composer-stop-btn"
+                    type="button"
+                    className="composer-circle-btn composer-stop-btn"
+                    disabled={cancelling || !stopArmed}
+                    onClick={() => void onCancelRun(activeRun?.id ?? "", thread.id)}
+                    title={cancelling ? "Stopping..." : "Stop active run"}
+                    aria-label="Stop active run"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                      <rect x="5" y="5" width="14" height="14" rx="2" />
+                    </svg>
+                  </button>
+                </>
               ) : (
                 <button
                   key="composer-send-btn"

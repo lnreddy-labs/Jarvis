@@ -4,8 +4,9 @@ import { AgentStudio } from "../../components/AgentStudio";
 import { MemoryPanel } from "../../components/MemoryPanel";
 import { emitToast } from "../../lib/toast";
 import { formatCompactNumber } from "../../lib/usage";
-import { chatActions } from "../../state/chatStore";
+import { chatActions, useChatStore } from "../../state/chatStore";
 import { selectAvailableModels, useConnectionStore } from "../../state/connectionStore";
+import { useMissionsStore } from "../../state/missionsStore";
 import { navigationActions, useNavigationStore } from "../../state/navigationStore";
 import { selectBudgetsEnabled, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore, workforceActions } from "../../state/workforceStore";
@@ -113,6 +114,8 @@ export const WorkforceSurface: React.FC = () => {
   const { workforceSubTab, studioSelectedAgentId, memoryInitialPath, memoryPathNonce } =
     useNavigationStore();
   const { agents, templates, integrations, memories, kbRevision } = useWorkforceStore();
+  const threads = useChatStore((s) => s.threads);
+  const automations = useMissionsStore((s) => s.automations);
   const providersStatus = useConnectionStore((s) => s.providersStatus);
   const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
 
@@ -196,6 +199,27 @@ export const WorkforceSurface: React.FC = () => {
     () => (selectedAgentId ? specialists.find((a) => a.id === selectedAgentId) ?? null : null),
     [selectedAgentId, specialists]
   );
+
+  const latestRunThreadId = useMemo(() => {
+    if (!selectedAgent) return null;
+    const auto = automations.find((a) => a.id === selectedAgent.id);
+    const autoThreadId = auto?.last_run?.thread_id ?? null;
+    const autoStartedAt = auto?.last_run?.started_at ?? "";
+
+    const matchingThreads = threads
+      .filter((t) => t.agent_id === selectedAgent.id && !t.is_main_stream)
+      .sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
+
+    const dryRunThread = matchingThreads.find((t) =>
+      t.title.trim().toLowerCase().startsWith("[dry run]")
+    );
+    const newestThread = dryRunThread ?? matchingThreads[0] ?? null;
+
+    if (autoThreadId && newestThread) {
+      return (newestThread.updated_at || "") >= autoStartedAt ? newestThread.id : autoThreadId;
+    }
+    return newestThread?.id ?? autoThreadId;
+  }, [selectedAgent, automations, threads]);
 
   const openStudioForAgent = (agentId: string) => {
     setSelectedAgentId(null);
@@ -809,6 +833,20 @@ export const WorkforceSurface: React.FC = () => {
                   {editingConfig ? "Close Edit" : "Edit Config"}
                 </button>
               </div>
+              {latestRunThreadId && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs wf-detail-studio-cta"
+                  title="Open this specialist's latest dry-run or execution thread"
+                  onClick={() => {
+                    const tid = latestRunThreadId;
+                    closeDetailDrawer();
+                    chatActions.selectThread(tid, true);
+                  }}
+                >
+                  Open Latest Run ↗
+                </button>
+              )}
               <button
                 type="button"
                 className="btn-ghost btn-xs wf-detail-studio-cta"
