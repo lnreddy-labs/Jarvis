@@ -1,0 +1,334 @@
+/* ==========================================================================
+   Schedule Surface — Automated Schedules & Personal Tasks/Reminders
+   ========================================================================== */
+
+.sch-surface .sf-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sch-top-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-tint-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.sch-top-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.sch-top-tab:hover {
+  color: var(--text-0);
+  background: var(--bg-hover);
+}
+
+.sch-top-tab.active {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--text-0);
+  box-shadow: var(--shadow-sm);
+}
+
+.sch-tab-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-tint-3);
+  color: var(--text-2);
+}
+
+.sch-tab-count.is-live {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+/* ---- Tasks & Reminders Calm View ---- */
+
+.sch-tasks-wrap {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 20px 24px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sch-task-composer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-wrap: wrap;
+}
+
+.sch-task-input {
+  flex: 1 1 240px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-0);
+  font-size: 13.5px;
+  outline: none;
+}
+
+.sch-task-input::placeholder {
+  color: var(--text-2);
+}
+
+.sch-task-datetime,
+.sch-task-priority {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  font-size: 12px;
+  outline: none;
+}
+
+.sch-task-datetime:focus,
+.sch-task-priority:focus {
+  border-color: var(--accent-border);
+  color: var(--text-0);
+}
+
+.sch-task-add-btn {
+  height: 30px;
+  padding: 0 12px;
+  flex-shrink: 0;
+}
+
+.sch-tasks-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sch-filter-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-tint-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.sch-filter-seg {
+  height: 25px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sch-filter-seg.active {
+  background: var(--bg-elevated);
+  color: var(--text-0);
+  box-shadow: var(--shadow-sm);
+}
+
+.sch-tasks-hint {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.sch-empty-line {
+  padding: 16px 18px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.sch-task-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.sch-task-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background 0.12s ease;
+}
+
+.sch-task-row:last-child {
+  border-bottom: none;
+}
+
+.sch-task-row:hover {
+  background: var(--bg-hover);
+}
+
+.sch-task-row.is-done {
+  opacity: 0.6;
+}
+
+.sch-task-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: transparent;
+  color: var(--ok-on-solid);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.sch-task-check:hover {
+  border-color: var(--accent);
+}
+
+.sch-task-check.checked {
+  background: var(--ok);
+  border-color: var(--ok);
+}
+
+.sch-task-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sch-task-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-0);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sch-task-row.is-done .sch-task-title {
+  text-decoration: line-through;
+  color: var(--text-2);
+}
+
+.sch-task-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.sch-due-tag.is-overdue {
+  color: var(--err-text);
+  font-weight: 550;
+}
+
+.sch-priority-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: capitalize;
+  background: var(--bg-tint-3);
+  color: var(--text-1);
+}
+
+.sch-priority-tag.is-urgent {
+  background: var(--err-soft);
+  color: var(--err-text);
+}
+
+.sch-priority-tag.is-high {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.sch-project-tag {
+  color: var(--text-2);
+}
+
+.sch-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0.72;
+  transition: opacity 0.12s ease;
+}
+
+.sch-task-row:hover .sch-task-actions {
+  opacity: 1;
+}
+
+.sch-row-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sch-row-btn:hover {
+  color: var(--text-0);
+  border-color: var(--border-strong);
+}
+
+.sch-row-btn.is-danger:hover {
+  color: var(--err-text);
+  border-color: var(--err-border);
+  background: var(--err-soft);
+}
+
+:root[data-theme="light"] .sch-top-tabs,
+:root[data-theme="light"] .sch-filter-segmented {
+  background: var(--bg-tint-2);
+}
+
+:root[data-theme="light"] .sch-task-composer,
+:root[data-theme="light"] .sch-task-list,
+:root[data-theme="light"] .sch-empty-line {
+  background: var(--bg-elevated);
+}

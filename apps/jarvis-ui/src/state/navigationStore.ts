@@ -10,6 +10,7 @@ import type {
   DeepLinkTarget,
   MissionsSubTab,
   RightPanelTab,
+  ScheduleSubTab,
   SettingsSection,
   SurfaceId,
   WorkforceSubTab,
@@ -22,6 +23,7 @@ export const SURFACE_LABELS: Record<SurfaceId, string> = {
   home: "Home",
   chat: "Chat",
   missions: "Missions",
+  schedule: "Schedule",
   workforce: "Workforce",
   activity: "Activity",
   settings: "Settings",
@@ -31,12 +33,14 @@ const VALID_SURFACES = new Set<SurfaceId>([
   "home",
   "chat",
   "missions",
+  "schedule",
   "workforce",
   "activity",
   "settings",
 ]);
 
-const VALID_MISSIONS_SUB = new Set<MissionsSubTab>(["active", "deliverables", "schedules"]);
+const VALID_MISSIONS_SUB = new Set<MissionsSubTab>(["active", "deliverables"]);
+const VALID_SCHEDULE_SUB = new Set<ScheduleSubTab>(["automations", "tasks"]);
 const VALID_WORKFORCE_SUB = new Set<WorkforceSubTab>(["specialists", "templates", "knowledge"]);
 const VALID_ACTIVITY_SUB = new Set<ActivitySubTab>(["approvals", "traces", "subagents", "usage"]);
 const VALID_SETTINGS_SEC = new Set<SettingsSection>([
@@ -94,14 +98,23 @@ export function resolveTargetString(
     case "sessions":
       return { surface: "chat", threadId: extras?.threadId ?? null };
     case "missions":
+      if (sub === "schedules" || sub === "automations") {
+        return { surface: "schedule", subTab: "automations" };
+      }
       return {
         surface: "missions",
         subTab: sub && VALID_MISSIONS_SUB.has(sub as MissionsSubTab) ? sub : "active",
         missionId: extras?.missionId ?? null,
       };
+    case "schedule":
     case "automations":
     case "schedules":
-      return { surface: "missions", subTab: "schedules" };
+      return {
+        surface: "schedule",
+        subTab: sub && VALID_SCHEDULE_SUB.has(sub as ScheduleSubTab) ? sub : "automations",
+      };
+    case "tasks":
+      return { surface: "schedule", subTab: "tasks" };
     case "swarm":
     case "subagents":
       if (extras?.view === "subagents" || sub === "subagents") {
@@ -234,6 +247,7 @@ export interface NavigationState {
   activeSurface: SurfaceId;
   previousSurface: SurfaceId;
   missionsSubTab: MissionsSubTab;
+  scheduleSubTab: ScheduleSubTab;
   workforceSubTab: WorkforceSubTab;
   activitySubTab: ActivitySubTab;
   settingsSection: SettingsSection;
@@ -272,6 +286,12 @@ export const navigationStore = createStore<NavigationState>({
     VALID_MISSIONS_SUB.has(initialLink.subTab as MissionsSubTab)
       ? (initialLink.subTab as MissionsSubTab)
       : "active",
+  scheduleSubTab:
+    initialLink.surface === "schedule" &&
+    initialLink.subTab &&
+    VALID_SCHEDULE_SUB.has(initialLink.subTab as ScheduleSubTab)
+      ? (initialLink.subTab as ScheduleSubTab)
+      : "automations",
   workforceSubTab:
     initialLink.surface === "workforce" &&
     initialLink.subTab &&
@@ -335,6 +355,9 @@ export const navigationActions = {
 
       if (surface === "missions" && opts?.subTab && VALID_MISSIONS_SUB.has(opts.subTab as MissionsSubTab)) {
         next.missionsSubTab = opts.subTab as MissionsSubTab;
+      }
+      if (surface === "schedule" && opts?.subTab && VALID_SCHEDULE_SUB.has(opts.subTab as ScheduleSubTab)) {
+        next.scheduleSubTab = opts.subTab as ScheduleSubTab;
       }
       if (surface === "workforce") {
         if (opts?.subTab && VALID_WORKFORCE_SUB.has(opts.subTab as WorkforceSubTab)) {
@@ -408,6 +431,10 @@ export const navigationActions = {
       ...(prev.isMobile ? { sidebarOpen: false } : {}),
     }));
     browserActions.openStage();
+  },
+
+  setScheduleSubTab(subTab: ScheduleSubTab) {
+    navigationStore.setState({ scheduleSubTab: subTab });
   },
 
   setRightPanelTab(tab: RightPanelTab) {

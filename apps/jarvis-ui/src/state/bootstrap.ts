@@ -82,7 +82,13 @@ export async function hydrateForSurface(surface: SurfaceId): Promise<void> {
         missionsActions.refreshMissions(),
         missionsActions.refreshDeliverables(),
         missionsActions.refreshSwarms(),
+      ]);
+      break;
+    case "schedule":
+      void Promise.all([
         missionsActions.refreshAutomations(),
+        missionsActions.refreshMissions(),
+        workforceActions.refreshIntegrations(),
       ]);
       break;
     case "workforce":

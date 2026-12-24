@@ -177,7 +177,7 @@ export const HomeSurface: React.FC = () => {
         }}
         onOpenMemoryPage={(path) => navigationActions.openMemoryPage(path)}
         onOpenAutomations={() =>
-          navigationActions.openSurface("missions", { subTab: "schedules" })
+          navigationActions.openSurface("schedule", { subTab: "automations" })
         }
         onOpenQuickCommand={(mode) => navigationActions.openQuickCommand(mode ?? "ask")}
         onDecideApproval={activityActions.decideApproval}

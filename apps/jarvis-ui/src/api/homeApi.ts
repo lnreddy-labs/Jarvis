@@ -35,6 +35,20 @@ export function createHomeApi(http: ApiTransport) {
       return http.request(`/api/tasks${query ? `?${query}` : ""}`);
     },
 
+    createTask(payload: {
+      title: string;
+      notes?: string;
+      priority?: "urgent" | "high" | "medium" | "low";
+      due_at?: string;
+      remind_at?: string;
+      project?: string;
+    }): Promise<{ created?: TaskRecord[]; tasks?: TaskRecord[] }> {
+      return http.request("/api/tasks", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+
     updateTask(taskId: string, patch: UpdateTaskRequest): Promise<TaskRecord> {
       return http.request(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: "PATCH",

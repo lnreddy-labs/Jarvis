@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AutomationsView } from "../../components/AutomationsView";
 import { ClarificationCard } from "../../components/ClarificationCard";
 import { SwarmBoard } from "../../components/SwarmBoard";
 import {
@@ -326,18 +325,6 @@ export const MissionsSurface: React.FC = () => {
         </div>
 
         <div className="cm-subbar-right">
-          <button
-            type="button"
-            className={`cm-quiet-link ${subTab === "schedules" ? "active" : ""}`}
-            onClick={() => handleSetSubTab("schedules")}
-            title="View recurring schedules and automations"
-          >
-            <span>Schedules</span>
-            {automations.length > 0 && (
-              <span className="cm-top-tab-count">{automations.length}</span>
-            )}
-          </button>
-
           {subTab === "active" && (
             <button
               type="button"
@@ -351,28 +338,6 @@ export const MissionsSurface: React.FC = () => {
       </div>
 
       <div className="sf-body">
-        {subTab === "schedules" && (
-          <AutomationsView
-            automations={automations}
-            integrations={integrations}
-            harnessStatus={harnessStatus}
-            providersStatus={providersStatus}
-            onRefresh={async () => {
-              await Promise.all([
-                missionsActions.refreshAutomations(),
-                missionsActions.refreshMissions(),
-              ]);
-            }}
-            onOpenThread={(tid) => chatActions.selectThread(tid, true)}
-            onOpenInStudio={(agentId) =>
-              navigationActions.openSurface("workforce", {
-                subTab: "specialists",
-                agentId,
-              })
-            }
-          />
-        )}
-
         {subTab === "deliverables" && (
           <DeliverablesGallery
             deliverables={deliverables}

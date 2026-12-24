@@ -2,6 +2,7 @@ export type SurfaceId =
   | "home"
   | "chat"
   | "missions"
+  | "schedule"
   | "workforce"
   | "activity"
   | "settings";
@@ -22,7 +23,8 @@ export type WorkspaceTab =
   | "memory"
   | "integrations";
 
-export type MissionsSubTab = "active" | "deliverables" | "schedules";
+export type MissionsSubTab = "active" | "deliverables";
+export type ScheduleSubTab = "automations" | "tasks";
 export type WorkforceSubTab = "specialists" | "templates" | "knowledge";
 export type ActivitySubTab = "approvals" | "traces" | "subagents" | "usage";
 export type SettingsSection =

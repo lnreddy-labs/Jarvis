@@ -5,6 +5,7 @@ import { ActivitySurface } from "../surfaces/activity/ActivitySurface";
 import { ChatSurface } from "../surfaces/chat/ChatSurface";
 import { HomeSurface } from "../surfaces/home/HomeSurface";
 import { MissionsSurface } from "../surfaces/missions/MissionsSurface";
+import { ScheduleSurface } from "../surfaces/schedule/ScheduleSurface";
 import { SettingsSurface } from "../surfaces/settings/SettingsSurface";
 import { WorkforceSurface } from "../surfaces/workforce/WorkforceSurface";
 
@@ -22,6 +23,8 @@ export const SurfaceRouter: React.FC = () => {
       return <ChatSurface />;
     case "missions":
       return <MissionsSurface />;
+    case "schedule":
+      return <ScheduleSurface />;
     case "workforce":
       return <WorkforceSurface />;
     case "activity":

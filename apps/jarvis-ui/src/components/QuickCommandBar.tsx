@@ -193,7 +193,7 @@ const QuickCommandBarInner: React.FC<QuickCommandBarProps> = ({
       nav("home", "Home (Today Briefing)", "Surface", "today", "home today briefing command center"),
       nav("chat", "Chat", "Surface", "chat", "chat threads conversation jarvis"),
       nav("missions", "Missions & Swarm Board", "Surface", "subagents", "missions swarm board deliverables"),
-      nav("schedules", "Missions → Schedules", "Go to", "automations", "automations schedules cron"),
+      nav("schedules", "Schedule & Tasks", "Surface", "automations", "automations schedules cron tasks reminders"),
       nav("workforce", "Workforce & Specialists", "Surface", "studio", "workforce agent studio specialists templates"),
       nav("kb", "Workforce → Knowledge & Playbooks", "Go to", "memory", "knowledge base wiki memory playbooks"),
       nav("activity", "Activity → Approvals", "Surface", "approvals", "activity approvals traces usage"),

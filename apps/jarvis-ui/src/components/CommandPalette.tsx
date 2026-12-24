@@ -97,8 +97,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: "nav-automations",
         group: "Navigation",
-        label: "Open Missions → Schedules",
-        hint: "Cron, intervals & webhooks",
+        label: "Open Schedule & Tasks",
+        hint: "One-time, recurring & reminders",
         run: () => onNavigate("automations"),
       },
       {
