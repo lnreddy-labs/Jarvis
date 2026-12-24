@@ -427,17 +427,13 @@ export const WorkforceSurface: React.FC = () => {
                   <article
                     key={agent.id}
                     className={`wf-bot-card ${isSelected ? "is-selected" : ""}`}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`Inspect ${agent.name} details`}
-                    onClick={() => openDetailDrawer(agent)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        openDetailDrawer(agent);
-                      }
-                    }}
                   >
+                    <button
+                      type="button"
+                      className="wf-bot-card-hit"
+                      aria-label={`Inspect ${agent.name} details`}
+                      onClick={() => openDetailDrawer(agent)}
+                    />
                     <div className="wf-bot-card-head">
                       <div className="wf-bot-card-title-row">
                         <span

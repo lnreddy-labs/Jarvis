@@ -132,6 +132,7 @@
 }
 
 .wf-bot-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -139,7 +140,6 @@
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  cursor: pointer;
   min-width: 0;
   outline: none;
   transition:
@@ -147,6 +147,32 @@
     background 0.15s ease,
     box-shadow 0.15s ease,
     transform 0.14s ease;
+}
+
+.wf-bot-card-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border: none;
+  border-radius: inherit;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  outline: none;
+}
+
+.wf-bot-card-head,
+.wf-bot-card-desc,
+.wf-bot-card-foot {
+  position: relative;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.wf-card-chat-btn {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
 }
 
 :root[data-theme="light"] .wf-bot-card {
@@ -164,7 +190,7 @@
   box-shadow: var(--shadow-md);
 }
 
-.wf-bot-card:focus-visible {
+.wf-bot-card:has(.wf-bot-card-hit:focus-visible) {
   border-color: var(--accent-border-strong);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }

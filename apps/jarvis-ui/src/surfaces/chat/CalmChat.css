@@ -912,13 +912,13 @@
   margin: 0 auto 8px;
   padding: 8px 12px;
   border-radius: 11px;
-  border: 1px solid rgba(245, 158, 11, 0.34);
-  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
-  color: var(--text-primary);
+  color: var(--text-0);
 }
 
 .calm-browser-handoff-dock-text {
@@ -931,17 +931,19 @@
   flex-shrink: 0;
   padding: 4px 10px;
   border-radius: 7px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border);
   background: var(--bg-surface);
-  color: var(--text-primary);
+  color: var(--text-0);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
 
 .calm-browser-handoff-dock-btn.is-primary {
-  border-color: rgba(245, 158, 11, 0.5);
-  background: rgba(245, 158, 11, 0.22);
+  border-color: var(--warn-border);
+  background: var(--warn);
+  color: var(--warn-on-solid);
+  font-weight: 600;
 }
 
 .calm-browser-handoff-dock-btn:hover {
