@@ -289,7 +289,10 @@ body,
 
 .shell {
   display: grid;
-  grid-template-columns: 276px 1fr var(--right-panel-width, 410px);
+  grid-template-columns: 276px minmax(460px, 1fr) minmax(
+      320px,
+      min(var(--right-panel-width, 410px), calc(100vw - 736px))
+    );
   height: 100vh;
   overflow: hidden;
   background: var(--bg-canvas);
@@ -300,7 +303,10 @@ body,
 }
 
 .shell.sidebar-collapsed {
-  grid-template-columns: 1fr var(--right-panel-width, 410px);
+  grid-template-columns: minmax(440px, 1fr) minmax(
+      320px,
+      min(var(--right-panel-width, 410px), calc(100vw - 440px))
+    );
 }
 
 .shell.sidebar-collapsed.inspector-collapsed {

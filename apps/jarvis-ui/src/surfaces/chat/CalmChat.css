@@ -627,6 +627,17 @@
   gap: 8px;
 }
 
+.calm-composer-card {
+  container-type: inline-size;
+}
+
+/* On narrow split panes, hide the usage pill before it can collide with `+` or model selector */
+@container (max-width: 390px) {
+  .calm-controls-right .mc-usage-pill {
+    display: none;
+  }
+}
+
 .calm-controls-left {
   display: flex;
   align-items: center;
