@@ -1,5 +1,6 @@
 import type { SurfaceId } from "../types/jarvis";
 import { activityActions } from "./activityStore";
+import { browserActions } from "./browserStore";
 import { chatActions, chatStore } from "./chatStore";
 import { connectionActions } from "./connectionStore";
 import { missionsActions } from "./missionsStore";
@@ -32,6 +33,7 @@ export async function hydrateCriticalShell(): Promise<void> {
     activityActions.refreshClarifications(),
     activityActions.refreshRuns(),
     activityActions.refreshSubagents(),
+    browserActions.refreshStatus(),
   ]);
 
   await chatActions.refreshThreads();

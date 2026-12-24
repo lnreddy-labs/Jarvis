@@ -69,6 +69,7 @@ impl crate::execution::ports::ToolExecutor for AppToolRegistry {
             .filter(|t| {
                 let allowed = spec.allowed_app_tools.contains(&t.name)
                     || t.name == "jarvis_ask_user_choices"
+                    || t.name == "jarvis_browser_open"
                     || t.name == "jarvis_browser_request_handoff"
                     || (t.name == "jarvis_mission_record_deliverable"
                         && spec.allowed_app_tools.contains("jarvis_mission_add_deliverable"));
@@ -296,6 +297,7 @@ pub async fn execute_app_tool(
         "jarvis_manage_thread" => threads::tool_manage_thread(rt, ctx, args).await,
         "jarvis_delete_thread" => threads::tool_delete_thread(rt, ctx, args).await,
         "jarvis_ask_user_choices" => threads::tool_ask_user_choices(rt, ctx, args).await,
+        "jarvis_browser_open" => threads::tool_browser_open(rt, ctx, args).await,
         "jarvis_browser_request_handoff" => {
             threads::tool_browser_request_handoff(rt, ctx, args).await
         }

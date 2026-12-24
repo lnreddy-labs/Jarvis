@@ -165,6 +165,7 @@ let browsingExpireTimer: number | undefined;
 let debouncedRefreshTimer: number | undefined;
 let statusPollTimer: number | undefined;
 let refreshInFlight = false;
+let lastAutoOpenedHandoffKey: string | null = null;
 
 function scheduleBrowsingExpiry(delayMs = AGENT_BROWSING_EXPIRE_MS) {
   if (typeof window === "undefined") return;
@@ -278,6 +279,23 @@ function applyBrowserStatus(status: BrowserStatus) {
 
   if (hasFreshAction) {
     scheduleBrowsingExpiry(Math.max(1_000, AGENT_BROWSING_EXPIRE_MS - Math.max(0, actionAgeMs)));
+  }
+  const latest = browserStore.getState();
+  const nav = navigationStore.getState();
+  if (!latest.needsHumanControl) {
+    lastAutoOpenedHandoffKey = null;
+  } else {
+    const handoffKey = `${latest.handoffReason ?? ""}|${latest.handoffUrl ?? ""}`;
+    if (
+      handoffKey !== lastAutoOpenedHandoffKey &&
+      !latest.stageOpen &&
+      !nav.isMobile &&
+      nav.activeSurface === "chat"
+    ) {
+      lastAutoOpenedHandoffKey = handoffKey;
+      browserActions.openStage();
+      return;
+    }
   }
   updateStatusPolling();
 }
@@ -515,6 +533,28 @@ function isRecentEvent(evt: BusEvent): boolean {
 function handleBusEvent(evt: BusEvent) {
   const topic = (evt.topic ?? "").trim().toLowerCase();
   const payload = (evt.payload ?? {}) as Record<string, unknown>;
+
+  // 0. Explicit open-browser request (e.g. `jarvis_browser_open`)
+  if (topic === "browser.open_requested") {
+    const url = typeof payload.url === "string" ? payload.url : null;
+    const showStage = payload.show_stage !== false;
+    const embeddedStatus = payload.status as BrowserStatus | undefined;
+    if (embeddedStatus && typeof embeddedStatus.running === "boolean") {
+      applyBrowserStatus(embeddedStatus);
+    }
+    browserStore.setState((prev) => ({
+      ...prev,
+      activeDomain: extractDomain(url) ?? prev.activeDomain,
+      pipDismissed: false,
+    }));
+    if (showStage) {
+      browserActions.openStage({ navigateToChat: true });
+    } else {
+      updateStatusPolling();
+      scheduleDebouncedStatusRefresh(350);
+    }
+    return;
+  }
 
   // 1. Live agent browser action telemetry
   if (topic === "browser.action") {

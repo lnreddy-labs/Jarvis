@@ -170,9 +170,29 @@ pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
             false,
         ),
         spec(
+            "jarvis_browser_open",
+            "Open URL in Integrated Browser",
+            "Instantly launch or focus the shared integrated Chromium browser, open or switch to `url` (if provided), and slide open the Live Browser Stage beside Chat. Returns immediately without blocking — use this whenever the user asks to open a website or show the integrated browser (do NOT use `jarvis_browser_request_handoff` for simple open requests).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "URL to open or focus in the shared integrated browser (e.g. 'https://x.com' or 'http://localhost:3000')."
+                    },
+                    "show_stage": {
+                        "type": "boolean",
+                        "description": "Whether to slide open the Live Browser Stage in the UI immediately (default true)."
+                    }
+                }
+            }),
+            true,
+            true,
+        ),
+        spec(
             "jarvis_browser_request_handoff",
             "Request Human Browser Handoff",
-            "Pause browser automation and hand control of the shared Chromium browser to the human user (for SSO login, MFA, CAPTCHA, or OS passkey prompts). Ensures the shared browser is running (opening/navigating `url` if provided), notifies the UI and Telegram (if relay is enabled), and waits cleanly until the user clicks Hand Back.",
+            "Pause an in-progress browser automation workflow and hand control of the shared Chromium browser to the human user ONLY when blocked on SSO login, MFA, CAPTCHA, or OS passkey prompts where you need to resume afterward. Blocks waiting until the user clicks Hand Back. For simply opening a website for the user, use `jarvis_browser_open` instead.",
             json!({
                 "type": "object",
                 "required": ["reason"],
@@ -793,6 +813,83 @@ pub(crate) async fn tool_ask_user_choices(
             saved.options.len(),
             recommended_index + 1,
         ),
+    }))
+}
+
+pub(crate) async fn tool_browser_open(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolContext,
+    args: &Value,
+) -> Result<Value> {
+    let raw_url = opt_str(args, "url").map(str::to_string);
+    let show_stage = opt_bool(args, "show_stage").unwrap_or(true);
+    let normalized_url = raw_url.map(|u| {
+        if u.contains("://") || u == "about:blank" {
+            u
+        } else if u.starts_with("localhost")
+            || u.starts_with("127.0.0.1")
+            || u.starts_with("0.0.0.0")
+        {
+            format!("http://{u}")
+        } else {
+            format!("https://{u}")
+        }
+    });
+
+    let initial_status = rt.browser.ensure_running().await?;
+    let mut tab_id = initial_status.active_target_id.clone();
+
+    if let Some(ref target_url) = normalized_url {
+        let target_trimmed = target_url.trim_end_matches('/');
+        if let Some(existing) = initial_status
+            .tabs
+            .iter()
+            .find(|t| t.url.trim().trim_end_matches('/') == target_trimmed)
+        {
+            let _ = rt.browser.activate_tab(&existing.id).await;
+            tab_id = Some(existing.id.clone());
+        } else if let Ok(created) = rt.browser.new_tab(Some(target_url)).await {
+            tab_id = Some(created.id);
+        }
+    }
+
+    let status = rt.browser.status().await;
+    let active_url = normalized_url.clone().or_else(|| {
+        status
+            .active_target_id
+            .as_deref()
+            .and_then(|aid| status.tabs.iter().find(|t| t.id == aid))
+            .or_else(|| status.tabs.first())
+            .map(|t| t.url.clone())
+    });
+
+    let _ = rt.bus.publish(BusEvent::new(
+        "browser.open_requested",
+        EventKind::CustomTopic,
+        Some(ctx.agent_id.clone()),
+        Some(ctx.thread_id.clone()),
+        Some(ctx.run_id.clone()),
+        ctx.correlation.clone(),
+        json!({
+            "url": active_url,
+            "tab_id": tab_id,
+            "show_stage": show_stage,
+            "status": status,
+        }),
+    ));
+
+    Ok(json!({
+        "status": "opened",
+        "url": active_url,
+        "tab_id": tab_id,
+        "show_stage": show_stage,
+        "running": status.running,
+        "summary": match active_url.as_deref() {
+            Some(u) if !u.is_empty() && u != "about:blank" => {
+                format!("Opened {u} in the integrated Live Browser")
+            }
+            _ => "Opened the integrated Live Browser".to_string(),
+        },
     }))
 }
 

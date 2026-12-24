@@ -406,7 +406,9 @@ impl AgentRuntime {
                 self.memory_config().proactive_wiki_recall,
                 dry_run,
             );
-            let (category, risk) = if tool_name == "jarvis_browser_request_handoff" {
+            let (category, risk) = if tool_name == "jarvis_browser_open"
+                || tool_name == "jarvis_browser_request_handoff"
+            {
                 (ActionCategory::ControlPlaneRead, RiskLevel::Low)
             } else {
                 classify_app_tool(tool_name, arguments)

@@ -3002,6 +3002,28 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
       {/* Grok-Style Calm Composer (4 Controls) */}
       <div className="composer-dock mc-composer-dock">
+        {!isSecondaryPane && browserNeedsHumanControl && !browserStageOpen && (
+          <div className="calm-browser-handoff-dock" role="status">
+            <span className="calm-browser-dot is-amber" aria-hidden="true" />
+            <span className="calm-browser-handoff-dock-text truncate">
+              {browserHandoffReason || "Jarvis is waiting for you in the integrated browser"}
+            </span>
+            <button
+              type="button"
+              className="calm-browser-handoff-dock-btn is-primary"
+              onClick={() => browserActions.openStage()}
+            >
+              Open Live Browser
+            </button>
+            <button
+              type="button"
+              className="calm-browser-handoff-dock-btn"
+              onClick={() => void browserActions.handBack()}
+            >
+              Hand Back
+            </button>
+          </div>
+        )}
         {voiceModeActive && (
           <div style={{ width: "100%", maxWidth: "780px", margin: "0 auto" }}>
             <VoiceModeOverlay
