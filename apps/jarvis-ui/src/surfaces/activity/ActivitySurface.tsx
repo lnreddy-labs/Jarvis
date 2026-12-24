@@ -185,10 +185,15 @@ export const ActivitySurface: React.FC = () => {
                 </div>
                 <div className="act-compact-list">
                   {policyAuditEvents.slice(0, 15).map((ev, idx) => {
+                    const rawEv = ev as unknown as {
+                      outcome?: string;
+                      decision?: string | { outcome?: string; kind?: string };
+                    };
                     const outcome =
-                      typeof ev.decision === "string"
-                        ? ev.decision
-                        : ((ev.decision as { outcome?: string } | undefined)?.outcome ?? "allow");
+                      (typeof rawEv.outcome === "string" && rawEv.outcome) ||
+                      (typeof rawEv.decision === "string"
+                        ? rawEv.decision
+                        : rawEv.decision?.outcome ?? rawEv.decision?.kind ?? "allow");
                     const outcomeClass =
                       outcome === "deny"
                         ? "is-deny"

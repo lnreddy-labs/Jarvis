@@ -9,7 +9,7 @@
   flex-direction: column;
   height: 100%;
   min-width: 360px;
-  max-width: min(62vw, calc(100vw - 640px));
+  max-width: min(50vw, calc(100vw - 740px));
   min-height: 0;
   background: var(--bg-sidebar);
   border-left: 1px solid var(--border);

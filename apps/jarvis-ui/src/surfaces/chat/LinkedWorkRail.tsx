@@ -347,18 +347,21 @@ export function computeLinkedWorkForThread(params: {
       return parseTimestamp(b.started_at) - parseTimestamp(a.started_at);
     });
 
-  // 5. Unattached direct-thread clarifications & approvals
+  // 5. Unattached child-thread clarifications & approvals only
+  // (Direct-thread items where thread_id === threadId are already shown inline in Chat.)
   const unattachedClarifications = pendingClarifications.filter(
     (c) =>
       c.status === "pending" &&
       !attachedClarificationIds.has(c.id) &&
-      (c.thread_id === threadId || c.parent_thread_id === threadId)
+      c.thread_id !== threadId &&
+      c.parent_thread_id === threadId
   );
   const unattachedApprovals = pendingApprovals.filter(
     (a) =>
       a.status === "pending" &&
       !attachedApprovalIds.has(a.id) &&
-      (a.thread_id === threadId || a.parent_thread_id === threadId)
+      a.thread_id !== threadId &&
+      a.parent_thread_id === threadId
   );
 
   const uniqueInputIds = new Set<string>();

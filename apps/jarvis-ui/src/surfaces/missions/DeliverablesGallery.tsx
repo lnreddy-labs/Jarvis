@@ -216,7 +216,9 @@ export const DeliverablesGallery: React.FC<DeliverablesGalleryProps> = ({
               </div>
             </header>
 
-            {selected.summary && <p className="sf-deliv-summary">{selected.summary}</p>}
+            {selected.summary && !selected.content && (
+              <p className="sf-deliv-summary">{selected.summary}</p>
+            )}
 
             <div className="sf-deliv-body">
               {selected.content ? (

@@ -1521,7 +1521,20 @@ fn is_internal_mission_or_worker_thread(rt: &AgentRuntime, thread: &ThreadRecord
 }
 
 fn collapse_single_line(raw: &str, max_chars: usize) -> String {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = raw
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            let stripped = trimmed
+                .trim_start_matches('#')
+                .trim_start_matches(['-', '*', '>'])
+                .trim();
+            stripped
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&collapsed, max_chars)
 }
 

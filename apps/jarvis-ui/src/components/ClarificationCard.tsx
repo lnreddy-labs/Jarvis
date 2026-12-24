@@ -23,7 +23,7 @@ interface ResolvedChoices {
   choices: ParsedChoice[];
 }
 
-const RECOMMENDED_SUFFIX_RE = /\s*(?:\(|\[)\s*recommended\s*(?:\)|\])\s*$/i;
+const RECOMMENDED_TAG_RE = /\s*(?:\(|\[)\s*recommended\s*(?:\)|\])/i;
 
 function extractRawOptionStrings(item: ClarificationRecord): string[] {
   if (Array.isArray(item.options)) {
@@ -112,11 +112,13 @@ function resolveClarificationChoices(item: ClarificationRecord): ResolvedChoices
   const detectedRec =
     explicitRec !== null
       ? explicitRec
-      : rawOptions.findIndex((opt) => RECOMMENDED_SUFFIX_RE.test(opt));
+      : rawOptions.findIndex((opt) => RECOMMENDED_TAG_RE.test(opt));
 
   const choices: ParsedChoice[] = rawOptions.map((raw, idx) => {
-    const hasTag = RECOMMENDED_SUFFIX_RE.test(raw);
-    const label = hasTag ? raw.replace(RECOMMENDED_SUFFIX_RE, "").trim() || raw : raw;
+    const hasTag = RECOMMENDED_TAG_RE.test(raw);
+    const label = hasTag
+      ? raw.replace(RECOMMENDED_TAG_RE, "").replace(/\s{2,}/g, " ").trim() || raw
+      : raw;
     return {
       rawValue: raw,
       label,

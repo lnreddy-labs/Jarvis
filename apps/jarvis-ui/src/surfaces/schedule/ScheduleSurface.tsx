@@ -263,7 +263,7 @@ export const ScheduleSurface: React.FC = () => {
               <input
                 type="text"
                 className="sch-task-input"
-                placeholder="Add a personal task or one-time reminder…"
+                placeholder="Add a task or reminder…"
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
                 aria-label="New task or reminder title"

@@ -544,6 +544,7 @@ function handleBusEvent(evt: BusEvent) {
     }
     browserStore.setState((prev) => ({
       ...prev,
+      isAgentBrowsing: false,
       activeDomain: extractDomain(url) ?? prev.activeDomain,
       pipDismissed: false,
     }));

@@ -383,6 +383,14 @@ impl AgentRuntime {
             .mission_id
             .as_deref()
             .and_then(|mid| self.db.get_mission(mid).ok().flatten())
+            .filter(|m| {
+                !matches!(
+                    m.status,
+                    jarvis_core::MissionStatus::Completed
+                        | jarvis_core::MissionStatus::Failed
+                        | jarvis_core::MissionStatus::Canceled
+                )
+            })
             .map(|m| m.autonomy_tier);
 
         if let Some(ref agent) = agent_def {
@@ -406,8 +414,16 @@ impl AgentRuntime {
                 self.memory_config().proactive_wiki_recall,
                 dry_run,
             );
+            let is_mission_self_report = ctx.mission_id.is_some()
+                && matches!(
+                    tool_name,
+                    "jarvis_mission_record_deliverable"
+                        | "jarvis_mission_add_deliverable"
+                        | "jarvis_mission_complete"
+                );
             let (category, risk) = if tool_name == "jarvis_browser_open"
                 || tool_name == "jarvis_browser_request_handoff"
+                || is_mission_self_report
             {
                 (ActionCategory::ControlPlaneRead, RiskLevel::Low)
             } else {

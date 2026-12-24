@@ -162,10 +162,15 @@
 }
 
 .wf-bot-card-head,
-.wf-bot-card-desc,
-.wf-bot-card-foot {
+.wf-bot-card-desc {
   position: relative;
   z-index: 0;
+  pointer-events: none;
+}
+
+.wf-bot-card-foot {
+  position: relative;
+  z-index: 2;
   pointer-events: none;
 }
 

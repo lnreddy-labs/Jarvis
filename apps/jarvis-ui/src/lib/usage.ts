@@ -62,8 +62,18 @@ export function getCreditBadgeText(summary?: UsageSummary | null): string | null
 }
 
 export function getContextFillPercent(ctx?: ContextUsageSnapshot | null): number | null {
-  if (!ctx || !ctx.token_limit || ctx.token_limit <= 0) return null;
+  if (
+    !ctx ||
+    typeof ctx.token_limit !== "number" ||
+    !Number.isFinite(ctx.token_limit) ||
+    ctx.token_limit <= 0 ||
+    typeof ctx.current_tokens !== "number" ||
+    !Number.isFinite(ctx.current_tokens)
+  ) {
+    return null;
+  }
   const pct = (ctx.current_tokens / ctx.token_limit) * 100;
+  if (!Number.isFinite(pct)) return null;
   return Math.max(0, Math.min(100, Math.round(pct)));
 }
 
