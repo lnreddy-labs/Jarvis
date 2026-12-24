@@ -50,6 +50,29 @@ const DEFAULT_OPENAI_TTS_MODEL: &str = "gpt-4o-mini-tts";
 const FALLBACK_OPENAI_TTS_MODEL: &str = "tts-1";
 const DEFAULT_CUSTOM_TTS_MODEL: &str = "tts-1";
 
+const REALTIME_SESSION_TIMEOUT_SECS: u64 = 20;
+pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-4o-realtime-preview";
+pub const DEFAULT_OPENAI_REALTIME_VOICE: &str = "verse";
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-2.5-flash-native-audio-preview-12-2025";
+pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Aoede";
+
+const SUPPORTED_OPENAI_REALTIME_VOICES: &[&str] = &[
+    "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar",
+];
+
+const SUPPORTED_GEMINI_LIVE_VOICES: &[&str] = &[
+    "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr",
+];
+
+pub const JARVIS_REALTIME_VOICE_INSTRUCTIONS: &str = "\
+You are Jarvis, the user's calm, sharp, concise Chief of Staff operating over a live full-duplex voice link. \
+Respond naturally in 1 to 3 crisp spoken sentences unless the user explicitly asks for more detail. \
+Never read raw JSON, UUIDs, file paths with long hashes, or markdown syntax aloud. \
+You have scoped Mission & Gate control tools: mission_briefing, create_mission, list_missions, resume_mission, cancel_mission, list_pending_approvals, and decide_approval. \
+Always call mission_briefing, list_missions, or list_pending_approvals before quoting statuses or IDs—never guess mission or approval state. \
+Only call decide_approval after the user explicitly confirms approval or rejection by voice. \
+If a tool is blocked by PolicyEngine or returns an error, briefly explain why and state the next step.";
+
 pub const SUPPORTED_NEURAL_TTS_VOICES: &[&str] = &[
     "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer",
 ];
@@ -90,6 +113,8 @@ pub struct VoiceStatusResponse {
     pub tts_provider: String,
     #[serde(default)]
     pub realtime_bridge_available: bool,
+    #[serde(default)]
+    pub realtime_providers: Vec<String>,
     #[serde(default)]
     pub supported_tts_voices: Vec<String>,
 }
@@ -158,6 +183,36 @@ pub struct RealtimeVoiceToolCallResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RealtimeSessionRequest {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealtimeSessionResponse {
+    pub provider: String,
+    pub transport: String,
+    pub model: String,
+    pub voice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_ephemeral_token_or_ws_auth: Option<String>,
+    pub instructions: String,
+    pub tools: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +300,7 @@ pub fn router() -> Router<Arc<AgentRuntime>> {
         )
         .route("/api/voice/speak", post(speak_text))
         .route("/api/voice/mission-briefing", get(mission_voice_briefing))
+        .route("/api/voice/realtime/session", post(create_realtime_session))
         .route("/api/voice/realtime/tool-call", post(realtime_tool_call))
 }
 
@@ -581,6 +637,38 @@ pub(crate) fn is_gemini_voice_key_configured(rt: &AgentRuntime, voice: &VoiceCon
     resolve_gemini_voice_secret(rt, voice).is_some()
 }
 
+pub(crate) fn resolve_realtime_openai_secret(
+    rt: &AgentRuntime,
+    voice: &VoiceConfig,
+) -> Option<(String, String)> {
+    let primary = non_empty_or(&voice.openai_api_key_env, "VOICE_OPENAI_API_KEY");
+    let fallback = non_empty_or(
+        &rt.cfg.providers.openai_compat.api_key_env,
+        "JARVIS_OPENAI_API_KEY",
+    );
+    resolve_voice_secret(&rt.secrets, primary, &[fallback])
+}
+
+pub(crate) fn resolve_realtime_gemini_secret(
+    rt: &AgentRuntime,
+    voice: &VoiceConfig,
+) -> Option<(String, String)> {
+    let primary = non_empty_or(&voice.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
+    let fallback = non_empty_or(&rt.cfg.providers.gemini.api_key_env, "GEMINI_API_KEY");
+    resolve_voice_secret(&rt.secrets, primary, &[fallback])
+}
+
+fn detect_realtime_providers(rt: &AgentRuntime, voice: &VoiceConfig) -> Vec<String> {
+    let mut providers = Vec::new();
+    if resolve_realtime_openai_secret(rt, voice).is_some() {
+        providers.push("openai".to_string());
+    }
+    if resolve_realtime_gemini_secret(rt, voice).is_some() {
+        providers.push("gemini".to_string());
+    }
+    providers
+}
+
 pub(crate) fn is_custom_voice_key_configured(rt: &AgentRuntime, voice: &VoiceConfig) -> bool {
     let key_env = non_empty_or(&voice.custom_api_key_env, "VOICE_CUSTOM_API_KEY");
     rt.secrets.get_non_placeholder(key_env).is_some()
@@ -617,14 +705,16 @@ pub(crate) fn compute_voice_status(rt: &AgentRuntime) -> VoiceStatusResponse {
     let gemini_stt_available = is_gemini_voice_key_configured(rt, &voice_cfg);
     let custom_openai_available = is_custom_openai_available(rt, &voice_cfg);
 
-    resolve_voice_status(
+    let mut status = resolve_voice_status(
         &voice_cfg,
         azure_openai_available,
         local_whisper_available,
         openai_stt_available,
         gemini_stt_available,
         custom_openai_available,
-    )
+    );
+    status.realtime_providers = detect_realtime_providers(rt, &voice_cfg);
+    status
 }
 
 fn resolve_voice_status(
@@ -715,6 +805,14 @@ fn resolve_voice_status(
         Vec::new()
     };
 
+    let mut realtime_providers = Vec::new();
+    if openai_stt_available {
+        realtime_providers.push("openai".to_string());
+    }
+    if gemini_stt_available {
+        realtime_providers.push("gemini".to_string());
+    }
+
     VoiceStatusResponse {
         stt_available,
         active_provider,
@@ -730,6 +828,7 @@ fn resolve_voice_status(
         tts_available,
         tts_provider,
         realtime_bridge_available: true,
+        realtime_providers,
         supported_tts_voices,
     }
 }
@@ -2456,6 +2555,544 @@ async fn mission_voice_briefing(State(rt): State<Arc<AgentRuntime>>) -> impl Int
             Json(json!({ "error": sanitize_error_text(&err.to_string()) })),
         )
             .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Track 4: Live Full-Duplex Realtime Session Broker (`POST /api/voice/realtime/session`)
+// ---------------------------------------------------------------------------
+
+fn sanitize_realtime_model(raw: Option<&str>, default_model: &str) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_model.to_string();
+    };
+    let clean: String = candidate
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+        .take(96)
+        .collect();
+    if clean.is_empty() {
+        default_model.to_string()
+    } else {
+        clean
+    }
+}
+
+fn sanitize_openai_realtime_voice(raw: Option<&str>) -> String {
+    if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        for allowed in SUPPORTED_OPENAI_REALTIME_VOICES {
+            if allowed.eq_ignore_ascii_case(candidate) {
+                return (*allowed).to_string();
+            }
+        }
+    }
+    DEFAULT_OPENAI_REALTIME_VOICE.to_string()
+}
+
+fn sanitize_gemini_live_voice(raw: Option<&str>) -> String {
+    if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        for allowed in SUPPORTED_GEMINI_LIVE_VOICES {
+            if allowed.eq_ignore_ascii_case(candidate) {
+                return (*allowed).to_string();
+            }
+        }
+    }
+    DEFAULT_GEMINI_LIVE_VOICE.to_string()
+}
+
+fn normalize_openai_v1_root(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [
+        "/audio/transcriptions",
+        "/audio/speech",
+        "/realtime/sessions",
+        "/realtime",
+    ] {
+        if lower.ends_with(suffix) {
+            return trimmed[..trimmed.len() - suffix.len()]
+                .trim_end_matches('/')
+                .to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn build_openai_realtime_sessions_url(base_url: &str) -> String {
+    let root = normalize_openai_v1_root(base_url);
+    format!("{root}/realtime/sessions")
+}
+
+pub fn build_openai_realtime_webrtc_url(base_url: &str, model: &str) -> String {
+    let root = normalize_openai_v1_root(base_url);
+    let safe_model = sanitize_realtime_model(Some(model), DEFAULT_OPENAI_REALTIME_MODEL);
+    format!("{root}/realtime?model={safe_model}")
+}
+
+pub fn build_gemini_live_ws_url(base_url: &str) -> String {
+    const DEFAULT_HOST: &str = "wss://generativelanguage.googleapis.com";
+    const WS_PATH: &str =
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return format!("{DEFAULT_HOST}{WS_PATH}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("wss://") || lower.starts_with("ws://") {
+        if lower.contains("bidigeneratecontent") {
+            return trimmed.to_string();
+        }
+        let authority_end = trimmed[trimmed.find("://").unwrap_or(0) + 3..]
+            .find('/')
+            .map(|rel| trimmed.find("://").unwrap_or(0) + 3 + rel)
+            .unwrap_or(trimmed.len());
+        return format!("{}{WS_PATH}", &trimmed[..authority_end]);
+    }
+    let ws_prefixed = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return format!("{DEFAULT_HOST}{WS_PATH}");
+    };
+    let scheme_end = ws_prefixed.find("://").unwrap_or(0) + 3;
+    let authority_end = ws_prefixed[scheme_end..]
+        .find('/')
+        .map(|rel| scheme_end + rel)
+        .unwrap_or(ws_prefixed.len());
+    format!("{}{WS_PATH}", &ws_prefixed[..authority_end])
+}
+
+/// Builds the exact OpenAI Realtime function tool schemas for the 7 allowlisted Mission-Bridge tools.
+pub fn build_realtime_voice_tools_openai() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "name": "mission_briefing",
+            "description": "Get a concise spoken briefing of active missions, paused missions, and pending approvals.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "create_mission",
+            "description": "Create and optionally start a tracked Jarvis mission for a goal.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "Clear description of what the mission should accomplish."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional short title for the mission."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["single", "swarm"],
+                        "description": "Execution mode: single agent or coordinated swarm."
+                    },
+                    "owner_agent_id": {
+                        "type": "string",
+                        "description": "Optional owner agent ID (defaults to jarvis)."
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high", "urgent"],
+                        "description": "Optional mission priority."
+                    },
+                    "auto_start": {
+                        "type": "boolean",
+                        "description": "Whether to start the mission immediately (default true)."
+                    }
+                },
+                "required": ["goal"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "list_missions",
+            "description": "List Jarvis missions with optional status filter.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "description": "Optional status filter: running, queued, waiting_approval, paused_budget, interrupted, completed, failed, canceled, or all."
+                    },
+                    "include_terminal": {
+                        "type": "boolean",
+                        "description": "Include completed, failed, and canceled missions (default false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of missions to return (1-50, default 15)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "resume_mission",
+            "description": "Resume an interrupted, paused, or queued mission by its ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {
+                        "type": "string",
+                        "description": "ID of the mission to resume."
+                    },
+                    "instruction": {
+                        "type": "string",
+                        "description": "Optional follow-up instruction for the resumed mission."
+                    },
+                    "retry_interrupted_steps": {
+                        "type": "boolean",
+                        "description": "Whether to retry interrupted steps (default true)."
+                    }
+                },
+                "required": ["mission_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "cancel_mission",
+            "description": "Cancel or stop an active or paused mission by its ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {
+                        "type": "string",
+                        "description": "ID of the mission to cancel."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional reason for canceling the mission."
+                    }
+                },
+                "required": ["mission_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "list_pending_approvals",
+            "description": "List all pending tool approval requests waiting for user confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "decide_approval",
+            "description": "Approve or reject a pending tool approval request after explicit spoken confirmation from the user.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "approval_id": {
+                        "type": "string",
+                        "description": "ID of the pending approval request."
+                    },
+                    "approved": {
+                        "type": "boolean",
+                        "description": "true to approve the action, false to reject it."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Optional short note recorded with the decision."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["once", "session"],
+                        "description": "Approval scope (default once)."
+                    }
+                },
+                "required": ["approval_id", "approved"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn strip_additional_properties(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("additionalProperties");
+            for v in map.values_mut() {
+                strip_additional_properties(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_additional_properties(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds Gemini Live `functionDeclarations` entries for the 7 allowlisted Mission-Bridge tools.
+pub fn build_realtime_voice_tools_gemini() -> Vec<Value> {
+    build_realtime_voice_tools_openai()
+        .into_iter()
+        .map(|tool| {
+            let name = tool
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let description = tool
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let mut parameters = tool
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            strip_additional_properties(&mut parameters);
+            json!({
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            })
+        })
+        .collect()
+}
+
+fn realtime_unavailable_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
+    (
+        status,
+        Json(json!({
+            "error": message.into(),
+            "fallback": "turn_based",
+            "supported_providers": ["openai", "gemini"],
+        })),
+    )
+        .into_response()
+}
+
+async fn mint_openai_realtime_session(
+    voice_cfg: &VoiceConfig,
+    api_key: &str,
+    model: &str,
+    voice: &str,
+) -> Result<RealtimeSessionResponse> {
+    let sessions_url = build_openai_realtime_sessions_url(&voice_cfg.openai_base_url);
+    let endpoint_url = build_openai_realtime_webrtc_url(&voice_cfg.openai_base_url, model);
+    let tools = build_realtime_voice_tools_openai();
+    let instructions = JARVIS_REALTIME_VOICE_INSTRUCTIONS.to_string();
+
+    let payload = json!({
+        "model": model,
+        "voice": voice,
+        "instructions": instructions,
+        "tools": tools,
+        "tool_choice": "auto",
+        "modalities": ["audio", "text"],
+        "input_audio_transcription": {
+            "model": "whisper-1"
+        },
+        "turn_detection": {
+            "type": "server_vad",
+            "create_response": true,
+            "interrupt_response": true
+        }
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(REALTIME_SESSION_TIMEOUT_SECS))
+        .build()
+        .context("failed to build HTTP client for OpenAI Realtime session")?;
+
+    let resp = client
+        .post(&sessions_url)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", api_key.trim()),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "OpenAI Realtime session request failed: {}",
+                sanitize_error_text(&err.to_string())
+            )
+        })?;
+
+    let status = resp.status();
+    let raw_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "OpenAI Realtime session API error ({status}): {}",
+            sanitize_error_text(&raw_text)
+        ));
+    }
+
+    let parsed: Value = serde_json::from_str(&raw_text)
+        .context("failed to parse OpenAI Realtime session JSON response")?;
+
+    let client_secret = parsed
+        .pointer("/client_secret/value")
+        .and_then(|v| v.as_str())
+        .or_else(|| parsed.get("client_secret").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("OpenAI Realtime session response did not include client_secret"))?
+        .to_string();
+
+    let expires_at = parsed
+        .pointer("/client_secret/expires_at")
+        .and_then(|v| v.as_i64())
+        .or_else(|| parsed.get("expires_at").and_then(|v| v.as_i64()));
+
+    Ok(RealtimeSessionResponse {
+        provider: "openai".to_string(),
+        transport: "webrtc".to_string(),
+        model: model.to_string(),
+        voice: voice.to_string(),
+        client_secret: Some(client_secret),
+        expires_at,
+        endpoint_url: Some(endpoint_url),
+        ws_url: None,
+        api_key_ephemeral_token_or_ws_auth: None,
+        instructions,
+        tools,
+    })
+}
+
+fn build_gemini_live_session(
+    voice_cfg: &VoiceConfig,
+    api_key: &str,
+    model: &str,
+    voice: &str,
+) -> RealtimeSessionResponse {
+    let ws_url = build_gemini_live_ws_url(&voice_cfg.gemini_base_url);
+    let tools = build_realtime_voice_tools_gemini();
+    RealtimeSessionResponse {
+        provider: "gemini".to_string(),
+        transport: "websocket".to_string(),
+        model: model.to_string(),
+        voice: voice.to_string(),
+        client_secret: None,
+        expires_at: None,
+        endpoint_url: None,
+        ws_url: Some(ws_url),
+        api_key_ephemeral_token_or_ws_auth: Some(api_key.trim().to_string()),
+        instructions: JARVIS_REALTIME_VOICE_INSTRUCTIONS.to_string(),
+        tools,
+    }
+}
+
+async fn create_realtime_session(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<RealtimeSessionRequest>,
+) -> impl IntoResponse {
+    let voice_cfg = rt.voice_config();
+    let requested = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+
+    let openai_secret = resolve_realtime_openai_secret(&rt, &voice_cfg);
+    let gemini_secret = resolve_realtime_gemini_secret(&rt, &voice_cfg);
+
+    let chosen: (&'static str, String) = match requested.as_str() {
+        "openai" => match openai_secret {
+            Some((_, key)) => ("openai", key),
+            None => {
+                return realtime_unavailable_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "OpenAI Realtime Voice is not configured (checked VOICE_OPENAI_API_KEY and JARVIS_OPENAI_API_KEY). Configure an OpenAI key in Settings -> Voice or Settings -> Secrets, or use Turn-Based Voice.",
+                );
+            }
+        },
+        "gemini" => match gemini_secret {
+            Some((_, key)) => ("gemini", key),
+            None => {
+                return realtime_unavailable_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Gemini Live Voice is not configured (checked VOICE_GEMINI_API_KEY and GEMINI_API_KEY). Configure a Gemini key in Settings -> Voice or Settings -> Secrets, or use Turn-Based Voice.",
+                );
+            }
+        },
+        "auto" => {
+            let prefer_gemini = voice_cfg.stt_provider.trim().eq_ignore_ascii_case("gemini");
+            if prefer_gemini {
+                if let Some((_, key)) = gemini_secret {
+                    ("gemini", key)
+                } else if let Some((_, key)) = openai_secret {
+                    ("openai", key)
+                } else {
+                    return realtime_unavailable_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "No live realtime voice provider is configured (checked VOICE_OPENAI_API_KEY / JARVIS_OPENAI_API_KEY and VOICE_GEMINI_API_KEY / GEMINI_API_KEY). Falling back to Turn-Based Voice.",
+                    );
+                }
+            } else if let Some((_, key)) = openai_secret {
+                ("openai", key)
+            } else if let Some((_, key)) = gemini_secret {
+                ("gemini", key)
+            } else {
+                return realtime_unavailable_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No live realtime voice provider is configured (checked VOICE_OPENAI_API_KEY / JARVIS_OPENAI_API_KEY and VOICE_GEMINI_API_KEY / GEMINI_API_KEY). Falling back to Turn-Based Voice.",
+                );
+            }
+        }
+        other => {
+            return realtime_unavailable_response(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Unsupported realtime voice provider `{other}` (expected auto, openai, or gemini)"
+                ),
+            );
+        }
+    };
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    match chosen {
+        ("openai", api_key) => {
+            let model = sanitize_realtime_model(req.model.as_deref(), DEFAULT_OPENAI_REALTIME_MODEL);
+            let voice = sanitize_openai_realtime_voice(req.voice.as_deref());
+            match mint_openai_realtime_session(&voice_cfg, &api_key, &model, &voice).await {
+                Ok(session) => (StatusCode::OK, headers, Json(session)).into_response(),
+                Err(err) => {
+                    let safe = sanitize_error_text(&err.to_string());
+                    warn!(provider = "openai", error = %safe, "Failed to mint OpenAI Realtime session");
+                    realtime_unavailable_response(StatusCode::BAD_GATEWAY, safe)
+                }
+            }
+        }
+        ("gemini", api_key) => {
+            let model = sanitize_realtime_model(req.model.as_deref(), DEFAULT_GEMINI_LIVE_MODEL);
+            let voice = sanitize_gemini_live_voice(req.voice.as_deref());
+            let session = build_gemini_live_session(&voice_cfg, &api_key, &model, &voice);
+            (StatusCode::OK, headers, Json(session)).into_response()
+        }
+        _ => realtime_unavailable_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No live realtime voice provider is configured.",
+        ),
     }
 }
 
@@ -4217,6 +4854,241 @@ mod tests {
             Some("canceled")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realtime_session_tool_schemas_match_allowlist_and_urls_normalize() {
+        let openai_tools = build_realtime_voice_tools_openai();
+        let gemini_tools = build_realtime_voice_tools_gemini();
+
+        assert_eq!(openai_tools.len(), ALLOWED_REALTIME_VOICE_TOOLS.len());
+        assert_eq!(gemini_tools.len(), ALLOWED_REALTIME_VOICE_TOOLS.len());
+
+        let openai_names: Vec<&str> = openai_tools
+            .iter()
+            .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+            .collect();
+        let gemini_names: Vec<&str> = gemini_tools
+            .iter()
+            .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+            .collect();
+
+        assert_eq!(openai_names, ALLOWED_REALTIME_VOICE_TOOLS);
+        assert_eq!(gemini_names, ALLOWED_REALTIME_VOICE_TOOLS);
+
+        for tool in &openai_tools {
+            assert_eq!(tool.get("type").and_then(|v| v.as_str()), Some("function"));
+            assert!(!tool
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .is_empty());
+            assert_eq!(
+                tool.pointer("/parameters/type").and_then(|v| v.as_str()),
+                Some("object")
+            );
+        }
+
+        // Gemini Schema proto rejects `additionalProperties`; ensure it is stripped cleanly.
+        for decl in &gemini_tools {
+            let serialized = decl.to_string();
+            assert!(!serialized.contains("additionalProperties"));
+            assert_eq!(
+                decl.pointer("/parameters/type").and_then(|v| v.as_str()),
+                Some("object")
+            );
+        }
+
+        assert_eq!(
+            build_openai_realtime_sessions_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/realtime/sessions"
+        );
+        assert_eq!(
+            build_openai_realtime_sessions_url("https://api.openai.com/v1/audio/transcriptions"),
+            "https://api.openai.com/v1/realtime/sessions"
+        );
+        assert_eq!(
+            build_openai_realtime_webrtc_url("https://api.openai.com/v1", "gpt-4o-realtime-preview"),
+            "https://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview"
+        );
+        assert_eq!(
+            build_gemini_live_ws_url("https://generativelanguage.googleapis.com/v1beta"),
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        );
+        assert_eq!(sanitize_openai_realtime_voice(Some("CORAL")), "coral");
+        assert_eq!(
+            sanitize_openai_realtime_voice(Some("nova")),
+            DEFAULT_OPENAI_REALTIME_VOICE
+        );
+        assert_eq!(sanitize_gemini_live_voice(Some("kore")), "Kore");
+        assert_eq!(
+            sanitize_gemini_live_voice(Some("nova")),
+            DEFAULT_GEMINI_LIVE_VOICE
+        );
+    }
+
+    #[tokio::test]
+    async fn realtime_session_endpoint_returns_503_fallback_and_detects_realtime_providers() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        // Isolate both dedicated voice envs AND fallback provider envs from host environment
+        let (dir, rt) = {
+            use crate::bus::EventBus;
+            use crate::harness::copilot::CopilotSdkHarness;
+            use crate::mcp_store::McpStore;
+            use crate::wiki::KnowledgeBase;
+            use jarvis_core::JarvisConfig;
+            use std::sync::RwLock as StdRwLock;
+
+            let dir = std::env::temp_dir().join(format!("jarvis-voice-rt-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let suffix = Uuid::new_v4().simple().to_string();
+
+            let mut cfg = JarvisConfig::default();
+            cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+            cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+            cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+            cfg.providers.copilot.mock_mode = true;
+            cfg.providers.openai_compat.api_key_env = format!("TEST_RT_OPENAI_FB_{suffix}");
+            cfg.providers.gemini.api_key_env = format!("TEST_RT_GEMINI_FB_{suffix}");
+            cfg.voice.openai_api_key_env = format!("TEST_RT_OPENAI_{suffix}");
+            cfg.voice.gemini_api_key_env = format!("TEST_RT_GEMINI_{suffix}");
+            cfg.voice.azure_api_key_env = format!("TEST_RT_AZURE_{suffix}");
+            cfg.voice.custom_api_key_env = format!("TEST_RT_CUSTOM_{suffix}");
+            cfg.voice.custom_base_url.clear();
+            cfg.voice.azure_endpoint.clear();
+
+            let db = Arc::new(crate::db::Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+            let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), true));
+            let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+            let mcp_store = Arc::new(
+                McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+                    .unwrap()
+                    .with_secrets(Arc::clone(&secrets)),
+            );
+            let kb =
+                Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+            let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+            let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+                Arc::clone(&live_copilot),
+                Arc::clone(&secrets),
+            ));
+            let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
+                cfg,
+                db,
+                bus,
+                harness,
+                live_copilot,
+                mcp_store,
+                secrets,
+                kb,
+                Vec::new(),
+            ));
+            (dir, rt)
+        };
+
+        let app = router().with_state(Arc::clone(&rt));
+
+        // 1. No keys configured -> compute_voice_status reports empty realtime_providers
+        let status_empty = compute_voice_status(&rt);
+        assert!(status_empty.realtime_providers.is_empty());
+
+        // 2. POST /api/voice/realtime/session with no keys -> 503 with turn_based fallback JSON
+        let unconf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "provider": "auto" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unconf_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let unconf_bytes = unconf_resp.into_body().collect().await.unwrap().to_bytes();
+        let unconf_json: Value = serde_json::from_slice(&unconf_bytes).unwrap();
+        assert_eq!(unconf_json["fallback"], "turn_based");
+        assert_eq!(unconf_json["supported_providers"], json!(["openai", "gemini"]));
+        assert!(!unconf_json["error"].as_str().unwrap_or("").is_empty());
+
+        // 3. Invalid provider -> 400 BAD_REQUEST with fallback metadata
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "provider": "unsupported" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Configure Gemini fallback key -> realtime_providers detects ["gemini"] and returns WS session
+        let gemini_fb_env = rt.cfg.providers.gemini.api_key_env.clone();
+        rt.secrets
+            .set_secret(&gemini_fb_env, "AIzaSyTestRealtimeGeminiKey9999", "provider", "test")
+            .unwrap();
+        let status_gemini = compute_voice_status(&rt);
+        assert_eq!(status_gemini.realtime_providers, vec!["gemini"]);
+
+        let gem_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "provider": "auto", "voice": "Kore" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gem_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gem_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let gem_bytes = gem_resp.into_body().collect().await.unwrap().to_bytes();
+        let gem_session: RealtimeSessionResponse = serde_json::from_slice(&gem_bytes).unwrap();
+        assert_eq!(gem_session.provider, "gemini");
+        assert_eq!(gem_session.transport, "websocket");
+        assert_eq!(gem_session.model, DEFAULT_GEMINI_LIVE_MODEL);
+        assert_eq!(gem_session.voice, "Kore");
+        assert!(gem_session
+            .ws_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("wss://"));
+        assert_eq!(
+            gem_session.api_key_ephemeral_token_or_ws_auth.as_deref(),
+            Some("AIzaSyTestRealtimeGeminiKey9999")
+        );
+        assert_eq!(gem_session.tools.len(), ALLOWED_REALTIME_VOICE_TOOLS.len());
+        assert!(!gem_session.instructions.is_empty());
+
+        // 5. Configure OpenAI fallback key too -> realtime_providers detects ["openai", "gemini"]
+        let openai_fb_env = rt.cfg.providers.openai_compat.api_key_env.clone();
+        rt.secrets
+            .set_secret(&openai_fb_env, "sk-test-realtime-openai-1234", "provider", "test")
+            .unwrap();
+        let status_both = compute_voice_status(&rt);
+        assert_eq!(status_both.realtime_providers, vec!["openai", "gemini"]);
+
+        crate::redact::set_runtime_secrets(Vec::new());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::params;
 
 impl Database {
     pub fn insert_event(&self, event: &BusEvent) -> Result<()> {

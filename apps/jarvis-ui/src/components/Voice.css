@@ -107,6 +107,24 @@
   background: var(--warn-tint);
 }
 
+.voice-overlay.voice-phase-rt-listening,
+.voice-overlay.voice-phase-rt-connected {
+  border-color: var(--accent-border);
+}
+
+.voice-overlay.voice-phase-rt-speaking {
+  border-color: var(--ok-border);
+}
+
+.voice-overlay.voice-phase-rt-tool_running,
+.voice-overlay.voice-phase-rt-connecting {
+  border-color: var(--accent-border-strong);
+}
+
+.voice-overlay.voice-phase-rt-error {
+  border-color: var(--err-border);
+}
+
 .voice-overlay-top {
   display: flex;
   align-items: center;
@@ -237,6 +255,215 @@
 .voice-phase-pill.phase-waiting_approval .voice-phase-dot {
   background: var(--warn);
   animation: voice-pulse-dot 0.95s ease-in-out infinite;
+}
+
+/* Live Realtime Phase Pills & Status Dots */
+.voice-phase-pill.phase-rt-connecting,
+.voice-phase-pill.phase-rt-tool_running {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.voice-phase-pill.phase-rt-listening,
+.voice-phase-pill.phase-rt-connected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.voice-phase-pill.phase-rt-speaking {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.voice-phase-pill.phase-rt-error {
+  border-color: var(--err-border);
+  background: var(--err-soft);
+  color: var(--err-text);
+}
+
+.voice-phase-pill.phase-rt-connecting .voice-phase-dot,
+.voice-phase-pill.phase-rt-tool_running .voice-phase-dot {
+  background: var(--accent);
+  animation: voice-pulse-dot 0.85s ease-in-out infinite;
+}
+
+.voice-phase-pill.phase-rt-listening .voice-phase-dot,
+.voice-phase-pill.phase-rt-connected .voice-phase-dot {
+  background: var(--ok);
+  animation: voice-pulse-dot 1.25s ease-in-out infinite;
+}
+
+.voice-phase-pill.phase-rt-speaking .voice-phase-dot {
+  background: var(--ok);
+  animation: voice-pulse-dot 0.95s ease-in-out infinite;
+}
+
+.voice-phase-pill.phase-rt-error .voice-phase-dot {
+  background: var(--danger);
+}
+
+/* Turn-Based | Live Realtime Segmented Mode Toggle */
+.voice-mode-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.voice-mode-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.voice-mode-seg-btn:hover:not(.is-active) {
+  color: var(--text-0);
+  background: var(--bg-hover);
+}
+
+.voice-mode-seg-btn.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+  box-shadow: var(--shadow-sm);
+}
+
+.voice-mode-seg-btn.is-realtime.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.voice-mode-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-2);
+  flex-shrink: 0;
+}
+
+.voice-mode-seg-btn.is-realtime.is-active .voice-mode-live-dot {
+  background: var(--ok);
+  animation: voice-pulse-dot 1.2s ease-in-out infinite;
+}
+
+/* Live Tool-Execution Badge */
+.voice-tool-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.voice-tool-badge.is-done {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.voice-tool-badge.is-error {
+  border-color: var(--err-border);
+  background: var(--err-soft);
+  color: var(--err-text);
+}
+
+.voice-tool-spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
+}
+
+/* Transcript Role Tag */
+.voice-transcript-role {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.voice-transcript-role.is-user {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+}
+
+.voice-transcript-role.is-assistant {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  border: 1px solid var(--ok-border);
+}
+
+/* Non-intrusive Fallback Banner (Live Realtime -> Turn-Based) */
+.voice-fallback-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 11.5px;
+}
+
+.voice-fallback-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.voice-fallback-dismiss {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--warn-border);
+  background: transparent;
+  color: var(--warn-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.voice-fallback-dismiss:hover {
+  background: var(--bg-hover);
 }
 
 /* STT Backend Pill */
@@ -732,6 +959,7 @@
 @media (prefers-reduced-motion: reduce) {
   .voice-speak-eq-bar,
   .voice-phase-dot,
+  .voice-mode-live-dot,
   .voice-waveform-bar,
   .voice-spinner {
     animation: none !important;

@@ -196,7 +196,7 @@ export const MissionBudgetMeter: React.FC<MissionBudgetMeterProps> = ({
         title={gauges.map((g) => `${g.label}: ${g.usedText}/${g.limitText}`).join(" · ")}
       >
         <div className="sf-budget-compact-meta">
-          <span>
+          <span className="sf-budget-compact-summary truncate">
             {formatCompactNumber(usage.total_tokens)} tok · {usage.tool_calls} tools ·{" "}
             {formatElapsedSecs(usage.elapsed_active_ms)}
           </span>

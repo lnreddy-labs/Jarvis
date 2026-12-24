@@ -1,51 +1,294 @@
 # Jarvis Architecture
 
-## Design Principles
+Jarvis is a local-first personal AI Chief of Staff and multi-session control plane. This document describes the current **Phases 1–5 + Phase 3B** architecture across `jarvisd`, `jarvis-core`, `sidecars/copilot-bridge`, and `apps/jarvis-ui`.
 
-1. **Thin Multi-Session Control Plane (`jarvisd`) over a Pluggable `AgentHarness`**:
-   - Instead of maintaining a bespoke manual tool-calling loop, `jarvisd` acts as a durable multi-session control plane that maps each conversation thread to a persistent harness session (`threads.harness_session_id`), working directory (`working_directory`), permission mode (`ask` | `autopilot`), per-thread MCP server selection (`enabled_mcp_servers`), and model override.
-   - `AgentHarness` (`crates/jarvisd/src/harness/mod.rs`) defines the pluggable runtime contract (`send_turn`, `respond_permission`, `respond_user_input`, `cancel_session`, `delete_session`, `list_builtin_tools`).
-   - `CopilotSdkHarness` (`crates/jarvisd/src/harness/copilot.rs`) is the first implementation, communicating with `sidecars/copilot-bridge` (`@github/copilot-sdk`) over persistent newline-delimited JSON-RPC 2.0 on stdio. This gives every session native built-in tools (`powershell`, `view`, `create`, `edit`, `glob`, `grep`, `web_fetch`, `task`, `skill`), infinite resumable sessions, BYOK model routing (e.g. Gemini OpenAI-compat), and native MCP server pass-through (e.g. Playwright).
-   - Non-harness direct LLM providers (`gemini`, `openai_compat`, `[providers.custom.*]`) remain supported via `ProviderRegistry` for live switching.
-2. **Daemon-First, UI-Thin**: `jarvisd` is the single source of truth. `jarvis-ui` (Tauri v2 + React) is a thin client over `http://127.0.0.1:4789` (REST + WebSocket). Turns execute asynchronously in background tasks so the UI stays responsive for live streaming deltas, approvals, clarifications, and cancellation.
-3. **Single-Binary Durability (SQLite WAL + In-Process Bus)**: `jarvisd` pairs a `tokio::sync::broadcast` event bus with a durable SQLite WAL `events` table for auditability, plus `publish_ephemeral(...)` for high-frequency streaming events (`message_delta`, `reasoning_delta`) without hammering SQLite. All state (threads, messages, runs, approvals, clarifications, traces, memory) lives in one portable `.db` file.
-4. **Interactive Human-in-the-Loop Gates**:
-   - **Real Permission Approvals**: In `ask` mode, Copilot SDK `onPermissionRequest` pauses the live turn, persists an `ApprovalRecord` in SQLite, notifies `/ws` (`approval_requested`), and resumes seamlessly when `POST /api/approvals/:id/decide` relays `permission.respond`.
-   - **Real Clarifications**: Copilot SDK `onUserInputRequest` pauses the turn, persists a `ClarificationRecord` (`WaitingInput`), notifies `/ws` (`clarification_requested`), and resumes via `POST /api/clarifications/:id/answer` -> `user_input.respond` (with optional persistent memory save).
+---
 
-## Workspace Layout
+## Core Design Principles
 
-- `crates/jarvis-core`: Shared domain models, `AGENT.md` parser, `jarvis.toml` config, event types (`EventKind`, `BusEvent`), API DTOs (`ThreadRecord`, `ClarificationRecord`, `HarnessStatusResponse`, `UpdateThreadRequest`), and trust policy evaluator.
-- `crates/jarvisd`: Headless daemon binary (CLI mode + Windows Service SCM integration), SQLite storage + additive migrations, `AgentHarness` + `CopilotSdkHarness`, event bus (durable + ephemeral streaming), cron/interval/event scheduler, fallback direct model providers, and Axum REST/WebSocket API.
-- `sidecars/copilot-bridge`: Persistent Node/TypeScript JSON-RPC 2.0 stdio worker wrapping `@github/copilot-sdk` with resumable sessions, BYOK providers, native MCP pass-through, streaming events, and interactive permission/user-input RPC callbacks.
-- `apps/jarvis-ui`: Tauri v2 + React + TypeScript thread-first multi-session desktop/web control plane with per-session workspace controls, live streaming output, inline approval/clarification cards, Agent Studio, Memory, Integrations, and Traces.
-- `agents/`: Declarative per-agent directories containing `AGENT.md` runbooks.
-- `scripts/`: Windows PowerShell scripts for development and Windows Service installation.
+1. **Daemon-First, UI-Thin Control Plane (`jarvisd` on `127.0.0.1:4789`)**:
+   - `jarvisd` is the single source of truth for all state, policy enforcement, scheduling, missions, voice bridging, and remote relays.
+   - `apps/jarvis-ui` (Tauri v2 + React + TypeScript) is a thin 6-surface client communicating over REST + `/ws` (plus `/ws/browser/:id` for embedded CDP browser streaming).
+2. **Pluggable `AgentHarness` over Persistent Sessions**:
+   - `AgentHarness` (`crates/jarvisd/src/harness/mod.rs`) defines the execution runtime contract (`send_turn`, `respond_permission`, `respond_user_input`, `cancel_session`, `delete_session`, `list_builtin_tools`).
+   - `CopilotSdkHarness` (`crates/jarvisd/src/harness/copilot.rs`) speaks newline-delimited JSON-RPC 2.0 over stdio to `sidecars/copilot-bridge` (`@github/copilot-sdk`), enabling persistent resumable sessions (`threads.harness_session_id`), native tools (`powershell`, `view`, `create`, `edit`, `glob`, `grep`, `web_fetch`, `task`, `skill`), native MCP pass-through, BYOK or native GitHub Copilot auth, and live `onPermissionRequest` / `onUserInputRequest` callbacks.
+   - Direct non-harness LLM providers (`gemini`, `openai_compat`, `[providers.custom.*]`) remain supported via `ProviderRegistry` and `execution/direct_loop.rs`.
+3. **Single-Binary Durability (SQLite WAL + Dual Event Bus)**:
+   - All durable records (threads, messages, missions, steps, deliverables, swarms, runs, approvals, clarifications, standing rules, idempotency records, traces, memory, usage, encrypted secrets) live in a single SQLite WAL database (`./data/jarvis.db`).
+   - `EventBus` pairs a `tokio::sync::broadcast` stream with durable SQLite `events` logging and high-frequency `publish_ephemeral(...)` deltas (`message_delta`, `reasoning_delta`) so token streaming never stalls disk I/O.
+4. **Encrypted Secrets Vault & Subprocess Isolation**:
+   - Secrets are encrypted at rest with AES-256-GCM using a 32-byte master key in Windows Credential Manager (fallback: DPAPI `./data/.jarvis_master.dpapi`).
+   - Sensitive `.env` entries are isolated inside `SecretStore` (never exported into `std::env`), and `scrub_subprocess_env = true` strips ambient secrets from child sidecars and MCP servers while supporting `${secret:NAME}` template interpolation in `data/mcp.json`.
 
-## API Surface (`jarvisd` on `127.0.0.1:4789`)
+---
+
+## 6-Layer Strictly Acyclic `jarvisd` Module Tree
+
+Dependencies flow strictly downward from Layer 6 to Layer 0 with zero circular imports between layers:
+
+```text
+Layer 6  API, Voice, Notifications & OS Integration
+         ├── api/ (health, settings, workforce, threads, missions, memory,
+         │         activity, relay, inbox, workspace, browser, ws)
+         ├── voice.rs          (STT, Neural TTS, Mission Briefing, Realtime Mission-Bridge)
+         ├── attachments.rs    (20 MiB thread attachment upload/download, path-safe IDs)
+         ├── notifications.rs  (Teams/Slack/Telegram routing, quiet hours, dedup)
+         └── windows_service.rs (Windows SCM `JarvisDaemon` lifecycle)
+                    │
+Layer 5  Control-Plane Tools & Background Scheduler
+         ├── app_tools/ (missions, workforce, threads, tasks, swarm, memory_kb, integrations)
+         └── scheduler/ (cron_interval, events, reminders, librarian, watch_folder)
+                    │
+Layer 4  Execution Loops & Mission Engine
+         ├── execution/ (harness_loop, direct_loop, approvals, ports)
+         └── missions/  (lifecycle, budget, idempotency, recovery, swarm)
+                    │
+Layer 3  Shared Runtime State & Coordination
+         └── state.rs   (AgentRuntime, CancelReason, concurrency permits, wakeups, live RwLocks)
+             (re-exported via runtime.rs)
+                    │
+Layer 2  Unified Autonomy & Policy Engine
+         └── policy/    (engine, control_plane, standing_rules, relay)
+                    │
+Layer 1  Unified Workforce & Capability Resolution
+         └── workforce/ (archetypes, builder, registry, spec)
+                    │
+Layer 0  Storage, Bus, Secrets, Wiki, Harness & Providers
+         ├── db/        (migrations, threads, runs, missions, swarms, approvals,
+         │               standing_rules, tasks, memory, events, usage, secrets)
+         ├── bus.rs · secrets.rs · redact.rs · mcp_store.rs · wiki.rs
+         └── harness/ · providers/ · browser.rs · teams_webhook.rs
+```
+
+---
+
+## Major Subsystems
+
+### 1. First-Class Missions, Deliverables & Hard Safety Envelope (`missions/`)
+
+- **Modes**: `single` (single specialist/thread execution) and `swarm` (multi-worker parallel execution with shared board, git worktrees, diff review, and merge).
+- **State Machine (`MissionStatus`)**:
+  - Active: `queued` → `running` ⇄ `waiting_approval` / `waiting_input`
+  - Resumable Pauses: `paused_budget` (after raising budget), `interrupted` (after daemon restart)
+  - Terminal: `completed`, `failed`, `canceled`
+- **Deliverables (`MissionDeliverable`)**: Typed artifacts attached to a Mission (markdown, files, reports) with one-click **Save to Wiki** (`POST /api/deliverables/:id/save-to-wiki`). Existing chat threads can be promoted directly via `POST /api/threads/:id/promote-mission`.
+- **Hard Safety Envelope**:
+  1. **Idempotency Keys (`missions/idempotency.rs`)**: SHA-256 request-hash deduplication backed by SQLite `idempotency_records` (TTL `guardrails.idempotency_ttl_secs`, default `86400`s) via `Idempotency-Key` header or request payload.
+  2. **Concurrency Caps with Permit Parking (`state.rs`, `execution/`)**: Global `max_concurrent_runs` (default `6`) and per-mission `max_concurrent_workers_per_mission` (default `3`). When a run pauses for an approval or clarification, its execution permit is parked/released so blocked runs cannot starve other active work.
+  3. **Two-Stage Hard Budget Watchdog (`missions/budget.rs`)**:
+     - *Stage 1 (Pre-flight)*: Validates budget headroom before starting or resuming runs/workers.
+     - *Stage 2 (Live Watchdog)*: Tracks cumulative `max_tokens`, `max_tool_calls`, **active-only** `max_wall_clock_secs` (pauses the clock during `waiting_approval`, `waiting_input`, `paused_budget`, and `interrupted`), `max_workers`, and optional `max_ai_credits` / `max_premium_requests`.
+     - Emits a one-shot `MissionBudgetWarning` at `warn_threshold_pct` (default `80%`) and automatically cancels active runs with `CancelReason::BudgetExceeded` and transitions the Mission to `paused_budget` upon hard breach. Users can raise the budget live (`PATCH /api/missions/:id/budget`) and resume (`POST /api/missions/:id/resume`).
+     - Live-configurable presets in `[guardrails.budget_presets.*]`: `quick` (150k tokens / 20 tools / 300s / 1 worker), `standard` (500k / 60 / 900s / 3 workers), `deep` (1.5M / 180 / 3600s / 4 workers).
+  4. **Boot Restart Recovery (`missions/recovery.rs`)**: On startup, `MissionService::recover_interrupted_on_boot()` transitions orphaned active missions/runs from a prior daemon process to `interrupted` and expires/dismisses zombie pending approvals and clarifications so no stale gate blocks recovery.
+
+### 2. Unified Autonomy Engine, Standing Rules & Remote Approval Relays (`policy/`, `api/relay.rs`)
+
+- **Autonomy Tiers (`AutonomyTier`)**: `Observe` (read-only / ask before mutations), `Recommend` *(global default)*, and `Execute`. Evaluated uniformly by `DefaultPolicyEngine` for both Copilot SDK `session.permission_request` RPCs and in-process `app_tools`.
+- **Standing Rules (`policy/standing_rules.rs`)**: Persistent allow/deny grants scoped by agent, action category, tool name, and resource glob pattern (with optional expiry), manageable live via `/api/rules`.
+- **Interactive Remote Approval Relays (Phase 3B)**:
+  - **Teams & Slack**: `NotificationRouter` mints single-use HMAC-SHA256 tokens (TTL `relay_token_ttl_secs`, default `3600`s) embedded in Teams Adaptive Card / Slack action URLs pointing at `public_callback_base_url`. `GET /api/relay/approvals/:token` renders an explicit confirmation page (immune to link-scanner prefetching) and `POST /api/relay/approvals/:token/confirm` consumes the nonce once and resumes the paused harness/tool gate.
+  - **Zero-Tunnel Telegram Outbound Long-Polling & Two-Way Bot Control**:
+    - `api::relay::spawn_telegram_poller` polls Telegram `getUpdates` (`allowed_updates: ["callback_query", "message"]`) outbound over HTTPS — requiring **zero public URL or inbound tunnel** (while `POST /api/relay/telegram/webhook` remains supported for webhook setups).
+    - Strict authorization check (`is_authorized_telegram_chat`) enforces `notifications.telegram_chat_id` on every callback and incoming message.
+    - Supports 1-tap inline **Approve / Reject** buttons on approval alerts, slash commands (`/start`, `/help`, `/brief`, `/status`, `/missions`, `/approvals`, `/mission <goal>`, `/swarm <goal>`, `/cancel <id_prefix>`, `/resume <id_prefix>`), and plain-text chat routed asynchronously to a persistent `"Telegram · Jarvis"` thread so the poller remains unblocked to receive approval clicks during active turns.
+
+### 3. Unified Workforce & Personal Knowledge Base (`workforce/`, `wiki.rs`)
+
+- **`EffectiveCapabilitySpec` (`workforce/spec.rs`)**: Resolves effective autonomy tier, filesystem/network/execution scopes, allowed MCP servers, app tool allowlists, and memory scopes for persistent specialists and ephemeral swarm workers. Ephemeral workers monotonically narrow privileges and never inherit `jarvis`'s full control-plane write tools.
+- **Starter Archetypes (`workforce/archetypes.rs`)**: Built-in `engineer`, `researcher`, `sentinel`, `analyst`, and `custom` templates exposed via `GET /api/workforce/templates`.
+- **Guided Specialist Lifecycle (`workforce/builder.rs`)**: **Draft → Dry-Run → Activate** (`POST /api/workforce/specialists/draft`, `.../dry-run`, `.../activate`) with anti-sprawl similarity checks against existing specialists before writing new `agents/<id>/AGENT.md` definitions.
+- **Layer 3 Playbooks & LLM Wiki (`wiki.rs`)**:
+  - `./data/knowledge/raw/` stores ingested raw artifacts; `./data/knowledge/wiki/` stores compiled Markdown pages; `./data/knowledge/wiki/playbooks/<agent-id>.md` stores specialist playbooks (automatically injected into non-`jarvis` specialist prompts, capped at 2,000 chars).
+  - `scheduler/librarian.rs` runs a nightly Wiki Librarian sweep (configurable hour via `[memory] librarian_hour_local = 2`).
+
+### 4. 6-Surface Desktop IA (`apps/jarvis-ui`)
+
+| Surface | Responsibility |
+| --- | --- |
+| **Home** | Today Briefing, Home Voice Dock, Active Missions, Recent Deliverables |
+| **Chat** | Multi-session threads, live streaming deltas, inline approvals/clarifications, Workspace Explorer/Git Diff, Embedded CDP Browser, Promote-to-Mission |
+| **Missions** | Master-detail Mission tracker, Budget Meters, approval/budget/interrupted recovery banners, Steps/Timeline, Swarm worker board/diff/merge, Deliverables gallery & Save-to-Wiki |
+| **Workforce** | Specialists roster, Starter Archetypes, 3-step Guided Specialist Drawer, Automations |
+| **Activity** | Approvals & Clarifications queue, Policy Decisions audit timeline, Traces, Subagents, Usage & Quota |
+| **Settings** | Models/Providers, Encrypted Secrets Vault, MCP Servers, Autonomy & Standing Rules, Guardrails & Budget Presets, Voice, Remote Approval Relays, Desktop Autostart & Theme |
+
+Desktop shell (`apps/jarvis-ui/src-tauri/src/main.rs`) provides:
+- Global Win32 hotkey (`Alt+Space`, fallback `Ctrl+Shift+Space`) emitting `jarvis:quick-command`.
+- System tray (`Quick Command`, `Today Briefing`, `Open Jarvis`, `Quit Jarvis`) with minimize-to-tray on window close.
+- Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` autostart management and automatic release-mode `jarvisd.exe run` spawn when port `4789` is idle.
+
+### 5. Voice & Live Realtime Voice Mission-Bridge (`voice.rs`)
+
+- **STT (`POST /api/voice/transcribe`, 15 MB decoded audio cap)**: `auto` cascade (`azure_openai` → `local_whisper` → `openai` → `gemini` → `custom_openai` → `browser`) using purpose-named Voice keys (`VOICE_*_API_KEY`).
+- **Dual-mode Chunked TTS (`POST /api/voice/speak`, 4,096 char chunk cap)**: Cloud Neural TTS (9 voices: `alloy`, `ash`, `coral`, `echo`, `fable`, `nova`, `onyx`, `sage`, `shimmer`) with clean `503` `{ fallback: "browser" }` degradation to Browser Web Speech.
+- **Spoken Mission Briefings (`GET /api/voice/mission-briefing`)**: Concise spoken status of active missions, budget pauses, and pending approvals.
+- **Live Full-Duplex Realtime Voice (`POST /api/voice/realtime/session` + `POST /api/voice/realtime/tool-call`)**:
+  - Brokers ephemeral **OpenAI Realtime WebRTC** or **Gemini Live WebSocket** sessions configured with Jarvis's Chief-of-Staff instructions and JSON schemas for the **7 strictly allowlisted Mission & Gate tools**: `mission_briefing`, `create_mission`, `list_missions`, `resume_mission`, `cancel_mission`, `list_pending_approvals`, `decide_approval`.
+  - Any non-allowlisted tool (such as shell or filesystem tools) is hard-rejected with `403 Forbidden`, and gate-mutating calls still pass through `evaluate_control_plane_gate`.
+
+### 6. Windows Dev DX & Packaging
+
+- **`.cargo/config.toml`**: Pins `linker = "rust-lld"` on `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` for fast parallel linking and immunity from `coreutils\link.exe` PATH shadowing; tunes `[profile.dev]` (`debug = "line-tables-only"`, `codegen-units = 256`) and disables debuginfo on third-party crates.
+- **`scripts/dev.ps1` & `scripts/build-installer.ps1`**: Auto-import Visual Studio `vcvars64.bat` (`Import-MsvcBuildEnv`) so `LIB`/`INCLUDE`/Windows SDK paths and `cl.exe` (for native C crates such as `ring`/`libsqlite3-sys`) are always present.
+- **`scripts/install-windows-service.ps1` & `scripts/uninstall-windows-service.ps1`**: Register/remove `JarvisDaemon` (`jarvisd.exe service --config "<abs>\jarvis.toml"`) under the current Windows user account (for Credential Manager/DPAPI vault access) with `sc.exe failure` + `failureflag` restart recovery.
+
+---
+
+## Complete REST & WebSocket API Reference (`127.0.0.1:4789`)
+
+All `/api/*` and `/ws` routes honor optional `Authorization: Bearer <JARVIS_API_TOKEN>` (or `X-Jarvis-Token` / `?token=`) when `JARVIS_API_TOKEN` is configured, except `/api/health`, CORS `OPTIONS`, `/api/inbox/*` (validated via `X-Jarvis-Inbox-Secret`), and `/api/relay/approvals/*` + `/api/relay/telegram/webhook` (validated via HMAC-SHA256 + single-use DB nonces / authorized Telegram chat ID).
+
+### Health & Harness
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/health` | Daemon health, active provider, and uptime |
 | `GET` | `/api/harness/status` | Active harness name, capabilities, built-in tools, and default working directory |
-| `GET` | `/api/providers` | List configured providers & models (`?refresh=true` for live discovery) |
+
+### Settings, Providers, Secrets, MCP & Standing Rules
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET`, `PATCH` | `/api/settings` | Read or hot-update daemon, guardrails/budget presets, autonomy, notifications/relay, scheduler, memory, security, and voice settings |
+| `GET` | `/api/secrets` | List secret vault metadata (names & presence, never plaintext values) |
+| `POST` | `/api/secrets/import-dotenv` | Migrate sensitive keys from `.env` into the encrypted vault |
+| `PUT`, `DELETE` | `/api/secrets/:name` | Upsert or delete an encrypted secret in the vault |
+| `GET`, `POST` | `/api/copilot/auth-status` | Check native GitHub Copilot CLI / SDK authentication status |
+| `GET` | `/api/providers` | List configured providers & models (`?refresh=true` for live model discovery) |
 | `POST` | `/api/providers/select` | Switch active provider/model live without restarting |
-| `GET` | `/api/agents` | List loaded `AGENT.md` definitions & status |
-| `POST` | `/api/agents/:id/trigger` | Manually trigger an agent run (returns `RunRecord` immediately) |
-| `GET` | `/api/threads` | List session threads (with working dir, permission mode, MCPs, harness session ID) |
-| `POST` | `/api/threads` | Create a new session thread with optional workspace config |
-| `PATCH` | `/api/threads/:id` | Update thread title, working directory, permission mode, enabled MCPs, or model |
-| `DELETE` | `/api/threads/:id` | Cancel active runs, delete thread, and clean up harness session |
-| `GET` | `/api/threads/:id/messages` | Fetch threaded transcript (user, assistant, and tool steps) |
-| `POST` | `/api/threads/:id/messages` | Append user message (with optional `dry_run` / `attachments`) and spawn async run |
-| `POST` | `/api/threads/:id/cancel` | Abort active runs and cancel the live harness session |
+| `GET` | `/api/integrations` | List configured MCP integrations & health metadata |
+| `GET`, `POST` | `/api/mcp` | List or create an MCP server entry in `data/mcp.json` |
+| `GET`, `PUT` | `/api/mcp/config` | Read or replace raw `mcp.json` configuration |
+| `PATCH`, `PUT`, `DELETE` | `/api/mcp/:id` | Toggle, update, or remove an MCP server |
+| `POST` | `/api/mcp/:id/check` | Run a connectivity/preflight check for an MCP server |
+| `GET`, `POST` | `/api/rules` | List or create persistent Autonomy Standing Rules |
+| `PATCH`, `DELETE` | `/api/rules/:id` | Update or revoke a Standing Rule |
+
+### Workforce & Automations
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/agents` | List loaded `AGENT.md` specialists & summaries |
+| `POST` | `/api/agents/generate` | Generate a specialist `AGENT.md` definition from a prompt |
+| `PUT`, `DELETE` | `/api/agents/:id` | Save or delete a specialist `AGENT.md` definition |
+| `GET` | `/api/agents/:id/raw` | Read raw `AGENT.md` frontmatter + instructions |
+| `POST` | `/api/agents/:id/trigger` | Manually trigger an agent run |
+| `PATCH` | `/api/agents/:id/autonomy` | Update a specialist's autonomy tier |
+| `GET` | `/api/workforce/templates` | List built-in starter archetypes (`engineer`, `researcher`, `sentinel`, `analyst`, `custom`) |
+| `POST` | `/api/workforce/specialists/draft` | Draft a new specialist with anti-sprawl similarity check |
+| `POST` | `/api/workforce/specialists/:id/dry-run` | Execute a dry-run validation of a drafted specialist |
+| `POST` | `/api/workforce/specialists/:id/activate` | Activate a validated specialist into the live workforce |
+| `GET`, `POST` | `/api/automations` | List or create scheduled/event/watch-folder automations |
+| `GET`, `PUT`, `DELETE` | `/api/automations/:id` | Inspect, update, or delete an automation |
+| `PATCH` | `/api/automations/:id/toggle` | Enable or pause an automation |
+| `POST` | `/api/automations/:id/archive` | Archive an automation on disk |
+| `GET` | `/api/automations/:id/events` | Fetch recent events emitted/handled by an automation |
+
+### Threads, Chat & Attachments
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET`, `POST` | `/api/threads` | List or create persistent session threads |
+| `PATCH`, `DELETE` | `/api/threads/:id` | Update thread metadata/workspace/MCPs/model or delete thread & harness session |
+| `GET`, `POST` | `/api/threads/:id/messages` | Read transcript or post a user message (spawns async run) |
+| `GET` | `/api/threads/:id/usage` | Fetch token/cost usage summary for a thread |
+| `POST` | `/api/threads/:id/cancel` | Cancel active runs and abort the live harness session |
+| `POST` | `/api/threads/:id/promote-mission` | Promote a chat thread into a tracked `single` or `swarm` Mission |
+| `POST` | `/api/threads/:id/attachments` | Upload an attachment (up to 20 MiB decoded) to a thread |
+| `GET` | `/api/attachments/:thread_id/:attachment_id` | Download a stored thread attachment |
+
+### Missions, Deliverables & Swarms
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET`, `POST` | `/api/missions` | List missions or create a `single`/`swarm` Mission (supports `Idempotency-Key`) |
+| `GET`, `PATCH`, `DELETE` | `/api/missions/:id` | Fetch full `MissionDetailResponse`, update metadata, or delete a mission |
+| `POST` | `/api/missions/:id/resume` | Resume a `queued`, `paused_budget`, or `interrupted` mission |
+| `POST` | `/api/missions/:id/cancel` | Cancel an active mission and its runs/workers |
+| `POST` | `/api/missions/:id/fail` | Explicitly mark a mission as failed |
+| `POST` | `/api/missions/:id/complete` | Explicitly complete a mission with summary |
+| `PATCH` | `/api/missions/:id/budget` | Raise or adjust a mission's hard budget live |
+| `GET` | `/api/missions/:id/events` | Fetch ordered mission timeline events |
+| `GET`, `POST` | `/api/missions/:id/deliverables` | List or attach deliverables to a mission |
+| `PATCH`, `DELETE` | `/api/missions/:id/deliverables/:deliverable_id` | Update or remove a mission deliverable |
+| `GET` | `/api/deliverables` | List recent deliverables across all missions |
+| `DELETE` | `/api/deliverables/:id` | Delete a deliverable by ID |
+| `POST` | `/api/deliverables/:id/save-to-wiki` | Save a deliverable into the Personal Knowledge Base (`wiki/`) |
+| `GET`, `POST` | `/api/swarms` | List or create a multi-worker swarm |
+| `GET`, `PATCH`, `DELETE` | `/api/swarms/:id` | Inspect, update status, or delete a swarm |
+| `POST` | `/api/swarms/:id/stop` | Stop all active workers in a swarm |
+| `POST` | `/api/swarms/:id/workers` | Spawn an additional worker in a swarm |
+| `POST` | `/api/swarms/:id/workers/:worker_id/stop` | Stop a specific swarm worker |
+| `POST` | `/api/swarms/:id/workers/:worker_id/retry` | Retry a failed/stopped swarm worker |
+| `GET` | `/api/swarms/:id/workers/:worker_id/diff` | Inspect git diff of a worker's isolated worktree |
+| `POST` | `/api/swarms/:id/workers/:worker_id/merge` | Merge a worker's git worktree changes into the target workspace |
+| `PATCH` | `/api/swarms/:id/workers/:worker_id/model` | Switch a worker's model |
+| `POST` | `/api/swarms/:id/messages` | Post a message onto the swarm coordination board |
+
+### Memory & Personal Knowledge Base (LLM Wiki)
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET`, `POST` | `/api/memory` | List or save persistent key/value agent memories |
+| `POST` | `/api/memory/search` | Search persistent memories |
+| `DELETE` | `/api/memory/:id` | Delete a memory entry |
+| `GET` | `/api/kb/overview` | Overview of `raw/`, `wiki/`, and `wiki/playbooks/` pages |
+| `GET`, `PUT`, `DELETE` | `/api/kb/page` | Read, write, or delete a Knowledge Base page |
+| `POST` | `/api/kb/raw` | Ingest a raw source artifact into `raw/` |
+| `POST` | `/api/kb/search` | Full-text search across the Knowledge Base |
+| `POST` | `/api/kb/lint` | Audit broken links, orphans, and uncompiled `raw/` sources |
+| `POST` | `/api/kb/query` | Query compiled wiki pages with structured context |
+| `POST` | `/api/kb/rebuild-index` | Rebuild the Wiki index |
+| `POST` | `/api/kb/capture` | Capture content directly into the Wiki |
+| `POST` | `/api/kb/librarian/run` | Manually trigger the Wiki Librarian to compile uncompiled `raw/` sources |
+
+### Activity, Today, Tasks, Approvals, Remote Relays, Traces & Runs
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/today` | Fetch the Home Today Briefing snapshot |
+| `POST` | `/api/today/briefing` | Trigger a fresh AI Today Briefing generation |
+| `GET`, `POST` | `/api/tasks` | List or create tracked tasks |
+| `PATCH`, `DELETE` | `/api/tasks/:id` | Update or delete a task |
 | `GET` | `/api/approvals` | List pending (`?pending_only=true`) or historical permission approvals |
-| `POST` | `/api/approvals/:id/decide` | Approve or reject a paused permission gate (resumes live harness session) |
+| `POST` | `/api/approvals/:id/decide` | Approve or reject a paused permission gate (optionally creating a Standing Rule) |
+| `GET` | `/api/relay/approvals/:token` | Render signed single-use remote approval confirmation page (Teams/Slack) |
+| `POST` | `/api/relay/approvals/:token/confirm` | Consume single-use relay token and execute Approve/Reject decision |
+| `POST` | `/api/relay/telegram/webhook` | Optional Telegram Bot webhook endpoint (alternative to outbound long-polling) |
+| `POST` | `/api/relay/test` | Send a live test card/message to configured Teams/Slack/Telegram relays |
 | `GET` | `/api/clarifications` | List pending (`?pending_only=true`) or historical clarifications |
-| `POST` | `/api/clarifications/:id/answer` | Answer or dismiss a paused clarification (optionally saving to memory) |
-| `GET` | `/api/mcp` | List configured MCP servers (e.g. Playwright) |
-| `PATCH` | `/api/mcp/:id` | Toggle an MCP server globally |
-| `GET` | `/api/events` | Fetch recent durable event log entries |
-| `GET` | `/api/runs` | Fetch recent execution runs & statuses |
-| `POST` | `/api/runs/:id/cancel` | Cancel a specific run and its harness session |
-| `WS` | `/ws` | Real-time stream of deltas (`message_delta`, `reasoning_delta`), tool activity, approvals, clarifications, and run lifecycle events |
+| `POST` | `/api/clarifications/:id/answer` | Answer or dismiss a paused clarification (with optional memory save) |
+| `GET` | `/api/traces` | List execution traces |
+| `POST` | `/api/traces/cleanup` | Clean up orphaned traces |
+| `GET` | `/api/a2a/tasks`, `/api/a2a/agents` | Inspect agent-to-agent delegation tasks and agent cards |
+| `GET` | `/api/metrics` | Runtime metrics snapshot |
+| `GET` | `/api/usage`, `/api/usage/summary`, `/api/usage/quota` | Global token usage summaries and provider quota status |
+| `GET` | `/api/events`, `/api/events/recipes` | Query durable event log and built-in automation event recipes |
+| `POST` | `/api/events/test` | Publish a synthetic test event onto the bus |
+| `GET` | `/api/runs` | List execution runs |
+| `POST` | `/api/runs/:id/replay`, `/api/runs/:id/cancel` | Replay or cancel a specific run |
+| `GET` | `/api/runs/:id/audit-bundle` | Export full audit bundle for a run |
+| `GET` | `/api/subagents`, `/api/subagents/:id` | List or inspect active/historical subagents |
+
+### Inbox, Workspace, Embedded Browser & Voice
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/inbox/:source` | Ingest external webhook events (e.g. Jira/GitHub/Power Automate; honors `X-Jarvis-Inbox-Secret`) |
+| `GET` | `/api/external-threads` | List external thread correlation mappings |
+| `GET` | `/api/workspace/tree`, `/api/workspace/file`, `/api/workspace/diff` | Browse workspace files and inspect git diffs |
+| `POST` | `/api/workspace/pick-folder` | Open native OS folder picker dialog |
+| `GET` | `/api/browser/status` | Inspect embedded CDP browser status |
+| `POST` | `/api/browser/start`, `/api/browser/stop` | Start or stop the embedded Chromium CDP browser |
+| `GET`, `POST` | `/api/browser/tabs` | List or open embedded browser tabs |
+| `POST` | `/api/browser/tabs/:id/activate` | Focus an embedded browser tab |
+| `DELETE` | `/api/browser/tabs/:id` | Close an embedded browser tab |
+| `WS` | `/ws/browser/:id` | Live CDP screencast & input WebSocket for a browser tab |
+| `GET` | `/api/voice/status` | Inspect available STT, Neural TTS, and Realtime Voice providers |
+| `POST` | `/api/voice/transcribe` | Transcribe base64 audio via active STT provider |
+| `POST` | `/api/voice/speak` | Synthesize chunked Neural TTS audio (returns `503` browser fallback when unconfigured) |
+| `GET` | `/api/voice/mission-briefing` | Generate a concise spoken Mission & Approval status briefing |
+| `POST` | `/api/voice/realtime/session` | Broker an ephemeral OpenAI Realtime WebRTC or Gemini Live WebSocket session |
+| `POST` | `/api/voice/realtime/tool-call` | Execute one of the 7 allowlisted Mission & Gate tools for Realtime Voice |
+| `WS` | `/ws` | Live event stream (`message_delta`, `reasoning_delta`, tool activity, approvals, clarifications, mission/budget/swarm lifecycle) |

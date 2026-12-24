@@ -1,4 +1,4 @@
-pub use jarvis_core::{builtin_archetype, builtin_archetypes, ArchetypeId, SpecialistArchetypeTemplate};
+pub use jarvis_core::{builtin_archetype, builtin_archetypes, ArchetypeId};
 use std::collections::BTreeSet;
 
 /// Control-plane read & memory tools available to persistent specialists by default.

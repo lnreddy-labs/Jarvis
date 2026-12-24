@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row};
 use super::usage::{attach_run_usage, attach_subagent_usage};
 
 impl Database {
@@ -447,6 +447,7 @@ impl Database {
 
     /// Startup crash recovery: mark orphaned `running` runs and subagents as failed/interrupted
     /// so single-flight scheduler locks and UI badges do not get stuck after a daemon restart.
+    #[allow(dead_code)]
     pub fn recover_orphaned_runs(&self) -> Result<usize> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("db mutex poisoned");

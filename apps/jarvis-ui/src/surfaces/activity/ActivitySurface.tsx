@@ -121,7 +121,7 @@ export const ActivitySurface: React.FC = () => {
         {subTab === "approvals" && (
           <div className="sf-scroll-page">
             {pendingClarifications.length > 0 && (
-              <section className="sf-card-block" style={{ marginBottom: 16 }}>
+              <section className="sf-card-block">
                 <div className="section-label">
                   PENDING CLARIFICATIONS ({pendingClarifications.length})
                 </div>
@@ -149,7 +149,7 @@ export const ActivitySurface: React.FC = () => {
             />
 
             {policyAuditEvents.length > 0 && (
-              <section className="sf-card-block" style={{ marginTop: 18 }}>
+              <section className="sf-card-block">
                 <div className="section-label">
                   RECENT POLICY DECISIONS ({policyAuditEvents.length})
                 </div>
@@ -160,21 +160,29 @@ export const ActivitySurface: React.FC = () => {
                         ? ev.decision
                         : ((ev.decision as { outcome?: string } | undefined)?.outcome ?? "allow");
                     return (
-                      <div key={ev.id ?? idx} className="sf-event-row">
+                      <div key={ev.id ?? idx} className="sf-event-row sf-policy-row">
                         <span
                           className={`sf-mini-tag ${
                             outcome === "deny"
                               ? "sf-tag-err"
                               : outcome === "require_approval"
                                 ? "sf-tag-warn"
-                                : ""
+                                : outcome === "allow"
+                                  ? "sf-tag-live"
+                                  : ""
                           }`}
                         >
                           {outcome}
                         </span>
-                        <span className="mono-id">{ev.tool_name}</span>
-                        <span className="muted">{ev.agent_id}</span>
-                        {ev.reason && <span className="muted truncate">· {ev.reason}</span>}
+                        <span className="mono-id sf-policy-tool truncate" title={ev.tool_name}>
+                          {ev.tool_name}
+                        </span>
+                        <span className="muted sf-policy-agent">{ev.agent_id}</span>
+                        {ev.reason && (
+                          <span className="muted sf-policy-reason truncate" title={ev.reason}>
+                            · {ev.reason}
+                          </span>
+                        )}
                       </div>
                     );
                   })}

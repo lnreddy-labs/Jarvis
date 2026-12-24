@@ -40,6 +40,7 @@ impl MissionService {
         Self { rt }
     }
 
+    #[allow(dead_code)]
     pub fn runtime(&self) -> &Arc<AgentRuntime> {
         &self.rt
     }
@@ -201,6 +202,7 @@ impl MissionService {
         self.rt.db.list_mission_events(mission_id, since_seq, limit)
     }
 
+    #[allow(dead_code)]
     pub fn add_mission_step(
         &self,
         mission_id: &str,

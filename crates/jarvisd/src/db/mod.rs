@@ -14,6 +14,7 @@ pub mod usage;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
 pub use missions::{
     DeliverableListFilter, IdempotencyRecord, MissionListFilter, MissionRecoveryReport,
 };
@@ -38,7 +39,7 @@ use jarvis_core::{
     ThreadUsageRankItem, ThreadUsageResponse, UpdateMissionDeliverableRequest,
     UpdateStandingRuleRequest, UpdateTaskRequest, UpdateThreadRequest, UsageSummary,
 };
-use rusqlite::{Connection, Row};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};

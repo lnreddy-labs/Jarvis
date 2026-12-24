@@ -894,6 +894,7 @@ impl KnowledgeBase {
     }
 
     /// Create or update a specialist's Layer-3 playbook at `wiki/playbooks/<agent_id>.md`.
+    #[allow(dead_code)]
     pub fn upsert_playbook(
         &self,
         agent_id: &str,
@@ -921,6 +922,7 @@ impl KnowledgeBase {
     }
 
     /// List all Layer-3 specialist playbooks under `wiki/playbooks/`.
+    #[allow(dead_code)]
     pub fn list_playbooks(&self) -> Result<Vec<WikiPageSummary>> {
         let overview = self.overview()?;
         Ok(overview

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use tracing::{error, info, warn};
+use tracing::{error, warn};
 
 impl AgentRuntime {
     #[allow(clippy::too_many_arguments)]
@@ -118,6 +118,7 @@ impl AgentRuntime {
         .await;
     }
 
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_harness_run(
         self: &Arc<Self>,

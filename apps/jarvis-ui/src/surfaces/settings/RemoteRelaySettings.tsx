@@ -262,7 +262,7 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
           </label>
         </div>
 
-        <div className="settings-byok-actions" style={{ marginTop: 12 }}>
+        <div className="settings-byok-actions">
           <div className="settings-copilot-footnote">
             {relayEnabled && telegramReady && !hasPublicCallback
               ? "Telegram outbound Long-Polling active — 1-tap Approve / Reject works with zero public URL."
@@ -270,7 +270,7 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
                 ? "Configure Telegram Bot Token + Chat ID for zero-tunnel Long-Polling, or set a Public Callback Base URL for Teams / Slack."
                 : "Tokens are HMAC-SHA256 signed and stored only as SHA-256 hashes in SQLite."}
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="sf-relay-actions">
             <button
               type="button"
               className="settings-btn-secondary"
@@ -292,7 +292,7 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
       </div>
 
       {testError && (
-        <div className="secrets-feedback-banner is-warn" role="alert" style={{ marginTop: 10 }}>
+        <div className="secrets-feedback-banner is-warn sf-relay-banner" role="alert">
           <span>Relay test failed: {testError}</span>
           <button
             type="button"
@@ -307,13 +307,12 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
 
       {testResult && (
         <div
-          className={`secrets-feedback-banner ${
+          className={`secrets-feedback-banner sf-relay-result ${
             testResult.any_sent ? "is-ok" : "is-warn"
           }`}
           role="status"
-          style={{ marginTop: 10, flexDirection: "column", alignItems: "stretch", gap: 6 }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div className="sf-relay-result-head">
             <strong>
               {testResult.any_sent
                 ? "Test relay dispatched"
@@ -330,25 +329,23 @@ export const RemoteRelaySettings: React.FC<RemoteRelaySettingsProps> = ({
               ×
             </button>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 12 }}>
+          <div className="sf-relay-channel-list">
             {testResult.channels.map((ch) => (
-              <div key={ch.channel} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <div key={ch.channel} className="sf-relay-channel-row">
                 <span
                   className={`settings-status-dot ${
                     ch.sent ? "is-ok" : ch.configured ? "is-warn" : "is-muted"
                   }`}
                 />
-                <span style={{ textTransform: "capitalize", fontWeight: 600, minWidth: 68 }}>
-                  {ch.channel}
-                </span>
-                <span>{ch.detail}</span>
+                <span className="sf-relay-channel-name">{ch.channel}</span>
+                <span className="sf-relay-channel-detail">{ch.detail}</span>
               </div>
             ))}
           </div>
         </div>
       )}
 
-      <div className="settings-row" style={{ marginTop: 10 }}>
+      <div className="settings-row sf-relay-channels-top">
         <div className="settings-row-info">
           <div className="settings-row-title">Relay signing secret</div>
           <div className="settings-row-desc">

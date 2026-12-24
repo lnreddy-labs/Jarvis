@@ -404,14 +404,19 @@ export const MissionsSurface: React.FC = () => {
                         onClick={() => missionsActions.setSelectedMissionId(m.id)}
                       >
                         <div className="sf-list-card-top">
-                          <span className="sf-list-card-title truncate">{m.title}</span>
+                          <span className="sf-list-card-title truncate" title={m.title}>
+                            {m.title}
+                          </span>
                           <span className="sf-mini-tag">
                             {m.mode === "swarm" ? "Swarm" : "Single"}
                           </span>
                         </div>
                         <div className="sf-list-card-row">
                           <MissionStatusBadge status={m.status} />
-                          <span className="sf-list-card-meta">
+                          <span
+                            className="sf-list-card-meta truncate"
+                            title={m.owner_agent_id}
+                          >
                             {m.deliverable_count > 0
                               ? `${m.deliverable_count} deliv · `
                               : ""}
@@ -503,7 +508,7 @@ export const MissionsSurface: React.FC = () => {
                   {/* Budget-Paused Recovery Banner */}
                   {activeMission.status === "paused_budget" && (
                     <div className="sf-alert-banner sf-alert-warn" role="alert">
-                      <div>
+                      <div className="sf-banner-copy">
                         <strong>Budget cap reached</strong>
                         <p>
                           {activeMission.budget_breach
@@ -579,7 +584,7 @@ export const MissionsSurface: React.FC = () => {
                   {/* Interrupted Recovery Banner (daemon restart) */}
                   {activeMission.status === "interrupted" && (
                     <div className="sf-alert-banner sf-alert-warn" role="alert">
-                      <div>
+                      <div className="sf-banner-copy">
                         <strong>Mission interrupted by daemon restart</strong>
                         <p>
                           {activeMission.pause_reason ||
@@ -632,7 +637,7 @@ export const MissionsSurface: React.FC = () => {
                   {/* Live Safety Budget Strip */}
                   <div className="sf-budget-section">
                     <div className="sf-section-row">
-                      <span className="section-label" style={{ marginBottom: 0 }}>
+                      <span className="section-label">
                         SAFETY BUDGET ({activeMission.budget.profile || "custom"})
                       </span>
                       <button
@@ -821,7 +826,7 @@ export const MissionsSurface: React.FC = () => {
                                 <div key={step.id} className="sf-step-row">
                                   <div className="sf-step-main">
                                     <div className="sf-title-row">
-                                      <strong>{step.title}</strong>
+                                      <strong className="sf-step-title">{step.title}</strong>
                                       <MissionStatusBadge status={step.status} />
                                       <span className="sf-mini-tag">{step.step_kind}</span>
                                       {step.archetype && (
@@ -835,7 +840,12 @@ export const MissionsSurface: React.FC = () => {
                                       {step.summary && (
                                         <>
                                           <span>·</span>
-                                          <span>{step.summary}</span>
+                                          <span
+                                            className="sf-step-summary truncate"
+                                            title={step.summary}
+                                          >
+                                            {step.summary}
+                                          </span>
                                         </>
                                       )}
                                     </div>
@@ -866,8 +876,8 @@ export const MissionsSurface: React.FC = () => {
                               {activeDetail.events.slice(-20).reverse().map((ev) => (
                                 <div key={ev.id} className="sf-event-row">
                                   <span className="sf-mini-tag">{ev.kind}</span>
-                                  <span>{ev.summary}</span>
-                                  <span className="muted" style={{ marginLeft: "auto" }}>
+                                  <span className="sf-event-summary">{ev.summary}</span>
+                                  <span className="sf-event-time">
                                     {new Date(ev.created_at).toLocaleTimeString()}
                                   </span>
                                 </div>
@@ -899,7 +909,8 @@ export const MissionsSurface: React.FC = () => {
               <h3>Launch New Mission</h3>
               <button
                 type="button"
-                className="btn-ghost btn-xs"
+                className="sf-modal-close"
+                aria-label="Close"
                 onClick={() => setCreateOpen(false)}
               >
                 ×
@@ -978,7 +989,7 @@ export const MissionsSurface: React.FC = () => {
             </div>
 
             {newPreset === "custom" && (
-              <div className="sf-field-grid">
+              <div className="sf-field-grid-3">
                 <label className="sf-field">
                   <span>Max Tokens</span>
                   <input

@@ -170,6 +170,7 @@ pub enum ConcurrencyLane {
     Background,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConcurrencySnapshot {
     pub active_background: usize,
@@ -211,6 +212,7 @@ impl RunConcurrencyLimiter {
         self.notify.notify_waiters();
     }
 
+    #[allow(dead_code)]
     pub fn snapshot(&self) -> ConcurrencySnapshot {
         let st = self.state.lock().expect("concurrency limiter poisoned");
         ConcurrencySnapshot {
@@ -326,11 +328,13 @@ enum HeldSlot {
 /// and clarification waits (`01-mission-schema.md` §4.2).
 pub struct RunPermitGuard {
     limiter: Arc<RunConcurrencyLimiter>,
+    #[allow(dead_code)]
     lane: ConcurrencyLane,
     held_slot: Option<HeldSlot>,
 }
 
 impl RunPermitGuard {
+    #[allow(dead_code)]
     pub fn is_held(&self) -> bool {
         self.held_slot.is_some()
     }
@@ -343,6 +347,7 @@ impl RunPermitGuard {
     }
 
     /// Re-acquire a compute slot before resuming harness execution after a human gate resolves.
+    #[allow(dead_code)]
     pub async fn resume(&mut self) {
         if self.held_slot.is_some() {
             return;
@@ -370,6 +375,7 @@ impl Drop for RunPermitGuard {
 pub enum BudgetSignal {
     ToolCallStarted {
         run_id: String,
+        #[allow(dead_code)]
         tool_name: String,
     },
     UsageRecorded {
@@ -382,6 +388,7 @@ pub enum BudgetSignal {
     RunPausedForHuman {
         run_id: String,
     },
+    #[allow(dead_code)]
     RunResumedFromHuman {
         run_id: String,
     },

@@ -6,6 +6,7 @@ use jarvis_core::{
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOrigin {
     Orchestrator,
@@ -22,6 +23,7 @@ pub enum WorkerOrigin {
 }
 
 /// Resolved 3-layer memory permissions for a single execution subject.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMemoryScope {
     /// KV scopes readable by this subject (e.g. `global`, `workspace`, `agent:<id>`, `mission:<id>`).
@@ -70,6 +72,7 @@ impl ResolvedMemoryScope {
 }
 
 /// Unified runtime capability envelope for Jarvis, persistent specialists, and ephemeral mission workers.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct EffectiveCapabilitySpec {
     pub origin: WorkerOrigin,
@@ -94,6 +97,7 @@ impl EffectiveCapabilitySpec {
         matches!(self.origin, WorkerOrigin::Orchestrator)
     }
 
+    #[allow(dead_code)]
     pub fn is_ephemeral_worker(&self) -> bool {
         matches!(self.origin, WorkerOrigin::EphemeralWorker { .. })
     }

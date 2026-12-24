@@ -85,12 +85,17 @@ export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
       <form className="sf-modal-card" onSubmit={(e) => void handleSubmit(e)}>
         <div className="sf-modal-head">
           <h3>Promote to Async Mission</h3>
-          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+          <button
+            type="button"
+            className="sf-modal-close"
+            aria-label="Close"
+            onClick={onClose}
+          >
             ×
           </button>
         </div>
 
-        <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
+        <p className="sf-modal-subtitle">
           Turns this conversation into a bounded, tracked Mission with safety budgets,
           deliverables, and crash recovery.
         </p>
@@ -101,6 +106,7 @@ export const PromoteToMissionModal: React.FC<PromoteToMissionModalProps> = ({
             className="sf-textarea"
             rows={3}
             required
+            placeholder="Describe the objective, expected deliverables, and any constraints…"
             value={goal}
             onChange={(e) => setGoal(e.target.value)}
           />

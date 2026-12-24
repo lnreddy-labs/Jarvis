@@ -7,10 +7,11 @@ mod watch_folder;
 #[cfg(test)]
 mod tests;
 
-pub use cron_interval::{
-    compute_backoff_secs, is_within_quiet_hours, parse_cron_schedule,
-};
+pub use cron_interval::parse_cron_schedule;
+#[cfg(test)]
+pub use cron_interval::{compute_backoff_secs, is_within_quiet_hours};
 pub use events::event_topic_matches;
+#[cfg(test)]
 pub use watch_folder::filename_matches_watch_patterns;
 
 use crate::missions::MissionService;

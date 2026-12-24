@@ -125,12 +125,23 @@ export const ChatSurface: React.FC = () => {
     <div className="sf-chat-wrap">
       {/* Contextual Mission Banner or 1-Click Promote Strip */}
       {selectedThread && (
-        <div className="sf-chat-mission-bar">
+        <div
+          className={`sf-chat-mission-bar ${
+            linkedMission &&
+            (linkedMission.status === "paused_budget" ||
+              linkedMission.status === "interrupted" ||
+              linkedMission.status === "waiting_approval")
+              ? "is-attention"
+              : ""
+          }`}
+        >
           {linkedMission ? (
             <>
               <div className="sf-chat-mission-left">
                 <MissionStatusBadge status={linkedMission.status} />
-                <span className="sf-chat-mission-title truncate">{linkedMission.title}</span>
+                <span className="sf-chat-mission-title truncate" title={linkedMission.title}>
+                  {linkedMission.title}
+                </span>
                 <span className="sf-mini-tag">
                   {linkedMission.mode === "swarm" ? "Swarm" : "Single"}
                 </span>
@@ -184,15 +195,30 @@ export const ChatSurface: React.FC = () => {
             </>
           ) : (
             <div className="sf-chat-promote-row">
-              <span className="muted" style={{ fontSize: 12 }}>
+              <span className="sf-chat-promote-hint truncate">
                 Need bounded async execution, deliverables, or a multi-worker swarm?
               </span>
               <button
                 type="button"
-                className="btn-ghost btn-xs"
+                className="btn-secondary btn-xs sf-promote-btn"
                 onClick={() => setPromoteOpen(true)}
               >
-                🎯 Promote to Mission
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="9" />
+                  <circle cx="12" cy="12" r="5" />
+                  <circle cx="12" cy="12" r="1.5" />
+                </svg>
+                <span>Promote to Mission</span>
               </button>
             </div>
           )}

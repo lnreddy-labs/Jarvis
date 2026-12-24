@@ -190,14 +190,41 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
         <div className="sf-modal-head">
           <div>
             <h3>Create &amp; Dry-Run Specialist</h3>
-            <span className="muted" style={{ fontSize: 12 }}>
-              Step {step} of 3 · {step === 1 ? "Draft Contract" : step === 2 ? "Dry-Run Verification" : "Activate"}
-            </span>
+            <p className="sf-modal-subtitle">
+              Draft a contract, verify boundaries in Observe mode, then activate.
+            </p>
           </div>
-          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+          <button
+            type="button"
+            className="sf-modal-close"
+            aria-label="Close"
+            onClick={onClose}
+          >
             ×
           </button>
         </div>
+
+        <ol className="sf-stepper" aria-label="Specialist creation progress">
+          {(
+            [
+              [1, "Draft Contract"],
+              [2, "Dry-Run Check"],
+              [3, "Activate"],
+            ] as Array<[1 | 2 | 3, string]>
+          ).map(([idx, label]) => {
+            const stateClass = step === idx ? "is-active" : step > idx ? "is-done" : "";
+            return (
+              <li
+                key={idx}
+                className={`sf-step-pill ${stateClass}`}
+                aria-current={step === idx ? "step" : undefined}
+              >
+                <span className="sf-step-num">{step > idx ? "✓" : idx}</span>
+                <span className="truncate">{label}</span>
+              </li>
+            );
+          })}
+        </ol>
 
         {error && (
           <div className="sf-alert-banner sf-alert-err" role="alert">
@@ -229,10 +256,10 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
                 )}
               </div>
               {selectedTemplate && (
-                <span className="muted" style={{ fontSize: 11.5 }}>
+                <div className="sf-template-hint">
                   {selectedTemplate.description} · Default tier:{" "}
                   <strong>{selectedTemplate.default_autonomy_tier}</strong>
-                </span>
+                </div>
               )}
             </div>
 
@@ -341,7 +368,7 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
 
         {step === 2 && (
           <div className="sf-drawer-body">
-            <p className="muted" style={{ fontSize: 13 }}>
+            <p className="sf-info-callout">
               Draft <code>@{draftId}</code> is saved in safe draft mode (never scheduled). Run a
               simulated <strong>Observe-tier Dry-Run</strong> to verify tools, MCP access, and
               approval boundaries before activation.
@@ -356,26 +383,28 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
                 onChange={(e) => setDryRunPrompt(e.target.value)}
               />
             </label>
-            <div className="sf-modal-foot">
+            <div className="sf-modal-foot sf-modal-foot-split">
               <button type="button" className="btn-ghost" onClick={() => setStep(1)}>
                 ← Back
               </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={() => setStep(3)}
-              >
-                Skip to Activate
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={busy}
-                onClick={() => void handleRunDryRun()}
-              >
-                {busy ? "Running Dry-Run…" : "Run Safe Dry-Run"}
-              </button>
+              <div className="sf-btn-group">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  onClick={() => setStep(3)}
+                >
+                  Skip to Activate
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleRunDryRun()}
+                >
+                  {busy ? "Running Dry-Run…" : "Run Safe Dry-Run"}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -392,12 +421,12 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
                   >
                     {dryRunReport.passed ? "Dry-Run Passed" : "Review Warnings"}
                   </span>
-                  <span className="muted" style={{ fontSize: 12 }}>
+                  <span className="sf-dryrun-metrics">
                     {dryRunReport.tokens_used.toLocaleString()} tokens ·{" "}
                     {(dryRunReport.duration_ms / 1000).toFixed(1)}s
                   </span>
                 </div>
-                <p style={{ fontSize: 13 }}>{dryRunReport.summary}</p>
+                <p className="sf-dryrun-summary">{dryRunReport.summary}</p>
                 {dryRunReport.observed_tools.length > 0 && (
                   <div className="sf-dryrun-section">
                     <span className="section-label">OBSERVED TOOLS</span>
@@ -443,13 +472,13 @@ export const GuidedSpecialistDrawer: React.FC<GuidedSpecialistDrawerProps> = ({
                 )}
               </div>
             ) : (
-              <p className="muted" style={{ fontSize: 13 }}>
+              <p className="sf-info-callout">
                 Ready to activate <code>@{draftId}</code>. Activating enables triggers and adds the
                 specialist to Jarvis&rsquo;s active workforce.
               </p>
             )}
 
-            <div className="sf-modal-foot">
+            <div className="sf-modal-foot sf-modal-foot-split">
               <button type="button" className="btn-ghost" onClick={() => setStep(2)}>
                 ← Re-run Dry-Run
               </button>

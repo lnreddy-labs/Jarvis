@@ -38,6 +38,7 @@ export interface VoiceStatusResponse extends BaseVoiceStatusResponse {
   tts_available?: boolean;
   tts_provider?: VoiceTtsProvider;
   realtime_bridge_available?: boolean;
+  realtime_providers?: string[];
   supported_tts_voices?: string[];
 }
 
@@ -93,6 +94,49 @@ export interface RealtimeVoiceToolCallResponse {
   error?: string;
 }
 
+export type VoiceInteractionMode = "turn_based" | "realtime";
+
+export type RealtimeSessionProvider = "auto" | "openai" | "gemini";
+
+export interface RealtimeSessionRequest {
+  provider?: RealtimeSessionProvider;
+  model?: string;
+  voice?: string;
+}
+
+export interface RealtimeSessionResponse {
+  provider: "openai" | "gemini" | (string & {});
+  transport: "webrtc" | "websocket" | (string & {});
+  model: string;
+  voice: string;
+  client_secret?: string;
+  expires_at?: number | null;
+  endpoint_url?: string;
+  ws_url?: string;
+  api_key_ephemeral_token_or_ws_auth?: string;
+  instructions: string;
+  tools: Array<Record<string, unknown>>;
+}
+
+export class RealtimeSessionError extends Error {
+  public readonly status: number;
+  public readonly fallback?: string;
+  public readonly supportedProviders: string[];
+
+  constructor(
+    message: string,
+    status: number,
+    fallback?: string,
+    supportedProviders: string[] = ["openai", "gemini"]
+  ) {
+    super(message);
+    this.name = "RealtimeSessionError";
+    this.status = status;
+    this.fallback = fallback;
+    this.supportedProviders = supportedProviders;
+  }
+}
+
 export type VoiceModePhase =
   | "idle"
   | "listening"
@@ -118,6 +162,27 @@ export type MissionVoiceCommand =
 export const VOICE_TTS_ENGINE_STORAGE_KEY = "jarvis_voice_tts_engine";
 export const VOICE_TTS_NEURAL_VOICE_STORAGE_KEY = "jarvis_voice_tts_neural_voice";
 export const VOICE_ANNOUNCE_MISSIONS_STORAGE_KEY = "jarvis_voice_announce_missions";
+export const VOICE_INTERACTION_MODE_STORAGE_KEY = "jarvis_voice_interaction_mode";
+
+export function getVoiceInteractionModePreference(): VoiceInteractionMode {
+  try {
+    if (typeof window === "undefined") return "turn_based";
+    const raw = window.localStorage?.getItem(VOICE_INTERACTION_MODE_STORAGE_KEY);
+    return raw === "realtime" ? "realtime" : "turn_based";
+  } catch {
+    return "turn_based";
+  }
+}
+
+export function setVoiceInteractionModePreference(mode: VoiceInteractionMode): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(VOICE_INTERACTION_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function getVoiceTtsEnginePreference(): VoiceTtsEngine {
   try {
@@ -281,6 +346,17 @@ export function formatTtsProviderLabel(provider?: string | null): string {
   }
 }
 
+export function formatRealtimeProviderLabel(provider?: string | null): string {
+  switch ((provider || "").toLowerCase()) {
+    case "openai":
+      return "OpenAI Realtime";
+    case "gemini":
+      return "Gemini Live";
+    default:
+      return provider ? `${provider} Live` : "Live Realtime";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Backend Voice Endpoints
 // ---------------------------------------------------------------------------
@@ -300,6 +376,7 @@ export const DEFAULT_VOICE_STATUS: VoiceStatusResponse = {
   tts_available: false,
   tts_provider: "browser",
   realtime_bridge_available: true,
+  realtime_providers: [],
   supported_tts_voices: [],
 };
 
@@ -335,6 +412,7 @@ export async function fetchVoiceStatus(
     tts_available: Boolean(data.tts_available),
     tts_provider: data.tts_provider ?? "browser",
     realtime_bridge_available: data.realtime_bridge_available ?? true,
+    realtime_providers: Array.isArray(data.realtime_providers) ? data.realtime_providers : [],
     supported_tts_voices: Array.isArray(data.supported_tts_voices)
       ? data.supported_tts_voices
       : [],
@@ -427,6 +505,73 @@ export async function fetchMissionVoiceBriefing(options?: {
       typeof data.paused_budget_count === "number" ? data.paused_budget_count : 0,
     pending_approvals: Array.isArray(data.pending_approvals) ? data.pending_approvals : [],
     active_missions: Array.isArray(data.active_missions) ? data.active_missions : [],
+  };
+}
+
+export async function createRealtimeVoiceSession(
+  request: RealtimeSessionRequest = {},
+  options?: { baseUrl?: string; signal?: AbortSignal }
+): Promise<RealtimeSessionResponse> {
+  const baseUrl = options?.baseUrl ?? resolveVoiceApiBase();
+  const body: Record<string, string> = {};
+  if (request.provider) body.provider = request.provider;
+  if (request.model?.trim()) body.model = request.model.trim();
+  if (request.voice?.trim()) body.voice = request.voice.trim();
+
+  const resp = await fetch(`${baseUrl}/api/voice/realtime/session`, {
+    method: "POST",
+    headers: buildAuthHeaders(),
+    body: JSON.stringify(body),
+    signal: options?.signal,
+  });
+
+  const rawText = await resp.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    parsed = null;
+  }
+
+  if (!resp.ok) {
+    const message =
+      (typeof parsed?.error === "string" && parsed.error.trim()) ||
+      extractErrorMessage(rawText, resp.status);
+    const fallback = typeof parsed?.fallback === "string" ? parsed.fallback : undefined;
+    const supportedProviders = Array.isArray(parsed?.supported_providers)
+      ? parsed.supported_providers.filter((v): v is string => typeof v === "string")
+      : ["openai", "gemini"];
+    throw new RealtimeSessionError(message, resp.status, fallback, supportedProviders);
+  }
+
+  if (!parsed || typeof parsed.provider !== "string" || typeof parsed.transport !== "string") {
+    throw new RealtimeSessionError(
+      "Realtime session response was malformed.",
+      502,
+      "turn_based",
+      ["openai", "gemini"]
+    );
+  }
+
+  return {
+    provider: parsed.provider,
+    transport: parsed.transport,
+    model: typeof parsed.model === "string" ? parsed.model : "",
+    voice: typeof parsed.voice === "string" ? parsed.voice : "",
+    client_secret: typeof parsed.client_secret === "string" ? parsed.client_secret : undefined,
+    expires_at: typeof parsed.expires_at === "number" ? parsed.expires_at : null,
+    endpoint_url: typeof parsed.endpoint_url === "string" ? parsed.endpoint_url : undefined,
+    ws_url: typeof parsed.ws_url === "string" ? parsed.ws_url : undefined,
+    api_key_ephemeral_token_or_ws_auth:
+      typeof parsed.api_key_ephemeral_token_or_ws_auth === "string"
+        ? parsed.api_key_ephemeral_token_or_ws_auth
+        : undefined,
+    instructions: typeof parsed.instructions === "string" ? parsed.instructions : "",
+    tools: Array.isArray(parsed.tools)
+      ? (parsed.tools.filter(
+          (item): item is Record<string, unknown> => Boolean(item && typeof item === "object")
+        ) as Array<Record<string, unknown>>)
+      : [],
   };
 }
 

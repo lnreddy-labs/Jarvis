@@ -110,7 +110,7 @@ export const AutonomyRulesSettings: React.FC = () => {
     <div className="sf-settings-section">
       <div className="settings-group">
         <div className="settings-group-label">Global Autonomy Tier Default</div>
-        <p className="muted" style={{ fontSize: 12.5, margin: "0 0 10px" }}>
+        <p className="sf-settings-desc">
           New specialists inherit their archetype default (<code>researcher</code>/
           <code>sentinel</code> → <strong>Observe</strong>; <code>engineer</code>/
           <code>analyst</code>/<code>custom</code> → <strong>Recommend</strong>). Missions without
@@ -139,79 +139,81 @@ export const AutonomyRulesSettings: React.FC = () => {
 
       <div className="settings-group">
         <div className="settings-group-label">Add Standing Trust Rule</div>
-        <form className="sf-field-grid" onSubmit={(e) => void handleAddRule(e)}>
-          <label className="sf-field">
-            <span>Specialist Scope</span>
-            <select
-              className="sf-select"
-              value={ruleAgentId}
-              onChange={(e) => setRuleAgentId(e.target.value)}
-            >
-              <option value="">Any specialist</option>
-              {agents.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name} (@{a.id})
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="sf-field">
-            <span>Tool Pattern</span>
-            <input
-              type="text"
-              className="sf-input"
-              required
-              placeholder="e.g. mcp:github:* or edit"
-              value={ruleToolPattern}
-              onChange={(e) => setRuleToolPattern(e.target.value)}
-            />
-          </label>
-          <label className="sf-field">
-            <span>Resource Pattern (optional)</span>
-            <input
-              type="text"
-              className="sf-input"
-              placeholder="e.g. wiki/syntheses/*"
-              value={ruleResourcePattern}
-              onChange={(e) => setRuleResourcePattern(e.target.value)}
-            />
-          </label>
-          <label className="sf-field">
-            <span>Max Risk</span>
-            <select
-              className="sf-select"
-              value={ruleMaxRisk}
-              onChange={(e) => setRuleMaxRisk(e.target.value as RiskLevel)}
-            >
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-          </label>
-          <label className="sf-field">
-            <span>TTL Hours (blank = no expiry)</span>
-            <input
-              type="number"
-              min={1}
-              className="sf-input"
-              value={ruleTtlHours}
-              onChange={(e) => setRuleTtlHours(e.target.value)}
-            />
-          </label>
-          <label className="sf-field">
-            <span>Note (optional)</span>
-            <input
-              type="text"
-              className="sf-input"
-              placeholder="Why this grant is trusted"
-              value={ruleNote}
-              onChange={(e) => setRuleNote(e.target.value)}
-            />
-          </label>
-          <div style={{ gridColumn: "1 / -1" }}>
+        <form className="sf-settings-card" onSubmit={(e) => void handleAddRule(e)}>
+          <div className="sf-field-grid">
+            <label className="sf-field">
+              <span>Specialist Scope</span>
+              <select
+                className="sf-select"
+                value={ruleAgentId}
+                onChange={(e) => setRuleAgentId(e.target.value)}
+              >
+                <option value="">Any specialist</option>
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} (@{a.id})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="sf-field">
+              <span>Tool Pattern</span>
+              <input
+                type="text"
+                className="sf-input"
+                required
+                placeholder="e.g. mcp:github:* or edit"
+                value={ruleToolPattern}
+                onChange={(e) => setRuleToolPattern(e.target.value)}
+              />
+            </label>
+            <label className="sf-field">
+              <span>Resource Pattern (optional)</span>
+              <input
+                type="text"
+                className="sf-input"
+                placeholder="e.g. wiki/syntheses/*"
+                value={ruleResourcePattern}
+                onChange={(e) => setRuleResourcePattern(e.target.value)}
+              />
+            </label>
+            <label className="sf-field">
+              <span>Max Risk</span>
+              <select
+                className="sf-select"
+                value={ruleMaxRisk}
+                onChange={(e) => setRuleMaxRisk(e.target.value as RiskLevel)}
+              >
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+            <label className="sf-field">
+              <span>TTL Hours (blank = no expiry)</span>
+              <input
+                type="number"
+                min={1}
+                className="sf-input"
+                value={ruleTtlHours}
+                onChange={(e) => setRuleTtlHours(e.target.value)}
+              />
+            </label>
+            <label className="sf-field">
+              <span>Note (optional)</span>
+              <input
+                type="text"
+                className="sf-input"
+                placeholder="Why this grant is trusted"
+                value={ruleNote}
+                onChange={(e) => setRuleNote(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="sf-settings-card-foot">
             <button
               type="submit"
-              className="btn-primary btn-xs"
+              className="settings-btn-primary"
               disabled={creatingRule || !ruleToolPattern.trim()}
             >
               {creatingRule ? "Adding…" : "+ Add Standing Rule"}
@@ -232,16 +234,17 @@ export const AutonomyRulesSettings: React.FC = () => {
             {rules.map((r) => {
               const isEnabled = r.enabled !== false;
               return (
-                <div key={r.id} className="rule-row">
-                  <div>
+                <div key={r.id} className={`rule-row ${isEnabled ? "" : "is-disabled"}`}>
+                  <div className="sf-rule-main">
                     <div className="sf-title-row">
                       <span className="tool-tag">{r.tool_pattern || r.tool_name || "*"}</span>
                       {r.max_risk && <span className="sf-mini-tag">≤ {r.max_risk}</span>}
                       {typeof r.match_count === "number" && r.match_count > 0 && (
                         <span className="sf-mini-tag">{r.match_count} matches</span>
                       )}
+                      {!isEnabled && <span className="sf-mini-tag">Disabled</span>}
                     </div>
-                    <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    <div className="sf-rule-meta">
                       {r.agent_id || "All specialists"}
                       {r.resource_pattern ? ` · resource: ${r.resource_pattern}` : ""}
                       {r.expires_at
@@ -261,7 +264,7 @@ export const AutonomyRulesSettings: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      className="btn-ghost btn-xs"
+                      className="btn-danger-ghost btn-xs"
                       disabled={busyId === r.id}
                       onClick={() => void handleRevoke(r.id)}
                     >

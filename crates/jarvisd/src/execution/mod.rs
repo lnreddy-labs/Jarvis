@@ -6,6 +6,7 @@ pub mod ports;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
 pub use ports::{AppToolCallContext, ToolExecutor};
 
 use crate::harness::{HarnessCustomAgentConfig, HarnessMcpServer};

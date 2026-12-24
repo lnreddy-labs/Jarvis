@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension};
 
 impl Database {
     pub fn insert_usage_record(&self, input: &UsageRecordInput) -> Result<()> {

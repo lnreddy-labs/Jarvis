@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::params;
 
 impl Database {
     pub fn list_memories(&self, scope: &str) -> Result<Vec<(String, String)>> {
@@ -20,6 +20,7 @@ impl Database {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub fn list_memories_for_scopes(
         &self,
         scopes: &[String],

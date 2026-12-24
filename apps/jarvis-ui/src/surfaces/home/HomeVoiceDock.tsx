@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { VoiceModeOverlay } from "../../components/VoiceModeOverlay";
-import { fetchMissionVoiceBriefing, sharedSpeechController } from "../../lib/voice";
+import {
+  fetchMissionVoiceBriefing,
+  getVoiceInteractionModePreference,
+  setVoiceInteractionModePreference,
+  sharedSpeechController,
+  type VoiceInteractionMode,
+} from "../../lib/voice";
 import { activityActions, isActiveRunStatus, useActivityStore } from "../../state/activityStore";
 import { chatActions, useChatStore } from "../../state/chatStore";
 import {
@@ -21,6 +27,14 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
   const { approvals, runs } = useActivityStore();
   const { missions } = useMissionsStore();
   const [briefingBusy, setBriefingBusy] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<VoiceInteractionMode>(() =>
+    getVoiceInteractionModePreference()
+  );
+
+  const handleModeChange = (next: VoiceInteractionMode) => {
+    setVoiceInteractionModePreference(next);
+    setVoiceMode(next);
+  };
 
   const activeRun = useMemo(
     () =>
@@ -83,15 +97,38 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
           )}
         </div>
         <div className="sf-home-voice-head-actions">
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
-            disabled={briefingBusy}
-            onClick={() => void handleQuickBriefing()}
-            title="Speak current Mission & Approval status"
-          >
-            {briefingBusy ? "Briefing..." : "Mission Status"}
-          </button>
+          <div className="voice-mode-segmented" role="group" aria-label="Voice mode">
+            <button
+              type="button"
+              className={`voice-mode-seg-btn ${voiceMode === "turn_based" ? "is-active" : ""}`}
+              aria-pressed={voiceMode === "turn_based"}
+              onClick={() => handleModeChange("turn_based")}
+              title="Turn-based speech-to-text and text-to-speech"
+            >
+              Turn-Based
+            </button>
+            <button
+              type="button"
+              className={`voice-mode-seg-btn is-realtime ${voiceMode === "realtime" ? "is-active" : ""}`}
+              aria-pressed={voiceMode === "realtime"}
+              onClick={() => handleModeChange("realtime")}
+              title="Full-duplex live audio over Mission Bridge (OpenAI Realtime / Gemini Live)"
+            >
+              <span className="voice-mode-live-dot" aria-hidden="true" />
+              <span>Live Realtime</span>
+            </button>
+          </div>
+          {voiceMode === "turn_based" && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={briefingBusy}
+              onClick={() => void handleQuickBriefing()}
+              title="Speak current Mission & Approval status"
+            >
+              {briefingBusy ? "Briefing..." : "Mission Status"}
+            </button>
+          )}
           {selectedThreadId && (
             <button
               type="button"
@@ -107,13 +144,16 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
         </div>
       </div>
 
-      {streamingText && (
+      {voiceMode === "turn_based" && streamingText && (
         <div className="sf-home-voice-stream">{streamingText.slice(-320)}</div>
       )}
 
       <VoiceModeOverlay
         active={active}
         onClose={onClose}
+        mode={voiceMode}
+        onModeChange={handleModeChange}
+        hideModeToggle
         onSendMessage={async (text) => {
           let tid = selectedThreadId;
           if (!tid) {

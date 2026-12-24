@@ -16,7 +16,7 @@ use jarvis_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::warn;
 
 impl AgentRuntime {
     pub fn cancel_run(&self, run_id: &str, reason: Option<String>) -> Vec<String> {

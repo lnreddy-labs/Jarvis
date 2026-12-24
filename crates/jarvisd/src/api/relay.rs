@@ -1,6 +1,8 @@
-use crate::policy::relay::{
-    self, RelayAction, RelayVerifyError,
-};
+use crate::db::missions::MissionListFilter;
+use crate::db::CreateThreadOptions;
+use crate::missions::budget::dimension_label;
+use crate::missions::MissionService;
+use crate::policy::relay::{self, RelayAction, RelayVerifyError, TelegramBotCommand};
 use crate::runtime::AgentRuntime;
 use crate::teams_webhook;
 use axum::extract::{Path, State};
@@ -8,12 +10,16 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use jarvis_core::{ApprovalRecord, ApprovalStatus};
+use jarvis_core::{
+    ApprovalRecord, ApprovalStatus, CancelMissionRequest, CorrelationContext, CreateMissionRequest,
+    EventKind, MissionMode, MissionRecord, MissionSource, MissionStatus, ResumeMissionRequest,
+    RunStatus, ThreadRecord,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
 // ---------------------------------------------------------------------------
@@ -831,6 +837,1233 @@ pub(crate) async fn process_telegram_poller_callback(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Two-Way Telegram Bot Control: Commands & Persistent Jarvis Chat
+// ---------------------------------------------------------------------------
+
+const TELEGRAM_JARVIS_THREAD_TITLE: &str = "Telegram · Jarvis";
+const TELEGRAM_CHAT_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
+const TELEGRAM_TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct TelegramMessageOutcome {
+    pub command: String,
+    pub reply_text: String,
+    pub mission_id: Option<String>,
+    pub deduplicated: bool,
+    pub thread_id: Option<String>,
+    pub run_id: Option<String>,
+    pub approvals_listed: usize,
+}
+
+fn short_id(id: &str) -> &str {
+    let end = id
+        .char_indices()
+        .nth(8)
+        .map(|(idx, _)| idx)
+        .unwrap_or(id.len());
+    &id[..end]
+}
+
+fn truncate_inline(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(max_chars).collect();
+    format!("{cut}…")
+}
+
+fn mission_status_emoji(status: MissionStatus) -> &'static str {
+    match status {
+        MissionStatus::Running => "🟢",
+        MissionStatus::Queued => "🕒",
+        MissionStatus::WaitingApproval => "🔐",
+        MissionStatus::WaitingInput => "❓",
+        MissionStatus::PausedBudget => "💸",
+        MissionStatus::Interrupted => "⚠️",
+        MissionStatus::Completed => "✅",
+        MissionStatus::Failed => "❌",
+        MissionStatus::Canceled => "🛑",
+    }
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", (n as f64) / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_mission_budget_usage(m: &MissionRecord) -> String {
+    let tok_part = match m.budget.max_tokens {
+        Some(cap) => format!(
+            "{}/{} tok",
+            format_compact_tokens(m.usage.total_tokens),
+            format_compact_tokens(cap)
+        ),
+        None => format!("{} tok", format_compact_tokens(m.usage.total_tokens)),
+    };
+    let tool_part = match m.budget.max_tool_calls {
+        Some(cap) => format!("{}/{} tools", m.usage.tool_calls, cap),
+        None => format!("{} tools", m.usage.tool_calls),
+    };
+    let active_secs = m.usage.elapsed_active_ms / 1_000;
+    let time_part = match m.budget.max_wall_clock_secs {
+        Some(cap) => format!("{active_secs}s/{cap}s"),
+        None => format!("{active_secs}s"),
+    };
+    format!("{tok_part} · {tool_part} · {time_part}")
+}
+
+fn format_help_reply() -> String {
+    [
+        "<b>🤖 Jarvis Telegram Commands</b>",
+        "",
+        "• <code>/brief</code> (or <code>/status</code>) — Active missions, pending approvals &amp; paused-budget summary",
+        "• <code>/missions</code> — Active &amp; recent missions with short IDs and budget usage",
+        "• <code>/approvals</code> — Pending approvals with 1-tap ✅ Approve / ❌ Reject buttons",
+        "• <code>/mission &lt;goal&gt;</code> — Launch a durable single-agent mission",
+        "• <code>/swarm &lt;goal&gt;</code> — Launch a multi-agent swarm mission",
+        "• <code>/cancel &lt;id&gt;</code> — Cancel an active mission by ID prefix",
+        "• <code>/resume &lt;id&gt;</code> — Resume a queued or interrupted mission",
+        "• <code>/help</code> — Show this command cheat-sheet",
+        "",
+        "<i>Or send any plain text message to chat directly with Jarvis.</i>",
+    ]
+    .join("\n")
+}
+
+fn resolve_mission_by_prefix(
+    svc: &MissionService,
+    raw_prefix: &str,
+    prefer_non_terminal: bool,
+) -> Result<MissionRecord, String> {
+    let prefix = raw_prefix.trim().to_ascii_lowercase();
+    if prefix.is_empty() {
+        return Err("Mission ID prefix is required.".to_string());
+    }
+
+    let find_in = |include_terminal: bool| -> Result<Vec<MissionRecord>, String> {
+        let list = svc
+            .list_missions(&MissionListFilter {
+                include_terminal,
+                limit: Some(250),
+                ..Default::default()
+            })
+            .map_err(|err| format!("Failed to query missions: {err}"))?;
+        if let Some(exact) = list
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&prefix))
+            .cloned()
+        {
+            return Ok(vec![exact]);
+        }
+        Ok(list
+            .into_iter()
+            .filter(|m| m.id.to_ascii_lowercase().starts_with(&prefix))
+            .collect())
+    };
+
+    let mut matches = if prefer_non_terminal {
+        find_in(false)?
+    } else {
+        find_in(true)?
+    };
+    if matches.is_empty() && prefer_non_terminal {
+        matches = find_in(true)?;
+    }
+
+    match matches.len() {
+        0 => Err(format!(
+            "No mission found matching ID prefix <code>{}</code>.",
+            relay::escape_telegram_html(raw_prefix.trim())
+        )),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let candidates: Vec<String> = matches
+                .iter()
+                .take(5)
+                .map(|m| {
+                    format!(
+                        "<code>{}</code> ({})",
+                        relay::escape_telegram_html(short_id(&m.id)),
+                        relay::escape_telegram_html(&truncate_inline(&m.title, 32))
+                    )
+                })
+                .collect();
+            Err(format!(
+                "Prefix <code>{}</code> matched multiple missions — please provide more characters:\n• {}",
+                relay::escape_telegram_html(raw_prefix.trim()),
+                candidates.join("\n• ")
+            ))
+        }
+    }
+}
+
+fn find_or_create_telegram_jarvis_thread(
+    rt: &Arc<AgentRuntime>,
+    chat_id: i64,
+) -> Result<ThreadRecord, String> {
+    let chat_key = chat_id.to_string();
+
+    if let Ok(Some(ext)) = rt.db.get_external_thread("telegram", &chat_key) {
+        if let Ok(Some(thread)) = rt.db.get_thread(&ext.thread_id) {
+            return Ok(thread);
+        }
+    }
+
+    if let Ok(threads) = rt.db.list_threads() {
+        if let Some(existing) = threads
+            .into_iter()
+            .find(|t| t.agent_id == "jarvis" && t.title == TELEGRAM_JARVIS_THREAD_TITLE)
+        {
+            let _ = rt.db.upsert_external_thread(
+                "telegram",
+                &chat_key,
+                &existing.id,
+                None,
+                "jarvis",
+                Some(TELEGRAM_JARVIS_THREAD_TITLE),
+                &json!({ "channel": "telegram", "chat_id": chat_id }),
+            );
+            return Ok(existing);
+        }
+    }
+
+    let default_dir = rt.current_default_working_directory();
+    let default_mcps = rt.default_chat_mcp_names();
+    let created = rt
+        .db
+        .create_thread_with_options(
+            "jarvis",
+            TELEGRAM_JARVIS_THREAD_TITLE,
+            CreateThreadOptions::default(),
+            Some(&default_dir),
+            &default_mcps,
+        )
+        .map_err(|err| format!("failed to create Telegram Jarvis thread: {err}"))?;
+
+    let _ = rt.db.upsert_external_thread(
+        "telegram",
+        &chat_key,
+        &created.id,
+        None,
+        "jarvis",
+        Some(TELEGRAM_JARVIS_THREAD_TITLE),
+        &json!({ "channel": "telegram", "chat_id": chat_id }),
+    );
+    Ok(created)
+}
+
+async fn handle_telegram_chat(
+    rt: &Arc<AgentRuntime>,
+    client: &reqwest::Client,
+    bot_token: &str,
+    msg: &relay::TelegramPollIncomingMessage,
+    prompt: &str,
+) -> Result<TelegramMessageOutcome, String> {
+    let _ = relay::send_telegram_chat_action(client, bot_token, msg.chat.id, "typing").await;
+
+    let thread = find_or_create_telegram_jarvis_thread(rt, msg.chat.id)?;
+    let mut bus_rx = rt.bus.subscribe();
+
+    let run = rt
+        .trigger_agent(
+            "jarvis",
+            Some(prompt.to_string()),
+            Some(thread.id.clone()),
+            "telegram",
+            CorrelationContext::root(),
+            false,
+            Vec::new(),
+        )
+        .await
+        .map_err(|err| format!("failed to submit message to Jarvis: {err}"))?;
+
+    let _ = rt.db.upsert_external_thread(
+        "telegram",
+        &msg.chat.id.to_string(),
+        &thread.id,
+        Some(&run.id),
+        "jarvis",
+        Some(TELEGRAM_JARVIS_THREAD_TITLE),
+        &json!({ "channel": "telegram", "chat_id": msg.chat.id }),
+    );
+
+    let deadline = tokio::time::Instant::now() + TELEGRAM_CHAT_WAIT_TIMEOUT;
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(350));
+    let mut last_typing_ping = tokio::time::Instant::now();
+    let mut notified_waiting_approval = false;
+    let mut notified_waiting_input = false;
+    let mut notified_waiting_auth = false;
+
+    let final_reply = loop {
+        if let Ok(Some(cur)) = rt.db.get_run(&run.id) {
+            match cur.status {
+                RunStatus::Completed => {
+                    let assistant_text = rt
+                        .latest_assistant_message_since(&thread.id, Some(run.started_at))
+                        .map(|m| m.content)
+                        .unwrap_or_default();
+                    let trimmed = assistant_text.trim();
+                    let reply = if trimmed.is_empty() {
+                        "✅ Done.".to_string()
+                    } else {
+                        relay::escape_telegram_html(trimmed)
+                    };
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    break reply;
+                }
+                RunStatus::Failed => {
+                    let err_detail = cur
+                        .error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown error");
+                    let reply = format!(
+                        "❌ <b>Jarvis run failed</b>\n{}",
+                        relay::escape_telegram_html(err_detail)
+                    );
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    break reply;
+                }
+                RunStatus::Canceled => {
+                    let reply = "🛑 <b>Jarvis run was canceled.</b>".to_string();
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    break reply;
+                }
+                RunStatus::Interrupted => {
+                    let reply = "⚠️ <b>Jarvis run was interrupted.</b>".to_string();
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    break reply;
+                }
+                RunStatus::WaitingApproval => {
+                    if !notified_waiting_approval {
+                        notified_waiting_approval = true;
+                        let note = "🔐 <b>Waiting for Approval</b>\nJarvis paused for your approval — tap ✅ Approve / ❌ Reject above (or send <code>/approvals</code>). I'll reply here once it finishes.";
+                        let _ = relay::send_telegram_text_reply(
+                            client,
+                            bot_token,
+                            msg.chat.id,
+                            note,
+                            Some(msg.message_id),
+                        )
+                        .await;
+                    }
+                }
+                RunStatus::WaitingInput => {
+                    if !notified_waiting_input {
+                        notified_waiting_input = true;
+                        let note = "❓ <b>Waiting for Input</b>\nJarvis paused waiting for clarification in the Jarvis desktop app.";
+                        let _ = relay::send_telegram_text_reply(
+                            client,
+                            bot_token,
+                            msg.chat.id,
+                            note,
+                            Some(msg.message_id),
+                        )
+                        .await;
+                    }
+                }
+                RunStatus::WaitingAuth => {
+                    if !notified_waiting_auth {
+                        notified_waiting_auth = true;
+                        let note = "🔑 <b>Sign-In Required</b>\nJarvis paused waiting for authentication in the Jarvis desktop app.";
+                        let _ = relay::send_telegram_text_reply(
+                            client,
+                            bot_token,
+                            msg.chat.id,
+                            note,
+                            Some(msg.message_id),
+                        )
+                        .await;
+                    }
+                }
+                RunStatus::Running => {
+                    if last_typing_ping.elapsed() >= TELEGRAM_TYPING_REFRESH_INTERVAL {
+                        last_typing_ping = tokio::time::Instant::now();
+                        let _ = relay::send_telegram_chat_action(
+                            client,
+                            bot_token,
+                            msg.chat.id,
+                            "typing",
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            let status_now = rt
+                .db
+                .get_run(&run.id)
+                .ok()
+                .flatten()
+                .map(|r| r.status)
+                .unwrap_or(RunStatus::Running);
+            let reply = if status_now == RunStatus::WaitingApproval {
+                "🔐 <b>Still Waiting for Approval</b>\nSend <code>/approvals</code> or tap the approval buttons to let Jarvis continue.".to_string()
+            } else {
+                format!(
+                    "⏳ <b>Still working in the background</b>\nJarvis is still finishing your turn on thread <code>{}</code>. Send <code>/status</code> or check Jarvis desktop shortly.",
+                    relay::escape_telegram_html(TELEGRAM_JARVIS_THREAD_TITLE)
+                )
+            };
+            if !(status_now == RunStatus::WaitingApproval && notified_waiting_approval) {
+                let _ = relay::send_telegram_text_reply(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    &reply,
+                    Some(msg.message_id),
+                )
+                .await;
+            }
+            break reply;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {}
+            ev = bus_rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if event.run_id.as_deref() == Some(run.id.as_str())
+                            && matches!(
+                                event.kind,
+                                EventKind::AgentRunCompleted
+                                    | EventKind::AgentRunFailed
+                                    | EventKind::AgentRunCanceled
+                                    | EventKind::ApprovalRequested
+                                    | EventKind::ApprovalDecided
+                                    | EventKind::ClarificationRequested
+                                    | EventKind::ClarificationAnswered
+                                    | EventKind::AgentWaitingForAuth
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        break "⚠️ Jarvis daemon is shutting down.".to_string();
+                    }
+                }
+            }
+            _ = poll_tick.tick() => {}
+        }
+    };
+
+    Ok(TelegramMessageOutcome {
+        command: "chat".to_string(),
+        reply_text: final_reply,
+        mission_id: None,
+        deduplicated: false,
+        thread_id: Some(thread.id),
+        run_id: Some(run.id),
+        approvals_listed: 0,
+    })
+}
+
+/// Processes a single incoming Telegram `message` received via outbound long-polling.
+/// Enforces strict `telegram_chat_id` authorization before executing any command or calling Jarvis.
+pub(crate) async fn process_telegram_poller_message(
+    rt: &Arc<AgentRuntime>,
+    client: &reqwest::Client,
+    bot_token: &str,
+    configured_chat_id: &str,
+    msg: &relay::TelegramPollIncomingMessage,
+) -> Result<TelegramMessageOutcome, String> {
+    let msg_chat_id = Some(msg.chat.id);
+    let from_user_id = msg.from.as_ref().map(|u| u.id);
+    if !relay::is_authorized_telegram_chat(configured_chat_id, msg_chat_id, from_user_id) {
+        warn!(
+            message_chat_id = msg.chat.id,
+            from_user_id = ?from_user_id,
+            "Ignored Telegram message from unauthorized chat"
+        );
+        return Err("unauthorized chat".to_string());
+    }
+
+    let Some(raw_text) = msg.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(TelegramMessageOutcome {
+            command: "ignored".to_string(),
+            reply_text: String::new(),
+            mission_id: None,
+            deduplicated: false,
+            thread_id: None,
+            run_id: None,
+            approvals_listed: 0,
+        });
+    };
+
+    let Some(cmd) = relay::parse_telegram_command(raw_text) else {
+        return Ok(TelegramMessageOutcome {
+            command: "ignored".to_string(),
+            reply_text: String::new(),
+            mission_id: None,
+            deduplicated: false,
+            thread_id: None,
+            run_id: None,
+            approvals_listed: 0,
+        });
+    };
+
+    let svc = MissionService::new(Arc::clone(rt));
+
+    match cmd {
+        TelegramBotCommand::Help => {
+            let reply = format_help_reply();
+            let _ = relay::send_telegram_text_reply(
+                client,
+                bot_token,
+                msg.chat.id,
+                &reply,
+                Some(msg.message_id),
+            )
+            .await;
+            Ok(TelegramMessageOutcome {
+                command: "help".to_string(),
+                reply_text: reply,
+                mission_id: None,
+                deduplicated: false,
+                thread_id: None,
+                run_id: None,
+                approvals_listed: 0,
+            })
+        }
+
+        TelegramBotCommand::Brief => {
+            let open_missions = svc
+                .list_missions(&MissionListFilter {
+                    include_terminal: false,
+                    limit: Some(50),
+                    ..Default::default()
+                })
+                .map_err(|err| format!("failed to list missions: {err}"))?;
+            let pending_approvals = rt
+                .db
+                .list_approvals(true)
+                .map_err(|err| format!("failed to list approvals: {err}"))?;
+
+            let active_count = open_missions
+                .iter()
+                .filter(|m| m.status.is_active())
+                .count();
+            let running_count = open_missions
+                .iter()
+                .filter(|m| m.status == MissionStatus::Running)
+                .count();
+            let waiting_human_count = open_missions
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.status,
+                        MissionStatus::WaitingApproval | MissionStatus::WaitingInput
+                    )
+                })
+                .count();
+            let paused_budget: Vec<&MissionRecord> = open_missions
+                .iter()
+                .filter(|m| m.status == MissionStatus::PausedBudget)
+                .collect();
+            let interrupted_count = open_missions
+                .iter()
+                .filter(|m| m.status == MissionStatus::Interrupted)
+                .count();
+
+            let mut lines = vec![
+                "📊 <b>Jarvis Status Brief</b>".to_string(),
+                String::new(),
+                format!(
+                    "• <b>Active missions:</b> {active_count} (running: {running_count}, waiting human: {waiting_human_count})"
+                ),
+                format!("• <b>Pending approvals:</b> {}", pending_approvals.len()),
+                format!("• <b>Paused (budget):</b> {}", paused_budget.len()),
+            ];
+            if interrupted_count > 0 {
+                lines.push(format!("• <b>Interrupted:</b> {interrupted_count}"));
+            }
+
+            if open_missions.is_empty() && pending_approvals.is_empty() {
+                lines.push(String::new());
+                lines.push("✨ All quiet — no active missions or pending approvals.".to_string());
+            } else {
+                if !paused_budget.is_empty() {
+                    lines.push(String::new());
+                    lines.push("💸 <b>Paused on Budget</b>".to_string());
+                    for m in paused_budget.iter().take(5) {
+                        let breach_note = m
+                            .budget_breach
+                            .as_ref()
+                            .map(|b| format!(" ({})", dimension_label(b.dimension)))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "• <code>{}</code> <b>{}</b>{}",
+                            relay::escape_telegram_html(short_id(&m.id)),
+                            relay::escape_telegram_html(&truncate_inline(&m.title, 48)),
+                            relay::escape_telegram_html(&breach_note),
+                        ));
+                    }
+                }
+
+                let active_list: Vec<&MissionRecord> = open_missions
+                    .iter()
+                    .filter(|m| m.status.is_active())
+                    .take(5)
+                    .collect();
+                if !active_list.is_empty() {
+                    lines.push(String::new());
+                    lines.push("🚀 <b>Active Missions</b>".to_string());
+                    for m in active_list {
+                        lines.push(format!(
+                            "{} <code>{}</code> [{} · {}] {}",
+                            mission_status_emoji(m.status),
+                            relay::escape_telegram_html(short_id(&m.id)),
+                            m.mode.as_str(),
+                            m.status.as_str(),
+                            relay::escape_telegram_html(&truncate_inline(&m.title, 48)),
+                        ));
+                    }
+                }
+
+                if !pending_approvals.is_empty() {
+                    lines.push(String::new());
+                    lines.push(
+                        "Send <code>/approvals</code> to review &amp; decide pending approvals."
+                            .to_string(),
+                    );
+                }
+            }
+
+            let reply = lines.join("\n");
+            let _ = relay::send_telegram_text_reply(
+                client,
+                bot_token,
+                msg.chat.id,
+                &reply,
+                Some(msg.message_id),
+            )
+            .await;
+
+            Ok(TelegramMessageOutcome {
+                command: "brief".to_string(),
+                reply_text: reply,
+                mission_id: None,
+                deduplicated: false,
+                thread_id: None,
+                run_id: None,
+                approvals_listed: pending_approvals.len(),
+            })
+        }
+
+        TelegramBotCommand::Missions => {
+            let missions = svc
+                .list_missions(&MissionListFilter {
+                    include_terminal: true,
+                    limit: Some(12),
+                    ..Default::default()
+                })
+                .map_err(|err| format!("failed to list missions: {err}"))?;
+
+            let reply = if missions.is_empty() {
+                "📋 <b>No missions yet.</b>\nStart one with <code>/mission &lt;goal&gt;</code> or <code>/swarm &lt;goal&gt;</code>."
+                    .to_string()
+            } else {
+                let mut lines = vec![format!(
+                    "📋 <b>Missions</b> (showing {})",
+                    missions.len()
+                )];
+                lines.push(String::new());
+                for m in &missions {
+                    lines.push(format!(
+                        "{} <code>{}</code> [{} · {}] <b>{}</b>",
+                        mission_status_emoji(m.status),
+                        relay::escape_telegram_html(short_id(&m.id)),
+                        m.mode.as_str(),
+                        m.status.as_str(),
+                        relay::escape_telegram_html(&truncate_inline(&m.title, 56)),
+                    ));
+                    lines.push(format!("   {}", format_mission_budget_usage(m)));
+                }
+                lines.push(String::new());
+                lines.push(
+                    "Use <code>/cancel &lt;id&gt;</code> or <code>/resume &lt;id&gt;</code>."
+                        .to_string(),
+                );
+                lines.join("\n")
+            };
+
+            let _ = relay::send_telegram_text_reply(
+                client,
+                bot_token,
+                msg.chat.id,
+                &reply,
+                Some(msg.message_id),
+            )
+            .await;
+
+            Ok(TelegramMessageOutcome {
+                command: "missions".to_string(),
+                reply_text: reply,
+                mission_id: None,
+                deduplicated: false,
+                thread_id: None,
+                run_id: None,
+                approvals_listed: 0,
+            })
+        }
+
+        TelegramBotCommand::Approvals => {
+            let pending = rt
+                .db
+                .list_approvals(true)
+                .map_err(|err| format!("failed to list pending approvals: {err}"))?;
+
+            if pending.is_empty() {
+                let reply = "✅ No pending approvals right now.".to_string();
+                let _ = relay::send_telegram_text_reply(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    &reply,
+                    Some(msg.message_id),
+                )
+                .await;
+                return Ok(TelegramMessageOutcome {
+                    command: "approvals".to_string(),
+                    reply_text: reply,
+                    mission_id: None,
+                    deduplicated: false,
+                    thread_id: None,
+                    run_id: None,
+                    approvals_listed: 0,
+                });
+            }
+
+            let notif_cfg = rt.notifications_config();
+            let signing_secret = relay::resolve_relay_signing_secret(
+                &rt.secrets,
+                &notif_cfg.relay_signing_secret_env,
+            );
+            let ttl_secs = notif_cfg.relay_token_ttl_secs;
+
+            let mut rendered_cards = Vec::new();
+            let max_show = 10usize;
+            for (idx, appr) in pending.iter().take(max_show).enumerate() {
+                let risk_label = appr
+                    .risk
+                    .and_then(|r| serde_json::to_value(r).ok())
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "unspecified".to_string());
+                let args_compact = serde_json::to_string(&appr.tool_args).unwrap_or_default();
+                let args_line = if args_compact.is_empty() || args_compact == "{}" {
+                    String::new()
+                } else {
+                    format!(
+                        "\n<b>Args:</b> <code>{}</code>",
+                        relay::escape_telegram_html(&truncate_inline(&args_compact, 220))
+                    )
+                };
+
+                let card_text = format!(
+                    "🔐 <b>Pending Approval</b> (<code>{}</code>)\n<b>Agent:</b> <code>{}</code> · <b>Tool:</b> <code>{}</code> · <b>Risk:</b> <code>{}</code>\n<b>Reason:</b> {}{}",
+                    relay::escape_telegram_html(short_id(&appr.id)),
+                    relay::escape_telegram_html(&appr.agent_id),
+                    relay::escape_telegram_html(&appr.tool_name),
+                    relay::escape_telegram_html(&risk_label),
+                    relay::escape_telegram_html(&truncate_inline(&appr.reason, 280)),
+                    args_line,
+                );
+
+                let buttons = match relay::mint_telegram_approval_callbacks(
+                    &rt.db,
+                    &signing_secret,
+                    &appr.id,
+                    ttl_secs,
+                ) {
+                    Ok(minted) => Some(vec![
+                        ("✅ Approve", minted.approve_callback_data),
+                        ("❌ Reject", minted.reject_callback_data),
+                    ]),
+                    Err(err) => {
+                        warn!(
+                            approval_id = %appr.id,
+                            error = %err,
+                            "Failed to mint Telegram callback buttons for /approvals"
+                        );
+                        None
+                    }
+                };
+
+                let _ = relay::send_telegram_reply_with_buttons(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    &card_text,
+                    if idx == 0 { Some(msg.message_id) } else { None },
+                    buttons.as_deref(),
+                )
+                .await;
+                rendered_cards.push(card_text);
+            }
+
+            if pending.len() > max_show {
+                let extra = format!(
+                    "…and {} more pending approval(s) in Jarvis.",
+                    pending.len() - max_show
+                );
+                let _ = relay::send_telegram_text_reply(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    &extra,
+                    None,
+                )
+                .await;
+                rendered_cards.push(extra);
+            }
+
+            Ok(TelegramMessageOutcome {
+                command: "approvals".to_string(),
+                reply_text: rendered_cards.join("\n\n"),
+                mission_id: None,
+                deduplicated: false,
+                thread_id: None,
+                run_id: None,
+                approvals_listed: pending.len().min(max_show),
+            })
+        }
+
+        TelegramBotCommand::CreateMission { mode, goal } => {
+            let idempotency_key = format!("tg-msg:{}:{}", msg.chat.id, msg.message_id);
+            let req = CreateMissionRequest {
+                title: None,
+                goal: goal.clone(),
+                mode,
+                source: Some(MissionSource::Api),
+                source_ref: Some("telegram".to_string()),
+                idempotency_key: Some(idempotency_key.clone()),
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: true,
+                metadata: json!({
+                    "channel": "telegram",
+                    "chat_id": msg.chat.id,
+                    "message_id": msg.message_id,
+                }),
+            };
+
+            match svc.create_mission(req, Some(&idempotency_key)).await {
+                Ok(resp) => {
+                    let m = resp.mission;
+                    let sid = short_id(&m.id);
+                    let header = if resp.deduplicated {
+                        "♻️ <b>Mission Already Created</b> (deduplicated)"
+                    } else {
+                        "🚀 <b>Mission Created</b>"
+                    };
+                    let reply = format!(
+                        "{header}\n<b>Title:</b> {}\n<b>ID:</b> <code>{}</code>\n<b>Mode:</b> <code>{}</code> · <b>Status:</b> <code>{}</code>\n\nSend <code>/cancel {}</code> to cancel or <code>/missions</code> to track progress.",
+                        relay::escape_telegram_html(&m.title),
+                        relay::escape_telegram_html(sid),
+                        m.mode.as_str(),
+                        m.status.as_str(),
+                        relay::escape_telegram_html(sid),
+                    );
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    info!(
+                        mission_id = %m.id,
+                        mode = m.mode.as_str(),
+                        deduplicated = resp.deduplicated,
+                        "Handled Telegram mission creation command"
+                    );
+                    Ok(TelegramMessageOutcome {
+                        command: if mode == MissionMode::Swarm {
+                            "swarm".to_string()
+                        } else {
+                            "mission".to_string()
+                        },
+                        reply_text: reply,
+                        mission_id: Some(m.id),
+                        deduplicated: resp.deduplicated,
+                        thread_id: m.coordinator_thread_id,
+                        run_id: None,
+                        approvals_listed: 0,
+                    })
+                }
+                Err(err) => {
+                    let reply = format!(
+                        "❌ <b>Could not create mission</b>\n{}",
+                        relay::escape_telegram_html(&err.to_string())
+                    );
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    Err(err.to_string())
+                }
+            }
+        }
+
+        TelegramBotCommand::CancelMission { id_prefix } => {
+            let mission = match resolve_mission_by_prefix(&svc, &id_prefix, true) {
+                Ok(m) => m,
+                Err(msg_text) => {
+                    let reply = format!("❌ {msg_text}");
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    return Ok(TelegramMessageOutcome {
+                        command: "cancel".to_string(),
+                        reply_text: reply,
+                        mission_id: None,
+                        deduplicated: false,
+                        thread_id: None,
+                        run_id: None,
+                        approvals_listed: 0,
+                    });
+                }
+            };
+
+            if mission.status.is_terminal() {
+                let reply = format!(
+                    "ℹ️ Mission <code>{}</code> (<b>{}</b>) is already <code>{}</code>.",
+                    relay::escape_telegram_html(short_id(&mission.id)),
+                    relay::escape_telegram_html(&mission.title),
+                    mission.status.as_str(),
+                );
+                let _ = relay::send_telegram_text_reply(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    &reply,
+                    Some(msg.message_id),
+                )
+                .await;
+                return Ok(TelegramMessageOutcome {
+                    command: "cancel".to_string(),
+                    reply_text: reply,
+                    mission_id: Some(mission.id),
+                    deduplicated: false,
+                    thread_id: None,
+                    run_id: None,
+                    approvals_listed: 0,
+                });
+            }
+
+            match svc
+                .cancel_mission(
+                    &mission.id,
+                    CancelMissionRequest {
+                        reason: Some("Canceled via Telegram".to_string()),
+                    },
+                )
+                .await
+            {
+                Ok(canceled) => {
+                    let reply = format!(
+                        "🛑 <b>Mission Canceled</b>\n<b>Title:</b> {}\n<b>ID:</b> <code>{}</code>\n<b>Status:</b> <code>{}</code>",
+                        relay::escape_telegram_html(&canceled.title),
+                        relay::escape_telegram_html(short_id(&canceled.id)),
+                        canceled.status.as_str(),
+                    );
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    Ok(TelegramMessageOutcome {
+                        command: "cancel".to_string(),
+                        reply_text: reply,
+                        mission_id: Some(canceled.id),
+                        deduplicated: false,
+                        thread_id: None,
+                        run_id: None,
+                        approvals_listed: 0,
+                    })
+                }
+                Err(err) => {
+                    let reply = format!(
+                        "❌ <b>Could not cancel mission</b> <code>{}</code>\n{}",
+                        relay::escape_telegram_html(short_id(&mission.id)),
+                        relay::escape_telegram_html(&err.to_string())
+                    );
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    Err(err.to_string())
+                }
+            }
+        }
+
+        TelegramBotCommand::ResumeMission { id_prefix } => {
+            let mission = match resolve_mission_by_prefix(&svc, &id_prefix, true) {
+                Ok(m) => m,
+                Err(msg_text) => {
+                    let reply = format!("❌ {msg_text}");
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    return Ok(TelegramMessageOutcome {
+                        command: "resume".to_string(),
+                        reply_text: reply,
+                        mission_id: None,
+                        deduplicated: false,
+                        thread_id: None,
+                        run_id: None,
+                        approvals_listed: 0,
+                    });
+                }
+            };
+
+            if mission.status == MissionStatus::PausedBudget {
+                let breach_line = mission
+                    .budget_breach
+                    .as_ref()
+                    .map(|b| {
+                        format!(
+                            "\n<b>Breached limit:</b> <code>{}</code> (observed {:.0} / limit {:.0})",
+                            dimension_label(b.dimension),
+                            b.observed,
+                            b.limit
+                        )
+                    })
+                    .unwrap_or_default();
+                let reply = format!(
+                    "💸 <b>Mission Paused on Budget</b>\n<b>Title:</b> {}\n<b>ID:</b> <code>{}</code>{}\n\nPlease raise the mission's budget in Jarvis before resuming.",
+                    relay::escape_telegram_html(&mission.title),
+                    relay::escape_telegram_html(short_id(&mission.id)),
+                    breach_line,
+                );
+                let _ = relay::send_telegram_text_reply(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    &reply,
+                    Some(msg.message_id),
+                )
+                .await;
+                return Ok(TelegramMessageOutcome {
+                    command: "resume".to_string(),
+                    reply_text: reply,
+                    mission_id: Some(mission.id),
+                    deduplicated: false,
+                    thread_id: None,
+                    run_id: None,
+                    approvals_listed: 0,
+                });
+            }
+
+            if !matches!(
+                mission.status,
+                MissionStatus::Queued | MissionStatus::Interrupted
+            ) {
+                let reply = format!(
+                    "ℹ️ Mission <code>{}</code> (<b>{}</b>) is currently <code>{}</code> and cannot be resumed.",
+                    relay::escape_telegram_html(short_id(&mission.id)),
+                    relay::escape_telegram_html(&mission.title),
+                    mission.status.as_str(),
+                );
+                let _ = relay::send_telegram_text_reply(
+                    client,
+                    bot_token,
+                    msg.chat.id,
+                    &reply,
+                    Some(msg.message_id),
+                )
+                .await;
+                return Ok(TelegramMessageOutcome {
+                    command: "resume".to_string(),
+                    reply_text: reply,
+                    mission_id: Some(mission.id),
+                    deduplicated: false,
+                    thread_id: None,
+                    run_id: None,
+                    approvals_listed: 0,
+                });
+            }
+
+            match svc
+                .resume_mission(
+                    &mission.id,
+                    ResumeMissionRequest {
+                        instruction: None,
+                        budget_override: None,
+                        retry_interrupted_steps: true,
+                    },
+                )
+                .await
+            {
+                Ok(resumed) => {
+                    let reply = format!(
+                        "▶️ <b>Mission Resumed</b>\n<b>Title:</b> {}\n<b>ID:</b> <code>{}</code>\n<b>Status:</b> <code>{}</code>",
+                        relay::escape_telegram_html(&resumed.title),
+                        relay::escape_telegram_html(short_id(&resumed.id)),
+                        resumed.status.as_str(),
+                    );
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    Ok(TelegramMessageOutcome {
+                        command: "resume".to_string(),
+                        reply_text: reply,
+                        mission_id: Some(resumed.id),
+                        deduplicated: false,
+                        thread_id: resumed.coordinator_thread_id,
+                        run_id: None,
+                        approvals_listed: 0,
+                    })
+                }
+                Err(err) => {
+                    let reply = format!(
+                        "❌ <b>Could not resume mission</b> <code>{}</code>\n{}",
+                        relay::escape_telegram_html(short_id(&mission.id)),
+                        relay::escape_telegram_html(&err.to_string())
+                    );
+                    let _ = relay::send_telegram_text_reply(
+                        client,
+                        bot_token,
+                        msg.chat.id,
+                        &reply,
+                        Some(msg.message_id),
+                    )
+                    .await;
+                    Err(err.to_string())
+                }
+            }
+        }
+
+        TelegramBotCommand::InvalidUsage { command, usage } => {
+            let reply = format!(
+                "ℹ️ <b>{}</b>\n<code>{}</code>",
+                relay::escape_telegram_html(&command),
+                relay::escape_telegram_html(usage),
+            );
+            let _ = relay::send_telegram_text_reply(
+                client,
+                bot_token,
+                msg.chat.id,
+                &reply,
+                Some(msg.message_id),
+            )
+            .await;
+            Ok(TelegramMessageOutcome {
+                command: "invalid_usage".to_string(),
+                reply_text: reply,
+                mission_id: None,
+                deduplicated: false,
+                thread_id: None,
+                run_id: None,
+                approvals_listed: 0,
+            })
+        }
+
+        TelegramBotCommand::UnknownCommand(name) => {
+            let reply = format!(
+                "❓ Unknown command <code>/{}</code>. Send <code>/help</code> to see available commands.",
+                relay::escape_telegram_html(&name)
+            );
+            let _ = relay::send_telegram_text_reply(
+                client,
+                bot_token,
+                msg.chat.id,
+                &reply,
+                Some(msg.message_id),
+            )
+            .await;
+            Ok(TelegramMessageOutcome {
+                command: "unknown".to_string(),
+                reply_text: reply,
+                mission_id: None,
+                deduplicated: false,
+                thread_id: None,
+                run_id: None,
+                approvals_listed: 0,
+            })
+        }
+
+        TelegramBotCommand::Chat(prompt) => {
+            handle_telegram_chat(rt, client, bot_token, msg, &prompt).await
+        }
+    }
+}
+
 /// Spawns the outbound Telegram `getUpdates` long-polling loop.
 /// Automatically activates whenever `notifications.enabled && notifications.relay_enabled`,
 /// `TELEGRAM_BOT_TOKEN` + `telegram_chat_id` are configured, and `public_callback_base_url`
@@ -888,7 +2121,7 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
                 } else {
                     info!(
                         chat_id = %notif.telegram_chat_id.trim(),
-                        "Telegram outbound long-polling started (zero public URL required)"
+                        "Telegram two-way outbound long-polling started (zero public URL required)"
                     );
                 }
                 active_token_fingerprint = Some(token_fp);
@@ -916,6 +2149,49 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
                                 &cb,
                             )
                             .await;
+                        }
+                        if let Some(msg) = upd.message {
+                            let chat_id = rt.notifications_config().telegram_chat_id;
+                            let is_authorized = relay::is_authorized_telegram_chat(
+                                &chat_id,
+                                Some(msg.chat.id),
+                                msg.from.as_ref().map(|u| u.id),
+                            );
+                            let is_chat = is_authorized
+                                && msg
+                                    .text
+                                    .as_deref()
+                                    .and_then(relay::parse_telegram_command)
+                                    .is_some_and(|c| matches!(c, TelegramBotCommand::Chat(_)));
+                            if is_chat {
+                                // CRITICAL: Spawn Chat turns in the background so `getUpdates`
+                                // never blocks and continues receiving 1-tap Approve/Reject taps!
+                                let rt_bg = Arc::clone(&rt);
+                                let client_bg = client.clone();
+                                let token_bg = token.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = process_telegram_poller_message(
+                                        &rt_bg,
+                                        &client_bg,
+                                        &token_bg,
+                                        &chat_id,
+                                        &msg,
+                                    )
+                                    .await
+                                    {
+                                        warn!(error = %err, "Telegram background chat turn failed");
+                                    }
+                                });
+                            } else {
+                                let _ = process_telegram_poller_message(
+                                    &rt,
+                                    &client,
+                                    &token,
+                                    &chat_id,
+                                    &msg,
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
@@ -1382,6 +2658,482 @@ mod tests {
         // 3. Replay on the same token is rejected
         let replay = process_telegram_poller_callback(&rt, &client, "", "123456", &auth_cb).await;
         assert!(replay.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct MockTelegramHarness {
+        reply: String,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::harness::AgentHarness for MockTelegramHarness {
+        fn name(&self) -> &str {
+            "mock-telegram-harness"
+        }
+
+        fn capabilities(&self) -> jarvis_core::HarnessCapabilities {
+            jarvis_core::HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: true,
+                subagents: true,
+                streaming: true,
+                approvals: true,
+                clarifications: true,
+                infinite_sessions: true,
+            }
+        }
+
+        async fn list_builtin_tools(&self) -> anyhow::Result<Vec<jarvis_core::HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+
+        async fn send_turn(
+            &self,
+            req: crate::harness::HarnessTurnRequest,
+            _event_tx: tokio::sync::mpsc::UnboundedSender<crate::harness::HarnessEvent>,
+        ) -> anyhow::Result<crate::harness::HarnessTurnResult> {
+            tokio::time::sleep(self.delay).await;
+            Ok(crate::harness::HarnessTurnResult {
+                session_id: req.session_id,
+                content: self.reply.clone(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_telegram_twoway_test_rt(
+        reply: &str,
+        delay: Duration,
+    ) -> (Arc<AgentRuntime>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jarvis-tg-twoway-test-{}", Uuid::new_v4()));
+        let jarvis_dir = dir.join("agents").join("jarvis");
+        fs::create_dir_all(&jarvis_dir).unwrap();
+        fs::write(
+            jarvis_dir.join("AGENT.md"),
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary orchestrator\nenabled: true\nautonomy_tier: execute\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )
+        .unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.notifications.enabled = true;
+        cfg.notifications.relay_enabled = true;
+        cfg.notifications.telegram_chat_id = "123456".to_string();
+
+        let db = Arc::new(Database::open(std::path::Path::new(&cfg.daemon.db_path)).unwrap());
+        let secrets = Arc::new(SecretStore::new_with_key(
+            Arc::clone(&db),
+            [0x44u8; 32],
+            true,
+            dir.join(".env"),
+            HashMap::new(),
+        ));
+        secrets
+            .set_secret(
+                "JARVIS_RELAY_SECRET",
+                "test-tg-twoway-signing-secret-12345",
+                "security",
+                "Test relay signing secret",
+            )
+            .unwrap();
+        let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+        let mcp_store = Arc::new(
+            McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+                .unwrap()
+                .with_secrets(Arc::clone(&secrets)),
+        );
+        let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+        let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+        let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(MockTelegramHarness {
+            reply: reply.to_string(),
+            delay,
+        });
+        let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+        let rt = Arc::new(
+            AgentRuntime::new_with_copilot_cfg(
+                cfg,
+                db,
+                bus,
+                harness,
+                live_copilot,
+                mcp_store,
+                secrets,
+                kb,
+                agents,
+            )
+            .with_config_path(dir.join("jarvis.toml")),
+        );
+        (rt, dir)
+    }
+
+    fn make_tg_msg(chat_id: i64, message_id: i64, text: &str) -> relay::TelegramPollIncomingMessage {
+        relay::TelegramPollIncomingMessage {
+            message_id,
+            chat: relay::TelegramPollChat { id: chat_id },
+            from: Some(relay::TelegramPollUser { id: chat_id }),
+            text: Some(text.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_twoway_rejects_unauthorized_chat_and_handles_help_brief_missions_approvals() {
+        let (rt, dir) = make_telegram_twoway_test_rt("Mock reply", Duration::from_secs(5));
+        let client = reqwest::Client::new();
+
+        // 1. Unauthorized chat is strictly rejected without creating missions or threads
+        let unauth = make_tg_msg(999_999, 10, "/mission Should never launch");
+        let err = process_telegram_poller_message(&rt, &client, "", "123456", &unauth)
+            .await
+            .unwrap_err();
+        assert!(err.contains("unauthorized"));
+        assert!(rt
+            .db
+            .list_missions(&MissionListFilter {
+                include_terminal: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+
+        // 2. /help returns command cheat-sheet
+        let help = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(123_456, 11, "/help"),
+        )
+        .await
+        .expect("/help succeeds");
+        assert_eq!(help.command, "help");
+        assert!(help.reply_text.contains("/brief"));
+        assert!(help.reply_text.contains("/mission"));
+        assert!(help.reply_text.contains("/approvals"));
+
+        // 3. Seed one pending approval + one paused_budget mission + one running mission
+        let (approval, _rx) = seed_pending_approval(&rt, "appr-tg-list-1");
+        let svc = MissionService::new(Arc::clone(&rt));
+        let paused_resp = svc
+            .create_mission(
+                CreateMissionRequest {
+                    title: Some("Budget Paused Audit".to_string()),
+                    goal: "Audit budget guard".to_string(),
+                    mode: MissionMode::Single,
+                    source: Some(MissionSource::Api),
+                    source_ref: Some("telegram".to_string()),
+                    idempotency_key: None,
+                    owner_agent_id: Some("jarvis".to_string()),
+                    coordinator_thread_id: None,
+                    working_directory: None,
+                    model: None,
+                    autonomy_tier: None,
+                    priority: None,
+                    budget: None,
+                    workers: Vec::new(),
+                    task_ids: Vec::new(),
+                    auto_start: false,
+                    metadata: json!({}),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let breach = jarvis_core::BudgetBreachInfo {
+            dimension: jarvis_core::BudgetDimension::Tokens,
+            limit: 500_000.0,
+            observed: 510_000.0,
+            run_id: None,
+            triggered_at: Utc::now(),
+        };
+        rt.db
+            .transition_mission_status(
+                &paused_resp.mission.id,
+                MissionStatus::PausedBudget,
+                Some(Some("Token limit reached")),
+                Some(Some(&breach)),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 4. /brief summarizes active missions, pending approvals, and paused_budget missions
+        let brief = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(123_456, 12, "/brief"),
+        )
+        .await
+        .expect("/brief succeeds");
+        assert_eq!(brief.command, "brief");
+        assert_eq!(brief.approvals_listed, 1);
+        assert!(brief.reply_text.contains("Pending approvals:</b> 1"));
+        assert!(brief.reply_text.contains("Paused (budget):</b> 1"));
+        assert!(brief.reply_text.contains("Budget Paused Audit"));
+
+        // 5. /missions lists short 8-char ID, status, mode, and budget usage
+        let missions_out = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(123_456, 13, "/missions"),
+        )
+        .await
+        .expect("/missions succeeds");
+        assert_eq!(missions_out.command, "missions");
+        assert!(missions_out
+            .reply_text
+            .contains(short_id(&paused_resp.mission.id)));
+        assert!(missions_out.reply_text.contains("paused_budget"));
+        assert!(missions_out.reply_text.contains("tok"));
+
+        // 6. /approvals lists pending approval and mints Telegram callback tokens
+        let approvals_out = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(123_456, 14, "/approvals"),
+        )
+        .await
+        .expect("/approvals succeeds");
+        assert_eq!(approvals_out.command, "approvals");
+        assert_eq!(approvals_out.approvals_listed, 1);
+        assert!(approvals_out.reply_text.contains(short_id(&approval.id)));
+        assert!(approvals_out.reply_text.contains("shell"));
+
+        // 7. /resume on paused_budget clearly tells user to raise budget in Jarvis
+        let resume_paused = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(
+                123_456,
+                15,
+                &format!("/resume {}", short_id(&paused_resp.mission.id)),
+            ),
+        )
+        .await
+        .expect("/resume on paused_budget returns guidance");
+        assert_eq!(resume_paused.command, "resume");
+        assert!(resume_paused.reply_text.contains("raise the mission's budget"));
+        assert_eq!(
+            rt.db
+                .get_mission(&paused_resp.mission.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            MissionStatus::PausedBudget
+        );
+
+        // 8. /resume on a queued mission transitions it cleanly to Running
+        let queued_resp = svc
+            .create_mission(
+                CreateMissionRequest {
+                    title: Some("Queued Mission Resume Test".to_string()),
+                    goal: "Resume queued mission from Telegram".to_string(),
+                    mode: MissionMode::Single,
+                    source: Some(MissionSource::Api),
+                    source_ref: Some("telegram".to_string()),
+                    idempotency_key: None,
+                    owner_agent_id: Some("jarvis".to_string()),
+                    coordinator_thread_id: None,
+                    working_directory: None,
+                    model: None,
+                    autonomy_tier: None,
+                    priority: None,
+                    budget: None,
+                    workers: Vec::new(),
+                    task_ids: Vec::new(),
+                    auto_start: false,
+                    metadata: json!({}),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued_resp.mission.status, MissionStatus::Queued);
+        let resumed = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(
+                123_456,
+                16,
+                &format!("/resume {}", short_id(&queued_resp.mission.id)),
+            ),
+        )
+        .await
+        .expect("/resume on queued mission succeeds");
+        assert_eq!(resumed.command, "resume");
+        assert!(resumed.reply_text.contains("Mission Resumed"));
+        assert_eq!(
+            rt.db
+                .get_mission(&queued_resp.mission.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            MissionStatus::Running
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn telegram_twoway_mission_create_idempotency_dedup_and_cancel_by_prefix() {
+        let (rt, dir) = make_telegram_twoway_test_rt("Working on it", Duration::from_secs(10));
+        let client = reqwest::Client::new();
+
+        // 1. /mission <goal> creates a durable Mission with deterministic tg-msg idempotency key
+        let create_msg = make_tg_msg(123_456, 42, "/mission Audit production logs");
+        let created = process_telegram_poller_message(&rt, &client, "", "123456", &create_msg)
+            .await
+            .expect("/mission succeeds");
+        assert_eq!(created.command, "mission");
+        assert!(!created.deduplicated);
+        let mission_id = created.mission_id.expect("mission_id returned");
+        let rec = rt.db.get_mission(&mission_id).unwrap().unwrap();
+        assert_eq!(rec.mode, MissionMode::Single);
+        assert_eq!(rec.source, MissionSource::Api);
+        assert_eq!(rec.source_ref.as_deref(), Some("telegram"));
+        assert_eq!(rec.idempotency_key.as_deref(), Some("tg-msg:123456:42"));
+        assert_eq!(rec.status, MissionStatus::Running);
+        assert!(created.reply_text.contains(short_id(&mission_id)));
+
+        // 2. Repeated delivery of the same message_id deduplicates cleanly (no duplicate mission!)
+        let dup = process_telegram_poller_message(&rt, &client, "", "123456", &create_msg)
+            .await
+            .expect("duplicate /mission deduplicates");
+        assert!(dup.deduplicated);
+        assert_eq!(dup.mission_id.as_deref(), Some(mission_id.as_str()));
+        let all_missions = rt
+            .db
+            .list_missions(&MissionListFilter {
+                include_terminal: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all_missions.len(), 1);
+
+        // 3. /cancel <8-char prefix> cancels the running mission cleanly
+        let cancel_cmd = format!("/cancel {}", short_id(&mission_id));
+        let canceled = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(123_456, 43, &cancel_cmd),
+        )
+        .await
+        .expect("/cancel succeeds");
+        assert_eq!(canceled.command, "cancel");
+        assert_eq!(canceled.mission_id.as_deref(), Some(mission_id.as_str()));
+        assert!(canceled.reply_text.contains("Mission Canceled"));
+        assert_eq!(
+            rt.db.get_mission(&mission_id).unwrap().unwrap().status,
+            MissionStatus::Canceled
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn telegram_twoway_chat_reuses_persistent_thread_and_returns_jarvis_reply() {
+        let (rt, dir) = make_telegram_twoway_test_rt(
+            "All systems green <ok> & ready!",
+            Duration::from_millis(10),
+        );
+        let client = reqwest::Client::new();
+
+        // Turn 1: creates "Telegram · Jarvis" thread and returns HTML-escaped assistant reply
+        let turn1 = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(123_456, 100, "How is the server doing?"),
+        )
+        .await
+        .expect("chat turn 1 succeeds");
+        assert_eq!(turn1.command, "chat");
+        assert!(turn1
+            .reply_text
+            .contains("All systems green &lt;ok&gt; &amp; ready!"));
+        let thread_id_1 = turn1.thread_id.expect("thread_id present");
+        let thread = rt.db.get_thread(&thread_id_1).unwrap().unwrap();
+        assert_eq!(thread.title, TELEGRAM_JARVIS_THREAD_TITLE);
+
+        // Turn 2: reuses the exact same persistent "Telegram · Jarvis" thread
+        let turn2 = process_telegram_poller_message(
+            &rt,
+            &client,
+            "",
+            "123456",
+            &make_tg_msg(123_456, 101, "Follow up question"),
+        )
+        .await
+        .expect("chat turn 2 succeeds");
+        assert_eq!(turn2.command, "chat");
+        assert_eq!(turn2.thread_id.as_deref(), Some(thread_id_1.as_str()));
 
         let _ = fs::remove_dir_all(&dir);
     }

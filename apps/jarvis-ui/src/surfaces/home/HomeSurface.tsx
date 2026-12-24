@@ -44,10 +44,25 @@ export const HomeSurface: React.FC = () => {
         <div className="sf-home-command-actions">
           <button
             type="button"
-            className={`btn-secondary btn-xs ${homeVoiceOpen ? "active" : ""}`}
+            className={`btn-secondary btn-xs sf-home-voice-btn ${homeVoiceOpen ? "active" : ""}`}
             onClick={() => navigationActions.setHomeVoiceOpen(!homeVoiceOpen)}
           >
-            🎙 {homeVoiceOpen ? "Close Voice" : "Talk to Jarvis"}
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="9" y="2" width="6" height="11" rx="3" />
+              <path d="M5 10a7 7 0 0 0 14 0" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+            <span>{homeVoiceOpen ? "Close Voice" : "Talk to Jarvis"}</span>
           </button>
           <button
             type="button"
@@ -70,12 +85,12 @@ export const HomeSurface: React.FC = () => {
             {highlightedMissions.length > 0 && (
               <div className="sf-home-panel">
                 <div className="sf-section-row">
-                  <span className="section-label" style={{ marginBottom: 0 }}>
+                  <span className="section-label">
                     ACTIVE &amp; PAUSED MISSIONS
                   </span>
                   <button
                     type="button"
-                    className="today-link"
+                    className="sf-section-link"
                     onClick={() => navigationActions.openSurface("missions", { subTab: "active" })}
                   >
                     Missions →
@@ -88,6 +103,7 @@ export const HomeSurface: React.FC = () => {
                         <button
                           type="button"
                           className="sf-link-title truncate"
+                          title={m.title}
                           onClick={() => {
                             missionsActions.setSelectedMissionId(m.id);
                             navigationActions.openSurface("missions", { subTab: "active" });
@@ -104,7 +120,7 @@ export const HomeSurface: React.FC = () => {
                         compact
                       />
                       {(m.status === "paused_budget" || m.status === "interrupted") && (
-                        <div className="sf-btn-group" style={{ marginTop: 6 }}>
+                        <div className="sf-btn-group sf-home-mission-actions">
                           <button
                             type="button"
                             className="btn-primary btn-xs"
@@ -126,12 +142,12 @@ export const HomeSurface: React.FC = () => {
             {recentDeliverables.length > 0 && (
               <div className="sf-home-panel">
                 <div className="sf-section-row">
-                  <span className="section-label" style={{ marginBottom: 0 }}>
+                  <span className="section-label">
                     RECENT DELIVERABLES
                   </span>
                   <button
                     type="button"
-                    className="today-link"
+                    className="sf-section-link"
                     onClick={() =>
                       navigationActions.openSurface("missions", { subTab: "deliverables" })
                     }
@@ -145,6 +161,7 @@ export const HomeSurface: React.FC = () => {
                       <button
                         type="button"
                         className="sf-link-title truncate"
+                        title={d.title}
                         onClick={() => {
                           missionsActions.setSelectedMissionId(d.mission_id);
                           navigationActions.openSurface("missions", { subTab: "deliverables" });

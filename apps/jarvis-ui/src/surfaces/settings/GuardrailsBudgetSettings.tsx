@@ -148,96 +148,98 @@ export const GuardrailsBudgetSettings: React.FC = () => {
       <div className="settings-group">
         <div className="settings-group-label">Live-Configurable Budget Presets</div>
 
-        <div className="sf-pill-row" style={{ marginBottom: 12 }}>
-          {(["quick", "standard", "deep"] as const).map((p) => (
-            <button
-              key={p}
-              type="button"
-              className={`sf-chip-btn ${activePresetTab === p ? "active" : ""}`}
-              onClick={() => setActivePresetTab(p)}
-            >
-              {p.charAt(0).toUpperCase() + p.slice(1)}
-              {defaultProfile === p ? " (default)" : ""}
-            </button>
-          ))}
-        </div>
+        <div className="sf-settings-card">
+          <div className="sf-pill-row">
+            {(["quick", "standard", "deep"] as const).map((p) => (
+              <button
+                key={p}
+                type="button"
+                className={`sf-chip-btn ${activePresetTab === p ? "active" : ""}`}
+                onClick={() => setActivePresetTab(p)}
+              >
+                {p.charAt(0).toUpperCase() + p.slice(1)}
+                {defaultProfile === p ? " (default)" : ""}
+              </button>
+            ))}
+          </div>
 
-        <div className="sf-field-grid">
-          <label className="sf-field">
-            <span>Max Tokens</span>
-            <input
-              type="number"
-              min={1000}
-              step={10000}
-              className="sf-input"
-              value={curPreset.max_tokens ?? ""}
-              onChange={(e) => updatePresetField(activePresetTab, "max_tokens", e.target.value)}
-            />
-          </label>
-          <label className="sf-field">
-            <span>Max Tool Calls</span>
-            <input
-              type="number"
-              min={1}
-              className="sf-input"
-              value={curPreset.max_tool_calls ?? ""}
-              onChange={(e) => updatePresetField(activePresetTab, "max_tool_calls", e.target.value)}
-            />
-          </label>
-          <label className="sf-field">
-            <span>Active Wall-Clock Cap (secs)</span>
-            <input
-              type="number"
-              min={30}
-              className="sf-input"
-              value={curPreset.max_wall_clock_secs ?? ""}
-              onChange={(e) =>
-                updatePresetField(activePresetTab, "max_wall_clock_secs", e.target.value)
-              }
-            />
-          </label>
-          <label className="sf-field">
-            <span>Preset Max Workers</span>
-            <input
-              type="number"
-              min={1}
-              max={16}
-              className="sf-input"
-              value={curPreset.max_workers ?? ""}
-              onChange={(e) => updatePresetField(activePresetTab, "max_workers", e.target.value)}
-            />
-          </label>
-          <label className="sf-field">
-            <span>Warning Threshold (%)</span>
-            <input
-              type="number"
-              min={10}
-              max={99}
-              className="sf-input"
-              value={curPreset.warn_threshold_pct ?? 80}
-              onChange={(e) =>
-                updatePresetField(activePresetTab, "warn_threshold_pct", e.target.value)
-              }
-            />
-          </label>
-          <label className="sf-field">
-            <span>Max AI Credits (optional)</span>
-            <input
-              type="number"
-              step="0.5"
-              min={0}
-              className="sf-input"
-              placeholder="Unlimited"
-              value={curPreset.max_ai_credits ?? ""}
-              onChange={(e) => updatePresetField(activePresetTab, "max_ai_credits", e.target.value)}
-            />
-          </label>
+          <div className="sf-field-grid-3">
+            <label className="sf-field">
+              <span>Max Tokens</span>
+              <input
+                type="number"
+                min={1000}
+                step={10000}
+                className="sf-input"
+                value={curPreset.max_tokens ?? ""}
+                onChange={(e) => updatePresetField(activePresetTab, "max_tokens", e.target.value)}
+              />
+            </label>
+            <label className="sf-field">
+              <span>Max Tool Calls</span>
+              <input
+                type="number"
+                min={1}
+                className="sf-input"
+                value={curPreset.max_tool_calls ?? ""}
+                onChange={(e) => updatePresetField(activePresetTab, "max_tool_calls", e.target.value)}
+              />
+            </label>
+            <label className="sf-field">
+              <span>Active Wall-Clock Cap (secs)</span>
+              <input
+                type="number"
+                min={30}
+                className="sf-input"
+                value={curPreset.max_wall_clock_secs ?? ""}
+                onChange={(e) =>
+                  updatePresetField(activePresetTab, "max_wall_clock_secs", e.target.value)
+                }
+              />
+            </label>
+            <label className="sf-field">
+              <span>Preset Max Workers</span>
+              <input
+                type="number"
+                min={1}
+                max={16}
+                className="sf-input"
+                value={curPreset.max_workers ?? ""}
+                onChange={(e) => updatePresetField(activePresetTab, "max_workers", e.target.value)}
+              />
+            </label>
+            <label className="sf-field">
+              <span>Warning Threshold (%)</span>
+              <input
+                type="number"
+                min={10}
+                max={99}
+                className="sf-input"
+                value={curPreset.warn_threshold_pct ?? 80}
+                onChange={(e) =>
+                  updatePresetField(activePresetTab, "warn_threshold_pct", e.target.value)
+                }
+              />
+            </label>
+            <label className="sf-field">
+              <span>Max AI Credits (optional)</span>
+              <input
+                type="number"
+                step="0.5"
+                min={0}
+                className="sf-input"
+                placeholder="Unlimited"
+                value={curPreset.max_ai_credits ?? ""}
+                onChange={(e) => updatePresetField(activePresetTab, "max_ai_credits", e.target.value)}
+              />
+            </label>
+          </div>
         </div>
       </div>
 
       <div className="settings-group">
         <div className="settings-group-label">Run &amp; Event Loop Limits</div>
-        <div className="sf-field-grid">
+        <div className="sf-field-grid-3">
           <label className="sf-field">
             <span>Max Event Hops</span>
             <input
@@ -273,8 +275,8 @@ export const GuardrailsBudgetSettings: React.FC = () => {
         </div>
       </div>
 
-      <div className="sf-btn-group">
-        <button type="submit" className="btn-primary" disabled={saving}>
+      <div className="sf-settings-actions">
+        <button type="submit" className="settings-btn-primary" disabled={saving}>
           {saving ? "Saving…" : "Save Guardrails & Budgets"}
         </button>
       </div>

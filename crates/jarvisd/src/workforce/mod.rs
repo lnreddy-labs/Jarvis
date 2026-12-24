@@ -3,10 +3,12 @@ pub mod builder;
 pub mod registry;
 pub mod spec;
 
+#[allow(unused_imports)]
 pub use archetypes::{
     builtin_archetype, builtin_archetypes, ephemeral_worker_allowed_app_tools,
     READ_AND_MEMORY_APP_TOOLS,
 };
+#[allow(unused_imports)]
 pub use builder::{
     activate_specialist, canonicalize_specialist_id, check_anti_sprawl, draft_specialist,
     record_dry_run_outcome, DraftSpecialistResult, SprawlCheckOutcome,
@@ -14,6 +16,7 @@ pub use builder::{
 pub use registry::{
     archive_automation_on_disk, build_automation_record, list_agent_summaries, reload_agents_map,
 };
+#[allow(unused_imports)]
 pub use spec::{
     resolve_for_agent, resolve_for_ephemeral_worker, EffectiveCapabilitySpec, ResolvedMemoryScope,
     WorkerOrigin,

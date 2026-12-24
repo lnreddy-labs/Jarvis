@@ -13,6 +13,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use jarvis_core::MissionMode;
 use ring::digest::{self, SHA256};
 use ring::hmac::{self, Key, HMAC_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -678,7 +679,7 @@ pub async fn post_slack_notification(
 // Telegram Bot API (`sendMessage` + `answerCallbackQuery`)
 // ---------------------------------------------------------------------------
 
-fn escape_telegram_html(raw: &str) -> String {
+pub fn escape_telegram_html(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -935,6 +936,16 @@ pub struct TelegramPollMessage {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct TelegramPollIncomingMessage {
+    pub message_id: i64,
+    pub chat: TelegramPollChat,
+    #[serde(default)]
+    pub from: Option<TelegramPollUser>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct TelegramPollCallbackQuery {
     pub id: String,
     #[serde(default)]
@@ -950,6 +961,8 @@ pub struct TelegramPollUpdate {
     pub update_id: i64,
     #[serde(default)]
     pub callback_query: Option<TelegramPollCallbackQuery>,
+    #[serde(default)]
+    pub message: Option<TelegramPollIncomingMessage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -983,7 +996,8 @@ pub async fn delete_telegram_webhook(client: &reqwest::Client, bot_token: &str) 
     Ok(())
 }
 
-/// Polls Telegram Bot API `getUpdates` for interactive `callback_query` button taps.
+/// Polls Telegram Bot API `getUpdates` for interactive `callback_query` button taps
+/// and incoming two-way `message` commands/chat.
 pub async fn get_telegram_updates(
     client: &reqwest::Client,
     bot_token: &str,
@@ -997,7 +1011,7 @@ pub async fn get_telegram_updates(
     let url = format!("{TELEGRAM_API_BASE}/bot{trimmed}/getUpdates");
     let mut body = json!({
         "timeout": timeout_secs.clamp(1, 50),
-        "allowed_updates": ["callback_query"],
+        "allowed_updates": ["callback_query", "message"],
     });
     if let Some(off) = offset {
         if let Some(obj) = body.as_object_mut() {
@@ -1077,6 +1091,342 @@ pub async fn mark_telegram_approval_decided(
         .send()
         .await;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Two-Way Telegram Bot Control: Typing, Chunked Replies & Command Parser
+// ---------------------------------------------------------------------------
+
+pub const TELEGRAM_MAX_CHUNK_CHARS: usize = 3_900;
+
+/// Splits a Telegram text reply into clean sequential chunks of at most `max_chars` Unicode
+/// scalar values, preferring paragraph (`\n\n`), line (`\n`), and whitespace boundaries.
+pub fn split_telegram_message_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.chars().count() <= limit {
+        return vec![text.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut remaining = text;
+
+    while !remaining.is_empty() {
+        if remaining.chars().count() <= limit {
+            let trimmed = remaining.trim_end_matches('\n');
+            if !trimmed.is_empty() {
+                chunks.push(trimmed.to_string());
+            }
+            break;
+        }
+
+        let hard_byte_end = remaining
+            .char_indices()
+            .nth(limit)
+            .map(|(idx, _)| idx)
+            .unwrap_or(remaining.len());
+
+        let window = &remaining[..hard_byte_end];
+        let min_preferred = hard_byte_end / 4;
+        let split_at = window
+            .rfind("\n\n")
+            .filter(|&pos| pos >= min_preferred)
+            .or_else(|| window.rfind('\n').filter(|&pos| pos >= min_preferred))
+            .or_else(|| {
+                window
+                    .rfind(|c: char| c.is_whitespace())
+                    .filter(|&pos| pos >= min_preferred)
+            })
+            .unwrap_or(hard_byte_end);
+
+        let cut = if split_at == 0 {
+            hard_byte_end
+        } else {
+            split_at
+        };
+
+        let piece = remaining[..cut].trim_end();
+        if !piece.is_empty() {
+            chunks.push(piece.to_string());
+        }
+
+        remaining = remaining[cut..].trim_start_matches(['\n', '\r', ' ']);
+    }
+
+    chunks
+}
+
+/// Sends a Telegram Bot API `sendChatAction` indicator (e.g. `"typing"`).
+pub async fn send_telegram_chat_action(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: i64,
+    action: &str,
+) -> Result<()> {
+    let trimmed_token = bot_token.trim();
+    let trimmed_action = action.trim();
+    if trimmed_token.is_empty() || trimmed_action.is_empty() {
+        return Ok(());
+    }
+    let url = format!("{TELEGRAM_API_BASE}/bot{trimmed_token}/sendChatAction");
+    let resp = client
+        .post(&url)
+        .json(&json!({
+            "chat_id": chat_id,
+            "action": trimmed_action,
+        }))
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "failed to call Telegram sendChatAction: {}",
+                err.without_url()
+            )
+        })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Telegram sendChatAction returned {status}: {body}"));
+    }
+    Ok(())
+}
+
+/// Sends a Telegram text reply, automatically splitting messages > 3,900 chars into clean
+/// sequential chunks and falling back to plain text if Telegram HTML parsing fails.
+pub async fn send_telegram_text_reply(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: i64,
+    text: &str,
+    reply_to_message_id: Option<i64>,
+) -> Result<()> {
+    send_telegram_reply_with_buttons(client, bot_token, chat_id, text, reply_to_message_id, None)
+        .await
+}
+
+/// Sends a Telegram text reply with optional inline keyboard buttons attached to the final chunk.
+/// Automatically splits messages > 3,900 chars and falls back to plain text if HTML parse fails.
+pub async fn send_telegram_reply_with_buttons(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: i64,
+    text: &str,
+    reply_to_message_id: Option<i64>,
+    callback_buttons: Option<&[(&str, String)]>,
+) -> Result<()> {
+    let trimmed_token = bot_token.trim();
+    if trimmed_token.is_empty() || text.trim().is_empty() {
+        return Ok(());
+    }
+
+    let chunks = split_telegram_message_chunks(text, TELEGRAM_MAX_CHUNK_CHARS);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+
+    let keyboard_row: Vec<Value> = callback_buttons
+        .map(|buttons| {
+            buttons
+                .iter()
+                .filter_map(|(label, cb_data)| {
+                    let trimmed = cb_data.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(json!({
+                            "text": label,
+                            "callback_data": trimmed
+                        }))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let url = format!("{TELEGRAM_API_BASE}/bot{trimmed_token}/sendMessage");
+    let total_chunks = chunks.len();
+
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let mut html_payload = json!({
+            "chat_id": chat_id,
+            "text": chunk,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        if idx == 0 {
+            if let Some(reply_id) = reply_to_message_id {
+                if let Some(obj) = html_payload.as_object_mut() {
+                    obj.insert("reply_to_message_id".to_string(), json!(reply_id));
+                    obj.insert("allow_sending_without_reply".to_string(), json!(true));
+                }
+            }
+        }
+        if idx + 1 == total_chunks && !keyboard_row.is_empty() {
+            if let Some(obj) = html_payload.as_object_mut() {
+                obj.insert(
+                    "reply_markup".to_string(),
+                    json!({ "inline_keyboard": [keyboard_row] }),
+                );
+            }
+        }
+
+        let resp = client
+            .post(&url)
+            .json(&html_payload)
+            .send()
+            .await
+            .map_err(|err| anyhow!("failed to send Telegram reply: {}", err.without_url()))?;
+
+        if resp.status().is_success() {
+            continue;
+        }
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        // Fall back to plain text (without `parse_mode`) when Telegram rejects HTML entities/tags
+        if status.as_u16() == 400 {
+            let mut plain_payload = html_payload;
+            if let Some(obj) = plain_payload.as_object_mut() {
+                obj.remove("parse_mode");
+            }
+            let retry = client
+                .post(&url)
+                .json(&plain_payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    anyhow!(
+                        "failed to send Telegram plain-text fallback reply: {}",
+                        err.without_url()
+                    )
+                })?;
+            if retry.status().is_success() {
+                continue;
+            }
+            let retry_status = retry.status();
+            let retry_body = retry.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Telegram sendMessage failed (HTML {status}: {body}; plain {retry_status}: {retry_body})"
+            ));
+        }
+
+        return Err(anyhow!("Telegram sendMessage returned {status}: {body}"));
+    }
+
+    Ok(())
+}
+
+/// Parsed two-way Telegram bot command or freeform Jarvis chat prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramBotCommand {
+    Help,
+    Brief,
+    Missions,
+    Approvals,
+    CreateMission {
+        mode: MissionMode,
+        goal: String,
+    },
+    CancelMission {
+        id_prefix: String,
+    },
+    ResumeMission {
+        id_prefix: String,
+    },
+    InvalidUsage {
+        command: String,
+        usage: &'static str,
+    },
+    UnknownCommand(String),
+    Chat(String),
+}
+
+/// Parses an incoming Telegram text message into a structured `TelegramBotCommand`.
+/// Supports optional `@BotUsername` suffixes (e.g. `/status@MyJarvisBot`).
+/// Returns `None` for empty or whitespace-only text.
+pub fn parse_telegram_command(raw: &str) -> Option<TelegramBotCommand> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(after_slash) = trimmed.strip_prefix('/') {
+        let (head, rest) = match after_slash.find(char::is_whitespace) {
+            Some(idx) => (&after_slash[..idx], after_slash[idx..].trim()),
+            None => (after_slash, ""),
+        };
+        let cmd_name = head
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        return Some(match cmd_name.as_str() {
+            "start" | "help" => TelegramBotCommand::Help,
+            "brief" | "status" => TelegramBotCommand::Brief,
+            "missions" => TelegramBotCommand::Missions,
+            "approvals" => TelegramBotCommand::Approvals,
+            "mission" => {
+                if rest.is_empty() {
+                    TelegramBotCommand::InvalidUsage {
+                        command: "/mission".to_string(),
+                        usage: "Usage: /mission <goal>",
+                    }
+                } else {
+                    TelegramBotCommand::CreateMission {
+                        mode: MissionMode::Single,
+                        goal: rest.to_string(),
+                    }
+                }
+            }
+            "swarm" => {
+                if rest.is_empty() {
+                    TelegramBotCommand::InvalidUsage {
+                        command: "/swarm".to_string(),
+                        usage: "Usage: /swarm <goal>",
+                    }
+                } else {
+                    TelegramBotCommand::CreateMission {
+                        mode: MissionMode::Swarm,
+                        goal: rest.to_string(),
+                    }
+                }
+            }
+            "cancel" => {
+                let prefix = rest.split_whitespace().next().unwrap_or("").trim();
+                if prefix.is_empty() {
+                    TelegramBotCommand::InvalidUsage {
+                        command: "/cancel".to_string(),
+                        usage: "Usage: /cancel <mission_id_prefix>",
+                    }
+                } else {
+                    TelegramBotCommand::CancelMission {
+                        id_prefix: prefix.to_string(),
+                    }
+                }
+            }
+            "resume" => {
+                let prefix = rest.split_whitespace().next().unwrap_or("").trim();
+                if prefix.is_empty() {
+                    TelegramBotCommand::InvalidUsage {
+                        command: "/resume".to_string(),
+                        usage: "Usage: /resume <mission_id_prefix>",
+                    }
+                } else {
+                    TelegramBotCommand::ResumeMission {
+                        id_prefix: prefix.to_string(),
+                    }
+                }
+            }
+            other => TelegramBotCommand::UnknownCommand(other.to_string()),
+        });
+    }
+
+    Some(TelegramBotCommand::Chat(trimmed.to_string()))
 }
 
 #[cfg(test)]
@@ -1352,5 +1702,145 @@ mod tests {
         assert!(is_authorized_telegram_chat("-100999888", Some(-100999888), Some(42)));
         assert!(!is_authorized_telegram_chat("123456", Some(999999), Some(999999)));
         assert!(!is_authorized_telegram_chat("", Some(123456), Some(123456)));
+    }
+
+    #[test]
+    fn parse_telegram_command_handles_all_commands_mentions_and_chat() {
+        assert_eq!(parse_telegram_command(""), None);
+        assert_eq!(parse_telegram_command("   \n\t "), None);
+
+        assert_eq!(parse_telegram_command("/start"), Some(TelegramBotCommand::Help));
+        assert_eq!(parse_telegram_command("/help"), Some(TelegramBotCommand::Help));
+        assert_eq!(
+            parse_telegram_command("/HELP@JarvisPersonalBot"),
+            Some(TelegramBotCommand::Help)
+        );
+
+        assert_eq!(parse_telegram_command("/brief"), Some(TelegramBotCommand::Brief));
+        assert_eq!(parse_telegram_command("/status"), Some(TelegramBotCommand::Brief));
+        assert_eq!(
+            parse_telegram_command("/status@JarvisPersonalBot"),
+            Some(TelegramBotCommand::Brief)
+        );
+
+        assert_eq!(
+            parse_telegram_command("/missions"),
+            Some(TelegramBotCommand::Missions)
+        );
+        assert_eq!(
+            parse_telegram_command("/approvals"),
+            Some(TelegramBotCommand::Approvals)
+        );
+
+        assert_eq!(
+            parse_telegram_command("/mission Audit API auth endpoints"),
+            Some(TelegramBotCommand::CreateMission {
+                mode: MissionMode::Single,
+                goal: "Audit API auth endpoints".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_telegram_command("/swarm@JarvisBot Build docs and tests"),
+            Some(TelegramBotCommand::CreateMission {
+                mode: MissionMode::Swarm,
+                goal: "Build docs and tests".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse_telegram_command("/mission   "),
+            Some(TelegramBotCommand::InvalidUsage { .. })
+        ));
+        assert!(matches!(
+            parse_telegram_command("/swarm"),
+            Some(TelegramBotCommand::InvalidUsage { .. })
+        ));
+
+        assert_eq!(
+            parse_telegram_command("/cancel a1b2c3d4"),
+            Some(TelegramBotCommand::CancelMission {
+                id_prefix: "a1b2c3d4".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse_telegram_command("/cancel"),
+            Some(TelegramBotCommand::InvalidUsage { .. })
+        ));
+
+        assert_eq!(
+            parse_telegram_command("/resume deadbeef extra"),
+            Some(TelegramBotCommand::ResumeMission {
+                id_prefix: "deadbeef".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse_telegram_command("/resume   "),
+            Some(TelegramBotCommand::InvalidUsage { .. })
+        ));
+
+        assert_eq!(
+            parse_telegram_command("/unknownfoo bar"),
+            Some(TelegramBotCommand::UnknownCommand("unknownfoo".to_string()))
+        );
+
+        assert_eq!(
+            parse_telegram_command("  Hey Jarvis, summarize my inbox  "),
+            Some(TelegramBotCommand::Chat(
+                "Hey Jarvis, summarize my inbox".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn split_telegram_message_chunks_respects_limit_boundaries_and_utf8() {
+        assert!(split_telegram_message_chunks("", 3900).is_empty());
+
+        let short = "Hello Jarvis!";
+        assert_eq!(
+            split_telegram_message_chunks(short, 3900),
+            vec!["Hello Jarvis!".to_string()]
+        );
+
+        // Multi-paragraph text exceeding 3900 chars splits cleanly on paragraph boundaries
+        let p1 = "A".repeat(2200);
+        let p2 = "B".repeat(2200);
+        let p3 = "C".repeat(1200);
+        let combined = format!("{p1}\n\n{p2}\n\n{p3}");
+        let chunks = split_telegram_message_chunks(&combined, TELEGRAM_MAX_CHUNK_CHARS);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], p1);
+        assert_eq!(chunks[1], format!("{p2}\n\n{p3}"));
+        assert!(chunks
+            .iter()
+            .all(|c| c.chars().count() <= TELEGRAM_MAX_CHUNK_CHARS));
+
+        // Unbroken multi-byte UTF-8 emojis split safely on char boundaries without panic
+        let emojis = "🚀".repeat(50);
+        let emoji_chunks = split_telegram_message_chunks(&emojis, 20);
+        assert_eq!(emoji_chunks.len(), 3);
+        assert_eq!(emoji_chunks[0].chars().count(), 20);
+        assert_eq!(emoji_chunks[1].chars().count(), 20);
+        assert_eq!(emoji_chunks[2].chars().count(), 10);
+        assert_eq!(emoji_chunks.concat(), emojis);
+    }
+
+    #[test]
+    fn telegram_poll_update_deserializes_incoming_message() {
+        let raw = json!({
+            "update_id": 42,
+            "message": {
+                "message_id": 777,
+                "chat": { "id": 123456 },
+                "from": { "id": 123456 },
+                "text": "/brief"
+            }
+        });
+        let upd: TelegramPollUpdate = serde_json::from_value(raw).expect("parse update");
+        assert_eq!(upd.update_id, 42);
+        assert!(upd.callback_query.is_none());
+        let msg = upd.message.expect("message present");
+        assert_eq!(msg.message_id, 777);
+        assert_eq!(msg.chat.id, 123456);
+        assert_eq!(msg.from.unwrap().id, 123456);
+        assert_eq!(msg.text.as_deref(), Some("/brief"));
     }
 }

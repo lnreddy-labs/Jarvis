@@ -6,25 +6,36 @@ import {
   DEFAULT_VOICE_STATUS,
   fetchMissionVoiceBriefing,
   fetchVoiceStatus,
+  formatRealtimeProviderLabel,
   formatSttProviderLabel,
   formatTtsProviderLabel,
   getVoiceAnnounceMissionsEnabled,
+  getVoiceInteractionModePreference,
   getVoiceNeuralVoicePreference,
   getVoiceTtsEnginePreference,
   invokeRealtimeVoiceTool,
   isSpeechSynthesisSupported,
   parseApprovalVoiceCommand,
   parseMissionVoiceCommand,
+  RealtimeSessionError,
   sanitizeMarkdownForSpeech,
   setVoiceAnnounceMissionsEnabled,
+  setVoiceInteractionModePreference,
   setVoiceNeuralVoicePreference,
   setVoiceTtsEnginePreference,
   sharedSpeechController,
   transcribeAudioBlob,
+  type VoiceInteractionMode,
   type VoiceModePhase,
   type VoiceStatusResponse,
   type VoiceTtsEngine,
 } from "../lib/voice";
+import {
+  RealtimeVoiceClient,
+  type RealtimeToolActivityStatus,
+  type RealtimeTranscriptRole,
+  type RealtimeVoiceState,
+} from "../lib/realtimeVoice";
 import "./Voice.css";
 
 const VOICE_URI_STORAGE_KEY = "jarvis_voice_tts_uri";
@@ -100,6 +111,12 @@ export interface VoiceModeOverlayProps {
   onPromoteToMission?: (goal?: string) => Promise<void> | void;
   /** Optional pre-fetched voice backend status. Fetched automatically if omitted. */
   voiceStatus?: VoiceStatusResponse | null;
+  /** Optional controlled voice interaction mode ("turn_based" | "realtime"). */
+  mode?: VoiceInteractionMode;
+  /** Called when the user (or automatic 503 fallback) changes voice interaction mode. */
+  onModeChange?: (mode: VoiceInteractionMode) => void;
+  /** Hide the inner mode toggle when a host dock (e.g. HomeVoiceDock) renders it in its header. */
+  hideModeToggle?: boolean;
   /** Optional BCP-47 language hint (e.g. "en-US"). */
   language?: string;
   className?: string;
@@ -118,6 +135,9 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   onCancelRun,
   onPromoteToMission,
   voiceStatus: externalStatus,
+  mode: controlledMode,
+  onModeChange,
+  hideModeToggle = false,
   language,
   className = "",
 }) => {
@@ -153,8 +173,29 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     () => readStoredString(VOICE_URI_STORAGE_KEY) ?? ""
   );
 
+  // Live Full-Duplex Realtime mode state
+  const [internalMode, setInternalMode] = useState<VoiceInteractionMode>(() =>
+    getVoiceInteractionModePreference()
+  );
+  const effectiveMode: VoiceInteractionMode = controlledMode ?? internalMode;
+  const [rtState, setRtState] = useState<RealtimeVoiceState>("disconnected");
+  const [rtProvider, setRtProvider] = useState<string | null>(null);
+  const [rtTranscript, setRtTranscript] = useState<{
+    role: RealtimeTranscriptRole;
+    text: string;
+    final: boolean;
+  } | null>(null);
+  const [rtToolActivity, setRtToolActivity] = useState<{
+    toolName: string;
+    status: RealtimeToolActivityStatus;
+    summary?: string;
+  } | null>(null);
+  const [fallbackBanner, setFallbackBanner] = useState<string | null>(null);
+
   // Refs for fresh state inside async audio callbacks
   const activeRef = useRef(active);
+  const effectiveModeRef = useRef<VoiceInteractionMode>(effectiveMode);
+  const neuralVoiceRef = useRef(neuralVoice);
   const autoSendRef = useRef(autoSend);
   const autoSpeakRef = useRef(autoSpeak);
   const statusRef = useRef(status);
@@ -165,10 +206,13 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   const onInsertDraftRef = useRef(onInsertDraft);
   const onDecideApprovalRef = useRef(onDecideApproval);
   const onPromoteToMissionRef = useRef(onPromoteToMission);
+  const onModeChangeRef = useRef(onModeChange);
 
   const recorderRef = useRef<AudioRecorderWithVad | null>(null);
   const bargeInMonitorRef = useRef<AudioRecorderWithVad | null>(null);
   const browserFallbackRef = useRef<BrowserSpeechFallback | null>(null);
+  const rtClientRef = useRef<RealtimeVoiceClient | null>(null);
+  const rtToolClearTimerRef = useRef<number | null>(null);
   const resumeTimerRef = useRef<number | null>(null);
   const holdStartedAtRef = useRef<number | null>(null);
   const suppressNextClickRef = useRef(false);
@@ -182,6 +226,8 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   const waitingApprovalReplyRef = useRef(false);
 
   activeRef.current = active;
+  effectiveModeRef.current = effectiveMode;
+  neuralVoiceRef.current = neuralVoice;
   autoSendRef.current = autoSend;
   autoSpeakRef.current = autoSpeak;
   statusRef.current = status;
@@ -192,6 +238,37 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   onInsertDraftRef.current = onInsertDraft;
   onDecideApprovalRef.current = onDecideApproval;
   onPromoteToMissionRef.current = onPromoteToMission;
+  onModeChangeRef.current = onModeChange;
+
+  const setVoiceMode = useCallback(
+    (next: VoiceInteractionMode) => {
+      setVoiceInteractionModePreference(next);
+      if (controlledMode === undefined) {
+        setInternalMode(next);
+      }
+      onModeChangeRef.current?.(next);
+    },
+    [controlledMode]
+  );
+
+  const clearRtToolTimer = useCallback(() => {
+    if (rtToolClearTimerRef.current !== null) {
+      window.clearTimeout(rtToolClearTimerRef.current);
+      rtToolClearTimerRef.current = null;
+    }
+  }, []);
+
+  const disconnectRealtime = useCallback(() => {
+    clearRtToolTimer();
+    if (rtClientRef.current) {
+      rtClientRef.current.disconnect();
+      rtClientRef.current = null;
+    }
+    setRtState("disconnected");
+    setRtProvider(null);
+    setRtToolActivity(null);
+    setBars(EMPTY_BARS);
+  }, [clearRtToolTimer]);
 
   const ttsSupported = useMemo(
     () => sharedSpeechController.isSupported() || isSpeechSynthesisSupported(),
@@ -312,7 +389,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
       clearResumeTimer();
       resumeTimerRef.current = window.setTimeout(() => {
         resumeTimerRef.current = null;
-        if (!activeRef.current) return;
+        if (!activeRef.current || effectiveModeRef.current === "realtime") return;
         if (isBusyRef.current && !pendingApprovalRef.current) return;
         if (sharedSpeechController.isSpeaking()) return;
         if (transcribingRef.current) return;
@@ -324,6 +401,116 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
       }, delayMs);
     },
     [clearResumeTimer]
+  );
+
+  const connectRealtimeSession = useCallback(async () => {
+    if (!activeRef.current || effectiveModeRef.current !== "realtime") return;
+
+    stopAllCapture();
+    if (sharedSpeechController.getActiveOwnerId() === VOICE_MODE_OWNER_ID) {
+      sharedSpeechController.stop();
+    }
+    disconnectRealtime();
+    setErrorMsg(null);
+    setFallbackBanner(null);
+    setRtTranscript(null);
+
+    const client = new RealtimeVoiceClient({
+      barCount: WAVEFORM_BAR_COUNT,
+      onStateChange: (nextState) => {
+        if (rtClientRef.current !== client) return;
+        setRtState(nextState);
+      },
+      onTranscript: (role, text, isFinal) => {
+        if (rtClientRef.current !== client) return;
+        if (text.trim()) {
+          setRtTranscript({ role, text: text.trim(), final: isFinal });
+        }
+      },
+      onToolActivity: (toolName, toolStatus, summary) => {
+        if (rtClientRef.current !== client) return;
+        clearRtToolTimer();
+        setRtToolActivity({ toolName, status: toolStatus, summary });
+        if (toolStatus !== "running") {
+          rtToolClearTimerRef.current = window.setTimeout(() => {
+            rtToolClearTimerRef.current = null;
+            setRtToolActivity((prev) =>
+              prev && prev.toolName === toolName && prev.status === toolStatus ? null : prev
+            );
+          }, 4500);
+        }
+      },
+      onAudioLevel: (nextBars) => {
+        if (rtClientRef.current !== client) return;
+        setBars(nextBars);
+      },
+      onError: (msg) => {
+        if (rtClientRef.current !== client) return;
+        setErrorMsg(msg);
+      },
+    });
+
+    rtClientRef.current = client;
+
+    try {
+      const session = await client.connect({
+        provider: "auto",
+        voice: neuralVoiceRef.current,
+      });
+      if (rtClientRef.current !== client) {
+        client.disconnect();
+        return;
+      }
+      setRtProvider(session.provider);
+    } catch (err) {
+      if (rtClientRef.current !== client) return;
+
+      if (err instanceof RealtimeSessionError && (err.status === 503 || err.fallback === "turn_based")) {
+        client.disconnect();
+        rtClientRef.current = null;
+        setRtState("disconnected");
+        setRtProvider(null);
+        setErrorMsg(null);
+        setFallbackBanner(
+          "Live Realtime requires an OpenAI or Gemini API key (Settings → Voice or Settings → Secrets). Switched back to Turn-Based Voice."
+        );
+        setVoiceMode("turn_based");
+        return;
+      }
+
+      const msg =
+        err instanceof Error ? err.message : "Failed to connect Live Realtime voice session.";
+      setErrorMsg(msg);
+    }
+  }, [clearRtToolTimer, disconnectRealtime, setVoiceMode, stopAllCapture]);
+
+  const handleRealtimeInterrupt = useCallback(() => {
+    rtClientRef.current?.interrupt();
+  }, []);
+
+  const handleRealtimeBriefing = useCallback(() => {
+    const sent = rtClientRef.current?.sendTextMessage(
+      "Give me a concise spoken briefing of my active missions and pending approvals."
+    );
+    if (!sent) {
+      void speakMissionBriefingRef.current(false);
+    }
+  }, []);
+
+  const handleSelectVoiceMode = useCallback(
+    (next: VoiceInteractionMode) => {
+      if (next === effectiveModeRef.current) return;
+      if (next === "realtime") {
+        setFallbackBanner(null);
+      }
+      setErrorMsg(null);
+      setVoiceMode(next);
+    },
+    [setVoiceMode]
+  );
+
+  const speakMissionBriefingRef = useRef<(resumeAfter?: boolean) => Promise<void>>(
+    async () => undefined
   );
 
   const speakMissionBriefing = useCallback(
@@ -358,6 +545,8 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     },
     [briefingLoading, scheduleResumeListening, ttsSupported]
   );
+
+  speakMissionBriefingRef.current = speakMissionBriefing;
 
   const handleRecognizedTranscript = useCallback(
     async (rawText: string) => {
@@ -737,7 +926,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
 
   // Monitor-only barge-in while TTS is speaking ("tap or speak to interrupt")
   useEffect(() => {
-    if (!active || !isSpeaking) {
+    if (!active || effectiveMode === "realtime" || !isSpeaking) {
       stopBargeInMonitor();
       return;
     }
@@ -772,7 +961,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         bargeInMonitorRef.current = null;
       }
     };
-  }, [active, isSpeaking, pendingApproval, handleInterruptSpeaking, stopBargeInMonitor]);
+  }, [active, effectiveMode, isSpeaking, pendingApproval, handleInterruptSpeaking, stopBargeInMonitor]);
 
   // When TTS finishes speaking naturally, resume listening if hands-free or awaiting approval
   const prevSpeakingRef = useRef(false);
@@ -780,7 +969,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     const wasSpeaking = prevSpeakingRef.current;
     prevSpeakingRef.current = isSpeaking;
 
-    if (!active) return;
+    if (!active || effectiveMode === "realtime") return;
     if (wasSpeaking && !isSpeaking) {
       setBars(EMPTY_BARS);
       if (waitingApprovalReplyRef.current && pendingApproval) {
@@ -791,24 +980,41 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         setPhase("idle");
       }
     }
-  }, [active, isSpeaking, isBusy, autoSend, pendingApproval, scheduleResumeListening]);
+  }, [active, effectiveMode, isSpeaking, isBusy, autoSend, pendingApproval, scheduleResumeListening]);
 
-  // Activate / Deactivate Voice Mode lifecycle
+  // Activate / Deactivate Voice Mode & Turn-Based <-> Live Realtime lifecycle
   useEffect(() => {
     if (!active) {
+      disconnectRealtime();
       stopAllCapture();
       if (sharedSpeechController.getActiveOwnerId() === VOICE_MODE_OWNER_ID) {
         sharedSpeechController.stop();
       }
       setPhase("idle");
       setErrorMsg(null);
+      setFallbackBanner(null);
       setStatusNote(null);
       setLiveTranscript("");
+      setRtTranscript(null);
       awaitingResponseRef.current = false;
       promptedApprovalIdRef.current = null;
       waitingApprovalReplyRef.current = false;
       return;
     }
+
+    if (effectiveMode === "realtime") {
+      stopAllCapture();
+      if (sharedSpeechController.getActiveOwnerId() === VOICE_MODE_OWNER_ID) {
+        sharedSpeechController.stop();
+      }
+      void connectRealtimeSession();
+      return () => {
+        disconnectRealtime();
+      };
+    }
+
+    // Turn-Based mode
+    disconnectRealtime();
 
     // Mark the current lastAssistantMessage as already seen so we don't replay old history
     if (lastAssistantMessage?.id) {
@@ -829,13 +1035,13 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         sharedSpeechController.stop();
       }
     };
-    // Intentionally scoped to `active` transitions so toggling settings doesn't tear down Voice Mode
+    // Intentionally scoped to `active` & `effectiveMode` transitions so toggling settings doesn't tear down Voice Mode
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active]);
+  }, [active, effectiveMode]);
 
-  // Spoken approval prompt when `pendingApproval` appears during active Voice Mode
+  // Spoken approval prompt when `pendingApproval` appears during active Turn-Based Voice Mode
   useEffect(() => {
-    if (!active) return;
+    if (!active || effectiveMode === "realtime") return;
 
     if (!pendingApproval) {
       promptedApprovalIdRef.current = null;
@@ -865,11 +1071,11 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     } else {
       scheduleResumeListening(200);
     }
-  }, [active, pendingApproval, autoSpeak, stopAllCapture, scheduleResumeListening]);
+  }, [active, effectiveMode, pendingApproval, autoSpeak, stopAllCapture, scheduleResumeListening]);
 
-  // Jarvis thinking + streaming sentence-by-sentence TTS
+  // Jarvis thinking + streaming sentence-by-sentence TTS (Turn-Based mode only)
   useEffect(() => {
-    if (!active) {
+    if (!active || effectiveMode === "realtime") {
       wasBusyRef.current = isBusy;
       return;
     }
@@ -920,6 +1126,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     wasBusyRef.current = isBusy;
   }, [
     active,
+    effectiveMode,
     isBusy,
     autoSpeak,
     autoSend,
@@ -932,7 +1139,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
 
   // Also catch a newly arrived assistant message shortly after `isBusy` cleared
   useEffect(() => {
-    if (!active || isBusy || !autoSpeak || pendingApproval) return;
+    if (!active || effectiveMode === "realtime" || isBusy || !autoSpeak || pendingApproval) return;
     if (!lastAssistantMessage?.id || !lastAssistantMessage.content) return;
     if (!awaitingResponseRef.current) return;
     if (spokenMessageIdsRef.current.has(lastAssistantMessage.id)) return;
@@ -940,7 +1147,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     spokenMessageIdsRef.current.add(lastAssistantMessage.id);
     awaitingResponseRef.current = false;
     sharedSpeechController.speakFull(lastAssistantMessage.content, VOICE_MODE_OWNER_ID);
-  }, [active, isBusy, autoSpeak, pendingApproval, lastAssistantMessage]);
+  }, [active, effectiveMode, isBusy, autoSpeak, pendingApproval, lastAssistantMessage]);
 
   const handleToggleMic = useCallback(() => {
     if (suppressNextClickRef.current) {
@@ -1043,6 +1250,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   };
 
   const handleExit = () => {
+    disconnectRealtime();
     stopAllCapture();
     if (sharedSpeechController.getActiveOwnerId() === VOICE_MODE_OWNER_ID) {
       sharedSpeechController.stop();
@@ -1051,6 +1259,9 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   };
 
   if (!active) return null;
+
+  const isRealtimeMode = effectiveMode === "realtime";
+  const realtimeProviders = status.realtime_providers ?? [];
 
   const effectivePhase: VoiceModePhase = pendingApproval
     ? "waiting_approval"
@@ -1075,9 +1286,30 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     }
   })();
 
-  const providerLabel = status.stt_available
-    ? formatSttProviderLabel(status.active_provider)
-    : "Browser Dictation";
+  const realtimePhaseLabel = (() => {
+    switch (rtState) {
+      case "connecting":
+        return "Connecting live audio...";
+      case "connected":
+        return "Live — Connected";
+      case "listening":
+        return "Live — Listening";
+      case "speaking":
+        return "Live — Speaking (tap or speak to interrupt)";
+      case "tool_running":
+        return "Live — Running mission tool...";
+      case "error":
+        return "Live connection error";
+      default:
+        return "Live disconnected";
+    }
+  })();
+
+  const providerLabel = isRealtimeMode
+    ? formatRealtimeProviderLabel(rtProvider ?? realtimeProviders[0] ?? null)
+    : status.stt_available
+      ? formatSttProviderLabel(status.active_provider)
+      : "Browser Dictation";
 
   const neuralVoices = status.supported_tts_voices ?? [];
   const usingNeuralTts = ttsEngine === "neural" && Boolean(status.tts_available);
@@ -1088,27 +1320,66 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         : "TTS: Auto Neural"
       : "TTS: Browser";
 
+  const overlayPhaseClass = isRealtimeMode
+    ? `voice-phase-rt-${rtState}`
+    : `voice-phase-${effectivePhase}`;
+
+  const waveformIsLive = isRealtimeMode
+    ? rtState === "listening" || rtState === "connected"
+    : isMicActive;
+  const waveformIsSpeaking = isRealtimeMode ? rtState === "speaking" : isSpeaking;
+  const waveformIsProcessing = isRealtimeMode
+    ? rtState === "connecting" || rtState === "tool_running"
+    : effectivePhase === "thinking" || effectivePhase === "transcribing";
+
+  const modeTogglePill = !hideModeToggle ? (
+    <div className="voice-mode-segmented" role="group" aria-label="Voice mode">
+      <button
+        type="button"
+        className={`voice-mode-seg-btn ${!isRealtimeMode ? "is-active" : ""}`}
+        aria-pressed={!isRealtimeMode}
+        onClick={() => handleSelectVoiceMode("turn_based")}
+        title="Turn-based speech-to-text and text-to-speech"
+      >
+        Turn-Based
+      </button>
+      <button
+        type="button"
+        className={`voice-mode-seg-btn is-realtime ${isRealtimeMode ? "is-active" : ""}`}
+        aria-pressed={isRealtimeMode}
+        onClick={() => handleSelectVoiceMode("realtime")}
+        title={
+          realtimeProviders.length > 0
+            ? `Full-duplex live audio (${realtimeProviders.map(formatRealtimeProviderLabel).join(" / ")})`
+            : "Full-duplex live audio (requires OpenAI or Gemini key; falls back to Turn-Based if unconfigured)"
+        }
+      >
+        <span className="voice-mode-live-dot" aria-hidden="true" />
+        <span>Live Realtime</span>
+      </button>
+    </div>
+  ) : null;
+
   return (
     <section
-      className={`voice-overlay voice-phase-${effectivePhase} ${className}`.trim()}
+      className={`voice-overlay ${overlayPhaseClass} ${className}`.trim()}
       role="region"
-      aria-label="Jarvis Live Voice Mode"
+      aria-label={isRealtimeMode ? "Jarvis Live Realtime Voice Mode" : "Jarvis Live Voice Mode"}
     >
       <div className="voice-overlay-top">
         <div className="voice-overlay-status-group">
           <div
-            className={`voice-waveform ${isMicActive ? "is-live" : ""} ${
-              isSpeaking ? "is-speaking" : ""
-            } ${effectivePhase === "thinking" || effectivePhase === "transcribing" ? "is-processing" : ""}`}
+            className={`voice-waveform ${waveformIsLive ? "is-live" : ""} ${
+              waveformIsSpeaking ? "is-speaking" : ""
+            } ${waveformIsProcessing ? "is-processing" : ""}`}
             aria-hidden="true"
           >
             {bars.map((level, idx) => {
-              const baseHeight =
-                effectivePhase === "speaking"
-                  ? Math.max(0.18, level)
-                  : effectivePhase === "transcribing" || effectivePhase === "thinking"
-                    ? 0.22
-                    : Math.max(0.12, level);
+              const baseHeight = waveformIsSpeaking
+                ? Math.max(0.18, level)
+                : waveformIsProcessing
+                  ? 0.22
+                  : Math.max(0.12, level);
               return (
                 <span
                   key={idx}
@@ -1122,7 +1393,28 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
             })}
           </div>
 
-          {effectivePhase === "speaking" ? (
+          {isRealtimeMode ? (
+            rtState === "speaking" ? (
+              <button
+                type="button"
+                className={`voice-phase-pill phase-rt-${rtState} is-interactive`}
+                onClick={handleRealtimeInterrupt}
+                title="Click to interrupt Jarvis immediately"
+              >
+                <span className="voice-phase-dot" aria-hidden="true" />
+                <span>{realtimePhaseLabel}</span>
+              </button>
+            ) : (
+              <div
+                className={`voice-phase-pill phase-rt-${rtState}`}
+                role="status"
+                aria-live="polite"
+              >
+                <span className="voice-phase-dot" aria-hidden="true" />
+                <span>{realtimePhaseLabel}</span>
+              </div>
+            )
+          ) : effectivePhase === "speaking" ? (
             <button
               type="button"
               className={`voice-phase-pill phase-${effectivePhase} is-interactive`}
@@ -1138,15 +1430,55 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
               <span>{phaseLabel}</span>
             </div>
           )}
+
+          {isRealtimeMode && rtToolActivity && (
+            <span
+              className={`voice-tool-badge ${
+                rtToolActivity.status === "running"
+                  ? "is-running"
+                  : rtToolActivity.status === "completed"
+                    ? "is-done"
+                    : "is-error"
+              }`}
+              role="status"
+              aria-live="polite"
+              title={rtToolActivity.summary || rtToolActivity.toolName}
+            >
+              {rtToolActivity.status === "running" && (
+                <span className="voice-spinner voice-tool-spinner" aria-hidden="true" />
+              )}
+              <span>
+                {rtToolActivity.status === "running"
+                  ? `Running ${rtToolActivity.toolName}…`
+                  : rtToolActivity.status === "completed"
+                    ? `${rtToolActivity.toolName} done`
+                    : `${rtToolActivity.toolName} error`}
+              </span>
+            </span>
+          )}
         </div>
 
         <div className="voice-overlay-meta-group">
+          {modeTogglePill}
+
           <span
-            className={`voice-provider-pill ${status.stt_available ? "is-backend" : "is-browser"}`}
+            className={`voice-provider-pill ${
+              isRealtimeMode
+                ? rtProvider
+                  ? "is-backend"
+                  : "is-browser"
+                : status.stt_available
+                  ? "is-backend"
+                  : "is-browser"
+            }`}
             title={
-              status.stt_available
-                ? `Active speech-to-text backend: ${providerLabel}`
-                : "Using browser Web Speech API fallback (no backend STT configured)"
+              isRealtimeMode
+                ? rtProvider
+                  ? `Full-duplex live audio transport: ${providerLabel}`
+                  : "Connecting live realtime voice provider"
+                : status.stt_available
+                  ? `Active speech-to-text backend: ${providerLabel}`
+                  : "Using browser Web Speech API fallback (no backend STT configured)"
             }
           >
             {providerLabel}
@@ -1197,12 +1529,46 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         </div>
       )}
 
-      {(liveTranscript || statusNote) && (
-        <div className="voice-transcript-strip">
-          {liveTranscript && (
-            <span className="voice-transcript-text">&ldquo;{liveTranscript}&rdquo;</span>
+      {isRealtimeMode
+        ? (rtTranscript?.text || rtToolActivity?.summary) && (
+            <div className="voice-transcript-strip">
+              {rtTranscript?.text && (
+                <>
+                  <span className={`voice-transcript-role is-${rtTranscript.role}`}>
+                    {rtTranscript.role === "user" ? "You" : "Jarvis"}
+                  </span>
+                  <span className="voice-transcript-text">
+                    {rtTranscript.role === "user"
+                      ? `“${rtTranscript.text}”`
+                      : rtTranscript.text}
+                  </span>
+                </>
+              )}
+              {!rtTranscript?.text && rtToolActivity?.summary && (
+                <span className="voice-status-note">{rtToolActivity.summary}</span>
+              )}
+            </div>
+          )
+        : (liveTranscript || statusNote) && (
+            <div className="voice-transcript-strip">
+              {liveTranscript && (
+                <span className="voice-transcript-text">&ldquo;{liveTranscript}&rdquo;</span>
+              )}
+              {statusNote && <span className="voice-status-note">{statusNote}</span>}
+            </div>
           )}
-          {statusNote && <span className="voice-status-note">{statusNote}</span>}
+
+      {fallbackBanner && (
+        <div className="voice-fallback-banner" role="status" aria-live="polite">
+          <span className="voice-fallback-text">{fallbackBanner}</span>
+          <button
+            type="button"
+            className="voice-fallback-dismiss"
+            onClick={() => setFallbackBanner(null)}
+            aria-label="Dismiss realtime voice fallback notice"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -1220,166 +1586,229 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
         </div>
       )}
 
-      <div className="voice-overlay-controls">
-        <div className="voice-controls-left">
-          <button
-            type="button"
-            className={`voice-mic-control-btn ${isMicActive ? "is-recording" : ""}`}
-            disabled={effectivePhase === "transcribing"}
-            onClick={handleToggleMic}
-            onPointerDown={!autoSend ? handleHoldPointerDown : undefined}
-            onPointerUp={!autoSend ? handleHoldPointerUp : undefined}
-            onPointerLeave={!autoSend ? handleHoldPointerUp : undefined}
-            title={
-              isMicActive
-                ? "Stop listening and transcribe"
-                : autoSend
-                  ? "Click to toggle microphone"
-                  : "Hold to talk or click to toggle microphone"
-            }
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-              <line x1="12" y1="19" x2="12" y2="23" />
-              <line x1="8" y1="23" x2="16" y2="23" />
-            </svg>
-            <span>
-              {isMicActive
-                ? "Stop Mic"
-                : autoSend
-                  ? "Start Mic"
-                  : "Hold / Tap Mic"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="voice-brief-btn"
-            disabled={briefingLoading}
-            onClick={() => void speakMissionBriefing(false)}
-            title="Fetch and speak a concise Mission & Approval status briefing (or say 'mission status')"
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9" />
-              <polyline points="12 7 12 12 15 15" />
-            </svg>
-            <span>{briefingLoading ? "Briefing..." : "Brief Me"}</span>
-          </button>
-
-          {(isSpeaking || (isBusy && onCancelRun)) && (
+      {isRealtimeMode ? (
+        <div className="voice-overlay-controls">
+          <div className="voice-controls-left">
             <button
               type="button"
               className="voice-interrupt-btn"
-              onClick={() => {
-                if (isSpeaking) {
-                  handleInterruptSpeaking();
-                } else if (onCancelRun) {
-                  void onCancelRun();
-                }
-              }}
-              title={isSpeaking ? "Interrupt speech immediately" : "Stop active Jarvis run"}
+              disabled={rtState === "connecting" || rtState === "disconnected"}
+              onClick={handleRealtimeInterrupt}
+              title="Interrupt Jarvis speech immediately (barge-in)"
             >
               <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <rect x="4" y="4" width="16" height="16" rx="2" />
               </svg>
-              <span>{isSpeaking ? "Interrupt" : "Stop Run"}</span>
+              <span>Interrupt</span>
             </button>
-          )}
-        </div>
 
-        <div className="voice-controls-right">
-          <button
-            type="button"
-            className={`voice-toggle-pill ${autoSend ? "is-on" : ""}`}
-            onClick={handleToggleAutoSend}
-            aria-pressed={autoSend}
-            title="Automatically send when silence is detected (Voice Activity Detection)"
-          >
-            <span className="voice-toggle-indicator" aria-hidden="true" />
-            <span>Auto-send</span>
-          </button>
-
-          <button
-            type="button"
-            className={`voice-toggle-pill ${autoSpeak ? "is-on" : ""}`}
-            disabled={!ttsSupported}
-            onClick={handleToggleAutoSpeak}
-            aria-pressed={autoSpeak}
-            title={
-              ttsSupported
-                ? "Automatically read Jarvis responses aloud as sentences stream"
-                : "Speech synthesis is unavailable in this browser"
-            }
-          >
-            <span className="voice-toggle-indicator" aria-hidden="true" />
-            <span>Auto-speak</span>
-          </button>
-
-          <button
-            type="button"
-            className={`voice-toggle-pill voice-tts-pill ${usingNeuralTts ? "is-on" : ""}`}
-            disabled={!ttsSupported}
-            onClick={handleToggleTtsEngine}
-            aria-pressed={ttsEngine === "neural"}
-            title={
-              ttsEngine === "neural"
-                ? status.tts_available
-                  ? `Using cloud neural TTS (${formatTtsProviderLabel(status.tts_provider)}) with automatic browser fallback. Click to force Browser TTS.`
-                  : "Auto Neural mode (no cloud TTS key configured yet — automatically falling back to Browser Web Speech). Click to switch to Browser only."
-                : "Using instant local Browser Web Speech API. Click to switch to Auto Neural."
-            }
-          >
-            <span className="voice-toggle-indicator" aria-hidden="true" />
-            <span>{ttsEngineLabel}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`voice-toggle-pill ${announceMissions ? "is-on" : ""}`}
-            disabled={!ttsSupported}
-            onClick={handleToggleAnnounceMissions}
-            aria-pressed={announceMissions}
-            title="Speak concise 1-sentence announcements when missions finish, fail, hit budget limits, or request approval"
-          >
-            <span className="voice-toggle-indicator" aria-hidden="true" />
-            <span>Announce Missions: {announceMissions ? "On" : "Off"}</span>
-          </button>
-
-          {ttsSupported && usingNeuralTts && neuralVoices.length > 0 ? (
-            <select
-              className="voice-select"
-              aria-label="Select neural text-to-speech voice"
-              value={neuralVoice}
-              onChange={handleNeuralVoiceChange}
-              title="Neural text-to-speech voice"
+            <button
+              type="button"
+              className="voice-brief-btn"
+              disabled={rtState === "connecting" || rtState === "disconnected" || rtState === "error"}
+              onClick={handleRealtimeBriefing}
+              title="Ask Jarvis for a live spoken Mission & Approval briefing"
             >
-              {neuralVoices.map((v) => (
-                <option key={v} value={v}>
-                  {v.charAt(0).toUpperCase() + v.slice(1)} (Neural)
-                </option>
-              ))}
-            </select>
-          ) : (
-            ttsSupported &&
-            voices.length > 0 && (
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15 15" />
+              </svg>
+              <span>Brief Me</span>
+            </button>
+
+            {(rtState === "error" || rtState === "disconnected") && (
+              <button
+                type="button"
+                className="voice-mic-control-btn"
+                onClick={() => void connectRealtimeSession()}
+                title="Reconnect Live Realtime voice session"
+              >
+                <span>Reconnect</span>
+              </button>
+            )}
+          </div>
+
+          <div className="voice-controls-right">
+            <span
+              className="voice-mission-badge"
+              title="Scoped Mission & Gate tools are bridged live to this voice session"
+            >
+              Mission Bridge Live
+            </span>
+            {rtState === "error" && (
+              <button
+                type="button"
+                className="voice-toggle-pill"
+                onClick={() => handleSelectVoiceMode("turn_based")}
+                title="Switch back to Turn-Based Voice mode"
+              >
+                <span>Switch to Turn-Based</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="voice-overlay-controls">
+          <div className="voice-controls-left">
+            <button
+              type="button"
+              className={`voice-mic-control-btn ${isMicActive ? "is-recording" : ""}`}
+              disabled={effectivePhase === "transcribing"}
+              onClick={handleToggleMic}
+              onPointerDown={!autoSend ? handleHoldPointerDown : undefined}
+              onPointerUp={!autoSend ? handleHoldPointerUp : undefined}
+              onPointerLeave={!autoSend ? handleHoldPointerUp : undefined}
+              title={
+                isMicActive
+                  ? "Stop listening and transcribe"
+                  : autoSend
+                    ? "Click to toggle microphone"
+                    : "Hold to talk or click to toggle microphone"
+              }
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" y1="19" x2="12" y2="23" />
+                <line x1="8" y1="23" x2="16" y2="23" />
+              </svg>
+              <span>
+                {isMicActive
+                  ? "Stop Mic"
+                  : autoSend
+                    ? "Start Mic"
+                    : "Hold / Tap Mic"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="voice-brief-btn"
+              disabled={briefingLoading}
+              onClick={() => void speakMissionBriefing(false)}
+              title="Fetch and speak a concise Mission & Approval status briefing (or say 'mission status')"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15 15" />
+              </svg>
+              <span>{briefingLoading ? "Briefing..." : "Brief Me"}</span>
+            </button>
+
+            {(isSpeaking || (isBusy && onCancelRun)) && (
+              <button
+                type="button"
+                className="voice-interrupt-btn"
+                onClick={() => {
+                  if (isSpeaking) {
+                    handleInterruptSpeaking();
+                  } else if (onCancelRun) {
+                    void onCancelRun();
+                  }
+                }}
+                title={isSpeaking ? "Interrupt speech immediately" : "Stop active Jarvis run"}
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="2" />
+                </svg>
+                <span>{isSpeaking ? "Interrupt" : "Stop Run"}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="voice-controls-right">
+            <button
+              type="button"
+              className={`voice-toggle-pill ${autoSend ? "is-on" : ""}`}
+              onClick={handleToggleAutoSend}
+              aria-pressed={autoSend}
+              title="Automatically send when silence is detected (Voice Activity Detection)"
+            >
+              <span className="voice-toggle-indicator" aria-hidden="true" />
+              <span>Auto-send</span>
+            </button>
+
+            <button
+              type="button"
+              className={`voice-toggle-pill ${autoSpeak ? "is-on" : ""}`}
+              disabled={!ttsSupported}
+              onClick={handleToggleAutoSpeak}
+              aria-pressed={autoSpeak}
+              title={
+                ttsSupported
+                  ? "Automatically read Jarvis responses aloud as sentences stream"
+                  : "Speech synthesis is unavailable in this browser"
+              }
+            >
+              <span className="voice-toggle-indicator" aria-hidden="true" />
+              <span>Auto-speak</span>
+            </button>
+
+            <button
+              type="button"
+              className={`voice-toggle-pill voice-tts-pill ${usingNeuralTts ? "is-on" : ""}`}
+              disabled={!ttsSupported}
+              onClick={handleToggleTtsEngine}
+              aria-pressed={ttsEngine === "neural"}
+              title={
+                ttsEngine === "neural"
+                  ? status.tts_available
+                    ? `Using cloud neural TTS (${formatTtsProviderLabel(status.tts_provider)}) with automatic browser fallback. Click to force Browser TTS.`
+                    : "Auto Neural mode (no cloud TTS key configured yet — automatically falling back to Browser Web Speech). Click to switch to Browser only."
+                  : "Using instant local Browser Web Speech API. Click to switch to Auto Neural."
+              }
+            >
+              <span className="voice-toggle-indicator" aria-hidden="true" />
+              <span>{ttsEngineLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`voice-toggle-pill ${announceMissions ? "is-on" : ""}`}
+              disabled={!ttsSupported}
+              onClick={handleToggleAnnounceMissions}
+              aria-pressed={announceMissions}
+              title="Speak concise 1-sentence announcements when missions finish, fail, hit budget limits, or request approval"
+            >
+              <span className="voice-toggle-indicator" aria-hidden="true" />
+              <span>Announce Missions: {announceMissions ? "On" : "Off"}</span>
+            </button>
+
+            {ttsSupported && usingNeuralTts && neuralVoices.length > 0 ? (
               <select
                 className="voice-select"
-                aria-label="Select text-to-speech voice"
-                value={selectedVoiceURI}
-                onChange={handleVoiceChange}
-                title="Text-to-speech voice"
+                aria-label="Select neural text-to-speech voice"
+                value={neuralVoice}
+                onChange={handleNeuralVoiceChange}
+                title="Neural text-to-speech voice"
               >
-                {voices.map((v) => (
-                  <option key={v.voiceURI} value={v.voiceURI}>
-                    {formatVoiceDisplayName(v)}
+                {neuralVoices.map((v) => (
+                  <option key={v} value={v}>
+                    {v.charAt(0).toUpperCase() + v.slice(1)} (Neural)
                   </option>
                 ))}
               </select>
-            )
-          )}
+            ) : (
+              ttsSupported &&
+              voices.length > 0 && (
+                <select
+                  className="voice-select"
+                  aria-label="Select text-to-speech voice"
+                  value={selectedVoiceURI}
+                  onChange={handleVoiceChange}
+                  title="Text-to-speech voice"
+                >
+                  {voices.map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI}>
+                      {formatVoiceDisplayName(v)}
+                    </option>
+                  ))}
+                </select>
+              )
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </section>
   );
 };

@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row};
 
 impl Database {
     #[allow(dead_code)]
@@ -700,24 +700,6 @@ fn row_to_external_thread(row: &Row<'_>) -> rusqlite::Result<ExternalThreadRecor
         created_at: parse_dt(&row.get::<_, String>(8)?),
         updated_at: parse_dt(&row.get::<_, String>(9)?),
     })
-}
-
-fn normalize_permission_mode(raw: Option<&str>) -> String {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("allow-all") | Some("allow_all") | Some("autopilot") | Some("auto") => {
-            "allow-all".to_string()
-        }
-        Some("assisted") => "assisted".to_string(),
-        _ => "manual".to_string(),
-    }
-}
-
-fn normalize_agent_mode(raw: Option<&str>) -> String {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("plan") => "plan".to_string(),
-        Some("autopilot") => "autopilot".to_string(),
-        _ => "interactive".to_string(),
-    }
 }
 
 fn row_to_thread(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {

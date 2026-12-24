@@ -128,6 +128,7 @@ pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomTool
 /// before execution by delegating cleanly to `crate::policy::control_plane::evaluate_control_plane_gate`.
 /// Enforced directly inside `jarvisd` across all thread permission modes (`manual`, `assisted`,
 /// and `allow-all`) with zero duplicated gate logic.
+#[allow(dead_code)]
 pub fn app_tool_approval_reason(
     rt: &AgentRuntime,
     ctx: &AppToolContext,

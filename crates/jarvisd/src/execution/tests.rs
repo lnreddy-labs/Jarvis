@@ -15,11 +15,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use jarvis_core::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, CorrelationContext, HarnessCapabilities,
-    HarnessToolSummary, JarvisConfig, MessageRecord, TriggerSpec,
+    HarnessToolSummary, JarvisConfig, MessageRecord,
 };
 use serde_json::json;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 

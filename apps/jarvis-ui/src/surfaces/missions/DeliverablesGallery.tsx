@@ -132,10 +132,16 @@ export const DeliverablesGallery: React.FC<DeliverablesGalleryProps> = ({
                 onClick={() => setSelectedId(d.id)}
               >
                 <div className="sf-list-card-top">
-                  <span className="sf-list-card-title truncate">{d.title}</span>
+                  <span className="sf-list-card-title truncate" title={d.title}>
+                    {d.title}
+                  </span>
                   <span className="sf-mini-tag">{formatKindLabel(d.kind)}</span>
                 </div>
-                {d.summary && <div className="sf-list-card-sub truncate">{d.summary}</div>}
+                {d.summary && (
+                  <div className="sf-list-card-sub truncate" title={d.summary}>
+                    {d.summary}
+                  </div>
+                )}
                 <div className="sf-list-card-meta">
                   <span>{d.agent_id || "jarvis"}</span>
                   <span>·</span>
@@ -143,7 +149,9 @@ export const DeliverablesGallery: React.FC<DeliverablesGalleryProps> = ({
                   {d.file_path && (
                     <>
                       <span>·</span>
-                      <span className="mono-id truncate">{d.file_path}</span>
+                      <span className="mono-id truncate" title={d.file_path}>
+                        {d.file_path}
+                      </span>
                     </>
                   )}
                 </div>
@@ -159,10 +167,14 @@ export const DeliverablesGallery: React.FC<DeliverablesGalleryProps> = ({
             <header className="sf-detail-head">
               <div className="sf-detail-head-main">
                 <h3>{selected.title}</h3>
-                <div className="sf-list-card-meta">
+                <div className="sf-list-card-meta sf-detail-head-meta">
                   <span className="sf-mini-tag">{formatKindLabel(selected.kind)}</span>
                   <span className="sf-mini-tag">{selected.status}</span>
-                  {selected.file_path && <span className="mono-id">{selected.file_path}</span>}
+                  {selected.file_path && (
+                    <span className="mono-id truncate" title={selected.file_path}>
+                      {selected.file_path}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="sf-btn-group">

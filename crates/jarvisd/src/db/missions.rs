@@ -34,6 +34,7 @@ pub struct IdempotencyRecord {
 #[derive(Debug, Clone, Default)]
 pub struct MissionRecoveryReport {
     pub recovered_runs: usize,
+    #[allow(dead_code)]
     pub recovered_subagents: usize,
     pub expired_approvals: usize,
     pub dismissed_clarifications: usize,
@@ -182,6 +183,7 @@ impl Database {
         }
     }
 
+    #[allow(dead_code)]
     pub fn get_mission_by_swarm_id(&self, swarm_id: &str) -> Result<Option<MissionRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let id: Option<String> = conn
@@ -490,6 +492,7 @@ impl Database {
         Ok((prev_status, updated))
     }
 
+    #[allow(dead_code)]
     pub fn checkpoint_mission_active_ms(&self, mission_id: &str) -> Result<u64> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();

@@ -1,4 +1,5 @@
-# Copy to jarvis.toml to customize your local jarvisd daemon
+# Copy to jarvis.toml to customize your local jarvisd daemon.
+# Most sections can also be updated live in Settings without restarting jarvisd.
 
 [daemon]
 bind_addr = "127.0.0.1:4789"
@@ -7,13 +8,63 @@ agents_dir = "./agents"
 mcp_config_path = "./data/mcp.json"
 knowledge_dir = "./data/knowledge"
 log_level = "info"
+# Optional default workspace folder for newly created threads and missions
+# default_working_directory = "D:/Projects"
 
+# Execution guardrails, concurrency caps, idempotency, and Mission Hard Safety Envelope budgets
 [guardrails]
 max_event_hops = 3
 default_max_steps = 12
 approval_timeout_secs = 86400
+# Global active background run cap (permits park automatically while waiting for approval/input)
+max_concurrent_runs = 6
+# Per-mission concurrent worker cap in swarm mode
+max_concurrent_workers_per_mission = 3
+# Retention TTL (seconds) for SQLite `idempotency_records` deduplication entries (86400 = 24h)
+idempotency_ttl_secs = 86400
 
-# Proactive notifications (e.g. Teams Adaptive Cards with deep links back to Jarvis)
+# Default hard budget applied to Missions when neither the request nor specialist specifies one
+[guardrails.default_mission_budget]
+profile = "standard"
+max_tokens = 500000
+max_tool_calls = 60
+max_wall_clock_secs = 900
+max_workers = 3
+warn_threshold_pct = 80
+# Optional Copilot quota hard caps (ignored when BYOK reports none)
+# max_ai_credits = 10.0
+# max_premium_requests = 20.0
+
+# Live-configurable named Mission budget presets (`quick`, `standard`, `deep`)
+[guardrails.budget_presets.quick]
+profile = "quick"
+max_tokens = 150000
+max_tool_calls = 20
+max_wall_clock_secs = 300
+max_workers = 1
+warn_threshold_pct = 80
+
+[guardrails.budget_presets.standard]
+profile = "standard"
+max_tokens = 500000
+max_tool_calls = 60
+max_wall_clock_secs = 900
+max_workers = 3
+warn_threshold_pct = 80
+
+[guardrails.budget_presets.deep]
+profile = "deep"
+max_tokens = 1500000
+max_tool_calls = 180
+max_wall_clock_secs = 3600
+max_workers = 4
+warn_threshold_pct = 80
+
+# Unified Autonomy Engine defaults (`observe` | `recommend` | `execute`)
+[autonomy]
+default_tier = "recommend"
+
+# Proactive notifications & Interactive Remote Approval Relays (Teams / Slack / Telegram)
 [notifications]
 enabled = true
 teams_webhook_url_env = "TEAMS_WEBHOOK_URL"
@@ -21,6 +72,8 @@ notify_on_approval = true
 notify_on_clarification = true
 notify_on_auth_required = true
 notify_on_failure = true
+notify_on_mission_budget_paused = true
+notify_on_mission_completed = false
 ui_base_url = "http://127.0.0.1:3000"
 # Optional quiet hours (0..=23 local time) during which non-critical notifications are suppressed
 # quiet_hours_start = 22
@@ -28,9 +81,24 @@ ui_base_url = "http://127.0.0.1:3000"
 weekdays_only = false
 dedup_window_secs = 300
 
+# Interactive Remote Approval Relays & Two-Way Telegram Bot Control (Phase 3B)
+# - Telegram Outbound Long-Polling works with ZERO public URL/tunnel: set `relay_enabled = true`,
+#   store `TELEGRAM_BOT_TOKEN` in Settings -> Secrets, and set `telegram_chat_id` below.
+# - Teams & Slack interactive approval buttons require a publicly reachable HTTPS `public_callback_base_url`
+#   (e.g. Tailscale Funnel or Cloudflare Tunnel) and a signing secret in `relay_signing_secret_env`.
+relay_enabled = false
+public_callback_base_url = ""
+relay_signing_secret_env = "JARVIS_RELAY_SECRET"
+relay_token_ttl_secs = 3600
+slack_webhook_url_env = "SLACK_WEBHOOK_URL"
+telegram_bot_token_env = "TELEGRAM_BOT_TOKEN"
+telegram_chat_id = ""
+
 # API/WebSocket origin allowlist, optional bearer auth, webhook secret, and log redaction
 [security]
 allowed_origins = [
+  "http://127.0.0.1:3000",
+  "http://localhost:3000",
   "http://127.0.0.1:5173",
   "http://localhost:5173",
   "http://127.0.0.1:1420",
@@ -41,7 +109,7 @@ allowed_origins = [
   "http://tauri.localhost",
   "https://tauri.localhost",
 ]
-# Set JARVIS_API_TOKEN in .env to require Bearer auth on /api/* and /ws
+# Set JARVIS_API_TOKEN in Settings -> Secrets (or .env) to require Bearer auth on /api/* and /ws
 api_token_env = "JARVIS_API_TOKEN"
 # Set JARVIS_INBOX_SECRET in Settings -> Secrets (or .env) to validate X-Jarvis-Inbox-Secret on POST /api/inbox/:source
 inbox_secret_env = "JARVIS_INBOX_SECRET"
@@ -70,7 +138,16 @@ weekdays_only = false
 failure_backoff_base_secs = 60
 failure_backoff_max_secs = 1800
 
-# Voice dictation & hands-free voice mode (STT/TTS)
+# Personal Knowledge Base (LLM Wiki) recall & nightly Wiki Librarian
+[memory]
+# Automatically inject relevant compiled wiki/ pages into each turn's system context
+proactive_wiki_recall = true
+# Periodically compile uncompiled raw/ sources into wiki/ pages via the Wiki Librarian
+auto_librarian_enabled = true
+# Local hour (0..=23, default 2 -> 02:00 local) for the nightly Wiki Librarian sweep
+librarian_hour_local = 2
+
+# Voice dictation, Neural/Browser TTS, Mission Briefings & Live Realtime Voice Mission-Bridge
 # Purpose-named Voice API keys are stored in Settings -> Secrets (or .env) so they stay clearly
 # separated from chat LLM provider keys. Configure everything live in Settings -> Voice without restart.
 [voice]
@@ -89,13 +166,13 @@ azure_api_version = "2025-03-01-preview"
 # Secret/env var holding your Azure OpenAI Voice API key (sent via `api-key` header)
 azure_api_key_env = "VOICE_AZURE_OPENAI_API_KEY"
 
-# --- OpenAI Voice STT ---
+# --- OpenAI Voice STT / Neural TTS / OpenAI Realtime WebRTC ---
 openai_base_url = "https://api.openai.com/v1"
 openai_stt_model = "whisper-1"
 # Dedicated secret/env var (falls back to providers.openai_compat.api_key_env / JARVIS_OPENAI_API_KEY if unset)
 openai_api_key_env = "VOICE_OPENAI_API_KEY"
 
-# --- Google Gemini Voice STT ---
+# --- Google Gemini Voice STT / Gemini Live WebSocket ---
 gemini_base_url = "https://generativelanguage.googleapis.com/v1beta"
 gemini_stt_model = "gemini-2.5-flash"
 # Dedicated secret/env var (falls back to providers.gemini.api_key_env / GEMINI_API_KEY if unset)
@@ -126,6 +203,7 @@ silence_timeout_ms = 1400
 default = "copilot"
 
 [providers.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta"
 model = "gemini-2.5-flash"
 api_key_env = "GEMINI_API_KEY"
 available_models = [

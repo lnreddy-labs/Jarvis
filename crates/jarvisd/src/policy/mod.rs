@@ -25,6 +25,7 @@ pub enum PolicyCallSource {
     /// returns `"assisted"` and the SDK LLM judge recommends approval, Node short-circuits with
     /// `{ kind: "approve-once" }` and never sends `session.permission_request` to `jarvisd`.
     HarnessPermissionRpc {
+        #[allow(dead_code)]
         kind: String,
         outside_workspace: bool,
     },
@@ -45,7 +46,9 @@ pub struct PolicyRequest {
 #[derive(Debug, Clone)]
 pub struct PolicyEvalContext {
     pub thread_id: String,
+    #[allow(dead_code)]
     pub run_id: String,
+    #[allow(dead_code)]
     pub mission_id: Option<String>,
     pub default_mission_budget: MissionBudget,
 }
@@ -67,6 +70,7 @@ pub trait PolicyEngine: Send + Sync {
         decision: &ApprovalDecisionRequest,
     ) -> Result<Option<StandingRuleRecord>>;
 
+    #[allow(dead_code)]
     async fn list_standing_rules(
         &self,
         agent_id: Option<&str>,
