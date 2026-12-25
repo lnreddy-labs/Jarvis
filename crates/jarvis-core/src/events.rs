@@ -68,6 +68,9 @@ pub enum EventKind {
     MissionRecovered,
     SpecialistUpdated,
     PolicyDecisionRecorded,
+    ContinuitySignalIngested,
+    ContinuityMemoryUpdated,
+    ContinuitySnapshotRefreshed,
     CustomTopic,
 }
 
@@ -135,6 +138,18 @@ mod tests {
             (EventKind::MissionRecovered, "mission_recovered"),
             (EventKind::SpecialistUpdated, "specialist_updated"),
             (EventKind::PolicyDecisionRecorded, "policy_decision_recorded"),
+            (
+                EventKind::ContinuitySignalIngested,
+                "continuity_signal_ingested",
+            ),
+            (
+                EventKind::ContinuityMemoryUpdated,
+                "continuity_memory_updated",
+            ),
+            (
+                EventKind::ContinuitySnapshotRefreshed,
+                "continuity_snapshot_refreshed",
+            ),
         ] {
             assert_eq!(serde_json::to_value(&kind).unwrap(), json!(expected));
             let parsed: EventKind = serde_json::from_value(json!(expected)).unwrap();

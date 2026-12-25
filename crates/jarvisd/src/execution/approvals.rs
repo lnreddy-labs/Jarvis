@@ -7,16 +7,17 @@ use crate::state::{
 };
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Result};
+use chrono::Utc;
 use jarvis_core::{
     ActionCategory, ApprovalDecisionRequest, ApprovalRecord, BusEvent, ClarificationRecord,
-    CorrelationContext, EventKind, PolicyDecision, RiskLevel, RunStatus,
+    ContinuitySignal, CorrelationContext, EventKind, PolicyDecision, RiskLevel, RunStatus,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const HUMAN_CONTROL_WAIT_TIMEOUT_SECS: u64 = 300;
 
@@ -193,7 +194,7 @@ impl AgentRuntime {
                     "note": note,
                 }),
             )
-            .with_mission_id(mission_id),
+            .with_mission_id(mission_id.clone()),
         );
 
         let req = ApprovalDecisionRequest {
@@ -203,6 +204,75 @@ impl AgentRuntime {
             grant_rule: None,
         };
         let _ = self.policy.record_approval_grant(&decided, &req).await;
+
+        // Fire-and-forget Continuity ingestion when the user provides a standing note or rule.
+        if self.continuity_config().enabled {
+            let clean_note = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_standing = scope.eq_ignore_ascii_case("standing");
+            if clean_note.is_some() || is_standing {
+                let continuity = Arc::clone(&self.continuity);
+                let default_zone = self.continuity_config().default_zone;
+                let workdir = self
+                    .db
+                    .get_thread(&decided.thread_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.working_directory);
+                let meta = json!({
+                    "approval_id": decided.id,
+                    "tool_name": decided.tool_name,
+                    "approved": approved,
+                    "scope": scope,
+                    "standing": is_standing,
+                    "explicit_human_feedback": true,
+                });
+                let scope_str =
+                    crate::continuity::infer_scope_from_context(workdir.as_deref(), &meta);
+                let zone = crate::continuity::infer_zone_from_context(
+                    workdir.as_deref(),
+                    Some(&scope_str),
+                    &default_zone,
+                );
+                let verdict = if approved { "Approved" } else { "Rejected" };
+                let text = match clean_note {
+                    Some(n) => format!(
+                        "User {} `{}` (scope: {}): {}",
+                        verdict.to_ascii_lowercase(),
+                        decided.tool_name,
+                        scope,
+                        n
+                    ),
+                    None => format!(
+                        "User {} standing permission for `{}` (reason: {}).",
+                        verdict.to_ascii_lowercase(),
+                        decided.tool_name,
+                        decided.reason
+                    ),
+                };
+                let signal = ContinuitySignal {
+                    event_id: format!("approval:{}", decided.id),
+                    source_kind: "approval_decision".to_string(),
+                    agent_id: Some(decided.agent_id.clone()),
+                    thread_id: Some(decided.thread_id.clone()),
+                    run_id: Some(decided.run_id.clone()),
+                    mission_id: mission_id.clone(),
+                    zone,
+                    scope: scope_str,
+                    title: Some(format!("{verdict} `{}` ({scope})", decided.tool_name)),
+                    text,
+                    metadata: meta,
+                    occurred_at: Utc::now(),
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = continuity.ingest_signal(signal).await {
+                        warn!(%err, "Failed to ingest approval decision continuity signal");
+                    }
+                });
+            }
+        }
 
         // If this approval belongs to a live Copilot SDK harness turn, resume it directly via RPC.
         let harness_pending = self
@@ -641,6 +711,52 @@ impl AgentRuntime {
                     .kb
                     .upsert_remembered_fact(&updated.agent_id, &key, ans);
                 memory_key = Some(key);
+            }
+        }
+
+        if !dismissed {
+            if let Some(ref ans) = clean_answer {
+                if self.continuity_config().enabled {
+                    let continuity = Arc::clone(&self.continuity);
+                    let default_zone = self.continuity_config().default_zone;
+                    let thread_info = self.db.get_thread(&updated.thread_id).ok().flatten();
+                    let workdir = thread_info
+                        .as_ref()
+                        .and_then(|t| t.working_directory.clone());
+                    let thread_mission_id = thread_info.and_then(|t| t.mission_id);
+                    let meta = json!({
+                        "clarification_id": updated.id,
+                        "remember": remember,
+                        "memory_key": memory_key,
+                        "explicit_human_feedback": true,
+                    });
+                    let scope_str =
+                        crate::continuity::infer_scope_from_context(workdir.as_deref(), &meta);
+                    let zone = crate::continuity::infer_zone_from_context(
+                        workdir.as_deref(),
+                        Some(&scope_str),
+                        &default_zone,
+                    );
+                    let signal = ContinuitySignal {
+                        event_id: format!("clarification:{}", updated.id),
+                        source_kind: "clarification_answer".to_string(),
+                        agent_id: Some(updated.agent_id.clone()),
+                        thread_id: Some(updated.thread_id.clone()),
+                        run_id: Some(updated.run_id.clone()),
+                        mission_id: thread_mission_id,
+                        zone,
+                        scope: scope_str,
+                        title: Some(updated.question.clone()),
+                        text: format!("Question: {}\nUser answer: {}", updated.question, ans),
+                        metadata: meta,
+                        occurred_at: Utc::now(),
+                    };
+                    tokio::spawn(async move {
+                        if let Err(err) = continuity.ingest_signal(signal).await {
+                            warn!(%err, "Failed to ingest clarification answer continuity signal");
+                        }
+                    });
+                }
             }
         }
 

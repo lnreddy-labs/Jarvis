@@ -13,10 +13,12 @@ use crate::harness::{HarnessCustomAgentConfig, HarnessMcpServer};
 use crate::mcp_store::{resolve_map_with_secrets, resolve_template_with_secrets};
 use crate::state::AgentRuntime;
 use anyhow::Result;
-use chrono::Local;
+use chrono::{Duration, Local, Utc};
 use jarvis_core::{
-    AgentDefinition, CorrelationContext, ThreadRecord, WikiLibrarianRunResponse,
+    AgentDefinition, ContextRequest, ContextZone, CorrelationContext, InjectionProfile,
+    MemoryCategory, MemoryVisibility, ThreadRecord, WikiLibrarianRunResponse,
 };
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -70,6 +72,7 @@ impl AgentRuntime {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn build_harness_system_instruction(
         &self,
         agent: &AgentDefinition,
@@ -77,15 +80,213 @@ impl AgentRuntime {
         user_prompt: &str,
         dry_run: bool,
     ) -> String {
-        let memories = self.db.list_memories(&agent.meta.id).unwrap_or_default();
-        let memory_block = if memories.is_empty() {
-            String::new()
+        self.compose_harness_system_instruction(
+            agent,
+            thread,
+            user_prompt,
+            dry_run,
+            None,
+            !self.continuity_config().enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn build_harness_system_instruction_with_continuity(
+        &self,
+        agent: &AgentDefinition,
+        thread: &ThreadRecord,
+        run_id: &str,
+        mission_id: Option<&str>,
+        user_prompt: &str,
+        working_directory: &str,
+        capability_spec: &crate::workforce::EffectiveCapabilitySpec,
+        dry_run: bool,
+    ) -> String {
+        let continuity_cfg = self.continuity_config();
+        let continuity_block = if continuity_cfg.enabled {
+            let is_swarm_worker_thread = thread.title.starts_with("[Swarm] ");
+            let last_injection = self
+                .db
+                .last_injection_time_for_thread(&thread.id)
+                .ok()
+                .flatten();
+
+            // Swarm worker initial turns already receive a SwarmWorkerMinimal block directly in
+            // their initial brief (`missions/swarm.rs`); skip duplicate injection right after.
+            let skip_duplicate_swarm_injection = is_swarm_worker_thread
+                && last_injection.is_some_and(|ts| (Utc::now() - ts) <= Duration::seconds(60));
+
+            if skip_duplicate_swarm_injection {
+                None
+            } else {
+                let warm_since = if thread
+                    .harness_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    last_injection.filter(|ts| (Utc::now() - *ts) <= Duration::hours(2))
+                } else {
+                    None
+                };
+
+                let base_profile = if is_swarm_worker_thread {
+                    InjectionProfile::SwarmWorkerMinimal
+                } else {
+                    capability_spec.memory_scope.injection_profile
+                };
+
+                let (profile, since_ts, budget_tokens) = match (base_profile, warm_since) {
+                    (InjectionProfile::OrchestratorFull, Some(last_ts)) => (
+                        InjectionProfile::OrchestratorDelta,
+                        Some(last_ts),
+                        continuity_cfg.delta_budget_tokens,
+                    ),
+                    (InjectionProfile::OrchestratorFull, None) => (
+                        InjectionProfile::OrchestratorFull,
+                        None,
+                        continuity_cfg.full_budget_tokens,
+                    ),
+                    (InjectionProfile::SpecialistScoped, _) => (
+                        InjectionProfile::SpecialistScoped,
+                        warm_since,
+                        continuity_cfg.specialist_budget_tokens,
+                    ),
+                    (InjectionProfile::SwarmWorkerMinimal, _) => (
+                        InjectionProfile::SwarmWorkerMinimal,
+                        None,
+                        continuity_cfg.swarm_budget_tokens,
+                    ),
+                    (other, _) => (other, warm_since, continuity_cfg.full_budget_tokens),
+                };
+
+                let scope_meta = json!({
+                    "thread_id": thread.id,
+                    "mission_id": mission_id,
+                });
+                let inferred_scope = crate::continuity::infer_scope_from_context(
+                    Some(working_directory),
+                    &scope_meta,
+                );
+                let inferred_zone = crate::continuity::infer_zone_from_context(
+                    Some(working_directory),
+                    Some(&inferred_scope),
+                    &continuity_cfg.default_zone,
+                );
+
+                let base_zones: Vec<ContextZone> = if is_swarm_worker_thread {
+                    vec![ContextZone::Global, ContextZone::Enterprise]
+                } else {
+                    capability_spec.memory_scope.continuity_zones.clone()
+                };
+                let mut allowed_zones: Vec<ContextZone> = base_zones
+                    .into_iter()
+                    .filter(|z| match inferred_zone {
+                        ContextZone::Global => true,
+                        active => *z == ContextZone::Global || *z == active,
+                    })
+                    .collect();
+                if allowed_zones.is_empty() {
+                    allowed_zones.push(ContextZone::Global);
+                }
+                let effective_zone = if allowed_zones.contains(&inferred_zone) {
+                    inferred_zone
+                } else {
+                    ContextZone::Global
+                };
+
+                let mut allowed_scopes = capability_spec.memory_scope.read_scopes.clone();
+                if !inferred_scope.is_empty() && !allowed_scopes.contains(&inferred_scope) {
+                    allowed_scopes.push(inferred_scope);
+                }
+                if let Some(mid) = mission_id {
+                    let ms = format!("mission:{mid}");
+                    if !allowed_scopes.contains(&ms) {
+                        allowed_scopes.push(ms);
+                    }
+                }
+
+                let allowed_categories = if is_swarm_worker_thread {
+                    vec![MemoryCategory::Semantic, MemoryCategory::Procedural]
+                } else {
+                    capability_spec.memory_scope.continuity_categories.clone()
+                };
+                let allowed_visibilities = if is_swarm_worker_thread {
+                    vec![MemoryVisibility::Workforce]
+                } else {
+                    capability_spec.memory_scope.continuity_visibilities.clone()
+                };
+
+                let ctx_req = ContextRequest {
+                    agent_id: agent.meta.id.clone(),
+                    thread_id: Some(thread.id.clone()),
+                    run_id: Some(run_id.to_string()),
+                    mission_id: mission_id.map(str::to_string),
+                    user_prompt: user_prompt.to_string(),
+                    working_directory: Some(working_directory.to_string()),
+                    zone: effective_zone,
+                    allowed_zones,
+                    allowed_scopes,
+                    allowed_categories,
+                    allowed_visibilities,
+                    profile,
+                    budget_tokens: Some(budget_tokens),
+                    since_ts,
+                    dry_run,
+                };
+
+                match self.continuity.prepare_injection(&ctx_req).await {
+                    Ok(rendered) if !rendered.prompt_block.trim().is_empty() => {
+                        Some(format!("\n\n{}", rendered.prompt_block.trim()))
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        warn!(
+                            agent_id = %agent.meta.id,
+                            thread_id = %thread.id,
+                            %err,
+                            "Continuity prepare_injection failed; continuing without continuity block"
+                        );
+                        None
+                    }
+                }
+            }
         } else {
-            let lines: Vec<String> = memories
-                .into_iter()
-                .map(|(k, v)| format!("- {k}: {v}"))
-                .collect();
-            format!("\n\n## Persistent Memory\n{}", lines.join("\n"))
+            None
+        };
+
+        self.compose_harness_system_instruction(
+            agent,
+            thread,
+            user_prompt,
+            dry_run,
+            continuity_block.as_deref(),
+            !continuity_cfg.enabled,
+        )
+    }
+
+    fn compose_harness_system_instruction(
+        &self,
+        agent: &AgentDefinition,
+        thread: &ThreadRecord,
+        user_prompt: &str,
+        dry_run: bool,
+        continuity_block: Option<&str>,
+        include_legacy_memories: bool,
+    ) -> String {
+        let memory_block = if include_legacy_memories {
+            let memories = self.db.list_memories(&agent.meta.id).unwrap_or_default();
+            if memories.is_empty() {
+                String::new()
+            } else {
+                let lines: Vec<String> = memories
+                    .into_iter()
+                    .map(|(k, v)| format!("- {k}: {v}"))
+                    .collect();
+                format!("\n\n## Persistent Memory\n{}", lines.join("\n"))
+            }
+        } else {
+            String::new()
         };
 
         // Layer 3 Specialist Playbook injection (capped at 2,000 chars)
@@ -222,13 +423,16 @@ impl AgentRuntime {
             ""
         };
 
+        let continuity_section = continuity_block.unwrap_or("");
+
         format!(
-            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}{}{}{}",
+            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}{}{}{}{}",
             agent.meta.name,
             agent.meta.id,
             agent.instructions,
             playbook_block,
             control_plane_block,
+            continuity_section,
             tasks_block,
             delegation_block,
             linked_swarms_block,

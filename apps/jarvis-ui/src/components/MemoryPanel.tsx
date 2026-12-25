@@ -10,6 +10,7 @@ import type {
   WikiPageSummary,
   WikiSearchHit,
 } from "../types/jarvis";
+import { ContinuityPanel } from "./ContinuityPanel";
 import { MarkdownBody } from "./MarkdownBody";
 
 interface MemoryPanelProps {
@@ -104,16 +105,20 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   initialPath = null,
   pathNonce = 0,
 }) => {
+  const [topTab, setTopTab] = useState<"wiki" | "continuity">(
+    initialPath === "__continuity__" ? "continuity" : "wiki"
+  );
   const [overview, setOverview] = useState<WikiOverview | null>(null);
   const [loading, setLoading] = useState(true);
   // `initialPath` may be a full path ("wiki/projects/jarvis.md") or a raw [[wikilink]] target
   // ("projects/jarvis"); bare targets are resolved against the overview before opening.
-  const initialIsFullPath = !!initialPath && /\.md$/i.test(initialPath);
+  const initialWikiPath = initialPath && initialPath !== "__continuity__" ? initialPath : null;
+  const initialIsFullPath = !!initialWikiPath && /\.md$/i.test(initialWikiPath);
   const [selectedPath, setSelectedPath] = useState<string>(
-    initialIsFullPath ? (initialPath as string) : "wiki/overview.md"
+    initialIsFullPath ? (initialWikiPath as string) : "wiki/overview.md"
   );
-  const requestedPathRef = useRef<string | null>(initialIsFullPath ? initialPath : null);
-  const pendingTargetRef = useRef<string | null>(initialIsFullPath ? null : initialPath);
+  const requestedPathRef = useRef<string | null>(initialIsFullPath ? initialWikiPath : null);
+  const pendingTargetRef = useRef<string | null>(initialIsFullPath ? null : initialWikiPath);
   const [resolveTick, setResolveTick] = useState(0);
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
 
@@ -210,6 +215,11 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
   useEffect(() => {
     if (!initialPath) return;
+    if (initialPath === "__continuity__") {
+      setTopTab("continuity");
+      return;
+    }
+    setTopTab("wiki");
     setEditing(false);
     setSearchHits(null);
     if (/\.md$/i.test(initialPath)) {
@@ -575,7 +585,50 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
   return (
     <div className="workspace-view">
-      <div className="view-header view-header-row">
+      <div className="kb-top-switch-bar">
+        <div className="kb-top-switch-tabs" role="tablist" aria-label="Knowledge and Continuity views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={topTab === "wiki"}
+            className={`kb-top-switch-tab ${topTab === "wiki" ? "active" : ""}`}
+            onClick={() => setTopTab("wiki")}
+          >
+            <span>Knowledge Wiki</span>
+            {overview && (
+              <span className="kb-top-switch-badge">{overview.stats.wiki_count}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={topTab === "continuity"}
+            className={`kb-top-switch-tab ${topTab === "continuity" ? "active" : ""}`}
+            onClick={() => setTopTab("continuity")}
+          >
+            <span>Continuity</span>
+          </button>
+        </div>
+        <span className="kb-top-switch-hint">
+          {topTab === "continuity"
+            ? "Structured cross-session memory, open loops, entities & context resolver"
+            : "Obsidian-compatible Markdown wiki & raw source inbox"}
+        </span>
+      </div>
+
+      {topTab === "continuity" ? (
+        <ContinuityPanel
+          revision={kbRevision}
+          onOpenThread={onOpenThread}
+          onOpenWikiPage={(path) => {
+            requestedPathRef.current = path;
+            setSelectedPath(path);
+            setTopTab("wiki");
+          }}
+        />
+      ) : (
+        <>
+          <div className="view-header view-header-row">
         <div>
           <h2>Personal Knowledge Base (LLM Wiki)</h2>
           <p className="muted">
@@ -1383,6 +1436,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             )}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

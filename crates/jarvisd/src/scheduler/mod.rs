@@ -1,3 +1,4 @@
+pub(crate) mod continuity;
 mod cron_interval;
 mod events;
 mod librarian;
@@ -60,6 +61,7 @@ impl SchedulerManager {
     pub fn start(&self, runtime: Arc<AgentRuntime>, shutdown_rx: watch::Receiver<bool>) {
         reminders::spawn_task_reminder_loop(runtime.clone(), shutdown_rx.clone());
         librarian::spawn_wiki_librarian_loop(runtime.clone(), shutdown_rx.clone());
+        continuity::spawn_continuity_loop(Arc::clone(&runtime), shutdown_rx.clone());
         {
             let mut guard = self.inner.lock().expect("scheduler mutex poisoned");
             guard.runtime = Some(Arc::downgrade(&runtime));

@@ -3,6 +3,7 @@ mod app_tools;
 mod attachments;
 mod browser;
 mod bus;
+mod continuity;
 mod db;
 mod execution;
 mod harness;

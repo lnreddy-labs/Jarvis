@@ -20,6 +20,8 @@ pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, Risk
         | "jarvis_list_pending_gates"
         | "jarvis_list_mcps"
         | "jarvis_memory_search"
+        | "jarvis_continuity_recall"
+        | "jarvis_continuity_state"
         | "jarvis_kb_overview"
         | "jarvis_kb_read"
         | "jarvis_kb_lint"
@@ -37,7 +39,10 @@ pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, Risk
         | "jarvis_kb_delete" => (ActionCategory::ControlPlaneDestructive, RiskLevel::Critical),
 
         // Memory / Wiki / Playbook writes
-        "jarvis_memory_save" | "jarvis_memory_delete" => (ActionCategory::MemoryWrite, RiskLevel::Low),
+        "jarvis_memory_save"
+        | "jarvis_memory_delete"
+        | "jarvis_continuity_remember"
+        | "jarvis_continuity_close_loop" => (ActionCategory::MemoryWrite, RiskLevel::Low),
         "jarvis_kb_write" => {
             let path = opt_str(args, "path").unwrap_or("");
             if path.replace('\\', "/").starts_with("wiki/playbooks/") {

@@ -8,4 +8,12 @@ export * from "./activity";
 export * from "./kb";
 export * from "./home";
 export * from "./settings";
-export * from "./events";
+export * from "./continuity";
+export type { BusEvent } from "./events";
+import type { EventKind as BaseEventKind } from "./events";
+
+export type EventKind =
+  | BaseEventKind
+  | "continuity_signal_ingested"
+  | "continuity_memory_updated"
+  | "continuity_snapshot_refreshed";

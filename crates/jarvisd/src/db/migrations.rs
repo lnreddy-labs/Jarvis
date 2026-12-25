@@ -503,6 +503,151 @@ pub(super) fn apply_additive_migrations(conn: &Connection) -> Result<()> {
 
     backfill_legacy_swarms_to_missions(conn)?;
 
+    // --- Continuity Engine Tables (Layer 0) ---
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS continuity_memories (
+            id TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            subtype TEXT NOT NULL DEFAULT '',
+            zone TEXT NOT NULL DEFAULT 'global',
+            scope TEXT NOT NULL DEFAULT 'global',
+            visibility TEXT NOT NULL DEFAULT 'orchestrator',
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            tags_text TEXT NOT NULL DEFAULT '',
+            structured_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'active',
+            superseded_by_id TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            confidence REAL NOT NULL DEFAULT 0.8,
+            salience REAL NOT NULL DEFAULT 0.6,
+            evidence_count INTEGER NOT NULL DEFAULT 1,
+            access_count INTEGER NOT NULL DEFAULT 0,
+            observed_at TEXT NOT NULL,
+            valid_from TEXT NOT NULL,
+            valid_to TEXT,
+            due_at TEXT,
+            last_accessed_at TEXT,
+            source_kind TEXT NOT NULL DEFAULT 'manual',
+            source_thread_id TEXT,
+            source_run_id TEXT,
+            source_mission_id TEXT,
+            wiki_path TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_continuity_memories_cat_status_zone
+            ON continuity_memories (category, status, zone);
+        CREATE INDEX IF NOT EXISTS idx_continuity_memories_scope_status
+            ON continuity_memories (scope, status);
+        CREATE INDEX IF NOT EXISTS idx_continuity_memories_due
+            ON continuity_memories (due_at);
+
+        CREATE TABLE IF NOT EXISTS continuity_entities (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL DEFAULT 'topic',
+            name TEXT NOT NULL,
+            aliases_json TEXT NOT NULL DEFAULT '[]',
+            zone TEXT NOT NULL DEFAULT 'global',
+            scope TEXT NOT NULL DEFAULT 'global',
+            summary TEXT NOT NULL DEFAULT '',
+            last_seen_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_continuity_entities_slug
+            ON continuity_entities (slug);
+
+        CREATE TABLE IF NOT EXISTS continuity_edges (
+            id TEXT PRIMARY KEY,
+            from_kind TEXT NOT NULL,
+            from_id TEXT NOT NULL,
+            relation TEXT NOT NULL,
+            to_kind TEXT NOT NULL,
+            to_id TEXT NOT NULL,
+            weight REAL NOT NULL DEFAULT 1.0,
+            created_at TEXT NOT NULL,
+            UNIQUE(from_kind, from_id, relation, to_kind, to_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_continuity_edges_from
+            ON continuity_edges (from_kind, from_id);
+        CREATE INDEX IF NOT EXISTS idx_continuity_edges_to
+            ON continuity_edges (to_kind, to_id);
+
+        CREATE TABLE IF NOT EXISTS continuity_snapshots (
+            snapshot_key TEXT PRIMARY KEY,
+            zone TEXT NOT NULL DEFAULT 'global',
+            scope TEXT NOT NULL DEFAULT 'global',
+            content_md TEXT NOT NULL DEFAULT '',
+            token_estimate INTEGER NOT NULL DEFAULT 0,
+            source_cursor_ts TEXT,
+            stale INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS continuity_signals (
+            id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE,
+            source_kind TEXT NOT NULL,
+            thread_id TEXT,
+            run_id TEXT,
+            agent_id TEXT,
+            status TEXT NOT NULL DEFAULT 'processing',
+            extracted_count INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            processed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_continuity_signals_event
+            ON continuity_signals (event_id);
+
+        CREATE TABLE IF NOT EXISTS continuity_injections (
+            id TEXT PRIMARY KEY,
+            run_id TEXT,
+            thread_id TEXT,
+            agent_id TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            memory_ids_json TEXT NOT NULL DEFAULT '[]',
+            snapshot_keys_json TEXT NOT NULL DEFAULT '[]',
+            token_estimate INTEGER NOT NULL DEFAULT 0,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_continuity_injections_run
+            ON continuity_injections (run_id);
+        CREATE INDEX IF NOT EXISTS idx_continuity_injections_thread_created
+            ON continuity_injections (thread_id, created_at DESC);",
+    )?;
+
+    // FTS5 virtual table + sync triggers (handled gracefully in case SQLite lacks FTS5)
+    if let Err(err) = conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS continuity_memories_fts USING fts5(
+            title,
+            content,
+            tags_text,
+            scope,
+            content='continuity_memories',
+            content_rowid='rowid'
+        );
+        CREATE TRIGGER IF NOT EXISTS continuity_memories_ai AFTER INSERT ON continuity_memories BEGIN
+            INSERT INTO continuity_memories_fts(rowid, title, content, tags_text, scope)
+            VALUES (new.rowid, new.title, new.content, new.tags_text, new.scope);
+        END;
+        CREATE TRIGGER IF NOT EXISTS continuity_memories_ad AFTER DELETE ON continuity_memories BEGIN
+            INSERT INTO continuity_memories_fts(continuity_memories_fts, rowid, title, content, tags_text, scope)
+            VALUES ('delete', old.rowid, old.title, old.content, old.tags_text, old.scope);
+        END;
+        CREATE TRIGGER IF NOT EXISTS continuity_memories_au AFTER UPDATE OF title, content, tags_text, scope ON continuity_memories BEGIN
+            INSERT INTO continuity_memories_fts(continuity_memories_fts, rowid, title, content, tags_text, scope)
+            VALUES ('delete', old.rowid, old.title, old.content, old.tags_text, old.scope);
+            INSERT INTO continuity_memories_fts(rowid, title, content, tags_text, scope)
+            VALUES (new.rowid, new.title, new.content, new.tags_text, new.scope);
+        END;",
+    ) {
+        tracing::warn!(error = %err, "SQLite FTS5 unavailable for continuity_memories_fts; falling back to LIKE search");
+    }
+
     Ok(())
 }
 

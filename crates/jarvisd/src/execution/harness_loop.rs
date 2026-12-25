@@ -183,8 +183,6 @@ impl AgentRuntime {
             }
         }
 
-        let system_instruction =
-            self.build_harness_system_instruction(agent, thread, &user_prompt, dry_run);
         let working_directory = thread
             .working_directory
             .clone()
@@ -220,6 +218,18 @@ impl AgentRuntime {
             self.memory_config().proactive_wiki_recall,
             dry_run,
         );
+        let system_instruction = self
+            .build_harness_system_instruction_with_continuity(
+                agent,
+                thread,
+                &run.id,
+                run.mission_id.as_deref(),
+                &user_prompt,
+                &working_directory,
+                &capability_spec,
+                dry_run,
+            )
+            .await;
         let effective_permission_mode = self
             .policy
             .effective_harness_permission_mode(&capability_spec)

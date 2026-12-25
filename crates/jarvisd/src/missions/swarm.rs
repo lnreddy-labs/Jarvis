@@ -8,10 +8,11 @@ use crate::workforce::{resolve_for_ephemeral_worker, EffectiveCapabilitySpec};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use jarvis_core::{
-    AddSwarmWorkerRequest, ArchetypeId, AutonomyTier, BusEvent, CorrelationContext,
-    CreateSwarmRequest, EventKind, MergeSwarmWorktreeRequest, MergeSwarmWorktreeResponse,
-    MissionStatus, MissionStepKind, MissionStepStatus, RunStatus, SwarmDetailResponse,
-    SwarmMessageRecord, SwarmRecord, SwarmWorkerRecord, SwarmWorktreeDiffResponse,
+    AddSwarmWorkerRequest, ArchetypeId, AutonomyTier, BusEvent, ContextRequest, ContextZone,
+    CorrelationContext, CreateSwarmRequest, EventKind, InjectionProfile, MemoryCategory,
+    MemoryVisibility, MergeSwarmWorktreeRequest, MergeSwarmWorktreeResponse, MissionStatus,
+    MissionStepKind, MissionStepStatus, RunStatus, SwarmDetailResponse, SwarmMessageRecord,
+    SwarmRecord, SwarmWorkerRecord, SwarmWorktreeDiffResponse,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -1303,10 +1304,80 @@ fn trigger_worker_turn_with_depth<'a>(
         ),
     };
 
+    let continuity_section = {
+        let continuity_cfg = rt.continuity_config();
+        if worker.last_seen_seq == 0 && continuity_cfg.enabled {
+            let worker_workdir = worker
+                .worktree_path
+                .clone()
+                .or_else(|| swarm.working_directory.clone());
+            let scope_meta = json!({
+                "swarm_id": swarm.id,
+                "mission_id": swarm.mission_id,
+                "roster_name": worker.roster_name,
+            });
+            let inferred_scope = crate::continuity::infer_scope_from_context(
+                worker_workdir.as_deref(),
+                &scope_meta,
+            );
+            let inferred_zone = crate::continuity::infer_zone_from_context(
+                worker_workdir.as_deref(),
+                Some(&inferred_scope),
+                &continuity_cfg.default_zone,
+            );
+            // Swarm workers NEVER receive Personal zone memories.
+            let effective_zone = match inferred_zone {
+                ContextZone::Enterprise => ContextZone::Enterprise,
+                _ => ContextZone::Global,
+            };
+            let mut allowed_scopes = vec!["global".to_string(), "workspace".to_string()];
+            if !inferred_scope.is_empty() && !allowed_scopes.contains(&inferred_scope) {
+                allowed_scopes.push(inferred_scope);
+            }
+            if let Some(ref mid) = swarm.mission_id {
+                allowed_scopes.push(format!("mission:{mid}"));
+            }
+            let ctx_req = ContextRequest {
+                agent_id: worker.agent_id.clone(),
+                thread_id: Some(worker.thread_id.clone()),
+                run_id: None,
+                mission_id: swarm.mission_id.clone(),
+                user_prompt: format!("{}\n{}", swarm.goal, board_feed),
+                working_directory: worker_workdir,
+                zone: effective_zone,
+                allowed_zones: vec![ContextZone::Global, ContextZone::Enterprise],
+                allowed_scopes,
+                allowed_categories: vec![MemoryCategory::Semantic, MemoryCategory::Procedural],
+                allowed_visibilities: vec![MemoryVisibility::Workforce],
+                profile: InjectionProfile::SwarmWorkerMinimal,
+                budget_tokens: Some(continuity_cfg.swarm_budget_tokens),
+                since_ts: None,
+                dry_run: false,
+            };
+            match rt.continuity.prepare_injection(&ctx_req).await {
+                Ok(rendered) if !rendered.prompt_block.trim().is_empty() => {
+                    format!("\n\n{}", rendered.prompt_block.trim())
+                }
+                Ok(_) => String::new(),
+                Err(err) => {
+                    warn!(
+                        swarm_id = %swarm.id,
+                        worker = %worker.roster_name,
+                        %err,
+                        "Failed to prepare SwarmWorkerMinimal continuity context"
+                    );
+                    String::new()
+                }
+            }
+        } else {
+            String::new()
+        }
+    };
+
     let turn_prompt = format!(
         "You are swarm worker `@{}` (role: {}) in Jarvis Swarm `{}` (swarm_id: `{}`).\n\
          Swarm Goal: {}\n\
-         {}\n\n\
+         {}{}\n\n\
          ## New Swarm Board Messages\n\
          {}\n\n\
          ## Collaboration Rules\n\
@@ -1319,6 +1390,7 @@ fn trigger_worker_turn_with_depth<'a>(
         swarm.id,
         swarm.goal,
         workspace_note,
+        continuity_section,
         board_feed,
         swarm.id,
         worker.roster_name,

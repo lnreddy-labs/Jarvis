@@ -3,6 +3,7 @@ use crate::harness::HarnessCustomToolSpec;
 use crate::runtime::AgentRuntime;
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Result};
+use jarvis_core::{ContextZone, MemoryCategory, MemoryVisibility, UpsertContinuityMemory};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -212,7 +213,22 @@ pub(crate) fn tool_memory_search(rt: &Arc<AgentRuntime>, args: &Value) -> Result
     }))
 }
 
-pub(crate) fn tool_memory_save(
+fn infer_continuity_category_from_key(key: &str) -> (MemoryCategory, &'static str) {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.starts_with("user.") {
+        (MemoryCategory::Identity, "profile")
+    } else if lower.starts_with("pref.") {
+        (MemoryCategory::Identity, "preference")
+    } else if lower.starts_with("workflow.") {
+        (MemoryCategory::Procedural, "workflow")
+    } else if lower.starts_with("goal.") {
+        (MemoryCategory::Goal, "goal")
+    } else {
+        (MemoryCategory::Semantic, "fact")
+    }
+}
+
+pub(crate) async fn tool_memory_save(
     rt: &Arc<AgentRuntime>,
     ctx: &AppToolContext,
     args: &Value,
@@ -231,6 +247,49 @@ pub(crate) fn tool_memory_save(
         let _ = rt.kb.upsert_remembered_fact(scope, key, value);
         Some("wiki/preferences/remembered-facts.md")
     };
+
+    // Best-effort mirror into Continuity Engine so legacy `jarvis_memory_save` calls feed Continuity.
+    let continuity_cfg = rt.continuity_config();
+    if continuity_cfg.enabled {
+        let (category, subtype) = infer_continuity_category_from_key(key);
+        let is_specialist_scoped = scope.starts_with("agent:") || scope.starts_with("mission:");
+        let zone = if is_specialist_scoped {
+            ContextZone::Global
+        } else {
+            ContextZone::from_str_loose(&continuity_cfg.default_zone)
+        };
+        let visibility = if is_specialist_scoped {
+            Some(MemoryVisibility::SpecialistOnly)
+        } else {
+            Some(MemoryVisibility::Orchestrator)
+        };
+        let _ = rt
+            .continuity
+            .remember(UpsertContinuityMemory {
+                category,
+                subtype: subtype.to_string(),
+                zone,
+                scope: scope.to_string(),
+                visibility,
+                title: key.to_string(),
+                content: value.to_string(),
+                tags: vec!["legacy_memory_save".to_string()],
+                structured: Some(json!({ "legacy_key": key })),
+                pinned: None,
+                confidence: Some(0.9),
+                salience: None,
+                due_at: None,
+                source_kind: Some("legacy_memory_save".to_string()),
+                source_thread_id: (!ctx.thread_id.trim().is_empty())
+                    .then(|| ctx.thread_id.clone()),
+                source_run_id: (!ctx.run_id.trim().is_empty()).then(|| ctx.run_id.clone()),
+                source_mission_id: None,
+                wiki_path: mirrored.map(str::to_string),
+                supersedes_id: None,
+            })
+            .await;
+    }
+
     emit_ui_refresh(
         rt,
         ctx,

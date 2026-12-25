@@ -16,8 +16,9 @@ use base64::Engine;
 use jarvis_core::config::VoiceConfig;
 use jarvis_core::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, ApprovalRecord,
-    AutonomyTier, CancelMissionRequest, CreateMissionRequest, MissionBudget, MissionMode,
-    MissionRecord, MissionSource, MissionStatus, ResumeMissionRequest, TriggerSpec,
+    AutonomyTier, CancelMissionRequest, ContextRequest, ContextZone, CreateMissionRequest,
+    InjectionProfile, MemoryCategory, MemoryVisibility, MissionBudget, MissionMode, MissionRecord,
+    MissionSource, MissionStatus, ResumeMissionRequest, TriggerSpec,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -2885,16 +2886,79 @@ fn realtime_unavailable_response(status: StatusCode, message: impl Into<String>)
         .into_response()
 }
 
+async fn build_realtime_voice_instructions(rt: &AgentRuntime) -> String {
+    let continuity_cfg = rt.continuity_config();
+    if !continuity_cfg.enabled {
+        return JARVIS_REALTIME_VOICE_INSTRUCTIONS.to_string();
+    }
+
+    let workdir = rt.current_default_working_directory();
+    let scope = crate::continuity::infer_scope_from_context(Some(&workdir), &json!({}));
+    let zone = crate::continuity::infer_zone_from_context(
+        Some(&workdir),
+        Some(&scope),
+        &continuity_cfg.default_zone,
+    );
+    let mut allowed_scopes = vec!["global".to_string(), "workspace".to_string()];
+    if !scope.is_empty() && !allowed_scopes.contains(&scope) {
+        allowed_scopes.push(scope);
+    }
+
+    let req = ContextRequest {
+        agent_id: "jarvis".to_string(),
+        thread_id: None,
+        run_id: None,
+        mission_id: None,
+        user_prompt: "Live executive voice call starting. Surface current focus, open loops, and upcoming deadlines.".to_string(),
+        working_directory: Some(workdir),
+        zone,
+        allowed_zones: vec![
+            ContextZone::Global,
+            ContextZone::Enterprise,
+            ContextZone::Personal,
+        ],
+        allowed_scopes,
+        allowed_categories: vec![
+            MemoryCategory::Identity,
+            MemoryCategory::Goal,
+            MemoryCategory::Episodic,
+            MemoryCategory::Semantic,
+            MemoryCategory::Procedural,
+        ],
+        allowed_visibilities: vec![
+            MemoryVisibility::Orchestrator,
+            MemoryVisibility::Workforce,
+        ],
+        profile: InjectionProfile::SpokenExecutive,
+        budget_tokens: Some(continuity_cfg.voice_budget_tokens),
+        since_ts: None,
+        dry_run: false,
+    };
+
+    match rt.continuity.prepare_injection(&req).await {
+        Ok(rendered) if !rendered.prompt_block.trim().is_empty() => format!(
+            "{}\n\n{}",
+            JARVIS_REALTIME_VOICE_INSTRUCTIONS,
+            rendered.prompt_block.trim()
+        ),
+        Ok(_) => JARVIS_REALTIME_VOICE_INSTRUCTIONS.to_string(),
+        Err(err) => {
+            warn!(%err, "Failed to prepare SpokenExecutive continuity context for voice session");
+            JARVIS_REALTIME_VOICE_INSTRUCTIONS.to_string()
+        }
+    }
+}
+
 async fn mint_openai_realtime_session(
     voice_cfg: &VoiceConfig,
     api_key: &str,
     model: &str,
     voice: &str,
+    instructions: String,
 ) -> Result<RealtimeSessionResponse> {
     let sessions_url = build_openai_realtime_sessions_url(&voice_cfg.openai_base_url);
     let endpoint_url = build_openai_realtime_webrtc_url(&voice_cfg.openai_base_url, model);
     let tools = build_realtime_voice_tools_openai();
-    let instructions = JARVIS_REALTIME_VOICE_INSTRUCTIONS.to_string();
 
     let payload = json!({
         "model": model,
@@ -2980,6 +3044,7 @@ fn build_gemini_live_session(
     api_key: &str,
     model: &str,
     voice: &str,
+    instructions: String,
 ) -> RealtimeSessionResponse {
     let ws_url = build_gemini_live_ws_url(&voice_cfg.gemini_base_url);
     let tools = build_realtime_voice_tools_gemini();
@@ -2993,7 +3058,7 @@ fn build_gemini_live_session(
         endpoint_url: None,
         ws_url: Some(ws_url),
         api_key_ephemeral_token_or_ws_auth: Some(api_key.trim().to_string()),
-        instructions: JARVIS_REALTIME_VOICE_INSTRUCTIONS.to_string(),
+        instructions,
         tools,
     }
 }
@@ -3070,11 +3135,15 @@ async fn create_realtime_session(
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 
+    let instructions = build_realtime_voice_instructions(&rt).await;
+
     match chosen {
         ("openai", api_key) => {
             let model = sanitize_realtime_model(req.model.as_deref(), DEFAULT_OPENAI_REALTIME_MODEL);
             let voice = sanitize_openai_realtime_voice(req.voice.as_deref());
-            match mint_openai_realtime_session(&voice_cfg, &api_key, &model, &voice).await {
+            match mint_openai_realtime_session(&voice_cfg, &api_key, &model, &voice, instructions)
+                .await
+            {
                 Ok(session) => (StatusCode::OK, headers, Json(session)).into_response(),
                 Err(err) => {
                     let safe = sanitize_error_text(&err.to_string());
@@ -3086,7 +3155,8 @@ async fn create_realtime_session(
         ("gemini", api_key) => {
             let model = sanitize_realtime_model(req.model.as_deref(), DEFAULT_GEMINI_LIVE_MODEL);
             let voice = sanitize_gemini_live_voice(req.voice.as_deref());
-            let session = build_gemini_live_session(&voice_cfg, &api_key, &model, &voice);
+            let session =
+                build_gemini_live_session(&voice_cfg, &api_key, &model, &voice, instructions);
             (StatusCode::OK, headers, Json(session)).into_response()
         }
         _ => realtime_unavailable_response(

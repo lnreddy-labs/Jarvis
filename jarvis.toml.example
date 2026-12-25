@@ -158,6 +158,25 @@ auto_librarian_enabled = true
 # Local hour (0..=23, default 2 -> 02:00 local) for the nightly Wiki Librarian sweep
 librarian_hour_local = 2
 
+# Continuity Engine (cross-session memory, entity graph, snapshots, and profile-scoped context budgets)
+[memory.continuity]
+enabled = true
+llm_extraction_enabled = true
+wiki_sync_enabled = true
+# Default context zone: "global" | "enterprise" | "personal"
+default_zone = "global"
+full_budget_tokens = 2000
+delta_budget_tokens = 700
+specialist_budget_tokens = 1200
+swarm_budget_tokens = 600
+voice_budget_tokens = 350
+# Background maintenance cadence in seconds (salience decay, stale open loops, snapshot refresh, wiki sync)
+maintenance_interval_secs = 900
+# Days before an untouched active open loop is surfaced as stale
+open_loop_stale_days = 3
+# Rate limit for LLM-assisted continuity extractions per hour
+max_extractions_per_hour = 60
+
 # Voice dictation, Neural/Browser TTS, Mission Briefings & Live Realtime Voice Mission-Bridge
 # Purpose-named Voice API keys are stored in Settings -> Secrets (or .env) so they stay clearly
 # separated from chat LLM provider keys. Configure everything live in Settings -> Voice without restart.

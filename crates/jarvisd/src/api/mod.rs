@@ -1,5 +1,6 @@
 mod activity;
 mod browser;
+mod continuity;
 mod health;
 mod inbox;
 mod memory;
@@ -340,6 +341,34 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/kb/rebuild-index", post(memory::kb_rebuild_index))
         .route("/api/kb/capture", post(memory::capture_to_wiki))
         .route("/api/kb/librarian/run", post(memory::kb_run_librarian))
+        // Continuity Engine
+        .route("/api/continuity/state", get(continuity::get_state))
+        .route(
+            "/api/continuity/memories",
+            get(continuity::list_memories).post(continuity::create_memory),
+        )
+        .route(
+            "/api/continuity/memories/:id",
+            patch(continuity::update_memory).delete(continuity::delete_memory),
+        )
+        .route("/api/continuity/open-loops", get(continuity::list_open_loops))
+        .route(
+            "/api/continuity/open-loops/:id/resolve",
+            post(continuity::resolve_open_loop),
+        )
+        .route("/api/continuity/entities", get(continuity::list_entities))
+        .route(
+            "/api/continuity/resolve-preview",
+            post(continuity::resolve_preview),
+        )
+        .route(
+            "/api/continuity/runs/:run_id/provenance",
+            get(continuity::get_run_provenance),
+        )
+        .route(
+            "/api/continuity/maintenance",
+            post(continuity::run_maintenance),
+        )
         // Activity, Today, Tasks, Approvals, Clarifications, Usage, Traces, Runs, Events
         .route("/api/today", get(activity::get_today_briefing))
         .route("/api/today/briefing", post(activity::generate_today_briefing))

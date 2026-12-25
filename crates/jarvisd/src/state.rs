@@ -1,5 +1,7 @@
 use crate::browser::BrowserManager;
 use crate::bus::EventBus;
+pub use crate::continuity::ContinuityPort;
+use crate::continuity::DefaultContinuityEngine;
 use crate::db::Database;
 use crate::harness::{AgentHarness, HarnessAuthStatus, HarnessCustomToolSpec};
 use crate::mcp_store::McpStore;
@@ -13,8 +15,8 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use jarvis_core::config::{
-    AutonomyConfig, CopilotSidecarConfig, GuardrailsConfig, McpServerConfig, MemoryConfig,
-    NotificationsConfig, SchedulerConfig, VoiceConfig,
+    AutonomyConfig, ContinuityConfig, CopilotSidecarConfig, GuardrailsConfig, McpServerConfig,
+    MemoryConfig, NotificationsConfig, SchedulerConfig, VoiceConfig,
 };
 use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, AutomationRecord, BudgetBreachInfo,
@@ -443,6 +445,7 @@ pub struct AgentRuntime {
     pub providers: Arc<ProviderRegistry>,
     pub harness: Arc<dyn AgentHarness>,
     pub policy: Arc<dyn PolicyEngine>,
+    pub continuity: Arc<dyn ContinuityPort>,
     pub concurrency: Arc<RunConcurrencyLimiter>,
     pub budget_signals: Arc<BudgetSignalRegistry>,
     pub tool_executor: OnceLock<Arc<dyn ToolExecutor>>,
@@ -455,7 +458,7 @@ pub struct AgentRuntime {
     pub default_working_directory: String,
     pub live_notifications: Arc<RwLock<NotificationsConfig>>,
     pub live_scheduler: RwLock<SchedulerConfig>,
-    pub live_memory: RwLock<MemoryConfig>,
+    pub live_memory: Arc<RwLock<MemoryConfig>>,
     pub live_guardrails: RwLock<GuardrailsConfig>,
     pub live_autonomy: RwLock<AutonomyConfig>,
     pub live_voice: RwLock<VoiceConfig>,
@@ -550,7 +553,14 @@ impl AgentRuntime {
 
         let live_notifications = Arc::new(RwLock::new(cfg.notifications.clone()));
         let live_scheduler = RwLock::new(cfg.scheduler.clone());
-        let live_memory = RwLock::new(cfg.memory.clone());
+        let live_memory = Arc::new(RwLock::new(cfg.memory.clone()));
+        let continuity: Arc<dyn ContinuityPort> = Arc::new(DefaultContinuityEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&bus),
+            Arc::clone(&kb),
+            Arc::clone(&providers),
+            Arc::clone(&live_memory),
+        ));
         let live_guardrails = RwLock::new(cfg.guardrails.clone());
         let live_autonomy = RwLock::new(cfg.autonomy.clone());
         let live_voice = RwLock::new(cfg.voice.clone());
@@ -568,6 +578,7 @@ impl AgentRuntime {
             providers,
             harness,
             policy,
+            continuity,
             concurrency,
             budget_signals,
             tool_executor: OnceLock::new(),
@@ -621,6 +632,10 @@ impl AgentRuntime {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.cfg.memory.clone())
+    }
+
+    pub fn continuity_config(&self) -> ContinuityConfig {
+        self.memory_config().continuity
     }
 
     pub fn notifications_config(&self) -> NotificationsConfig {

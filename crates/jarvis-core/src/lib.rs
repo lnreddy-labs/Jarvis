@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod config;
+pub mod continuity;
 pub mod events;
 pub mod missions;
 pub mod policy;
@@ -11,9 +12,10 @@ pub use agent::{
     NetworkScope, TriggerSpec,
 };
 pub use config::{
-    GuardrailsConfig, JarvisConfig, MemoryConfig, NotificationsConfig, SchedulerConfig,
-    SecurityConfig,
+    ContinuityConfig, GuardrailsConfig, JarvisConfig, MemoryConfig, NotificationsConfig,
+    SchedulerConfig, SecurityConfig,
 };
+pub use continuity::*;
 pub use events::{BusEvent, CorrelationContext, EventKind};
 pub use missions::{
     BudgetBreachInfo, BudgetDimension, CancelMissionRequest, CompleteMissionRequest,

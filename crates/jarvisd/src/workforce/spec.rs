@@ -1,7 +1,8 @@
 use crate::workforce::archetypes::{ephemeral_worker_allowed_app_tools, READ_AND_MEMORY_APP_TOOLS};
 use jarvis_core::{
-    builtin_archetype, AgentDefinition, AgentPermissions, ArchetypeId, AutonomyTier, ExecutionMode,
-    FilesystemScope, MemoryScopeConfig, MissionBudget, NetworkScope,
+    builtin_archetype, AgentDefinition, AgentPermissions, ArchetypeId, AutonomyTier, ContextZone,
+    ExecutionMode, FilesystemScope, InjectionProfile, MemoryCategory, MemoryScopeConfig,
+    MemoryVisibility, MissionBudget, NetworkScope,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -42,6 +43,14 @@ pub struct ResolvedMemoryScope {
     pub playbook_writable: bool,
     /// Whether Layer 2 proactive wiki recall is enabled for this subject.
     pub proactive_recall: bool,
+    /// Continuity memory categories accessible to this subject.
+    pub continuity_categories: Vec<MemoryCategory>,
+    /// Continuity context zones accessible to this subject.
+    pub continuity_zones: Vec<ContextZone>,
+    /// Continuity visibility tiers accessible to this subject.
+    pub continuity_visibilities: Vec<MemoryVisibility>,
+    /// Default Continuity injection profile for this subject.
+    pub injection_profile: InjectionProfile,
 }
 
 impl ResolvedMemoryScope {
@@ -337,6 +346,10 @@ pub fn resolve_for_ephemeral_worker(
             .and_then(|s| s.meta.memory_scope.as_ref())
             .and_then(|m| m.proactive_recall)
             .unwrap_or(global_proactive_recall),
+        continuity_categories: vec![MemoryCategory::Semantic, MemoryCategory::Procedural],
+        continuity_zones: vec![ContextZone::Global, ContextZone::Enterprise],
+        continuity_visibilities: vec![MemoryVisibility::Workforce],
+        injection_profile: InjectionProfile::SwarmWorkerMinimal,
     };
 
     let (agent_id, display_name, instructions, model) = match specialist {
@@ -398,6 +411,23 @@ fn resolve_memory_scope_for_agent(
             playbook_path: None,
             playbook_writable: true,
             proactive_recall: global_proactive_recall,
+            continuity_categories: vec![
+                MemoryCategory::Identity,
+                MemoryCategory::Episodic,
+                MemoryCategory::Semantic,
+                MemoryCategory::Goal,
+                MemoryCategory::Procedural,
+            ],
+            continuity_zones: vec![
+                ContextZone::Global,
+                ContextZone::Enterprise,
+                ContextZone::Personal,
+            ],
+            continuity_visibilities: vec![
+                MemoryVisibility::Orchestrator,
+                MemoryVisibility::Workforce,
+            ],
+            injection_profile: InjectionProfile::OrchestratorFull,
         };
     }
 
@@ -440,6 +470,18 @@ fn resolve_memory_scope_for_agent(
         playbook_path,
         playbook_writable: cfg.playbook_enabled,
         proactive_recall: cfg.proactive_recall.unwrap_or(global_proactive_recall),
+        continuity_categories: vec![
+            MemoryCategory::Semantic,
+            MemoryCategory::Goal,
+            MemoryCategory::Procedural,
+            MemoryCategory::Episodic,
+        ],
+        continuity_zones: vec![ContextZone::Global, ContextZone::Enterprise],
+        continuity_visibilities: vec![
+            MemoryVisibility::Workforce,
+            MemoryVisibility::SpecialistOnly,
+        ],
+        injection_profile: InjectionProfile::SpecialistScoped,
     }
 }
 

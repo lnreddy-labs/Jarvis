@@ -1,3 +1,4 @@
+mod continuity;
 mod integrations;
 mod memory_kb;
 mod missions;
@@ -68,6 +69,8 @@ impl crate::execution::ports::ToolExecutor for AppToolRegistry {
         all.into_iter()
             .filter(|t| {
                 let allowed = spec.allowed_app_tools.contains(&t.name)
+                    || t.name == "jarvis_continuity_recall"
+                    || t.name == "jarvis_continuity_state"
                     || t.name == "jarvis_ask_user_choices"
                     || t.name == "jarvis_browser_open"
                     || t.name == "jarvis_browser_screenshot"
@@ -115,7 +118,9 @@ pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomTool
             READ_AND_MEMORY_APP_TOOLS.contains(&spec.name.as_str())
                 || matches!(
                     spec.name.as_str(),
-                    "jarvis_mission_record_deliverable"
+                    "jarvis_continuity_recall"
+                        | "jarvis_continuity_state"
+                        | "jarvis_mission_record_deliverable"
                         | "jarvis_workforce_list_templates"
                         | "jarvis_ask_user_choices"
                         | "jarvis_browser_open"
@@ -270,6 +275,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
     specs.extend(threads::observability_specs());
     specs.extend(integrations::mcp_specs());
     specs.extend(memory_kb::specs());
+    specs.extend(continuity::continuity_specs());
     specs.extend(integrations::notification_specs());
     specs.extend(missions::specs());
     specs.extend(swarm::specs());
@@ -334,7 +340,7 @@ pub async fn execute_app_tool(
 
         // Memory & Personal Knowledge Base (LLM Wiki + Playbooks)
         "jarvis_memory_search" => memory_kb::tool_memory_search(rt, args),
-        "jarvis_memory_save" => memory_kb::tool_memory_save(rt, ctx, args),
+        "jarvis_memory_save" => memory_kb::tool_memory_save(rt, ctx, args).await,
         "jarvis_memory_delete" => memory_kb::tool_memory_delete(rt, ctx, args),
         "jarvis_kb_overview" => memory_kb::tool_kb_overview(rt, args),
         "jarvis_kb_read" => memory_kb::tool_kb_read(rt, args),
@@ -342,6 +348,12 @@ pub async fn execute_app_tool(
         "jarvis_kb_ingest" => memory_kb::tool_kb_ingest(rt, ctx, args),
         "jarvis_kb_lint" => memory_kb::tool_kb_lint(rt),
         "jarvis_kb_delete" => memory_kb::tool_kb_delete(rt, ctx, args),
+
+        // Continuity Engine (Typed Long-Term Memory & Open Loops)
+        "jarvis_continuity_recall" => continuity::tool_continuity_recall(rt, args).await,
+        "jarvis_continuity_remember" => continuity::tool_continuity_remember(rt, ctx, args).await,
+        "jarvis_continuity_close_loop" => continuity::tool_continuity_close_loop(rt, ctx, args).await,
+        "jarvis_continuity_state" => continuity::tool_continuity_state(rt, args).await,
 
         // Missions Control Plane (Phase 2)
         "jarvis_mission_create" => {

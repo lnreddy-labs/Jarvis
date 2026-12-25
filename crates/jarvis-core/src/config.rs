@@ -921,6 +921,101 @@ fn default_failure_backoff_max_secs() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinuityConfig {
+    /// Enable the Continuity Engine for cross-session memory, snapshots, and context resolution.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Allow LLM-assisted extraction of memories and entities from signals.
+    #[serde(default = "default_true")]
+    pub llm_extraction_enabled: bool,
+    /// Mirror high-salience Continuity memories into the compiled LLM Wiki.
+    #[serde(default = "default_true")]
+    pub wiki_sync_enabled: bool,
+    /// Default context zone ("global" | "enterprise" | "personal").
+    #[serde(default = "default_continuity_zone")]
+    pub default_zone: String,
+    /// Token budget for full orchestrator context injection.
+    #[serde(default = "default_continuity_full_budget_tokens")]
+    pub full_budget_tokens: usize,
+    /// Token budget for delta orchestrator context injection.
+    #[serde(default = "default_continuity_delta_budget_tokens")]
+    pub delta_budget_tokens: usize,
+    /// Token budget for specialist-scoped context injection.
+    #[serde(default = "default_continuity_specialist_budget_tokens")]
+    pub specialist_budget_tokens: usize,
+    /// Token budget for minimal swarm worker context injection.
+    #[serde(default = "default_continuity_swarm_budget_tokens")]
+    pub swarm_budget_tokens: usize,
+    /// Token budget for spoken executive voice context injection.
+    #[serde(default = "default_continuity_voice_budget_tokens")]
+    pub voice_budget_tokens: usize,
+    /// Background maintenance interval in seconds (decay, snapshot refresh, wiki sync).
+    #[serde(default = "default_continuity_maintenance_interval_secs")]
+    pub maintenance_interval_secs: u64,
+    /// Days after which an untouched active open loop is treated as stale and surfaced.
+    #[serde(default = "default_continuity_open_loop_stale_days")]
+    pub open_loop_stale_days: u32,
+    /// Rate limit for LLM-based continuity extractions per hour.
+    #[serde(default = "default_continuity_max_extractions_per_hour")]
+    pub max_extractions_per_hour: u32,
+}
+
+impl Default for ContinuityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            llm_extraction_enabled: true,
+            wiki_sync_enabled: true,
+            default_zone: default_continuity_zone(),
+            full_budget_tokens: default_continuity_full_budget_tokens(),
+            delta_budget_tokens: default_continuity_delta_budget_tokens(),
+            specialist_budget_tokens: default_continuity_specialist_budget_tokens(),
+            swarm_budget_tokens: default_continuity_swarm_budget_tokens(),
+            voice_budget_tokens: default_continuity_voice_budget_tokens(),
+            maintenance_interval_secs: default_continuity_maintenance_interval_secs(),
+            open_loop_stale_days: default_continuity_open_loop_stale_days(),
+            max_extractions_per_hour: default_continuity_max_extractions_per_hour(),
+        }
+    }
+}
+
+fn default_continuity_zone() -> String {
+    "global".to_string()
+}
+
+fn default_continuity_full_budget_tokens() -> usize {
+    2000
+}
+
+fn default_continuity_delta_budget_tokens() -> usize {
+    700
+}
+
+fn default_continuity_specialist_budget_tokens() -> usize {
+    1200
+}
+
+fn default_continuity_swarm_budget_tokens() -> usize {
+    600
+}
+
+fn default_continuity_voice_budget_tokens() -> usize {
+    350
+}
+
+fn default_continuity_maintenance_interval_secs() -> u64 {
+    900
+}
+
+fn default_continuity_open_loop_stale_days() -> u32 {
+    3
+}
+
+fn default_continuity_max_extractions_per_hour() -> u32 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryConfig {
     /// Automatically inject relevant compiled Wiki pages into each turn's system context.
     #[serde(default = "default_true")]
@@ -931,6 +1026,9 @@ pub struct MemoryConfig {
     /// Local hour (0..=23, default 2 -> 02:00 local) for the nightly Wiki Librarian sweep.
     #[serde(default = "default_librarian_hour")]
     pub librarian_hour_local: u8,
+    /// Continuity Engine configuration (cross-session memory, snapshots, and context budgets).
+    #[serde(default)]
+    pub continuity: ContinuityConfig,
 }
 
 impl Default for MemoryConfig {
@@ -939,6 +1037,7 @@ impl Default for MemoryConfig {
             proactive_wiki_recall: true,
             auto_librarian_enabled: true,
             librarian_hour_local: default_librarian_hour(),
+            continuity: ContinuityConfig::default(),
         }
     }
 }
@@ -1407,5 +1506,55 @@ mod tests {
             custom.notifications.relay_signing_secret_env,
             "JARVIS_RELAY_SECRET"
         );
+    }
+
+    #[test]
+    fn continuity_config_defaults_and_toml_round_trip() {
+        let default_cfg: JarvisConfig = toml::from_str("").expect("parse empty toml");
+        let c = &default_cfg.memory.continuity;
+        assert!(c.enabled);
+        assert!(c.llm_extraction_enabled);
+        assert!(c.wiki_sync_enabled);
+        assert_eq!(c.default_zone, "global");
+        assert_eq!(c.full_budget_tokens, 2000);
+        assert_eq!(c.delta_budget_tokens, 700);
+        assert_eq!(c.specialist_budget_tokens, 1200);
+        assert_eq!(c.swarm_budget_tokens, 600);
+        assert_eq!(c.voice_budget_tokens, 350);
+        assert_eq!(c.maintenance_interval_secs, 900);
+        assert_eq!(c.open_loop_stale_days, 3);
+        assert_eq!(c.max_extractions_per_hour, 60);
+
+        let custom: JarvisConfig = toml::from_str(
+            r#"
+            [memory.continuity]
+            enabled = false
+            llm_extraction_enabled = false
+            wiki_sync_enabled = false
+            default_zone = "enterprise"
+            full_budget_tokens = 2400
+            delta_budget_tokens = 800
+            specialist_budget_tokens = 1400
+            swarm_budget_tokens = 500
+            voice_budget_tokens = 300
+            maintenance_interval_secs = 600
+            open_loop_stale_days = 5
+            max_extractions_per_hour = 30
+            "#,
+        )
+        .expect("parse custom continuity toml");
+        let cc = &custom.memory.continuity;
+        assert!(!cc.enabled);
+        assert!(!cc.llm_extraction_enabled);
+        assert!(!cc.wiki_sync_enabled);
+        assert_eq!(cc.default_zone, "enterprise");
+        assert_eq!(cc.full_budget_tokens, 2400);
+        assert_eq!(cc.delta_budget_tokens, 800);
+        assert_eq!(cc.specialist_budget_tokens, 1400);
+        assert_eq!(cc.swarm_budget_tokens, 500);
+        assert_eq!(cc.voice_budget_tokens, 300);
+        assert_eq!(cc.maintenance_interval_secs, 600);
+        assert_eq!(cc.open_loop_stale_days, 5);
+        assert_eq!(cc.max_extractions_per_hour, 30);
     }
 }
