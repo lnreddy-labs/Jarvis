@@ -409,6 +409,28 @@ impl Drop for ThreadRunGuard {
     }
 }
 
+/// RAII per-repository git worktree merge serialization guard.
+/// Releases the per-repo mutex on drop and prunes the map entry when no other waiter holds a reference.
+pub struct WorktreeMergeGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
+    repo_key: PathBuf,
+    mutex: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for WorktreeMergeGuard {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.guard.take());
+        if map
+            .get(&self.repo_key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.mutex) && Arc::strong_count(existing) == 2)
+        {
+            map.remove(&self.repo_key);
+        }
+    }
+}
+
 pub(crate) type RunPermitEntry = (Arc<tokio::sync::Mutex<RunPermitGuard>>, ConcurrencyLane);
 pub(crate) type RunPermitMap = Arc<Mutex<HashMap<String, RunPermitEntry>>>;
 
@@ -529,6 +551,7 @@ pub struct AgentRuntime {
     pub agents: RwLock<HashMap<String, AgentDefinition>>,
     pub active_cancels: Arc<RwLock<HashMap<String, ActiveRunCancel>>>,
     pub thread_run_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub worktree_merge_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     pub run_permits: RunPermitMap,
     pub pending_harness_approvals: Arc<RwLock<HashMap<String, PendingHarnessApproval>>>,
     pub pending_harness_clarifications: Arc<RwLock<HashMap<String, PendingHarnessClarification>>>,
@@ -629,6 +652,7 @@ impl AgentRuntime {
             agents: RwLock::new(map),
             active_cancels: Arc::new(RwLock::new(HashMap::new())),
             thread_run_locks: Arc::new(Mutex::new(HashMap::new())),
+            worktree_merge_locks: Arc::new(Mutex::new(HashMap::new())),
             run_permits: Arc::new(Mutex::new(HashMap::new())),
             pending_harness_approvals: Arc::new(RwLock::new(HashMap::new())),
             pending_harness_clarifications: Arc::new(RwLock::new(HashMap::new())),
@@ -1116,6 +1140,31 @@ impl AgentRuntime {
             guard: Some(guard),
             locks: Arc::clone(&self.thread_run_locks),
             thread_id: thread_id.to_string(),
+            mutex,
+        }
+    }
+
+    /// Acquires the exclusive per-repository merge lock for `repo_dir`, ensuring concurrent
+    /// `merge_worker_worktree` operations on the same git repository serialize cleanly without
+    /// racing on `.git/index.lock` or `HEAD`.
+    pub async fn acquire_worktree_merge_lock(&self, repo_dir: &Path) -> WorktreeMergeGuard {
+        let repo_key =
+            std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let mutex = {
+            let mut map = self
+                .worktree_merge_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(repo_key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let guard = Arc::clone(&mutex).lock_owned().await;
+        WorktreeMergeGuard {
+            guard: Some(guard),
+            locks: Arc::clone(&self.worktree_merge_locks),
+            repo_key,
             mutex,
         }
     }

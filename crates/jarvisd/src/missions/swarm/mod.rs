@@ -690,7 +690,8 @@ pub async fn delete_swarm(
         let _ = rt.cancel_thread_runs(&worker.thread_id, Some("Swarm deleted.".to_string()));
         if worker.workspace_mode == "worktree" {
             if let Some(ref wt) = worker.worktree_path {
-                worktrees::remove_git_worktree(existing.working_directory.as_deref(), wt, true);
+                worktrees::remove_git_worktree(existing.working_directory.as_deref(), wt, true)
+                    .await;
             }
         }
     }

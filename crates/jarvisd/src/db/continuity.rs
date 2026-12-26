@@ -747,11 +747,13 @@ impl Database {
 
         self.with_writer(|conn| {
             let select_sql = format!(
-                "SELECT {CONTINUITY_ENTITY_COLUMNS} FROM continuity_entities WHERE slug = ?1"
+                "SELECT {CONTINUITY_ENTITY_COLUMNS}
+                 FROM continuity_entities
+                 WHERE zone = ?1 AND slug = ?2"
             );
             let existing = conn
                 .prepare(&select_sql)?
-                .query_row(params![norm_slug], row_to_continuity_entity)
+                .query_row(params![zone.as_str(), norm_slug], row_to_continuity_entity)
                 .optional()?;
 
             if let Some(mut ent) = existing {
@@ -767,7 +769,6 @@ impl Database {
                 if !clean_summary.is_empty() {
                     ent.summary = clean_summary;
                 }
-                ent.zone = zone;
                 ent.scope = clean_scope;
                 ent.last_seen_at = now;
                 ent.updated_at = now;
@@ -775,14 +776,13 @@ impl Database {
                 let aliases_json = serde_json::to_string(&ent.aliases)?;
                 conn.execute(
                     "UPDATE continuity_entities
-                     SET kind = ?1, name = ?2, aliases_json = ?3, zone = ?4, scope = ?5,
-                         summary = ?6, last_seen_at = ?7, updated_at = ?8
-                     WHERE id = ?9",
+                     SET kind = ?1, name = ?2, aliases_json = ?3, scope = ?4,
+                         summary = ?5, last_seen_at = ?6, updated_at = ?7
+                     WHERE id = ?8",
                     params![
                         ent.kind,
                         ent.name,
                         aliases_json,
-                        ent.zone.as_str(),
                         ent.scope,
                         ent.summary,
                         now_str,
@@ -1220,6 +1220,10 @@ impl Database {
     // Continuity Signals (Idempotent Ingestion Log)
     // -----------------------------------------------------------------------
 
+    /// Default stale lease threshold (5 minutes) after which a `processing` signal is
+    /// considered crashed mid-flight and may be reclaimed on retry/replay.
+    pub const CONTINUITY_SIGNAL_STALE_SECONDS: i64 = 300;
+
     pub fn claim_continuity_signal(
         &self,
         event_id: &str,
@@ -1228,44 +1232,115 @@ impl Database {
         run_id: Option<&str>,
         agent_id: Option<&str>,
     ) -> Result<Option<ContinuitySignalRecord>> {
+        self.claim_continuity_signal_at(
+            event_id,
+            source_kind,
+            thread_id,
+            run_id,
+            agent_id,
+            Utc::now(),
+            ChronoDuration::seconds(Self::CONTINUITY_SIGNAL_STALE_SECONDS),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_continuity_signal_at(
+        &self,
+        event_id: &str,
+        source_kind: &str,
+        thread_id: Option<&str>,
+        run_id: Option<&str>,
+        agent_id: Option<&str>,
+        now: DateTime<Utc>,
+        stale_after: ChronoDuration,
+    ) -> Result<Option<ContinuitySignalRecord>> {
         let eid = event_id.trim();
         if eid.is_empty() {
             anyhow::bail!("continuity signal event_id cannot be empty");
         }
-        let now = Utc::now();
+        let clean_source_kind = source_kind.trim().to_string();
         let now_str = now.to_rfc3339();
+        let stale_cutoff = (now - stale_after).to_rfc3339();
         let id = Uuid::new_v4().to_string();
         let tid = clean_opt_str(thread_id);
         let rid = clean_opt_str(run_id);
         let aid = clean_opt_str(agent_id);
 
-        let inserted = self.with_writer(|conn| {
+        let claimed_created_at: Option<DateTime<Utc>> = self.with_writer(|conn| {
             let inserted = conn.execute(
                 "INSERT OR IGNORE INTO continuity_signals (
                     id, event_id, source_kind, thread_id, run_id, agent_id,
-                    status, extracted_count, error, created_at, processed_at
+                    status, extracted_count, error, llm_invoked, created_at, processed_at, updated_at
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'processing', 0, NULL, ?7, NULL)",
-                params![id, eid, source_kind.trim(), tid, rid, aid, now_str],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'processing', 0, NULL, 0, ?7, NULL, ?7)",
+                params![id, eid, clean_source_kind, tid, rid, aid, now_str],
             )?;
-            Ok(inserted)
+            if inserted > 0 {
+                return Ok(Some(now));
+            }
+
+            // Atomically reclaim rows that previously failed or whose `processing` lease is stale
+            // (> stale_after), while skipping `completed`, `skipped`, and fresh `processing` rows.
+            // Rotating `id` also fences any late completion/failure from the superseded worker.
+            let reclaimed = conn.execute(
+                "UPDATE continuity_signals
+                 SET id = ?1,
+                     source_kind = ?2,
+                     thread_id = ?3,
+                     run_id = ?4,
+                     agent_id = ?5,
+                     status = 'processing',
+                     extracted_count = 0,
+                     error = NULL,
+                     llm_invoked = 0,
+                     processed_at = NULL,
+                     updated_at = ?6
+                 WHERE event_id = ?7
+                   AND (
+                       status = 'failed'
+                       OR (status = 'processing' AND COALESCE(updated_at, created_at) < ?8)
+                   )",
+                params![
+                    id,
+                    clean_source_kind,
+                    tid,
+                    rid,
+                    aid,
+                    now_str,
+                    eid,
+                    stale_cutoff,
+                ],
+            )?;
+            if reclaimed == 0 {
+                return Ok(None);
+            }
+
+            let created_str: Option<String> = conn
+                .query_row(
+                    "SELECT created_at FROM continuity_signals WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let created_at = created_str.as_deref().map(parse_dt).unwrap_or(now);
+            Ok(Some(created_at))
         })?;
 
-        if inserted == 0 {
+        let Some(created_at) = claimed_created_at else {
             return Ok(None);
-        }
+        };
 
         Ok(Some(ContinuitySignalRecord {
             id,
             event_id: eid.to_string(),
-            source_kind: source_kind.trim().to_string(),
+            source_kind: clean_source_kind,
             thread_id: tid,
             run_id: rid,
             agent_id: aid,
             status: "processing".to_string(),
             extracted_count: 0,
             error: None,
-            created_at: now,
+            created_at,
             processed_at: None,
         }))
     }
@@ -1275,8 +1350,12 @@ impl Database {
         self.with_writer(|conn| {
             let affected = conn.execute(
                 "UPDATE continuity_signals
-                 SET status = 'completed', extracted_count = ?1, error = NULL, processed_at = ?2
-                 WHERE id = ?3",
+                 SET status = 'completed',
+                     extracted_count = ?1,
+                     error = NULL,
+                     processed_at = ?2,
+                     updated_at = ?2
+                 WHERE id = ?3 AND status = 'processing'",
                 params![extracted_count as i64, now_str, id],
             )?;
             Ok(affected > 0)
@@ -1288,22 +1367,70 @@ impl Database {
         self.with_writer(|conn| {
             let affected = conn.execute(
                 "UPDATE continuity_signals
-                 SET status = 'failed', error = ?1, processed_at = ?2
-                 WHERE id = ?3",
+                 SET status = 'failed',
+                     error = ?1,
+                     processed_at = ?2,
+                     updated_at = ?2
+                 WHERE id = ?3 AND status = 'processing'",
                 params![error, now_str, id],
             )?;
             Ok(affected > 0)
         })
     }
 
+    /// Counts recent continuity signals that actually invoked the LLM since `since`.
+    /// Deterministic-only signals (`llm_invoked = 0`) are excluded so they never starve
+    /// the hourly LLM extraction budget.
+    #[cfg(test)]
     pub fn count_recent_continuity_signals(&self, since: DateTime<Utc>) -> Result<usize> {
         self.with_reader(|conn| {
             let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM continuity_signals WHERE created_at >= ?1",
+                "SELECT COUNT(*)
+                 FROM continuity_signals
+                 WHERE llm_invoked = 1
+                   AND COALESCE(updated_at, created_at) >= ?1",
                 params![since.to_rfc3339()],
                 |row| row.get(0),
             )?;
             Ok(count.max(0) as usize)
+        })
+    }
+
+    /// Atomically checks the hourly LLM extraction cap against LLM-invoked continuity signals
+    /// and marks `signal_id` (when provided) with `llm_invoked = 1` if permitted.
+    /// Returns `Ok(true)` when the LLM call is allowed, or `Ok(false)` when rate-limited.
+    pub fn try_reserve_continuity_llm_slot(
+        &self,
+        signal_id: Option<&str>,
+        since: DateTime<Utc>,
+        max_per_hour: usize,
+    ) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let since_str = since.to_rfc3339();
+        let sid = clean_opt_str(signal_id);
+        self.with_writer(|conn| {
+            if max_per_hour > 0 {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*)
+                     FROM continuity_signals
+                     WHERE llm_invoked = 1
+                       AND COALESCE(updated_at, created_at) >= ?1",
+                    params![since_str],
+                    |row| row.get(0),
+                )?;
+                if (count.max(0) as usize) >= max_per_hour {
+                    return Ok(false);
+                }
+            }
+            if let Some(ref claim_id) = sid {
+                conn.execute(
+                    "UPDATE continuity_signals
+                     SET llm_invoked = 1, updated_at = ?1
+                     WHERE id = ?2",
+                    params![now_str, claim_id],
+                )?;
+            }
+            Ok(true)
         })
     }
 
@@ -2024,6 +2151,37 @@ impl Database {
             Ok(())
         })
     }
+
+    pub(crate) fn set_continuity_signal_timestamps_for_test(
+        &self,
+        id: &str,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let created_str = created_at.to_rfc3339();
+        let updated_str = updated_at.to_rfc3339();
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE continuity_signals SET created_at = ?1, updated_at = ?2 WHERE id = ?3",
+                params![created_str, updated_str, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_continuity_signal_status_for_test(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<()> {
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE continuity_signals SET status = ?1 WHERE id = ?2",
+                params![status, id],
+            )?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2112,5 +2270,268 @@ mod tests {
         let fts_q = sanitize_fts5_query(long_log);
         assert!(fts_q.contains("\"quantum\"*"));
         assert!(fts_q.contains("\"capacitor\"*"));
+    }
+
+    #[test]
+    fn migration_v5_preserves_legacy_entities_and_allows_cross_zone_same_slug_f5_10() {
+        let db_path = std::env::temp_dir().join(format!(
+            "jarvis-db-cont-v5-upgrade-{}.db",
+            Uuid::new_v4()
+        ));
+
+        // Seed a DB at v4 schema with old `slug TEXT NOT NULL UNIQUE` on continuity_entities
+        // and pre-v5 continuity_signals (without `llm_invoked` or `updated_at`).
+        {
+            let db = Database::open(&db_path).expect("open temp db");
+            let now_str = Utc::now().to_rfc3339();
+            db.with_writer(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE continuity_entities;
+                     CREATE TABLE continuity_entities (
+                         id TEXT PRIMARY KEY,
+                         slug TEXT NOT NULL UNIQUE,
+                         kind TEXT NOT NULL DEFAULT 'topic',
+                         name TEXT NOT NULL,
+                         aliases_json TEXT NOT NULL DEFAULT '[]',
+                         zone TEXT NOT NULL DEFAULT 'global',
+                         scope TEXT NOT NULL DEFAULT 'global',
+                         summary TEXT NOT NULL DEFAULT '',
+                         last_seen_at TEXT NOT NULL,
+                         updated_at TEXT NOT NULL
+                     );
+                     DROP TABLE continuity_signals;
+                     CREATE TABLE continuity_signals (
+                         id TEXT PRIMARY KEY,
+                         event_id TEXT NOT NULL UNIQUE,
+                         source_kind TEXT NOT NULL,
+                         thread_id TEXT,
+                         run_id TEXT,
+                         agent_id TEXT,
+                         status TEXT NOT NULL DEFAULT 'processing',
+                         extracted_count INTEGER NOT NULL DEFAULT 0,
+                         error TEXT,
+                         created_at TEXT NOT NULL,
+                         processed_at TEXT
+                     );
+                     DELETE FROM schema_migrations WHERE version >= 5;",
+                )?;
+                conn.execute(
+                    "INSERT INTO continuity_entities
+                        (id, slug, kind, name, aliases_json, zone, scope, summary, last_seen_at, updated_at)
+                     VALUES ('ent-legacy-alice', 'alice', 'person', 'Alice Enterprise', '[\"alice-corp\"]', 'enterprise', 'project:corp', 'Legacy enterprise Alice', ?1, ?1)",
+                    params![now_str],
+                )?;
+                conn.execute(
+                    "INSERT INTO continuity_signals
+                        (id, event_id, source_kind, status, extracted_count, created_at, processed_at)
+                     VALUES ('sig-legacy-1', 'evt-legacy-1', 'chat', 'completed', 0, ?1, ?1)",
+                    params![now_str],
+                )?;
+                Ok(())
+            })
+            .expect("simulate v4 schema");
+        }
+
+        // Reopen to trigger v5 migration
+        let db = Database::open(&db_path).expect("reopen and migrate to v5");
+
+        // Legacy Enterprise entity must remain intact with its original UUID
+        let ent_list = db
+            .list_continuity_entities(Some(ContextZone::Enterprise), 10)
+            .expect("list enterprise entities");
+        assert_eq!(ent_list.len(), 1);
+        assert_eq!(ent_list[0].id, "ent-legacy-alice");
+        assert_eq!(ent_list[0].slug, "alice");
+        assert_eq!(ent_list[0].summary, "Legacy enterprise Alice");
+
+        // Upserting `slug = "alice"` in Personal must coexist with Enterprise `alice`
+        let pers_alice = db
+            .upsert_continuity_entity(
+                "alice",
+                "person",
+                "Alice Personal",
+                &["alice-home".to_string()],
+                ContextZone::Personal,
+                "global",
+                "Personal friend Alice",
+            )
+            .expect("upsert personal alice");
+        assert_ne!(pers_alice.id, "ent-legacy-alice");
+        assert_eq!(pers_alice.zone, ContextZone::Personal);
+
+        // Enterprise Alice is still untouched in Enterprise zone
+        let ent_after = db
+            .list_continuity_entities(Some(ContextZone::Enterprise), 10)
+            .expect("list enterprise after personal upsert");
+        assert_eq!(ent_after.len(), 1);
+        assert_eq!(ent_after[0].id, "ent-legacy-alice");
+        assert_eq!(ent_after[0].zone, ContextZone::Enterprise);
+        assert_eq!(ent_after[0].summary, "Legacy enterprise Alice");
+
+        // Legacy completed signal has llm_invoked = 0 so it does not consume hourly LLM budget
+        let since = Utc::now() - ChronoDuration::hours(1);
+        assert_eq!(
+            db.count_recent_continuity_signals(since)
+                .expect("count legacy llm signals"),
+            0
+        );
+
+        drop(db);
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn claim_continuity_signal_reclaims_failed_and_stale_processing_but_not_fresh_or_completed_f5_10() {
+        let db_path = std::env::temp_dir().join(format!(
+            "jarvis-db-cont-reclaim-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Database::open(&db_path).expect("open temp db");
+        let now = Utc::now();
+        let stale_window = ChronoDuration::seconds(Database::CONTINUITY_SIGNAL_STALE_SECONDS);
+
+        // 1. Failed signal MUST be reclaimed on retry
+        let failed_claim = db
+            .claim_continuity_signal("evt-failed", "agent_run_completed", None, None, None)
+            .expect("claim evt-failed")
+            .expect("initial claim succeeds");
+        assert!(
+            db.fail_continuity_signal(&failed_claim.id, "simulated consolidation error")
+                .expect("fail signal")
+        );
+        let reclaimed_failed = db
+            .claim_continuity_signal("evt-failed", "agent_run_completed", None, None, None)
+            .expect("reclaim failed signal")
+            .expect("failed signal must be reclaimed");
+        assert_ne!(
+            reclaimed_failed.id, failed_claim.id,
+            "reclaim must rotate claim id as a fencing token"
+        );
+        assert_eq!(reclaimed_failed.status, "processing");
+        assert!(reclaimed_failed.error.is_none());
+        assert!(
+            db.complete_continuity_signal(&reclaimed_failed.id, 2)
+                .expect("complete reclaimed failed signal")
+        );
+
+        // 2. Fresh `processing` signal MUST NOT be reclaimed; stale (>5m) `processing` signal MUST be reclaimed
+        let proc_claim = db
+            .claim_continuity_signal_at(
+                "evt-stale-proc",
+                "agent_run_completed",
+                None,
+                None,
+                None,
+                now,
+                stale_window,
+            )
+            .expect("claim evt-stale-proc")
+            .expect("initial processing claim succeeds");
+
+        // Fresh at +0s and +4m59s -> NOT reclaimed
+        assert!(
+            db.claim_continuity_signal_at(
+                "evt-stale-proc",
+                "agent_run_completed",
+                None,
+                None,
+                None,
+                now + ChronoDuration::seconds(299),
+                stale_window,
+            )
+            .expect("attempt reclaim at 4m59s")
+            .is_none(),
+            "fresh processing signal (<5m old) must NOT be reclaimed"
+        );
+
+        // Stale at +5m01s -> IS reclaimed
+        let reclaimed_stale = db
+            .claim_continuity_signal_at(
+                "evt-stale-proc",
+                "agent_run_completed",
+                None,
+                None,
+                None,
+                now + ChronoDuration::seconds(301),
+                stale_window,
+            )
+            .expect("attempt reclaim at 5m01s")
+            .expect("stale processing signal (>5m old) must be reclaimed");
+        assert_ne!(reclaimed_stale.id, proc_claim.id);
+
+        // Old superseded worker's late completion MUST be fenced and ignored
+        assert!(
+            !db.complete_continuity_signal(&proc_claim.id, 99)
+                .expect("old worker complete should be fenced"),
+            "superseded worker id must not complete reclaimed signal"
+        );
+        assert!(
+            db.complete_continuity_signal(&reclaimed_stale.id, 1)
+                .expect("new worker complete succeeds")
+        );
+
+        // Also verify real `claim_continuity_signal` reclaims a backdated (>5m) `processing` row
+        let backdated_claim = db
+            .claim_continuity_signal("evt-backdated", "chat", None, None, None)
+            .expect("claim evt-backdated")
+            .expect("initial backdated claim");
+        let six_min_ago = Utc::now() - ChronoDuration::minutes(6);
+        db.set_continuity_signal_timestamps_for_test(&backdated_claim.id, six_min_ago, six_min_ago)
+            .expect("backdate processing signal");
+        let reclaimed_backdated = db
+            .claim_continuity_signal("evt-backdated", "chat", None, None, None)
+            .expect("reclaim backdated")
+            .expect("backdated processing signal (>5m) must be reclaimed");
+        assert_ne!(reclaimed_backdated.id, backdated_claim.id);
+
+        // 3. Completed signal MUST NOT be reclaimed, even when older than 5m
+        let completed_claim = db
+            .claim_continuity_signal("evt-completed", "chat", None, None, None)
+            .expect("claim evt-completed")
+            .expect("initial completed claim");
+        assert!(
+            db.complete_continuity_signal(&completed_claim.id, 1)
+                .expect("complete signal")
+        );
+        let two_hours_ago = Utc::now() - ChronoDuration::hours(2);
+        db.set_continuity_signal_timestamps_for_test(
+            &completed_claim.id,
+            two_hours_ago,
+            two_hours_ago,
+        )
+        .expect("backdate completed signal");
+        assert!(
+            db.claim_continuity_signal("evt-completed", "chat", None, None, None)
+                .expect("attempt reclaim completed")
+                .is_none(),
+            "completed signal must never be reclaimed"
+        );
+
+        // 4. Skipped signal MUST NOT be reclaimed, even when older than 5m
+        let skipped_claim = db
+            .claim_continuity_signal("evt-skipped", "chat", None, None, None)
+            .expect("claim evt-skipped")
+            .expect("initial skipped claim");
+        db.set_continuity_signal_status_for_test(&skipped_claim.id, "skipped")
+            .expect("mark skipped");
+        db.set_continuity_signal_timestamps_for_test(
+            &skipped_claim.id,
+            two_hours_ago,
+            two_hours_ago,
+        )
+        .expect("backdate skipped signal");
+        assert!(
+            db.claim_continuity_signal("evt-skipped", "chat", None, None, None)
+                .expect("attempt reclaim skipped")
+                .is_none(),
+            "skipped signal must never be reclaimed"
+        );
+
+        drop(db);
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }

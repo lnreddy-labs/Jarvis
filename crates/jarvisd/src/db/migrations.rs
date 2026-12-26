@@ -33,6 +33,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "004_event_consumer_cursors",
         apply: apply_event_consumer_cursors,
     },
+    Migration {
+        version: 5,
+        name: "005_continuity_entity_zone_and_signals",
+        apply: apply_continuity_entity_zone_and_signals,
+    },
 ];
 
 pub(super) fn run_migrations(conn: &Connection) -> Result<()> {
@@ -785,6 +790,67 @@ fn apply_event_consumer_cursors(conn: &Connection) -> Result<()> {
         );",
     )
     .context("failed to create event_consumer_cursors table")?;
+    Ok(())
+}
+
+fn apply_continuity_entity_zone_and_signals(conn: &Connection) -> Result<()> {
+    // 1. Rebuild `continuity_entities` with composite `UNIQUE(zone, slug)` so entities with the
+    //    same slug in different zones (e.g. `Enterprise` vs `Personal`) coexist cleanly without
+    //    overwriting each other's zone, while preserving all existing rows and UUID primary keys
+    //    referenced by `continuity_edges`.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS continuity_entities_new;
+         CREATE TABLE continuity_entities_new (
+             id TEXT PRIMARY KEY,
+             slug TEXT NOT NULL,
+             kind TEXT NOT NULL DEFAULT 'topic',
+             name TEXT NOT NULL,
+             aliases_json TEXT NOT NULL DEFAULT '[]',
+             zone TEXT NOT NULL DEFAULT 'global',
+             scope TEXT NOT NULL DEFAULT 'global',
+             summary TEXT NOT NULL DEFAULT '',
+             last_seen_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             UNIQUE(zone, slug)
+         );
+         INSERT INTO continuity_entities_new (
+             id, slug, kind, name, aliases_json, zone, scope, summary, last_seen_at, updated_at
+         )
+         SELECT id, slug, kind, name, aliases_json, zone, scope, summary, last_seen_at, updated_at
+         FROM continuity_entities;
+         DROP TABLE continuity_entities;
+         ALTER TABLE continuity_entities_new RENAME TO continuity_entities;
+         CREATE INDEX IF NOT EXISTS idx_continuity_entities_zone_slug
+             ON continuity_entities (zone, slug);
+         CREATE INDEX IF NOT EXISTS idx_continuity_entities_slug
+             ON continuity_entities (slug);",
+    )
+    .context("failed to migrate continuity_entities to UNIQUE(zone, slug)")?;
+
+    // 2. Track whether a signal actually invoked the LLM (`llm_invoked`) and when its claim/state
+    //    was last updated (`updated_at`) so hourly LLM caps only count LLM-executed signals and
+    //    stale `processing` signals (>5m) can be atomically reclaimed.
+    ensure_column(
+        conn,
+        "continuity_signals",
+        "llm_invoked",
+        "ALTER TABLE continuity_signals ADD COLUMN llm_invoked INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "continuity_signals",
+        "updated_at",
+        "ALTER TABLE continuity_signals ADD COLUMN updated_at TEXT",
+    )?;
+    conn.execute_batch(
+        "UPDATE continuity_signals
+         SET updated_at = COALESCE(processed_at, created_at)
+         WHERE updated_at IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_continuity_signals_llm_updated
+             ON continuity_signals (llm_invoked, updated_at);",
+    )
+    .context("failed to backfill continuity_signals.updated_at and create index")?;
+
     Ok(())
 }
 

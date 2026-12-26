@@ -352,20 +352,35 @@ export function createPermissionRequestHandler(options: {
     request: PermissionRequest,
     invocation: PermissionHandlerInvocation
   ): Promise<PermissionRequestResult> => {
-    // Deduplicate back-to-back outside-workspace `path` + `write`/`shell` checks
-    // for the exact same toolCallId after jarvisd already approved the `path` prompt.
+    // Deduplicate back-to-back outside-workspace `path` + same-kind checks for
+    // the exact same toolCallId only after jarvisd already approved that exact
+    // permission kind. Key by `${toolCallId}:${normalizedKind}` so approving a
+    // `path` or `read` prompt NEVER skips PolicyEngine for a subsequent `write`
+    // or `shell` check on the same toolCallId.
     const toolCallId =
       typeof request.toolCallId === "string" ? request.toolCallId : "";
-    const promptKind = (
-      invocation?.promptRequest as { kind?: string } | undefined
-    )?.kind;
+    const normalizedKind =
+      typeof (request as { kind?: unknown }).kind === "string"
+        ? String((request as { kind?: unknown }).kind).trim().toLowerCase()
+        : "";
+    const promptReq = invocation?.promptRequest as
+      | { kind?: string; accessKind?: string }
+      | undefined;
+    const promptKind = promptReq?.kind;
+    const promptAccessKind =
+      typeof promptReq?.accessKind === "string"
+        ? promptReq.accessKind.trim().toLowerCase()
+        : "";
+    const cacheKey =
+      toolCallId && normalizedKind ? `${toolCallId}:${normalizedKind}` : "";
     if (
-      toolCallId &&
+      cacheKey &&
+      normalizedKind !== "path" &&
       promptKind !== "path" &&
-      state.approvedPathToolCalls.has(toolCallId)
+      state.approvedPathToolCalls.has(cacheKey)
     ) {
-      const priorScope = state.approvedPathToolCalls.get(toolCallId) ?? "once";
-      state.approvedPathToolCalls.delete(toolCallId);
+      const priorScope = state.approvedPathToolCalls.get(cacheKey) ?? "once";
+      state.approvedPathToolCalls.delete(cacheKey);
       return priorScope === "session"
         ? buildSessionApprovalDecision(request, invocation?.promptRequest)
         : { kind: "approve-once", approvedInteractively: true };
@@ -395,13 +410,15 @@ export function createPermissionRequestHandler(options: {
             state.currentTurn.lastActivityAt = Date.now();
           }
           if (
-            toolCallId &&
+            cacheKey &&
+            normalizedKind !== "path" &&
             promptKind === "path" &&
+            (!promptAccessKind || promptAccessKind === normalizedKind) &&
             (result.kind === "approve-once" ||
               result.kind === "approve-for-session")
           ) {
             state.approvedPathToolCalls.set(
-              toolCallId,
+              cacheKey,
               result.kind === "approve-for-session" ? "session" : "once"
             );
           }

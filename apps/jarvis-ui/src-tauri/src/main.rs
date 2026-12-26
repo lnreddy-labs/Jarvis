@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod daemon;
+
 use std::sync::Mutex;
 
 use tauri::menu::{Menu, MenuItem};
@@ -186,40 +188,11 @@ mod hotkey {
     }
 }
 
-/// Release builds: make sure the bundled daemon is running so a plain double-click works.
-#[cfg(all(not(debug_assertions), target_os = "windows"))]
-fn ensure_daemon_running() {
-    use std::net::{SocketAddr, TcpStream};
-    use std::os::windows::process::CommandExt;
-    use std::time::Duration;
-
-    let addr: SocketAddr = ([127, 0, 0, 1], 4789).into();
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    let candidates = [
-        dir.join("jarvisd.exe"),
-        dir.join("resources").join("jarvisd.exe"),
-    ];
-    if let Some(daemon) = candidates.iter().find(|path| path.is_file()) {
-        let _ = std::process::Command::new(daemon)
-            .arg("run")
-            .current_dir(dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-}
-
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(HotkeyState(Mutex::new("Unavailable".to_string())))
+        .manage(daemon::OwnedDaemonState::default())
         .invoke_handler(tauri::generate_handler![
             set_window_theme,
             get_autostart,
@@ -228,7 +201,10 @@ fn main() {
         ])
         .setup(|app| {
             #[cfg(all(not(debug_assertions), target_os = "windows"))]
-            ensure_daemon_running();
+            {
+                let _ =
+                    daemon::ensure_daemon_running(app.state::<daemon::OwnedDaemonState>().inner());
+            }
 
             #[cfg(target_os = "windows")]
             hotkey::spawn(app.handle().clone());
@@ -259,7 +235,10 @@ fn main() {
                         let _ = app.emit("jarvis:navigate", "today");
                     }
                     "show" => show_main_window(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        app.state::<daemon::OwnedDaemonState>().stop_owned_daemon();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -286,6 +265,11 @@ fn main() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Jarvis Tauri desktop shell");
+        .build(tauri::generate_context!())
+        .expect("error while building Jarvis Tauri desktop shell")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<daemon::OwnedDaemonState>().stop_owned_daemon();
+            }
+        });
 }

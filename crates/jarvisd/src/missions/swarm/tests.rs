@@ -2706,3 +2706,659 @@ async fn f10_4_swarm_mission_shares_single_correlation_id_across_lifecycle_and_w
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn stop_worker_clears_worktree_path_and_retry_worker_recreates_valid_worktree() {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+    use std::process::Command;
+    use tokio::sync::mpsc;
+
+    struct NoopHarness;
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> anyhow::Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> anyhow::Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "@coordinator [done] Resumed cleanly.".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("jarvis-swarm-f49-stop-retry-{}", uuid::Uuid::new_v4()));
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&["init"]);
+    git_ok(&["config", "user.name", "Test User"]);
+    git_ok(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+    git_ok(&["add", "-A"]);
+    git_ok(&["commit", "-m", "Initial commit"]);
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.join("agents").join("jarvis");
+    std::fs::create_dir_all(&jarvis_dir).unwrap();
+    std::fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let harness: Arc<dyn AgentHarness> = Arc::new(NoopHarness);
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+
+    let repo_dir_str = repo_dir.to_string_lossy().to_string();
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Stop Retry Worktree Test".to_string()),
+            goal: "Verify stop_worker clears worktree_path and retry_worker recreates it".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(repo_dir_str.clone()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "coder".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Coder".to_string()),
+            model: None,
+            workspace_mode: Some("worktree".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let orig_wt = worker
+        .worktree_path
+        .clone()
+        .expect("worktree should be created");
+    assert!(PathBuf::from(&orig_wt).is_dir());
+    assert_eq!(
+        db.get_thread(&worker.thread_id)
+            .unwrap()
+            .unwrap()
+            .working_directory
+            .as_deref(),
+        Some(orig_wt.as_str())
+    );
+
+    // Stop worker -> worktree directory removed, worktree_path cleared, thread working_directory reset
+    let stopped = stop_worker(&rt, &detail.swarm.id, "coder").await.unwrap();
+    assert_eq!(stopped.status, "stopped");
+    assert!(
+        stopped.worktree_path.is_none(),
+        "worktree_path must be cleared when worktree is removed on stop"
+    );
+    assert!(
+        !PathBuf::from(&orig_wt).exists(),
+        "worktree directory must be removed from disk"
+    );
+    let thread_after_stop = db.get_thread(&worker.thread_id).unwrap().unwrap();
+    assert_eq!(
+        thread_after_stop.working_directory.as_deref(),
+        Some(repo_dir_str.as_str()),
+        "worker thread working_directory must reset to swarm base working directory"
+    );
+    assert!(PathBuf::from(
+        thread_after_stop
+            .working_directory
+            .as_deref()
+            .expect("base workdir")
+    )
+    .is_dir());
+
+    // Retry worker -> worktree recreated cleanly and both swarm_workers.worktree_path and thread working_directory updated
+    let retried = retry_worker(&rt, &detail.swarm.id, "coder", Some("Continue task"))
+        .await
+        .unwrap();
+    let recreated_wt = retried
+        .worktree_path
+        .clone()
+        .expect("retry_worker must recreate missing worktree");
+    assert!(
+        PathBuf::from(&recreated_wt).is_dir(),
+        "recreated worktree must exist on disk"
+    );
+    let thread_after_retry = db.get_thread(&worker.thread_id).unwrap().unwrap();
+    let retry_wd = thread_after_retry
+        .working_directory
+        .as_deref()
+        .expect("thread working_directory must be set");
+    assert_eq!(retry_wd, recreated_wt.as_str());
+    assert!(
+        PathBuf::from(retry_wd).is_dir(),
+        "retried worker thread working_directory must exist on disk"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn merge_worker_worktree_with_cleanup_clears_worktree_path_and_resets_thread_workdir() {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+    use std::process::Command;
+    use tokio::sync::mpsc;
+
+    struct NoopHarness;
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> anyhow::Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> anyhow::Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: String::new(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("jarvis-swarm-f49-merge-clean-{}", uuid::Uuid::new_v4()));
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&["init"]);
+    git_ok(&["config", "user.name", "Test User"]);
+    git_ok(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+    git_ok(&["add", "-A"]);
+    git_ok(&["commit", "-m", "Initial commit"]);
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.join("agents").join("jarvis");
+    std::fs::create_dir_all(&jarvis_dir).unwrap();
+    std::fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let harness: Arc<dyn AgentHarness> = Arc::new(NoopHarness);
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+
+    let repo_dir_str = repo_dir.to_string_lossy().to_string();
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Merge Cleanup Sync Test".to_string()),
+            goal: "Verify merge cleanup clears worktree_path and resets thread working_directory".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(repo_dir_str.clone()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "builder".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Builder".to_string()),
+            model: None,
+            workspace_mode: Some("worktree".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let wt_path = PathBuf::from(worker.worktree_path.as_ref().expect("worktree created"));
+    std::fs::write(wt_path.join("merged.txt"), "ok\n").unwrap();
+
+    let merged = merge_worker_worktree(
+        &rt,
+        &detail.swarm.id,
+        "builder",
+        MergeSwarmWorktreeRequest {
+            commit_message: Some("Merge builder".to_string()),
+            cleanup_worktree: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(merged.merged, "expected merge to succeed: {:?}", merged);
+    assert!(!wt_path.exists(), "worktree directory must be removed");
+
+    let refreshed_worker = db.get_swarm_worker(&worker.id).unwrap().unwrap();
+    assert!(
+        refreshed_worker.worktree_path.is_none(),
+        "swarm_workers.worktree_path must be cleared after cleanup_worktree: true"
+    );
+    let refreshed_thread = db.get_thread(&worker.thread_id).unwrap().unwrap();
+    assert_eq!(
+        refreshed_thread.working_directory.as_deref(),
+        Some(repo_dir_str.as_str()),
+        "worker thread working_directory must be reset to swarm base working_directory"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn concurrent_merge_worker_worktree_serializes_without_git_index_lock_races() {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+    use std::process::Command;
+    use tokio::sync::{mpsc, Barrier};
+
+    struct NoopHarness;
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> anyhow::Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> anyhow::Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: String::new(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("jarvis-swarm-f49-concurrent-{}", uuid::Uuid::new_v4()));
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&["init"]);
+    git_ok(&["config", "user.name", "Test User"]);
+    git_ok(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+    git_ok(&["add", "-A"]);
+    git_ok(&["commit", "-m", "Initial commit"]);
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.join("agents").join("jarvis");
+    std::fs::create_dir_all(&jarvis_dir).unwrap();
+    std::fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let harness: Arc<dyn AgentHarness> = Arc::new(NoopHarness);
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+
+    let repo_dir_str = repo_dir.to_string_lossy().to_string();
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Concurrent Merge Serialization Test".to_string()),
+            goal: "Merge 4 worktrees concurrently without git index lock races".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(repo_dir_str.clone()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker_names = ["alpha", "beta", "gamma", "delta"];
+    let mut worker_ids = Vec::new();
+    for name in worker_names {
+        let w = add_worker(
+            &rt,
+            &detail.swarm.id,
+            AddSwarmWorkerRequest {
+                roster_name: name.to_string(),
+                agent_id: Some("jarvis".to_string()),
+                archetype: None,
+                role: Some("Coder".to_string()),
+                model: None,
+                workspace_mode: Some("worktree".to_string()),
+                brief: None,
+            },
+        )
+        .await
+        .unwrap();
+        let wt = PathBuf::from(w.worktree_path.as_ref().expect("worktree created"));
+        std::fs::write(wt.join(format!("{name}.txt")), format!("output from {name}\n")).unwrap();
+        worker_ids.push(w.id);
+    }
+
+    let barrier = Arc::new(Barrier::new(worker_names.len()));
+    let mut handles = Vec::new();
+    for name in worker_names {
+        let rt_c = Arc::clone(&rt);
+        let sid = detail.swarm.id.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            merge_worker_worktree(
+                &rt_c,
+                &sid,
+                name,
+                MergeSwarmWorktreeRequest {
+                    commit_message: Some(format!("Merge {name}")),
+                    cleanup_worktree: true,
+                },
+            )
+            .await
+        }));
+    }
+
+    for h in handles {
+        let res = h
+            .await
+            .expect("join concurrent merge task")
+            .expect("concurrent merge must not fail on .git/index.lock");
+        assert!(res.merged, "expected merge to succeed: {:?}", res);
+        assert!(res.conflicts.is_empty());
+    }
+
+    for name in worker_names {
+        let merged_file = repo_dir.join(format!("{name}.txt"));
+        assert!(
+            merged_file.is_file(),
+            "expected merged file {} in main repo",
+            merged_file.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&merged_file).unwrap().trim(),
+            format!("output from {name}")
+        );
+    }
+    for wid in worker_ids {
+        let w = db.get_swarm_worker(&wid).unwrap().unwrap();
+        assert!(
+            w.worktree_path.is_none(),
+            "worktree_path must be cleared after concurrent merge cleanup"
+        );
+        let t = db.get_thread(&w.thread_id).unwrap().unwrap();
+        assert_eq!(t.working_directory.as_deref(), Some(repo_dir_str.as_str()));
+    }
+    assert!(
+        rt.worktree_merge_locks.lock().unwrap().is_empty(),
+        "per-repo worktree merge locks map must be pruned when no waiters remain"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

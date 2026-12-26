@@ -482,6 +482,54 @@ impl Database {
         Ok(Some(current))
     }
 
+    pub fn update_swarm_worker_worktree(
+        &self,
+        worker_id: &str,
+        worktree_path: Option<&str>,
+        thread_working_directory: Option<&str>,
+    ) -> Result<Option<SwarmWorkerRecord>> {
+        let Some(mut current) = self.get_swarm_worker(worker_id)? else {
+            return Ok(None);
+        };
+        let clean_wt = worktree_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_wd = thread_working_directory
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        current.worktree_path = clean_wt.clone();
+        current.updated_at = Utc::now();
+        let now_str = current.updated_at.to_rfc3339();
+        self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE swarm_workers
+                 SET worktree_path = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![clean_wt, now_str, worker_id],
+            )?;
+            if let Some(ref wd) = clean_wd {
+                tx.execute(
+                    "UPDATE threads
+                     SET working_directory = ?1,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![wd, now_str, current.thread_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
+                params![now_str, current.swarm_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(Some(current))
+    }
+
     pub fn post_swarm_message(
         &self,
         swarm_id: &str,

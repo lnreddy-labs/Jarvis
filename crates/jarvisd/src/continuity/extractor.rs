@@ -46,6 +46,7 @@ pub struct ExtractionBatch {
 pub async fn extract_with_optional_llm(
     db: &Arc<Database>,
     llm: Option<&dyn ContinuityLlmPort>,
+    signal_id: Option<&str>,
     signal: &NormalizedSignal,
     cfg: &ContinuityConfig,
 ) -> ExtractionBatch {
@@ -62,21 +63,30 @@ pub async fn extract_with_optional_llm(
         return batch;
     }
 
-    // Enforce hourly LLM extraction rate limit
-    if cfg.max_extractions_per_hour > 0 {
-        let since = Utc::now() - Duration::hours(1);
-        if let Ok(recent) = db
-            .read_blocking(move |db| db.count_recent_continuity_signals(since))
-            .await
-        {
-            if recent > cfg.max_extractions_per_hour as usize {
-                tracing::debug!(
-                    recent,
-                    limit = cfg.max_extractions_per_hour,
-                    "Continuity LLM extraction rate-limited; using deterministic extraction"
-                );
-                return batch;
-            }
+    // Enforce hourly LLM extraction rate limit atomically (counting ONLY LLM-invoked signals)
+    let since = Utc::now() - Duration::hours(1);
+    let max_per_hour = cfg.max_extractions_per_hour as usize;
+    let signal_id_owned = signal_id.map(str::to_string);
+    match db
+        .write_blocking(move |db| {
+            db.try_reserve_continuity_llm_slot(signal_id_owned.as_deref(), since, max_per_hour)
+        })
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                limit = cfg.max_extractions_per_hour,
+                "Continuity LLM extraction rate-limited; using deterministic extraction"
+            );
+            return batch;
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Continuity LLM rate-limit check failed; using deterministic extraction"
+            );
+            return batch;
         }
     }
 

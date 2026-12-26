@@ -1877,3 +1877,475 @@ async fn multiword_recall_scored_finds_superseded_and_resolved_memories_via_fts5
     );
 }
 
+#[tokio::test]
+async fn cross_zone_entity_isolation_preserves_distinct_entities_and_one_hop_graphs_f5_10() {
+    let h = TestHarness::new("entity-zone-isolation-f510");
+
+    // 1. Create an Enterprise entity `slug = "alice"` and link an Enterprise memory
+    //    (memory text intentionally omits "alice" so it is ONLY reachable via 1-hop entity edge)
+    let ent_alice = h
+        .db
+        .upsert_continuity_entity(
+            "alice",
+            "person",
+            "Alice Enterprise",
+            &["alice".to_string(), "alice-corp".to_string()],
+            ContextZone::Enterprise,
+            "project:payments",
+            "Enterprise payments tech lead",
+        )
+        .expect("upsert enterprise alice");
+    let ent_mem = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Semantic,
+            ContextZone::Enterprise,
+            "project:payments",
+            MemoryVisibility::Workforce,
+            "ENTERPRISE_Q4_CUTOVER_PLAN",
+            "Production ledger cutover happens Friday at 18:00 UTC.",
+        ))
+        .await
+        .expect("remember enterprise memory");
+    h.db.add_continuity_edge("memory", &ent_mem.id, "mentions", "entity", &ent_alice.id, 1.0)
+        .expect("link enterprise memory to enterprise alice");
+
+    // 2. Now upsert `slug = "alice"` in `Personal` zone and link a Personal memory
+    let pers_alice = h
+        .db
+        .upsert_continuity_entity(
+            "alice",
+            "person",
+            "Alice Personal",
+            &["alice".to_string(), "alice-home".to_string()],
+            ContextZone::Personal,
+            "global",
+            "Personal hiking friend",
+        )
+        .expect("upsert personal alice");
+    let pers_mem = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Semantic,
+            ContextZone::Personal,
+            "global",
+            MemoryVisibility::Orchestrator,
+            "PERSONAL_WEEKEND_HIKE",
+            "Bring trail snacks and extra water bottles on Saturday.",
+        ))
+        .await
+        .expect("remember personal memory");
+    h.db.add_continuity_edge("memory", &pers_mem.id, "mentions", "entity", &pers_alice.id, 1.0)
+        .expect("link personal memory to personal alice");
+
+    // Both entities must coexist distinctly without overwriting each other's zone
+    assert_ne!(
+        ent_alice.id, pers_alice.id,
+        "Enterprise and Personal entities with the same slug must have distinct IDs"
+    );
+
+    let ent_entities = h
+        .engine
+        .list_entities(Some(ContextZone::Enterprise), None, 50)
+        .await
+        .expect("list enterprise entities");
+    assert!(
+        ent_entities
+            .iter()
+            .any(|e| e.id == ent_alice.id && e.slug == "alice" && e.zone == ContextZone::Enterprise),
+        "Enterprise alice must remain visible in Enterprise zone"
+    );
+    assert!(
+        ent_entities.iter().all(|e| e.id != pers_alice.id),
+        "Personal alice must not appear in Enterprise entity list"
+    );
+
+    let pers_entities = h
+        .engine
+        .list_entities(Some(ContextZone::Personal), None, 50)
+        .await
+        .expect("list personal entities");
+    assert!(
+        pers_entities
+            .iter()
+            .any(|e| e.id == pers_alice.id && e.slug == "alice" && e.zone == ContextZone::Personal),
+        "Personal alice must appear in Personal zone"
+    );
+    assert!(
+        pers_entities.iter().all(|e| e.id != ent_alice.id),
+        "Enterprise alice must not appear in Personal entity list"
+    );
+
+    // Re-upserting `slug = "alice"` in Enterprise updates Enterprise's row in-place
+    // without touching Personal's row
+    let ent_alice_updated = h
+        .db
+        .upsert_continuity_entity(
+            "alice",
+            "person",
+            "Alice Enterprise",
+            &["alice-lead".to_string()],
+            ContextZone::Enterprise,
+            "project:payments",
+            "Enterprise payments staff lead",
+        )
+        .expect("re-upsert enterprise alice");
+    assert_eq!(ent_alice_updated.id, ent_alice.id);
+    assert_eq!(ent_alice_updated.zone, ContextZone::Enterprise);
+    assert!(ent_alice_updated.aliases.iter().any(|a| a == "alice-corp"));
+    assert!(ent_alice_updated.aliases.iter().any(|a| a == "alice-lead"));
+
+    // 3. Enterprise 1-hop resolution for "alice" surfaces Enterprise entity + memory ONLY
+    let mut ent_req = base_ctx_req(
+        "What is the latest update from alice?",
+        ContextZone::Enterprise,
+        InjectionProfile::OrchestratorFull,
+    );
+    ent_req.dry_run = true;
+    let ent_resolved = h
+        .engine
+        .resolve_context(&ent_req)
+        .await
+        .expect("resolve enterprise context");
+    assert!(
+        ent_resolved.entities.iter().any(|e| e.id == ent_alice.id),
+        "Enterprise resolution must match Enterprise alice entity"
+    );
+    assert!(
+        ent_resolved.entities.iter().all(|e| e.id != pers_alice.id),
+        "Enterprise resolution must never include Personal alice entity"
+    );
+    let ent_hit = ent_resolved
+        .memories
+        .iter()
+        .find(|m| m.memory.id == ent_mem.id)
+        .expect("Enterprise 1-hop linked memory must be surfaced via Enterprise alice");
+    assert!(ent_hit.entity_score > 0.0);
+    assert!(
+        ent_resolved.memories.iter().all(|m| m.memory.id != pers_mem.id),
+        "Enterprise resolution must never leak Personal 1-hop memory"
+    );
+
+    // 4. Personal 1-hop resolution for "alice" surfaces Personal entity + memory ONLY
+    let mut pers_req = base_ctx_req(
+        "What plans did we make with alice?",
+        ContextZone::Personal,
+        InjectionProfile::OrchestratorFull,
+    );
+    pers_req.dry_run = true;
+    let pers_resolved = h
+        .engine
+        .resolve_context(&pers_req)
+        .await
+        .expect("resolve personal context");
+    assert!(
+        pers_resolved.entities.iter().any(|e| e.id == pers_alice.id),
+        "Personal resolution must match Personal alice entity"
+    );
+    assert!(
+        pers_resolved.entities.iter().all(|e| e.id != ent_alice.id),
+        "Personal resolution must never include Enterprise alice entity"
+    );
+    let pers_hit = pers_resolved
+        .memories
+        .iter()
+        .find(|m| m.memory.id == pers_mem.id)
+        .expect("Personal 1-hop linked memory must be surfaced via Personal alice");
+    assert!(pers_hit.entity_score > 0.0);
+    assert!(
+        pers_resolved.memories.iter().all(|m| m.memory.id != ent_mem.id),
+        "Personal resolution must never leak Enterprise 1-hop memory"
+    );
+}
+
+#[tokio::test]
+async fn deterministic_signals_do_not_starve_hourly_llm_extraction_cap_f5_10() {
+    use crate::continuity::ports::ContinuityLlmPort;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMockLlm {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ContinuityLlmPort for CountingMockLlm {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn complete_utility(
+            &self,
+            _system_prompt: &str,
+            _user_prompt: &str,
+        ) -> anyhow::Result<Option<String>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Some(
+                json!({
+                    "memories": [{
+                        "category": "semantic",
+                        "subtype": "fact",
+                        "title": format!("LLM extracted fact #{n}"),
+                        "content": format!("Structured fact extracted by LLM on call #{n}."),
+                        "tags": ["llm-test"],
+                        "confidence": 0.9,
+                        "salience": 0.75
+                    }],
+                    "entities": [],
+                    "resolved_loop_titles": []
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    let suffix = Uuid::new_v4();
+    let db_path = std::env::temp_dir().join(format!("jarvis-cont-llm-cap-{suffix}.db"));
+    let kb_dir = std::env::temp_dir().join(format!("jarvis-cont-kb-llm-cap-{suffix}"));
+    let db = Arc::new(Database::open(&db_path).expect("open temp db"));
+    let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 4, true));
+    let kb = Arc::new(KnowledgeBase::open(kb_dir.clone()).expect("open temp kb"));
+    let mock_llm = Arc::new(CountingMockLlm {
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut mem_cfg = MemoryConfig::default();
+    mem_cfg.continuity.llm_extraction_enabled = true;
+    mem_cfg.continuity.max_extractions_per_hour = 20;
+    let config = Arc::new(RwLock::new(mem_cfg));
+
+    let engine = DefaultContinuityEngine::new(
+        Arc::clone(&db),
+        bus as Arc<dyn ContinuityEventPublisher>,
+        Arc::clone(&kb) as Arc<dyn ContinuityWikiPort>,
+        Arc::clone(&mock_llm) as Arc<dyn ContinuityLlmPort>,
+        config,
+    );
+
+    // 1. Ingest 150 short deterministic signals (<30 chars, never invoke LLM)
+    for i in 0..150 {
+        let outcome = engine
+            .ingest_signal(ContinuitySignal {
+                event_id: format!("short-det-{i}"),
+                source_kind: "chat".to_string(),
+                agent_id: Some("jarvis".to_string()),
+                thread_id: Some("t-burst".to_string()),
+                run_id: None,
+                mission_id: None,
+                zone: ContextZone::Enterprise,
+                scope: "project:payments".to_string(),
+                title: None,
+                text: "ok sounds good".to_string(),
+                metadata: json!({}),
+                occurred_at: Utc::now(),
+            })
+            .await
+            .expect("ingest short signal");
+        assert!(!outcome.deduped);
+        assert!(!outcome.used_llm);
+    }
+
+    let since = Utc::now() - Duration::hours(1);
+    assert_eq!(mock_llm.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        db.count_recent_continuity_signals(since)
+            .expect("count llm signals after deterministic burst"),
+        0,
+        "deterministic-only signals must not count against llm_max_extractions_per_hour"
+    );
+
+    // 2. Subsequent 20 LLM-eligible signals MUST all succeed using the LLM despite the 150 deterministic signals
+    for i in 0..20 {
+        let outcome = engine
+            .ingest_signal(ContinuitySignal {
+                event_id: format!("llm-eligible-{i}"),
+                source_kind: "chat".to_string(),
+                agent_id: Some("jarvis".to_string()),
+                thread_id: Some("t-llm".to_string()),
+                run_id: None,
+                mission_id: None,
+                zone: ContextZone::Enterprise,
+                scope: "project:payments".to_string(),
+                title: Some(format!("Architecture note {i}")),
+                text: format!(
+                    "We reviewed settlement batching throughput metric #{i} across regional shards today."
+                ),
+                metadata: json!({}),
+                occurred_at: Utc::now(),
+            })
+            .await
+            .expect("ingest llm-eligible signal");
+        assert!(
+            outcome.used_llm,
+            "LLM-eligible signal #{i} must not be starved by prior deterministic signals"
+        );
+    }
+
+    assert_eq!(mock_llm.calls.load(Ordering::SeqCst), 20);
+    assert_eq!(
+        db.count_recent_continuity_signals(since)
+            .expect("count llm signals at cap"),
+        20
+    );
+
+    // 3. The 21st LLM-eligible signal MUST be rate-limited (cap = 20), falling back to deterministic extraction
+    let capped_outcome = engine
+        .ingest_signal(ContinuitySignal {
+            event_id: "llm-eligible-over-cap".to_string(),
+            source_kind: "chat".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-llm".to_string()),
+            run_id: None,
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:payments".to_string(),
+            title: None,
+            text: "I prefer concise status tables with clear deployment timestamps for every release."
+                .to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("ingest over-cap signal");
+    assert!(
+        !capped_outcome.used_llm,
+        "21st LLM-eligible signal must be rate-limited once 20 LLM extractions ran this hour"
+    );
+    assert_eq!(mock_llm.calls.load(Ordering::SeqCst), 20);
+    assert!(
+        capped_outcome.memories_created >= 1,
+        "deterministic extraction must still run when LLM extraction is rate-limited"
+    );
+
+    drop(engine);
+    drop(db);
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+    let _ = fs::remove_dir_all(&kb_dir);
+}
+
+#[tokio::test]
+async fn ingest_signal_replays_failed_and_stale_processing_signals_end_to_end_f5_10() {
+    let h = TestHarness::new("signal-reclaim-e2e-f510");
+
+    // 1. Seed a failed signal claim, then replay the same event_id via `ingest_signal`
+    let failed_claim = h
+        .db
+        .claim_continuity_signal("evt-e2e-failed", "chat", None, None, None)
+        .expect("claim failed seed")
+        .expect("initial claim");
+    assert!(h
+        .db
+        .fail_continuity_signal(&failed_claim.id, "transient error")
+        .expect("mark failed"));
+
+    let replayed_failed = h
+        .engine
+        .ingest_signal(ContinuitySignal {
+            event_id: "evt-e2e-failed".to_string(),
+            source_kind: "chat".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-reclaim".to_string()),
+            run_id: None,
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:payments".to_string(),
+            title: None,
+            text: "I prefer structured changelogs on every payments release.".to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("replay failed signal");
+    assert!(
+        !replayed_failed.deduped,
+        "failed signal must be reclaimed and processed on replay"
+    );
+    assert_eq!(replayed_failed.memories_created, 1);
+
+    // Replaying the now-completed signal MUST be deduped
+    let deduped_completed = h
+        .engine
+        .ingest_signal(ContinuitySignal {
+            event_id: "evt-e2e-failed".to_string(),
+            source_kind: "chat".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-reclaim".to_string()),
+            run_id: None,
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:payments".to_string(),
+            title: None,
+            text: "I prefer structured changelogs on every payments release.".to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("replay completed signal");
+    assert!(
+        deduped_completed.deduped,
+        "completed signal must NOT be reclaimed on replay"
+    );
+
+    // 2. Seed a fresh `processing` signal -> replay MUST be deduped
+    let crashed_claim = h
+        .db
+        .claim_continuity_signal("evt-e2e-crashed", "chat", None, None, None)
+        .expect("claim crashed seed")
+        .expect("initial crashed claim");
+
+    let deduped_fresh = h
+        .engine
+        .ingest_signal(ContinuitySignal {
+            event_id: "evt-e2e-crashed".to_string(),
+            source_kind: "chat".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-reclaim".to_string()),
+            run_id: None,
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:payments".to_string(),
+            title: None,
+            text: "We decided to deploy canary traffic before full regional rollout.".to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("replay fresh processing signal");
+    assert!(
+        deduped_fresh.deduped,
+        "fresh processing signal (<5m) must NOT be reclaimed"
+    );
+
+    // 3. Backdate the crashed `processing` signal to >5 minutes old -> replay MUST reclaim & ingest
+    let stale_ts = Utc::now() - Duration::minutes(6);
+    h.db.set_continuity_signal_timestamps_for_test(&crashed_claim.id, stale_ts, stale_ts)
+        .expect("backdate crashed signal");
+
+    let replayed_stale = h
+        .engine
+        .ingest_signal(ContinuitySignal {
+            event_id: "evt-e2e-crashed".to_string(),
+            source_kind: "chat".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-reclaim".to_string()),
+            run_id: None,
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:payments".to_string(),
+            title: None,
+            text: "We decided to deploy canary traffic before full regional rollout.".to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("replay stale processing signal");
+    assert!(
+        !replayed_stale.deduped,
+        "stale processing signal (>5m) must be reclaimed and processed on replay"
+    );
+    assert_eq!(replayed_stale.memories_created, 1);
+}
+
+

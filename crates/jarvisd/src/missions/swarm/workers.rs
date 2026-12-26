@@ -18,7 +18,7 @@ use jarvis_core::{
 };
 use serde_json::json;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Normalizes a requested swarm worker roster name into lowercase `[a-z0-9_-]`,
@@ -199,7 +199,7 @@ pub async fn add_worker(
         .to_ascii_lowercase();
 
     let (workspace_mode, worktree_path) = if requested_ws == "worktree" {
-        match create_git_worktree(&base_workdir, swarm_id, &base_name) {
+        match create_git_worktree(&base_workdir, swarm_id, &base_name).await {
             Some(wt) => ("worktree".to_string(), Some(wt)),
             None => ("inherit".to_string(), None),
         }
@@ -363,10 +363,20 @@ pub async fn stop_worker(
     }
     let _ = rt.cancel_thread_runs(&worker.thread_id, Some("Swarm worker stopped.".to_string()));
 
+    let base_workdir = swarm
+        .working_directory
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| rt.current_default_working_directory());
+
     // Clean up git worktree on stop when safe (non-forced: preserves uncommitted work)
     if worker.workspace_mode == "worktree" {
         if let Some(ref wt) = worker.worktree_path {
-            remove_git_worktree(swarm.working_directory.as_deref(), wt, false);
+            if remove_git_worktree(Some(&base_workdir), wt, false).await {
+                let _ = rt
+                    .db
+                    .update_swarm_worker_worktree(&worker.id, None, Some(&base_workdir));
+            }
         }
     }
 
@@ -443,6 +453,44 @@ pub async fn retry_worker(
                 )
                 .with_mission_id(swarm.mission_id.clone()),
             );
+        }
+    }
+
+    // If this is a worktree worker whose isolated worktree was previously cleaned up or deleted
+    // on disk, cleanly recreate it and sync both `swarm_workers.worktree_path` and
+    // `threads.working_directory` so revival never fails with ENOENT.
+    if worker.workspace_mode == "worktree" {
+        let existing_wt = worker
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let needs_recreate = existing_wt.is_none_or(|p| !Path::new(p).is_dir());
+        if needs_recreate {
+            let base_workdir = swarm
+                .working_directory
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| rt.current_default_working_directory());
+            let recreated = create_git_worktree(&base_workdir, swarm_id, &worker.roster_name).await;
+            let effective_workdir = recreated.as_deref().unwrap_or(&base_workdir);
+            let _ = rt.db.update_swarm_worker_worktree(
+                &worker.id,
+                recreated.as_deref(),
+                Some(effective_workdir),
+            );
+        } else if let Some(wt) = existing_wt {
+            let thread_needs_sync = rt
+                .db
+                .get_thread(&worker.thread_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.working_directory.as_deref() != Some(wt));
+            if thread_needs_sync {
+                let _ = rt
+                    .db
+                    .update_swarm_worker_worktree(&worker.id, Some(wt), Some(wt));
+            }
         }
     }
 

@@ -1339,3 +1339,344 @@ async fn concurrent_create_mission_same_idempotency_key_deduplicates_without_lea
     assert_eq!(rt.db.list_swarms().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn complete_mission_cancels_active_single_mode_run_and_finalizes_running_step() {
+    let (harness, _canceled_sessions) =
+        TestHarness::slow("Still executing long turn...", Duration::from_secs(30));
+    let (_dir, rt) = make_runtime("f410-complete-active", harness);
+    let svc = MissionService::new(Arc::clone(&rt));
+
+    let created = svc
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Early Complete Single Mission".to_string()),
+                goal: "Run a slow single-mode mission and complete it early".to_string(),
+                mode: MissionMode::Single,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: true,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mid = created.mission.id.clone();
+    assert_eq!(created.mission.status, MissionStatus::Running);
+
+    let steps_before = rt.db.list_mission_steps(&mid).unwrap();
+    assert_eq!(steps_before.len(), 1);
+    assert_eq!(steps_before[0].status, MissionStepStatus::Running);
+    let run_id = steps_before[0]
+        .run_id
+        .clone()
+        .expect("running step must reference an active run");
+
+    // Verify run is active prior to complete_mission
+    let run_before = rt.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(
+        run_before.status,
+        RunStatus::Running,
+        "expected active run before complete_mission, got {:?}",
+        run_before.status
+    );
+
+    let completed = svc
+        .complete_mission(
+            &mid,
+            CompleteMissionRequest {
+                summary: Some("Operator accepted mission early".to_string()),
+                accept_partial: false,
+            },
+        )
+        .await
+        .expect("complete_mission on Running single mission must succeed");
+    assert_eq!(completed.status, MissionStatus::Completed);
+
+    // Active run must be canceled immediately and remain canceled after watcher settles
+    let run_after = rt.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(
+        run_after.status,
+        RunStatus::Canceled,
+        "complete_mission must cancel active single-mode run"
+    );
+
+    let steps_after = rt.db.list_mission_steps(&mid).unwrap();
+    assert_eq!(steps_after.len(), 1);
+    assert_eq!(
+        steps_after[0].status,
+        MissionStepStatus::Completed,
+        "running step must be finalized to a terminal state"
+    );
+    assert!(steps_after[0].finished_at.is_some());
+
+    // Give spawned run task + completion watcher time to unwind and verify neither clobbers state
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        rt.db.get_run(&run_id).unwrap().unwrap().status,
+        RunStatus::Canceled
+    );
+    assert_eq!(
+        rt.db.list_mission_steps(&mid).unwrap()[0].status,
+        MissionStepStatus::Completed
+    );
+    assert_eq!(
+        svc.get_mission(&mid).unwrap().unwrap().status,
+        MissionStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn mission_step_tool_calls_count_and_approval_resume_preserve_steps_taken() {
+    use crate::state::{ApprovalWakeup, PendingHarnessApproval, PendingHarnessClarification};
+    use jarvis_core::{ActionCategory, ClarificationRecord, RiskLevel};
+
+    struct ToolCountingHarness;
+
+    #[async_trait]
+    impl AgentHarness for ToolCountingHarness {
+        fn name(&self) -> &str {
+            "tool-counting-harness"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: true,
+                subagents: false,
+                streaming: true,
+                approvals: true,
+                clarifications: true,
+                infinite_sessions: true,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            for i in 1..=3usize {
+                let _ = event_tx.send(HarnessEvent::ToolStart {
+                    tool_call_id: format!("tc-{i}"),
+                    tool_name: format!("read_file_{i}"),
+                    arguments: json!({ "path": format!("file_{i}.rs") }),
+                    subagent_id: None,
+                    parent_tool_call_id: None,
+                });
+                let _ = event_tx.send(HarnessEvent::ToolComplete {
+                    tool_call_id: format!("tc-{i}"),
+                    tool_name: format!("read_file_{i}"),
+                    success: true,
+                    result_preview: "ok".to_string(),
+                    error: None,
+                    subagent_id: None,
+                    parent_tool_call_id: None,
+                    spawned_subagent_id: None,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "Finished inspecting all three files with zero issues found.".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let (_dir, rt) = make_runtime("f410-tool-calls-and-resume", Arc::new(ToolCountingHarness));
+    let svc = MissionService::new(Arc::clone(&rt));
+
+    // 1. Verify mission_steps.tool_calls_count reflects actual tool call counts (3, not 0)
+    let created = svc
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Tool Call Counting Mission".to_string()),
+                goal: "Run 3 tool calls and verify mission_steps.tool_calls_count".to_string(),
+                mode: MissionMode::Single,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: true,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mid = created.mission.id.clone();
+    let mut final_mission = None;
+    for _ in 0..80 {
+        let m = svc.get_mission(&mid).unwrap().unwrap();
+        if m.status == MissionStatus::Completed {
+            final_mission = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let final_mission = final_mission.expect("mission should complete");
+    assert_eq!(final_mission.status, MissionStatus::Completed);
+
+    let steps = rt.db.list_mission_steps(&mid).unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, MissionStepStatus::Completed);
+    assert_eq!(
+        steps[0].tool_calls_count, 3,
+        "mission_steps.tool_calls_count must reflect actual tool calls executed (3)"
+    );
+    assert!(
+        final_mission.usage.tool_calls >= 3,
+        "mission usage tool_calls should be >= 3, got {}",
+        final_mission.usage.tool_calls
+    );
+
+    // 2. Verify runs.steps_taken is preserved across live human-gate approval resume
+    let thread = rt.db.create_thread("jarvis", "Approval Resume Steps").unwrap();
+    let run = rt
+        .db
+        .create_run_for_mission(
+            "jarvis",
+            &thread.id,
+            Some(&mid),
+            None,
+            "corr-approval-steps",
+            "mission",
+            false,
+            0,
+        )
+        .unwrap();
+    rt.db
+        .update_run(&run.id, RunStatus::WaitingApproval, 4, None)
+        .unwrap();
+
+    let approval_id = "appr-preserve-steps-1";
+    rt.db
+        .create_approval_full(
+            approval_id,
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "shell",
+            json!({ "command": "echo hi" }),
+            "Needs approval",
+            Some(RiskLevel::High),
+            Some(ActionCategory::ShellExec),
+        )
+        .unwrap();
+    rt.pending_harness_approvals.write().unwrap().insert(
+        approval_id.to_string(),
+        PendingHarnessApproval {
+            run_id: run.id.clone(),
+            thread_id: thread.id.clone(),
+            agent_id: "jarvis".to_string(),
+            wakeup: ApprovalWakeup::HarnessRpc,
+        },
+    );
+
+    rt.resolve_approval(approval_id, true, "once", None)
+        .await
+        .expect("resolve live approval");
+    let resumed_run = rt.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(resumed_run.status, RunStatus::Running);
+    assert_eq!(
+        resumed_run.steps_taken, 4,
+        "runs.steps_taken must be preserved across live approval resume (not reset to 0)"
+    );
+
+    // 3. Verify runs.steps_taken is preserved across live clarification resume too
+    rt.db
+        .update_run(&run.id, RunStatus::WaitingInput, 6, None)
+        .unwrap();
+    let clar_id = "clar-preserve-steps-1";
+    rt.db
+        .create_clarification(ClarificationRecord {
+            id: clar_id.to_string(),
+            run_id: run.id.clone(),
+            thread_id: thread.id.clone(),
+            mission_id: Some(mid.clone()),
+            parent_thread_id: None,
+            parent_run_id: None,
+            correlation_id: "corr-clar-steps".to_string(),
+            agent_id: "jarvis".to_string(),
+            agent_name: "Jarvis".to_string(),
+            question: "Proceed?".to_string(),
+            context: None,
+            options: vec!["Yes".to_string(), "No".to_string()],
+            remember_key: None,
+            status: "pending".to_string(),
+            answer: None,
+            remembered: false,
+            created_at: Utc::now(),
+            answered_at: None,
+        })
+        .unwrap();
+    rt.pending_harness_clarifications.write().unwrap().insert(
+        clar_id.to_string(),
+        PendingHarnessClarification {
+            run_id: run.id.clone(),
+            thread_id: thread.id.clone(),
+            agent_id: "jarvis".to_string(),
+        },
+    );
+
+    rt.resolve_clarification(clar_id, Some("Yes".to_string()), false, false)
+        .await
+        .expect("resolve live clarification");
+    let resumed_after_clar = rt.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(resumed_after_clar.status, RunStatus::Running);
+    assert_eq!(
+        resumed_after_clar.steps_taken, 6,
+        "runs.steps_taken must be preserved across live clarification resume (not reset to 0)"
+    );
+}
+
+

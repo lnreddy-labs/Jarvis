@@ -769,4 +769,33 @@ describe("voice remediation (SEC-01 & VOC-01)", () => {
         assert.equal(sentPayload, "Summarize builds");
       });
     });
+
+    describe("VOC-03: matchVoiceMission", () => {
+      it("returns null when a non-empty query does not match any candidate instead of targeting candidates[0]", () => {
+        const candidates = [{ id: "1", title: "Database backup", status: "running" }];
+        assert.equal(voiceMod.matchVoiceMission(candidates, "deployment"), null);
+        assert.equal(voiceMod.matchVoiceMission(candidates, "  DEPLOYMENT  "), null);
+      });
+
+      it("returns the matching mission via case-insensitive substring match", () => {
+        const candidates = [
+          { id: "1", title: "Database backup", status: "running" },
+          { id: "2", title: "Production Deployment Pipeline", status: "running" },
+        ];
+        assert.deepEqual(voiceMod.matchVoiceMission(candidates, "deployment"), candidates[1]);
+        assert.deepEqual(voiceMod.matchVoiceMission(candidates, "  BACKUP "), candidates[0]);
+      });
+
+      it("returns candidates[0] when query is empty or undefined, and null when candidates is empty", () => {
+        const candidates = [
+          { id: "1", title: "Database backup", status: "running" },
+          { id: "2", title: "Nightly audit", status: "running" },
+        ];
+        assert.deepEqual(voiceMod.matchVoiceMission(candidates, undefined), candidates[0]);
+        assert.deepEqual(voiceMod.matchVoiceMission(candidates, ""), candidates[0]);
+        assert.deepEqual(voiceMod.matchVoiceMission(candidates, "   "), candidates[0]);
+        assert.equal(voiceMod.matchVoiceMission([], undefined), null);
+        assert.equal(voiceMod.matchVoiceMission([], "backup"), null);
+      });
+    });
 });

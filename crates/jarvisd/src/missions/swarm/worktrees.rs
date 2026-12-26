@@ -1,13 +1,14 @@
 //! Isolated git worktree creation, cleanup, diff inspection, and cherry-pick merge.
 
 use super::board::post_board_message_internal;
-use super::normalize_worker_lookup;
+use super::{normalize_worker_lookup, swarm_correlation_context};
 use crate::state::AgentRuntime;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
-    MergeSwarmWorktreeRequest, MergeSwarmWorktreeResponse, SwarmRecord, SwarmWorkerRecord,
-    SwarmWorktreeDiffResponse,
+    BusEvent, EventKind, MergeSwarmWorktreeRequest, MergeSwarmWorktreeResponse, SwarmRecord,
+    SwarmWorkerRecord, SwarmWorktreeDiffResponse,
 };
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -15,139 +16,182 @@ use tracing::{info, warn};
 
 const MAX_WORKTREE_DIFF_CHARS: usize = 48_000;
 
-pub(super) fn create_git_worktree(
+pub(super) async fn create_git_worktree(
     working_dir: &str,
     swarm_id: &str,
     roster_name: &str,
 ) -> Option<String> {
-    let repo_dir = Path::new(working_dir);
-    if !repo_dir.is_dir() {
-        warn!(
-            working_dir = %working_dir,
-            roster_name = %roster_name,
-            "Swarm worktree skipped: working directory does not exist; falling back to inherit"
-        );
-        return None;
-    }
+    let working_dir = working_dir.to_string();
+    let swarm_id = swarm_id.to_string();
+    let roster_name = roster_name.to_string();
 
-    let check = Command::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output();
-
-    let is_git = match check {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim() == "true"
-        }
-        _ => false,
-    };
-
-    if !is_git {
-        warn!(
-            working_dir = %working_dir,
-            roster_name = %roster_name,
-            "Swarm worktree skipped: directory is not a git repository; falling back to inherit"
-        );
-        return None;
-    }
-
-    let swarm_short: String = swarm_id.chars().take(8).collect();
-    let worktrees_root = repo_dir.join(".jarvis-worktrees");
-    if let Err(err) = std::fs::create_dir_all(&worktrees_root) {
-        warn!(
-            path = %worktrees_root.display(),
-            %err,
-            "Failed to create .jarvis-worktrees directory; falling back to inherit"
-        );
-        return None;
-    }
-
-    let target: PathBuf = worktrees_root.join(format!("{swarm_short}-{roster_name}"));
-    if target.exists() {
-        return Some(target.to_string_lossy().to_string());
-    }
-
-    match Command::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["worktree", "add", "--detach"])
-        .arg(&target)
-        .arg("HEAD")
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let path_str = target.to_string_lossy().to_string();
-            info!(
-                swarm_id = %swarm_id,
-                roster_name = %roster_name,
-                worktree = %path_str,
-                "Created isolated git worktree for swarm worker"
-            );
-            Some(path_str)
-        }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+    tokio::task::spawn_blocking(move || {
+        let repo_dir = Path::new(&working_dir);
+        if !repo_dir.is_dir() {
             warn!(
-                swarm_id = %swarm_id,
+                working_dir = %working_dir,
                 roster_name = %roster_name,
-                stderr = %stderr.trim(),
-                "git worktree add failed; falling back to inherit workspace mode"
+                "Swarm worktree skipped: working directory does not exist; falling back to inherit"
             );
-            None
+            return None;
         }
-        Err(err) => {
+
+        let check = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output();
+
+        let is_git = match check {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim() == "true"
+            }
+            _ => false,
+        };
+
+        if !is_git {
             warn!(
-                swarm_id = %swarm_id,
+                working_dir = %working_dir,
                 roster_name = %roster_name,
+                "Swarm worktree skipped: directory is not a git repository; falling back to inherit"
+            );
+            return None;
+        }
+
+        let swarm_short: String = swarm_id.chars().take(8).collect();
+        let worktrees_root = repo_dir.join(".jarvis-worktrees");
+        if let Err(err) = std::fs::create_dir_all(&worktrees_root) {
+            warn!(
+                path = %worktrees_root.display(),
                 %err,
-                "Failed to spawn git for worktree creation; falling back to inherit"
+                "Failed to create .jarvis-worktrees directory; falling back to inherit"
             );
-            None
+            return None;
         }
-    }
+
+        let target: PathBuf = worktrees_root.join(format!("{swarm_short}-{roster_name}"));
+        if target.is_dir() {
+            return Some(target.to_string_lossy().to_string());
+        }
+
+        // Prune stale git worktree administrative metadata before adding so recreating
+        // a previously removed worktree path never fails with "already registered".
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["worktree", "prune"])
+            .output();
+
+        match Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["worktree", "add", "--detach"])
+            .arg(&target)
+            .arg("HEAD")
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let path_str = target.to_string_lossy().to_string();
+                info!(
+                    swarm_id = %swarm_id,
+                    roster_name = %roster_name,
+                    worktree = %path_str,
+                    "Created isolated git worktree for swarm worker"
+                );
+                Some(path_str)
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                warn!(
+                    swarm_id = %swarm_id,
+                    roster_name = %roster_name,
+                    stderr = %stderr.trim(),
+                    "git worktree add failed; falling back to inherit workspace mode"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    swarm_id = %swarm_id,
+                    roster_name = %roster_name,
+                    %err,
+                    "Failed to spawn git for worktree creation; falling back to inherit"
+                );
+                None
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-pub(super) fn remove_git_worktree(working_dir: Option<&str>, worktree_path: &str, force: bool) {
+/// Removes an isolated git worktree under `.jarvis-worktrees`.
+/// Returns `true` when the worktree directory no longer exists on disk (removed or already absent),
+/// and `false` if removal was refused or skipped (e.g., uncommitted local changes with `force=false`).
+pub(super) async fn remove_git_worktree(
+    working_dir: Option<&str>,
+    worktree_path: &str,
+    force: bool,
+) -> bool {
     if !worktree_path.contains(".jarvis-worktrees") {
-        return;
+        return false;
     }
-    let wt = Path::new(worktree_path);
-    if !wt.exists() {
-        return;
-    }
+    let working_dir = working_dir.map(str::to_string);
+    let worktree_path = worktree_path.to_string();
 
-    let repo_dir = working_dir
-        .map(PathBuf::from)
-        .or_else(|| wt.parent().and_then(|p| p.parent()).map(PathBuf::from));
-    let Some(repo) = repo_dir else {
-        return;
-    };
+    tokio::task::spawn_blocking(move || {
+        let wt = Path::new(&worktree_path);
+        let repo_dir = working_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| wt.parent().and_then(|p| p.parent()).map(PathBuf::from));
 
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&repo).args(["worktree", "remove"]);
-    if force {
-        cmd.arg("--force");
-    }
-    cmd.arg(wt);
+        if !wt.exists() {
+            if let Some(ref repo) = repo_dir {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["worktree", "prune"])
+                    .output();
+            }
+            return true;
+        }
 
-    match cmd.output() {
-        Ok(out) if out.status.success() => {
-            info!(worktree = %worktree_path, force, "Cleaned up swarm worker git worktree");
+        let Some(repo) = repo_dir else {
+            return false;
+        };
+
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(&repo).args(["worktree", "remove"]);
+        if force {
+            cmd.arg("--force");
         }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            warn!(
-                worktree = %worktree_path,
-                force,
-                stderr = %stderr.trim(),
-                "Skipped swarm worktree cleanup (worktree may have local changes)"
-            );
+        cmd.arg(wt);
+
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                info!(worktree = %worktree_path, force, "Cleaned up swarm worker git worktree");
+                !wt.exists()
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                warn!(
+                    worktree = %worktree_path,
+                    force,
+                    stderr = %stderr.trim(),
+                    "Skipped swarm worktree cleanup (worktree may have local changes)"
+                );
+                !wt.exists()
+            }
+            Err(err) => {
+                warn!(worktree = %worktree_path, %err, "Failed invoking git worktree remove");
+                !wt.exists()
+            }
         }
-        Err(err) => {
-            warn!(worktree = %worktree_path, %err, "Failed invoking git worktree remove");
-        }
-    }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn resolve_validated_worktree(
@@ -232,13 +276,13 @@ fn is_git_identity_error(stderr: &str) -> bool {
         || lower.contains("user.email")
 }
 
-pub fn get_worker_worktree_diff(
-    rt: &AgentRuntime,
-    swarm_id: &str,
-    worker_id_or_roster: &str,
+fn compute_worker_worktree_diff(
+    swarm_id: String,
+    worker_id: String,
+    roster_name: String,
+    wt_path: PathBuf,
+    repo_dir_opt: Option<String>,
 ) -> Result<SwarmWorktreeDiffResponse> {
-    let (swarm, worker, wt_path) = resolve_validated_worktree(rt, swarm_id, worker_id_or_roster)?;
-
     let status_out = Command::new("git")
         .arg("-C")
         .arg(&wt_path)
@@ -273,8 +317,7 @@ pub fn get_worker_worktree_diff(
     let mut has_commits_ahead = false;
     let mut diff_sections: Vec<String> = Vec::new();
 
-    if let Some(repo_dir) = swarm
-        .working_directory
+    if let Some(repo_dir) = repo_dir_opt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -364,9 +407,9 @@ pub fn get_worker_worktree_diff(
         !changed_files.is_empty() || !combined_diff.trim().is_empty() || has_commits_ahead;
 
     Ok(SwarmWorktreeDiffResponse {
-        swarm_id: swarm.id,
-        worker_id: worker.id,
-        roster_name: worker.roster_name,
+        swarm_id,
+        worker_id,
+        roster_name,
         worktree_path: wt_path.to_string_lossy().to_string(),
         changed_files,
         stat,
@@ -375,21 +418,52 @@ pub fn get_worker_worktree_diff(
     })
 }
 
-pub async fn merge_worker_worktree(
-    rt: &Arc<AgentRuntime>,
+pub fn get_worker_worktree_diff(
+    rt: &AgentRuntime,
     swarm_id: &str,
     worker_id_or_roster: &str,
-    req: MergeSwarmWorktreeRequest,
-) -> Result<MergeSwarmWorktreeResponse> {
+) -> Result<SwarmWorktreeDiffResponse> {
     let (swarm, worker, wt_path) = resolve_validated_worktree(rt, swarm_id, worker_id_or_roster)?;
+    let run_diff = move || {
+        compute_worker_worktree_diff(
+            swarm.id,
+            worker.id,
+            worker.roster_name,
+            wt_path,
+            swarm.working_directory,
+        )
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run_diff)
+        }
+        _ => run_diff(),
+    }
+}
 
-    let repo_dir_str = swarm
-        .working_directory
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("swarm `{swarm_id}` does not have a working directory"))?;
-    let repo_dir = PathBuf::from(repo_dir_str);
+enum MergeGitOutcome {
+    EarlyReturn(MergeSwarmWorktreeResponse),
+    Merged {
+        new_sha: String,
+        short_sha: String,
+        commit_count: usize,
+    },
+}
+
+fn execute_worktree_merge_blocking(
+    repo_dir: PathBuf,
+    repo_dir_str: String,
+    wt_path: PathBuf,
+    roster_name: String,
+    swarm_title: String,
+    commit_message: Option<String>,
+) -> Result<MergeGitOutcome> {
+    if !wt_path.is_dir() {
+        return Err(anyhow!(
+            "worktree directory `{}` does not exist on disk",
+            wt_path.display()
+        ));
+    }
 
     let git_check = Command::new("git")
         .arg("-C")
@@ -448,13 +522,12 @@ pub async fn merge_worker_worktree(
             ));
         }
 
-        let commit_msg = req
-            .commit_message
+        let commit_msg = commit_message
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("Swarm @{}: {}", worker.roster_name, swarm.title));
+            .unwrap_or_else(|| format!("Swarm @{roster_name}: {swarm_title}"));
 
         let commit_out = Command::new("git")
             .arg("-C")
@@ -515,12 +588,12 @@ pub async fn merge_worker_worktree(
         .collect();
 
     if commits.is_empty() {
-        return Ok(MergeSwarmWorktreeResponse {
+        return Ok(MergeGitOutcome::EarlyReturn(MergeSwarmWorktreeResponse {
             merged: false,
             commit_sha: None,
             summary: "No new changes or commits to merge from this worktree.".to_string(),
             conflicts: Vec::new(),
-        });
+        }));
     }
 
     let mut cp_cmd = Command::new("git");
@@ -587,12 +660,12 @@ pub async fn merge_worker_worktree(
                     conflicts.join(", ")
                 )
             };
-            return Ok(MergeSwarmWorktreeResponse {
+            return Ok(MergeGitOutcome::EarlyReturn(MergeSwarmWorktreeResponse {
                 merged: false,
                 commit_sha: None,
                 summary,
                 conflicts,
-            });
+            }));
         }
     }
 
@@ -628,12 +701,12 @@ pub async fn merge_worker_worktree(
                 conflicts.join(", ")
             )
         };
-        return Ok(MergeSwarmWorktreeResponse {
+        return Ok(MergeGitOutcome::EarlyReturn(MergeSwarmWorktreeResponse {
             merged: false,
             commit_sha: None,
             summary,
             conflicts,
-        });
+        }));
     }
 
     let new_head_out = Command::new("git")
@@ -647,9 +720,95 @@ pub async fn merge_worker_worktree(
         .to_string();
     let short_sha: String = new_sha.chars().take(7).collect();
 
-    if req.cleanup_worktree {
+    Ok(MergeGitOutcome::Merged {
+        new_sha,
+        short_sha,
+        commit_count: commits.len(),
+    })
+}
+
+pub async fn merge_worker_worktree(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    worker_id_or_roster: &str,
+    req: MergeSwarmWorktreeRequest,
+) -> Result<MergeSwarmWorktreeResponse> {
+    let (swarm, worker, wt_path) = resolve_validated_worktree(rt, swarm_id, worker_id_or_roster)?;
+
+    let repo_dir_str = swarm
+        .working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` does not have a working directory"))?
+        .to_string();
+    let repo_dir = PathBuf::from(&repo_dir_str);
+
+    // Serialize concurrent merges targeting the same git repository so `.git/index.lock`
+    // and `HEAD` updates never race across parallel worker merges.
+    let merge_guard = rt.acquire_worktree_merge_lock(&repo_dir).await;
+
+    let repo_dir_for_git = repo_dir.clone();
+    let repo_dir_str_for_git = repo_dir_str.clone();
+    let wt_path_for_git = wt_path.clone();
+    let roster_for_git = worker.roster_name.clone();
+    let title_for_git = swarm.title.clone();
+    let commit_message = req.commit_message.clone();
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        execute_worktree_merge_blocking(
+            repo_dir_for_git,
+            repo_dir_str_for_git,
+            wt_path_for_git,
+            roster_for_git,
+            title_for_git,
+            commit_message,
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("worktree merge task failed: {e}"))??;
+
+    let (new_sha, short_sha, commit_count) = match outcome {
+        MergeGitOutcome::EarlyReturn(resp) => {
+            drop(merge_guard);
+            return Ok(resp);
+        }
+        MergeGitOutcome::Merged {
+            new_sha,
+            short_sha,
+            commit_count,
+        } => (new_sha, short_sha, commit_count),
+    };
+
+    let cleaned_up = if req.cleanup_worktree {
         let wt_str = wt_path.to_string_lossy().to_string();
-        remove_git_worktree(swarm.working_directory.as_deref(), &wt_str, true);
+        remove_git_worktree(Some(&repo_dir_str), &wt_str, true).await
+    } else {
+        false
+    };
+
+    drop(merge_guard);
+
+    if cleaned_up {
+        if let Ok(Some(updated_worker)) = rt.db.update_swarm_worker_worktree(
+            &worker.id,
+            None,
+            Some(&repo_dir_str),
+        ) {
+            let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
+            let _ = rt.bus.publish(
+                BusEvent::new(
+                    format!("swarm.{swarm_id}.worker"),
+                    EventKind::SwarmWorkerUpdated,
+                    Some(updated_worker.agent_id.clone()),
+                    Some(updated_worker.thread_id.clone()),
+                    None,
+                    corr,
+                    json!({ "swarm_id": swarm_id, "worker": updated_worker }),
+                )
+                .with_mission_id(swarm.mission_id.clone()),
+            );
+        }
     }
 
     let board_note = format!(
@@ -672,9 +831,7 @@ pub async fn merge_worker_worktree(
         commit_sha: Some(new_sha),
         summary: format!(
             "Merged {} commit(s) from @{} ({}) into main workspace.",
-            commits.len(),
-            worker.roster_name,
-            short_sha
+            commit_count, worker.roster_name, short_sha
         ),
         conflicts: Vec::new(),
     })

@@ -278,6 +278,107 @@ describe("copilot-bridge F-03 permission routing", () => {
     assert.deepEqual(await thirdPromise, { kind: "approve-once" });
   });
 
+  it("POL-06 / F6.9: does not skip jarvisd PolicyEngine on follow-up write or shell checks after a path or read approval for the same toolCallId", async () => {
+    const { sent, pendingPermissions, handler } = makeHarness("manual");
+
+    // 1. Approving a kind:"path" check for tc-1 must NOT auto-approve write or shell on tc-1
+    const pathPromise = handler(
+      { kind: "path", path: "/outside/secret.txt", toolCallId: "tc-1" },
+      { promptRequest: { kind: "path", paths: ["/outside/secret.txt"] } }
+    );
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].kind, "path");
+    assert.equal(sent[0].outside_workspace, true);
+    pendingPermissions.get("appr-1").resolve({ kind: "approve-once", approvedInteractively: true });
+    assert.deepEqual(await pathPromise, { kind: "approve-once", approvedInteractively: true });
+
+    const writePromise = handler(
+      { kind: "write", fileName: "/outside/secret.txt", toolCallId: "tc-1" },
+      {}
+    );
+    assert.equal(
+      sent.length,
+      2,
+      "follow-up write check on tc-1 must route through jarvisd after path approval"
+    );
+    assert.equal(sent[1].kind, "write");
+    assert.equal(sent[1].tool_name, "edit");
+    pendingPermissions.get("appr-2").resolve({ kind: "reject", feedback: "Denied write" });
+    assert.deepEqual(await writePromise, { kind: "reject", feedback: "Denied write" });
+
+    const shellPromise = handler(
+      { kind: "shell", fullCommandText: "rm -rf /outside/secret.txt", toolCallId: "tc-1" },
+      {}
+    );
+    assert.equal(
+      sent.length,
+      3,
+      "follow-up shell check on tc-1 must route through jarvisd after path approval"
+    );
+    assert.equal(sent[2].kind, "shell");
+    assert.equal(sent[2].tool_name, "bash");
+    pendingPermissions.get("appr-3").resolve({ kind: "reject", feedback: "Denied shell" });
+    assert.deepEqual(await shellPromise, { kind: "reject", feedback: "Denied shell" });
+
+    // 2. Approving a read outside-workspace path prompt for tc-2 must NOT auto-approve write or shell on tc-2
+    const readPathPromise = handler(
+      { kind: "read", path: "/outside/readme.md", toolCallId: "tc-2" },
+      { promptRequest: { kind: "path", accessKind: "read", paths: ["/outside/readme.md"] } }
+    );
+    assert.equal(sent.length, 4);
+    assert.equal(sent[3].kind, "read");
+    pendingPermissions.get("appr-4").resolve({ kind: "approve-for-session" });
+    assert.deepEqual(await readPathPromise, { kind: "approve-for-session" });
+
+    const writeOnTc2Promise = handler(
+      { kind: "write", fileName: "/outside/readme.md", toolCallId: "tc-2" },
+      {}
+    );
+    assert.equal(
+      sent.length,
+      5,
+      "write check on tc-2 must route through jarvisd after read path approval"
+    );
+    assert.equal(sent[4].kind, "write");
+    pendingPermissions.get("appr-5").resolve({ kind: "reject", feedback: "Write blocked" });
+    assert.deepEqual(await writeOnTc2Promise, { kind: "reject", feedback: "Write blocked" });
+
+    const shellOnTc2Promise = handler(
+      { kind: "shell", fullCommandText: "cat /outside/readme.md", toolCallId: "tc-2" },
+      {}
+    );
+    assert.equal(
+      sent.length,
+      6,
+      "shell check on tc-2 must route through jarvisd after read path approval"
+    );
+    assert.equal(sent[5].kind, "shell");
+    pendingPermissions.get("appr-6").resolve({ kind: "reject", feedback: "Shell blocked" });
+    assert.deepEqual(await shellOnTc2Promise, { kind: "reject", feedback: "Shell blocked" });
+
+    // 3. Approving a write outside-workspace path prompt for tc-3 must NOT auto-approve shell on tc-3
+    const writePathPromise = handler(
+      { kind: "write", fileName: "/outside/app.ts", toolCallId: "tc-3" },
+      { promptRequest: { kind: "path", accessKind: "write", paths: ["/outside/app.ts"] } }
+    );
+    assert.equal(sent.length, 7);
+    pendingPermissions.get("appr-7").resolve({ kind: "approve-once", approvedInteractively: true });
+    assert.deepEqual(await writePathPromise, { kind: "approve-once", approvedInteractively: true });
+
+    const shellOnTc3Promise = handler(
+      { kind: "shell", fullCommandText: "rm -rf /", toolCallId: "tc-3" },
+      {}
+    );
+    assert.equal(
+      sent.length,
+      8,
+      "shell check on tc-3 must route through jarvisd after write path approval"
+    );
+    assert.equal(sent[7].kind, "shell");
+    pendingPermissions.get("appr-8").resolve({ kind: "reject", feedback: "Shell blocked" });
+    assert.deepEqual(await shellOnTc3Promise, { kind: "reject", feedback: "Shell blocked" });
+  });
+
   it("builds complete JSON-RPC payload via buildPermissionRequestPayload", () => {
     const payload = buildPermissionRequestPayload({
       requestId: "req-9",

@@ -226,6 +226,7 @@ impl ContinuityPort for DefaultContinuityEngine {
         let batch = extract_with_optional_llm(
             &self.db,
             self.llm.as_deref(),
+            Some(&claim.id),
             &normalized,
             &cfg,
         )

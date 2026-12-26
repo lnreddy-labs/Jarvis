@@ -886,9 +886,12 @@ async fn launch_single_mission_turn(
         let mut bus_rx = rt_watch.bus.subscribe();
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         let mut last_step_status = MissionStepStatus::Running;
+        let mut recorded_tool_calls: u32 = 0;
 
         let final_run = loop {
             if let Ok(Some(r)) = rt_watch.db.get_run(&run_id) {
+                let observed_calls = u32::try_from(r.steps_taken).unwrap_or(u32::MAX);
+                let delta = observed_calls.saturating_sub(recorded_tool_calls);
                 match r.status {
                     RunStatus::Completed
                     | RunStatus::Failed
@@ -900,10 +903,11 @@ async fn launch_single_mission_turn(
                             &step_id,
                             Some(MissionStepStatus::WaitingApproval),
                             None,
-                            0,
+                            delta,
                             Some("Waiting for approval"),
                             None,
                         ) {
+                            recorded_tool_calls = recorded_tool_calls.saturating_add(delta);
                             emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
                         }
                     }
@@ -913,23 +917,27 @@ async fn launch_single_mission_turn(
                             &step_id,
                             Some(MissionStepStatus::WaitingInput),
                             None,
-                            0,
+                            delta,
                             Some("Waiting for user input"),
                             None,
                         ) {
+                            recorded_tool_calls = recorded_tool_calls.saturating_add(delta);
                             emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
                         }
                     }
-                    RunStatus::Running if last_step_status != MissionStepStatus::Running => {
+                    RunStatus::Running
+                        if last_step_status != MissionStepStatus::Running || delta > 0 =>
+                    {
                         last_step_status = MissionStepStatus::Running;
                         if let Ok(Some(st)) = rt_watch.db.update_mission_step(
                             &step_id,
                             Some(MissionStepStatus::Running),
                             None,
-                            0,
+                            delta,
                             None,
                             None,
                         ) {
+                            recorded_tool_calls = recorded_tool_calls.saturating_add(delta);
                             emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
                         }
                     }
@@ -965,7 +973,22 @@ async fn launch_single_mission_turn(
         let Some(current_mission) = rt_watch.db.get_mission(&mission_id).ok().flatten() else {
             return;
         };
-        let _ = rt_watch.db.recompute_mission_usage(&mission_id);
+        let existing_step = rt_watch.db.get_mission_step(&step_id).ok().flatten();
+        let step_already_terminal = existing_step.as_ref().is_some_and(|s| {
+            matches!(
+                s.status,
+                MissionStepStatus::Completed
+                    | MissionStepStatus::Failed
+                    | MissionStepStatus::Canceled
+            )
+        });
+        let already_counted = existing_step
+            .as_ref()
+            .map(|s| s.tool_calls_count)
+            .unwrap_or(recorded_tool_calls)
+            .max(recorded_tool_calls);
+        let final_calls = u32::try_from(final_run.steps_taken).unwrap_or(u32::MAX);
+        let final_delta = final_calls.saturating_sub(already_counted);
 
         match final_run.status {
             RunStatus::Completed => {
@@ -979,15 +1002,28 @@ async fn launch_single_mission_turn(
                     truncate_chars(&assistant_output, 400)
                 };
 
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(MissionStepStatus::Completed),
-                    None,
-                    0,
-                    Some(&summary),
-                    None,
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                if !step_already_terminal {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(MissionStepStatus::Completed),
+                        None,
+                        final_delta,
+                        Some(&summary),
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
 
                 // Auto-record a final MarkdownReport deliverable when substantive output was produced
@@ -1042,6 +1078,8 @@ async fn launch_single_mission_turn(
                     }
                 }
 
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
+
                 // Only transition mission to Completed if it is still active (not paused_budget/canceled)
                 if current_mission.status.is_active() {
                     stop_mission_budget_watchdog(&rt_watch, &mission_id);
@@ -1078,16 +1116,30 @@ async fn launch_single_mission_turn(
                     .error
                     .clone()
                     .unwrap_or_else(|| "Mission run failed.".to_string());
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(MissionStepStatus::Failed),
-                    None,
-                    0,
-                    None,
-                    Some(&err_msg),
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                if !step_already_terminal {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(MissionStepStatus::Failed),
+                        None,
+                        final_delta,
+                        None,
+                        Some(&err_msg),
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
                 if current_mission.status.is_active() {
                     stop_mission_budget_watchdog(&rt_watch, &mission_id);
                     if let Ok((prev, failed)) = rt_watch.db.transition_mission_status(
@@ -1119,22 +1171,39 @@ async fn launch_single_mission_turn(
                 }
             }
             RunStatus::Canceled => {
-                // Respect `paused_budget` if watchdog already paused the mission
-                let target_step = if current_mission.status == MissionStatus::PausedBudget {
-                    MissionStepStatus::PausedBudget
-                } else {
-                    MissionStepStatus::Canceled
-                };
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(target_step),
-                    None,
-                    0,
-                    final_run.error.as_deref(),
-                    None,
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                // Respect `paused_budget` if watchdog already paused the mission,
+                // and never clobber an already-terminal step (e.g. finalized by `complete_mission`).
+                if !step_already_terminal {
+                    let target_step = if current_mission.status == MissionStatus::PausedBudget {
+                        MissionStepStatus::PausedBudget
+                    } else if current_mission.status == MissionStatus::Completed {
+                        MissionStepStatus::Completed
+                    } else {
+                        MissionStepStatus::Canceled
+                    };
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(target_step),
+                        None,
+                        final_delta,
+                        final_run.error.as_deref(),
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
                 if current_mission.status.is_active() {
                     stop_mission_budget_watchdog(&rt_watch, &mission_id);
                     let note = final_run
@@ -1169,16 +1238,30 @@ async fn launch_single_mission_turn(
                 }
             }
             RunStatus::Interrupted => {
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(MissionStepStatus::Interrupted),
-                    None,
-                    0,
-                    Some("Interrupted"),
-                    None,
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                if !step_already_terminal {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(MissionStepStatus::Interrupted),
+                        None,
+                        final_delta,
+                        Some("Interrupted"),
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
             }
             _ => {}
         }
@@ -1456,9 +1539,12 @@ fn spawn_swarm_plan_step_watcher(
         let mut bus_rx = rt_watch.bus.subscribe();
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         let mut last_step_status = MissionStepStatus::Running;
+        let mut recorded_tool_calls: u32 = 0;
 
         let final_run = loop {
             if let Ok(Some(r)) = rt_watch.db.get_run(&run_id) {
+                let observed_calls = u32::try_from(r.steps_taken).unwrap_or(u32::MAX);
+                let delta = observed_calls.saturating_sub(recorded_tool_calls);
                 match r.status {
                     RunStatus::Completed
                     | RunStatus::Failed
@@ -1472,10 +1558,11 @@ fn spawn_swarm_plan_step_watcher(
                             &step_id,
                             Some(MissionStepStatus::WaitingApproval),
                             None,
-                            0,
+                            delta,
                             Some("Waiting for approval"),
                             None,
                         ) {
+                            recorded_tool_calls = recorded_tool_calls.saturating_add(delta);
                             emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
                         }
                     }
@@ -1487,23 +1574,27 @@ fn spawn_swarm_plan_step_watcher(
                             &step_id,
                             Some(MissionStepStatus::WaitingInput),
                             None,
-                            0,
+                            delta,
                             Some("Waiting for user input"),
                             None,
                         ) {
+                            recorded_tool_calls = recorded_tool_calls.saturating_add(delta);
                             emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
                         }
                     }
-                    RunStatus::Running if last_step_status != MissionStepStatus::Running => {
+                    RunStatus::Running
+                        if last_step_status != MissionStepStatus::Running || delta > 0 =>
+                    {
                         last_step_status = MissionStepStatus::Running;
                         if let Ok(Some(st)) = rt_watch.db.update_mission_step(
                             &step_id,
                             Some(MissionStepStatus::Running),
                             None,
-                            0,
+                            delta,
                             None,
                             None,
                         ) {
+                            recorded_tool_calls = recorded_tool_calls.saturating_add(delta);
                             emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
                         }
                     }
@@ -1539,36 +1630,79 @@ fn spawn_swarm_plan_step_watcher(
         let Some(current_mission) = rt_watch.db.get_mission(&mission_id).ok().flatten() else {
             return;
         };
-        let _ = rt_watch.db.recompute_mission_usage(&mission_id);
+        let existing_step = rt_watch.db.get_mission_step(&step_id).ok().flatten();
+        let step_already_terminal = existing_step.as_ref().is_some_and(|s| {
+            matches!(
+                s.status,
+                MissionStepStatus::Completed
+                    | MissionStepStatus::Failed
+                    | MissionStepStatus::Canceled
+            )
+        });
+        let already_counted = existing_step
+            .as_ref()
+            .map(|s| s.tool_calls_count)
+            .unwrap_or(recorded_tool_calls)
+            .max(recorded_tool_calls);
+        let final_calls = u32::try_from(final_run.steps_taken).unwrap_or(u32::MAX);
+        let final_delta = final_calls.saturating_sub(already_counted);
 
         match final_run.status {
             RunStatus::Completed => {
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(MissionStepStatus::Completed),
-                    None,
-                    0,
-                    Some("Coordinator planning turn completed."),
-                    None,
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                if !step_already_terminal {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(MissionStepStatus::Completed),
+                        None,
+                        final_delta,
+                        Some("Coordinator planning turn completed."),
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
             }
             RunStatus::Failed => {
                 let err_msg = final_run
                     .error
                     .clone()
                     .unwrap_or_else(|| "Coordinator planning run failed.".to_string());
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(MissionStepStatus::Failed),
-                    None,
-                    0,
-                    None,
-                    Some(&err_msg),
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                if !step_already_terminal {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(MissionStepStatus::Failed),
+                        None,
+                        final_delta,
+                        None,
+                        Some(&err_msg),
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
                 let worker_count = rt_watch
                     .db
                     .list_swarm_workers(&swarm_id)
@@ -1586,37 +1720,107 @@ fn spawn_swarm_plan_step_watcher(
                 }
             }
             RunStatus::Canceled => {
-                let target_step = if current_mission.status == MissionStatus::PausedBudget {
-                    MissionStepStatus::PausedBudget
-                } else {
-                    MissionStepStatus::Canceled
-                };
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(target_step),
-                    None,
-                    0,
-                    final_run.error.as_deref(),
-                    None,
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                if !step_already_terminal {
+                    let target_step = if current_mission.status == MissionStatus::PausedBudget {
+                        MissionStepStatus::PausedBudget
+                    } else if current_mission.status == MissionStatus::Completed {
+                        MissionStepStatus::Completed
+                    } else {
+                        MissionStepStatus::Canceled
+                    };
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(target_step),
+                        None,
+                        final_delta,
+                        final_run.error.as_deref(),
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
             }
             RunStatus::Interrupted => {
-                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
-                    &step_id,
-                    Some(MissionStepStatus::Interrupted),
-                    None,
-                    0,
-                    Some("Interrupted"),
-                    None,
-                ) {
-                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                if !step_already_terminal {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        Some(MissionStepStatus::Interrupted),
+                        None,
+                        final_delta,
+                        Some("Interrupted"),
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
+                } else if final_delta > 0 {
+                    if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                        &step_id,
+                        None,
+                        None,
+                        final_delta,
+                        None,
+                        None,
+                    ) {
+                        emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                    }
                 }
+                let _ = rt_watch.db.recompute_mission_usage(&mission_id);
             }
             _ => {}
         }
     });
+}
+
+/// Ensures any active run linked to `step` is marked `Canceled` in SQLite (preserving its
+/// `steps_taken`) and computes the remaining `tool_calls_delta` to record on `step`.
+fn finalize_step_run_and_delta(
+    rt: &AgentRuntime,
+    step: &MissionStepRecord,
+    canceled_runs: &[(String, Option<String>)],
+    cancel_note: &str,
+) -> u32 {
+    let Some(ref rid) = step.run_id else {
+        return 0;
+    };
+    let Ok(Some(run)) = rt.db.get_run(rid) else {
+        return 0;
+    };
+    let is_active_run = !matches!(
+        run.status,
+        RunStatus::Completed
+            | RunStatus::Failed
+            | RunStatus::Canceled
+            | RunStatus::Interrupted
+    );
+    if is_active_run {
+        rt.clear_pending_for_run(rid);
+        let _ = rt.db.update_run(
+            rid,
+            RunStatus::Canceled,
+            run.steps_taken,
+            Some(cancel_note.to_string()),
+        );
+    }
+    let run_calls = u32::try_from(run.steps_taken).unwrap_or(u32::MAX);
+    if step.step_kind == MissionStepKind::Worker
+        && (is_active_run || canceled_runs.iter().any(|(crid, _)| crid == rid))
+    {
+        run_calls
+    } else {
+        run_calls.saturating_sub(step.tool_calls_count)
+    }
 }
 
 pub async fn cancel_mission(
@@ -1641,6 +1845,22 @@ pub async fn cancel_mission(
             )
             .await;
         }
+        if let Ok(Some(run)) = rt.db.get_run(run_id) {
+            if !matches!(
+                run.status,
+                RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Canceled
+                    | RunStatus::Interrupted
+            ) {
+                let _ = rt.db.update_run(
+                    run_id,
+                    RunStatus::Canceled,
+                    run.steps_taken,
+                    Some(note.clone()),
+                );
+            }
+        }
     }
 
     let (prev, updated) = rt.db.transition_mission_status(
@@ -1661,11 +1881,12 @@ pub async fn cancel_mission(
                     | MissionStepStatus::Failed
                     | MissionStepStatus::Canceled
             ) {
+                let delta = finalize_step_run_and_delta(rt, &step, &canceled_runs, &note);
                 let _ = rt.db.update_mission_step(
                     &step.id,
                     Some(MissionStepStatus::Canceled),
                     None,
-                    0,
+                    delta,
                     Some(&note),
                     None,
                 );
@@ -1717,6 +1938,22 @@ pub async fn fail_mission(
             )
             .await;
         }
+        if let Ok(Some(run)) = rt.db.get_run(run_id) {
+            if !matches!(
+                run.status,
+                RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Canceled
+                    | RunStatus::Interrupted
+            ) {
+                let _ = rt.db.update_run(
+                    run_id,
+                    RunStatus::Canceled,
+                    run.steps_taken,
+                    Some(reason.clone()),
+                );
+            }
+        }
     }
 
     let (prev, updated) = rt.db.transition_mission_status(
@@ -1736,11 +1973,12 @@ pub async fn fail_mission(
                     | MissionStepStatus::Failed
                     | MissionStepStatus::Canceled
             ) {
+                let delta = finalize_step_run_and_delta(rt, &step, &canceled_runs, &reason);
                 let _ = rt.db.update_mission_step(
                     &step.id,
                     Some(MissionStepStatus::Failed),
                     None,
-                    0,
+                    delta,
                     None,
                     Some(&reason),
                 );
@@ -1795,9 +2033,15 @@ pub async fn complete_mission(
             current.status.as_str()
         ));
     }
+    if !current.status.can_transition_to(MissionStatus::Completed) {
+        return Err(anyhow!(
+            "invalid mission status transition: `{}` -> `{}` for mission `{mission_id}`",
+            current.status.as_str(),
+            MissionStatus::Completed.as_str()
+        ));
+    }
 
     stop_mission_budget_watchdog(rt, mission_id);
-    let _ = rt.db.recompute_mission_usage(mission_id);
 
     let summary = req
         .summary
@@ -1805,6 +2049,64 @@ pub async fn complete_mission(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Mission completed.");
+
+    // Cancel any active mission runs (single-mode turns, coordinator turns, or workers)
+    // before finalizing steps and marking the mission completed.
+    let cancel_note = format!("Mission completed: {summary}");
+    let canceled_runs =
+        rt.cancel_mission_runs(mission_id, CancelReason::UserCanceled(cancel_note.clone()));
+    for (run_id, sid) in &canceled_runs {
+        rt.clear_pending_for_run(run_id);
+        if let Some(session_id) = sid {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                rt.harness.cancel_session(session_id, None),
+            )
+            .await;
+        }
+        if let Ok(Some(run)) = rt.db.get_run(run_id) {
+            if !matches!(
+                run.status,
+                RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Canceled
+                    | RunStatus::Interrupted
+            ) {
+                let _ = rt.db.update_run(
+                    run_id,
+                    RunStatus::Canceled,
+                    run.steps_taken,
+                    Some(cancel_note.clone()),
+                );
+            }
+        }
+    }
+
+    // Finalize all non-terminal mission steps before transitioning the mission to Completed.
+    if let Ok(steps) = rt.db.list_mission_steps(mission_id) {
+        for step in steps {
+            if !matches!(
+                step.status,
+                MissionStepStatus::Completed
+                    | MissionStepStatus::Failed
+                    | MissionStepStatus::Canceled
+            ) {
+                let delta = finalize_step_run_and_delta(rt, &step, &canceled_runs, &cancel_note);
+                if let Ok(Some(st)) = rt.db.update_mission_step(
+                    &step.id,
+                    Some(MissionStepStatus::Completed),
+                    None,
+                    delta,
+                    Some(summary),
+                    None,
+                ) {
+                    emit_mission_step_updated(rt, mission_id, &st, &current.correlation_id);
+                }
+            }
+        }
+    }
+
+    let _ = rt.db.recompute_mission_usage(mission_id);
 
     let (prev, updated) = rt.db.transition_mission_status(
         mission_id,
@@ -1814,28 +2116,6 @@ pub async fn complete_mission(
         Some(summary),
         None,
     )?;
-
-    if let Ok(steps) = rt.db.list_mission_steps(mission_id) {
-        for step in steps {
-            if !matches!(
-                step.status,
-                MissionStepStatus::Completed
-                    | MissionStepStatus::Failed
-                    | MissionStepStatus::Canceled
-            ) {
-                if let Ok(Some(st)) = rt.db.update_mission_step(
-                    &step.id,
-                    Some(MissionStepStatus::Completed),
-                    None,
-                    0,
-                    Some(summary),
-                    None,
-                ) {
-                    emit_mission_step_updated(rt, mission_id, &st, &updated.correlation_id);
-                }
-            }
-        }
-    }
 
     if let Some(ref sid) = updated.swarm_id {
         let already_completed = rt
@@ -1858,7 +2138,10 @@ pub async fn complete_mission(
         None,
         None,
         summary,
-        json!({ "accept_partial": req.accept_partial }),
+        json!({
+            "accept_partial": req.accept_partial,
+            "canceled_runs": canceled_runs.len(),
+        }),
     );
     emit_mission_updated(rt, &updated, Some(prev), summary);
     prune_mission_coordination_state(rt, mission_id, updated.swarm_id.as_deref());

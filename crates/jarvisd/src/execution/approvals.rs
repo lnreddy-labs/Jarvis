@@ -151,6 +151,21 @@ pub(crate) fn format_browser_action_caption(
     (label, url)
 }
 
+fn update_run_preserving_steps(
+    db: &crate::db::Database,
+    run_id: &str,
+    status: RunStatus,
+    error: Option<String>,
+) {
+    let existing_steps = db
+        .get_run(run_id)
+        .ok()
+        .flatten()
+        .map(|r| r.steps_taken)
+        .unwrap_or(0);
+    let _ = db.update_run(run_id, status, existing_steps, error);
+}
+
 impl AgentRuntime {
     pub async fn resolve_approval(
         self: &Arc<Self>,
@@ -316,9 +331,7 @@ impl AgentRuntime {
 
         if let Some(pending) = harness_pending {
             self.resume_run_permit(&pending.run_id).await;
-            let _ = self
-                .db
-                .update_run(&pending.run_id, RunStatus::Running, 0, None);
+            update_run_preserving_steps(&self.db, &pending.run_id, RunStatus::Running, None);
             if let Some(ref mid) = mission_id {
                 self.budget_signals.emit(
                     mid,
@@ -408,9 +421,7 @@ impl AgentRuntime {
                     decided.id, decided.tool_name, note_suffix
                 )
             };
-            let _ = self
-                .db
-                .update_run(&decided.run_id, RunStatus::Completed, 0, None);
+            update_run_preserving_steps(&self.db, &decided.run_id, RunStatus::Completed, None);
             let _ = self.db.append_message(
                 &decided.thread_id,
                 "user",
@@ -944,9 +955,7 @@ impl AgentRuntime {
 
         if let Some(pending) = harness_pending {
             self.resume_run_permit(&pending.run_id).await;
-            let _ = self
-                .db
-                .update_run(&pending.run_id, RunStatus::Running, 0, None);
+            update_run_preserving_steps(&self.db, &pending.run_id, RunStatus::Running, None);
             if let Some(ref mid) = mission_id {
                 self.budget_signals.emit(
                     mid,
@@ -983,9 +992,12 @@ impl AgentRuntime {
                                 "Answer to your clarification question \"{}\": {}",
                                 updated.question, answer_str
                             );
-                            let _ = self
-                                .db
-                                .update_run(&updated.run_id, RunStatus::Completed, 0, None);
+                            update_run_preserving_steps(
+                                &self.db,
+                                &updated.run_id,
+                                RunStatus::Completed,
+                                None,
+                            );
                             let _ = self.db.append_message(
                                 &updated.thread_id,
                                 "user",

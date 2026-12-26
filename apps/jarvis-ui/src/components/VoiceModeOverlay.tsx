@@ -15,6 +15,7 @@ import {
   getVoiceTtsEnginePreference,
   invokeRealtimeVoiceTool,
   isSpeechSynthesisSupported,
+  matchVoiceMission,
   parseApprovalVoiceCommand,
   parseMissionVoiceCommand,
   persistRealtimeTranscript,
@@ -695,7 +696,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
                 .missions)
             : [];
 
-          const needle = missionCmd.query?.toLowerCase() ?? "";
+          const trimmedQuery = missionCmd.query?.trim() ?? "";
           const candidates =
             missionCmd.kind === "resume_mission"
               ? missionsList.filter(
@@ -706,14 +707,14 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
                 )
               : missionsList;
 
-          const matched =
-            (needle
-              ? candidates.find((m) => m.title.toLowerCase().includes(needle))
-              : candidates[0]) ?? candidates[0];
+          const matched = matchVoiceMission(candidates, trimmedQuery);
 
           if (!matched) {
-            const msg =
-              missionCmd.kind === "resume_mission"
+            const msg = trimmedQuery
+              ? missionCmd.kind === "resume_mission"
+                ? `No paused or interrupted mission matched "${trimmedQuery}".`
+                : `No active mission matched "${trimmedQuery}".`
+              : missionCmd.kind === "resume_mission"
                 ? "There are no paused or interrupted missions to resume."
                 : "There are no active missions to stop.";
             setStatusNote(msg);

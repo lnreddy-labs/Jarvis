@@ -981,42 +981,60 @@ fn trigger_worker_turn_with_depth<'a>(
             // Sync linked MissionStep status & drain any queued worker waiting on per-mission max_workers cap
             if let Some(ref mid) = mission_id_opt {
                 if let Some(ref sid_step) = step_id_opt {
-                    let mission_is_budget_paused = rt_watch
+                    let mission_opt = rt_watch.db.get_mission(mid).ok().flatten();
+                    let mission_is_budget_paused = mission_opt
+                        .as_ref()
+                        .is_some_and(|m| m.status == MissionStatus::PausedBudget);
+                    let mission_is_terminal = mission_opt
+                        .as_ref()
+                        .is_some_and(|m| m.status.is_terminal());
+                    let step_already_terminal = rt_watch
                         .db
-                        .get_mission(mid)
+                        .get_mission_step(sid_step)
                         .ok()
                         .flatten()
-                        .is_some_and(|m| m.status == MissionStatus::PausedBudget);
-                    let next_step_status = if mission_is_budget_paused {
-                        MissionStepStatus::PausedBudget
-                    } else if final_run.status == RunStatus::Interrupted {
-                        MissionStepStatus::Interrupted
-                    } else {
-                        match next_status {
-                            "done" => MissionStepStatus::Completed,
-                            "error" => MissionStepStatus::Failed,
-                            "stopped" => MissionStepStatus::Canceled,
-                            _ => MissionStepStatus::Pending,
-                        }
-                    };
-                    if let Ok(Some(updated_step)) = rt_watch.db.update_mission_step(
-                        sid_step,
-                        Some(next_step_status),
-                        None,
-                        0,
-                        Some(&summary_text),
-                        if next_status == "error" {
-                            Some(&summary_text)
+                        .is_some_and(|s| {
+                            matches!(
+                                s.status,
+                                MissionStepStatus::Completed
+                                    | MissionStepStatus::Failed
+                                    | MissionStepStatus::Canceled
+                            )
+                        });
+                    if !(mission_is_terminal && step_already_terminal) {
+                        let next_step_status = if mission_is_budget_paused {
+                            MissionStepStatus::PausedBudget
+                        } else if final_run.status == RunStatus::Interrupted {
+                            MissionStepStatus::Interrupted
                         } else {
-                            None
-                        },
-                    ) {
-                        emit_mission_step_updated(
-                            &rt_watch,
-                            mid,
-                            &updated_step,
-                            &worker_corr.correlation_id,
-                        );
+                            match next_status {
+                                "done" => MissionStepStatus::Completed,
+                                "error" => MissionStepStatus::Failed,
+                                "stopped" => MissionStepStatus::Canceled,
+                                _ => MissionStepStatus::Pending,
+                            }
+                        };
+                        let tool_calls_delta =
+                            u32::try_from(final_run.steps_taken).unwrap_or(u32::MAX);
+                        if let Ok(Some(updated_step)) = rt_watch.db.update_mission_step(
+                            sid_step,
+                            Some(next_step_status),
+                            None,
+                            tool_calls_delta,
+                            Some(&summary_text),
+                            if next_status == "error" {
+                                Some(&summary_text)
+                            } else {
+                                None
+                            },
+                        ) {
+                            emit_mission_step_updated(
+                                &rt_watch,
+                                mid,
+                                &updated_step,
+                                &worker_corr.correlation_id,
+                            );
+                        }
                     }
                 }
                 let _ = rt_watch.db.recompute_mission_usage(mid);

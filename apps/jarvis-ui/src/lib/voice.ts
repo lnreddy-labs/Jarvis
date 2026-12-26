@@ -960,6 +960,30 @@ export function parseMissionVoiceCommand(transcript: string): MissionVoiceComman
   return null;
 }
 
+export interface VoiceMissionCandidate {
+  id: string;
+  title: string;
+  status: string;
+}
+
+/**
+ * Matches a spoken mission command query against candidate missions.
+ * - When `query` (trimmed) is non-empty, returns the first candidate whose title
+ *   contains the query (case-insensitive) or `null` if none matches — never falling
+ *   back to `candidates[0]`.
+ * - When `query` is empty/undefined, returns `candidates[0] ?? null`.
+ */
+export function matchVoiceMission<T extends VoiceMissionCandidate>(
+  candidates: readonly T[],
+  query?: string | null
+): T | null {
+  const needle = query?.trim().toLowerCase() ?? "";
+  if (needle) {
+    return candidates.find((m) => m.title.toLowerCase().includes(needle)) ?? null;
+  }
+  return candidates[0] ?? null;
+}
+
 function formatBudgetDimensionSpeech(dim?: string | null): string {
   switch ((dim || "").toLowerCase()) {
     case "tokens":
