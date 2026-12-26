@@ -1,0 +1,1551 @@
+use super::realtime::{
+    build_realtime_voice_instructions, sanitize_gemini_live_voice, sanitize_openai_realtime_voice,
+};
+use super::stt::{clean_whisper_transcript, decode_audio_payload};
+use super::types::{
+    extract_azure_deployment_from_url, format_azure_http_error, is_azure_openai_available,
+    resolve_voice_status, sanitize_error_text, AudioDecodeError,
+};
+use super::*;
+use crate::redact;
+use crate::secrets::SecretStore;
+use crate::state::AgentRuntime;
+use axum::http::{header, StatusCode};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use jarvis_core::config::VoiceConfig;
+use jarvis_core::{
+    AgentDefinition, AgentFrontmatter, AgentPermissions, AutonomyTier, MissionBudget, MissionMode,
+    MissionSource, MissionStatus, PersonalityProfile, TriggerSpec, VoiceProfile,
+};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[test]
+fn multipart_body_builder_includes_file_model_format_and_language() {
+    let boundary = "----TestBoundary123";
+    let audio = b"\x1a\x45\xdf\xa3fake-webm-bytes";
+    let body = build_openai_multipart_body(
+        boundary,
+        audio,
+        "audio/webm;codecs=opus",
+        "webm",
+        "whisper-1",
+        Some("en-US"),
+    );
+
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(body_str.starts_with("------TestBoundary123\r\n"));
+    assert!(body_str.contains(
+        "Content-Disposition: form-data; name=\"file\"; filename=\"audio.webm\"\r\n"
+    ));
+    assert!(body_str.contains("Content-Type: audio/webm\r\n\r\n"));
+    assert!(body.windows(audio.len()).any(|w| w == audio));
+    assert!(body_str.contains(
+        "Content-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n"
+    ));
+    assert!(body_str.contains(
+        "Content-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+    ));
+    assert!(body_str.contains(
+        "Content-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
+    ));
+    assert!(body_str.ends_with("------TestBoundary123--\r\n"));
+}
+
+#[test]
+fn multipart_body_omits_language_when_none_and_sanitizes_headers() {
+    let body = build_openai_multipart_body(
+        "B1",
+        b"abc",
+        "audio/ogg\r\nX-Injected: evil",
+        "ogg\r\n",
+        "whisper-1\r\n",
+        None,
+    );
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(!body_str.contains("name=\"language\""));
+    assert!(!body_str.contains("X-Injected:"));
+    assert!(body_str.contains("filename=\"audio.ogg\"\r\n"));
+    assert!(body_str.contains("name=\"model\"\r\n\r\nwhisper-1\r\n"));
+}
+
+#[test]
+fn mime_to_extension_maps_common_formats_and_strips_codec_params() {
+    assert_eq!(mime_to_extension("audio/webm"), "webm");
+    assert_eq!(mime_to_extension("audio/webm;codecs=opus"), "webm");
+    assert_eq!(mime_to_extension("audio/ogg; codecs=opus"), "ogg");
+    assert_eq!(mime_to_extension("audio/wav"), "wav");
+    assert_eq!(mime_to_extension("audio/x-wav"), "wav");
+    assert_eq!(mime_to_extension("audio/mpeg"), "mp3");
+    assert_eq!(mime_to_extension("audio/mp4"), "m4a");
+    assert_eq!(mime_to_extension("audio/m4a"), "m4a");
+    assert_eq!(mime_to_extension("audio/flac"), "flac");
+    assert_eq!(mime_to_extension("application/octet-stream"), "webm");
+    assert_eq!(normalize_mime_type("Audio/WebM; codecs=opus"), "audio/webm");
+    assert_eq!(normalize_mime_type("not-a-mime"), "audio/webm");
+}
+
+#[test]
+fn status_resolution_follows_priority_and_explicit_provider_modes() {
+    let mut cfg = VoiceConfig::default();
+    cfg.auto_send_after_dictation = true;
+    cfg.auto_speak_responses = true;
+    cfg.silence_timeout_ms = 1600;
+
+    // Auto mode priority: azure_openai -> local_whisper -> openai -> gemini -> custom_openai
+    let s0 = resolve_voice_status(&cfg, true, true, true, true, true);
+    assert!(s0.stt_available);
+    assert_eq!(s0.active_provider, "azure_openai");
+    assert_eq!(
+        s0.available_providers,
+        vec![
+            "azure_openai",
+            "local_whisper",
+            "openai",
+            "gemini",
+            "custom_openai"
+        ]
+    );
+    assert!(s0.azure_openai_available);
+    assert!(s0.local_whisper_available);
+    assert!(s0.openai_stt_available);
+    assert!(s0.gemini_stt_available);
+    assert!(s0.custom_openai_available);
+    assert!(s0.default_auto_send);
+    assert!(s0.default_auto_speak);
+    assert_eq!(s0.silence_timeout_ms, 1600);
+
+    let s1 = resolve_voice_status(&cfg, false, true, true, true, true);
+    assert!(s1.stt_available);
+    assert_eq!(s1.active_provider, "local_whisper");
+    assert_eq!(
+        s1.available_providers,
+        vec!["local_whisper", "openai", "gemini", "custom_openai"]
+    );
+
+    let s2 = resolve_voice_status(&cfg, false, false, true, true, true);
+    assert!(s2.stt_available);
+    assert_eq!(s2.active_provider, "openai");
+    assert_eq!(s2.available_providers, vec!["openai", "gemini", "custom_openai"]);
+
+    let s3 = resolve_voice_status(&cfg, false, false, false, true, true);
+    assert!(s3.stt_available);
+    assert_eq!(s3.active_provider, "gemini");
+    assert_eq!(s3.available_providers, vec!["gemini", "custom_openai"]);
+
+    let s3b = resolve_voice_status(&cfg, false, false, false, false, true);
+    assert!(s3b.stt_available);
+    assert_eq!(s3b.active_provider, "custom_openai");
+    assert_eq!(s3b.available_providers, vec!["custom_openai"]);
+
+    let s4 = resolve_voice_status(&cfg, false, false, false, false, false);
+    assert!(!s4.stt_available);
+    assert_eq!(s4.active_provider, "browser");
+    assert!(s4.available_providers.is_empty());
+
+    // Explicit azure_openai when available
+    cfg.stt_provider = "azure_openai".to_string();
+    let s_az = resolve_voice_status(&cfg, true, true, true, true, true);
+    assert!(s_az.stt_available);
+    assert_eq!(s_az.active_provider, "azure_openai");
+
+    // Explicit azure_openai when unavailable falls back to browser
+    let s_az_unavail = resolve_voice_status(&cfg, false, true, true, true, true);
+    assert!(!s_az_unavail.stt_available);
+    assert_eq!(s_az_unavail.active_provider, "browser");
+
+    // Explicit gemini when available
+    cfg.stt_provider = "gemini".to_string();
+    let s5 = resolve_voice_status(&cfg, true, true, true, true, true);
+    assert!(s5.stt_available);
+    assert_eq!(s5.active_provider, "gemini");
+
+    // Explicit custom_openai when available
+    cfg.stt_provider = "custom_openai".to_string();
+    let s_custom = resolve_voice_status(&cfg, true, true, true, true, true);
+    assert!(s_custom.stt_available);
+    assert_eq!(s_custom.active_provider, "custom_openai");
+
+    // Explicit openai when unavailable falls back to browser
+    cfg.stt_provider = "openai".to_string();
+    let s6 = resolve_voice_status(&cfg, true, true, false, true, true);
+    assert!(!s6.stt_available);
+    assert_eq!(s6.active_provider, "browser");
+
+    // Explicit browser disables backend STT even if keys exist
+    cfg.stt_provider = "browser".to_string();
+    let s7 = resolve_voice_status(&cfg, true, true, true, true, true);
+    assert!(!s7.stt_available);
+    assert_eq!(s7.active_provider, "browser");
+}
+
+#[test]
+fn azure_transcription_url_builder_handles_base_and_full_urls() {
+    // Normal resource base URL
+    let u1 = build_azure_transcription_url(
+        "https://my-voice.openai.azure.com",
+        "whisper",
+        "2024-06-01",
+    )
+    .unwrap();
+    assert_eq!(
+        u1,
+        "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01"
+    );
+
+    // Trailing slash & trailing `/openai`
+    let u2 = build_azure_transcription_url(
+        "https://my-voice.openai.azure.com/openai/",
+        "gpt-4o-mini-transcribe",
+        "2025-01-01-preview",
+    )
+    .unwrap();
+    assert_eq!(
+        u2,
+        "https://my-voice.openai.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-01-01-preview"
+    );
+
+    // Already-full URL pasted into endpoint does NOT double paths
+    let full = "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01";
+    let u3 = build_azure_transcription_url(full, "whisper", "2024-06-01").unwrap();
+    assert_eq!(u3, full);
+
+    // Full path missing api-version query appends it cleanly
+    let u4 = build_azure_transcription_url(
+        "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions",
+        "",
+        "2024-06-01",
+    )
+    .unwrap();
+    assert_eq!(u4, full);
+
+    // Deployment-level URL missing `/audio/transcriptions`
+    let u5 = build_azure_transcription_url(
+        "https://my-voice.openai.azure.com/openai/deployments/whisper/",
+        "whisper",
+        "2024-06-01",
+    )
+    .unwrap();
+    assert_eq!(u5, full);
+
+    // Missing endpoint or missing deployment fails validation
+    assert!(build_azure_transcription_url("", "whisper", "2024-06-01").is_err());
+    assert!(
+        build_azure_transcription_url("https://my-voice.openai.azure.com", "", "2024-06-01")
+            .is_err()
+    );
+}
+
+#[test]
+fn azure_foundry_url_normalization_version_upgrade_and_fallback() {
+    // Foundry project endpoint + gpt-4o-mini-transcribe with empty or legacy 2024-06-01 version
+    let expected_foundry = "https://my-foundry.services.ai.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview";
+    assert_eq!(
+        build_azure_transcription_url(
+            "https://my-foundry.services.ai.azure.com/api/projects/my-proj",
+            "gpt-4o-mini-transcribe",
+            "",
+        )
+        .unwrap(),
+        expected_foundry
+    );
+    assert_eq!(
+        build_azure_transcription_url(
+            "https://my-foundry.services.ai.azure.com/api/projects/my-proj/",
+            "gpt-4o-mini-transcribe",
+            "2024-06-01",
+        )
+        .unwrap(),
+        expected_foundry
+    );
+
+    // Foundry `/models` and `/models/...` endpoints strip `/models`
+    assert_eq!(
+        build_azure_transcription_url(
+            "https://my-foundry.services.ai.azure.com/models",
+            "gpt-4o-mini-transcribe",
+            "2024-06-01",
+        )
+        .unwrap(),
+        expected_foundry
+    );
+    assert_eq!(
+        build_azure_transcription_url(
+            "https://my-foundry.services.ai.azure.com/models/chat/completions",
+            "gpt-4o-transcribe",
+            "2024-06-01",
+        )
+        .unwrap(),
+        "https://my-foundry.services.ai.azure.com/openai/deployments/gpt-4o-transcribe/audio/transcriptions?api-version=2025-03-01-preview"
+    );
+
+    // Full Foundry Target URI with explicit api-version is preserved verbatim
+    let full_foundry_uri = "https://my-foundry.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-04-01-preview";
+    assert_eq!(
+        build_azure_transcription_url(full_foundry_uri, "", "2024-06-01").unwrap(),
+        full_foundry_uri
+    );
+
+    // Foundry Target URI with a different operation suffix normalizes cleanly to /audio/transcriptions
+    assert_eq!(
+        build_azure_transcription_url(
+            "https://my-foundry.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/translations?api-version=2025-04-01-preview",
+            "",
+            "2024-06-01",
+        )
+        .unwrap(),
+        full_foundry_uri
+    );
+
+    // Target URI without query string upgrades legacy 2024-06-01 for transcribe deployments
+    assert_eq!(
+        build_azure_transcription_url(
+            "https://my-foundry.services.ai.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions",
+            "",
+            "2024-06-01",
+        )
+        .unwrap(),
+        expected_foundry
+    );
+
+    // Explicit OpenAI v1 audio transcriptions endpoint is preserved verbatim
+    let v1_url = "https://my-foundry.services.ai.azure.com/openai/v1/audio/transcriptions";
+    assert_eq!(
+        build_azure_transcription_url(v1_url, "gpt-4o-mini-transcribe", "2024-06-01").unwrap(),
+        v1_url
+    );
+    let v1_with_query =
+        "https://my-foundry.services.ai.azure.com/openai/v1/audio/transcriptions?api-version=preview";
+    assert_eq!(
+        build_azure_transcription_url(v1_with_query, "gpt-4o-mini-transcribe", "2024-06-01")
+            .unwrap(),
+        v1_with_query
+    );
+
+    // Classic whisper with explicit 2024-06-01 stays 2024-06-01; empty defaults to 2025-03-01-preview
+    assert_eq!(
+        build_azure_transcription_url("https://my-voice.openai.azure.com", "whisper", "2024-06-01")
+            .unwrap(),
+        "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01"
+    );
+    assert_eq!(
+        build_azure_transcription_url("https://my-voice.openai.azure.com", "whisper", "").unwrap(),
+        "https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2025-03-01-preview"
+    );
+
+    // Fallback URL conversion: only *.services.ai.azure.com is rewritten to *.cognitiveservices.azure.com
+    assert_eq!(
+        azure_foundry_fallback_url(expected_foundry).as_deref(),
+        Some("https://my-foundry.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview")
+    );
+    assert_eq!(
+        azure_foundry_fallback_url(
+            "https://MY-FOUNDRY.SERVICES.AI.AZURE.COM/openai/v1/audio/transcriptions"
+        )
+        .as_deref(),
+        Some("https://MY-FOUNDRY.cognitiveservices.azure.com/openai/v1/audio/transcriptions")
+    );
+    assert_eq!(
+        azure_foundry_fallback_url("https://my-foundry.services.ai.azure.com:443/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview").as_deref(),
+        Some("https://my-foundry.cognitiveservices.azure.com:443/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview")
+    );
+    assert_eq!(
+        azure_foundry_fallback_url("https://my-voice.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01"),
+        None
+    );
+    assert_eq!(azure_foundry_fallback_url(full_foundry_uri), None);
+    assert_eq!(
+        azure_foundry_fallback_url("https://api.custom-gateway.example.com/services.ai.azure.com/openai/deployments/whisper/audio/transcriptions"),
+        None
+    );
+    assert_eq!(
+        azure_foundry_fallback_url(
+            "https://my-apim.azure-api.net/openai/deployments/whisper/audio/transcriptions"
+        ),
+        None
+    );
+
+    // 404 error formatting includes sanitized URL and actionable Foundry hint
+    let err_404 = format_azure_http_error(
+        reqwest::StatusCode::NOT_FOUND,
+        expected_foundry,
+        r#"{"error":{"code":"404","message":"Resource not found"}}"#,
+    );
+    assert!(err_404.contains(expected_foundry));
+    assert!(err_404.contains("check that Deployment Name matches Azure AI Foundry -> Models + endpoints, or paste the deployment's full Target URI"));
+
+    let err_401 = format_azure_http_error(
+        reqwest::StatusCode::UNAUTHORIZED,
+        expected_foundry,
+        "Access denied",
+    );
+    assert!(err_401.contains(expected_foundry));
+    assert!(!err_401.contains("Models + endpoints"));
+}
+
+#[test]
+fn openai_transcription_url_builder_and_local_detection() {
+    assert_eq!(
+        build_openai_transcription_url("https://api.openai.com/v1").unwrap(),
+        "https://api.openai.com/v1/audio/transcriptions"
+    );
+    assert_eq!(
+        build_openai_transcription_url("https://api.groq.com/openai/v1/audio/transcriptions")
+            .unwrap(),
+        "https://api.groq.com/openai/v1/audio/transcriptions"
+    );
+    assert!(build_openai_transcription_url("   ").is_err());
+
+    assert!(is_local_voice_endpoint("http://127.0.0.1:8000/v1"));
+    assert!(is_local_voice_endpoint("http://localhost:8000/v1"));
+    assert!(is_local_voice_endpoint("http://[::1]:8000/v1"));
+    assert!(!is_local_voice_endpoint("https://api.groq.com/openai/v1"));
+}
+
+#[test]
+fn voice_secret_resolution_strict_isolation_and_azure_target_uri() {
+    use crate::bus::EventBus;
+    use crate::harness::copilot::CopilotSdkHarness;
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use jarvis_core::JarvisConfig;
+    use std::sync::RwLock as StdRwLock;
+
+    let dir = std::env::temp_dir().join(format!("jarvis-voice-sec-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+    cfg.providers.copilot.mock_mode = true;
+
+    // Use unique key env names so ambient process env vars cannot interfere.
+    let suffix = Uuid::new_v4().simple().to_string();
+    let chat_gemini_env = format!("TEST_CHAT_GEMINI_KEY_{suffix}");
+    let chat_openai_env = format!("TEST_CHAT_OPENAI_KEY_{suffix}");
+    let voice_gemini_env = format!("VOICE_TEST_GEMINI_{suffix}");
+    let voice_openai_env = format!("VOICE_TEST_OPENAI_{suffix}");
+    let voice_azure_env = format!("VOICE_TEST_AZURE_{suffix}");
+
+    cfg.providers.gemini.api_key_env = chat_gemini_env.clone();
+    cfg.providers.openai_compat.api_key_env = chat_openai_env.clone();
+    cfg.voice.gemini_api_key_env = voice_gemini_env.clone();
+    cfg.voice.openai_api_key_env = voice_openai_env.clone();
+    cfg.voice.azure_api_key_env = voice_azure_env.clone();
+
+    let db = Arc::new(crate::db::Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+    let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), true));
+    let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+    let mcp_store = Arc::new(
+        McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+            .unwrap()
+            .with_secrets(Arc::clone(&secrets)),
+    );
+    let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+    let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+    let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+        Arc::clone(&live_copilot),
+        Arc::clone(&secrets),
+    ));
+    let rt = AgentRuntime::new_with_copilot_cfg(
+        cfg.clone(),
+        db,
+        bus,
+        harness,
+        live_copilot,
+        mcp_store,
+        Arc::clone(&secrets),
+        kb,
+        Vec::new(),
+    );
+
+    // Configure chat LLM keys (both configured provider env vars and default chat env names).
+    secrets
+        .set_secret(&chat_gemini_env, "AIzaChatGeminiOnlyKey1234", "provider", "test")
+        .unwrap();
+    secrets
+        .set_secret(&chat_openai_env, "sk-chat-openai-only-1234", "provider", "test")
+        .unwrap();
+    secrets
+        .set_secret("GEMINI_API_KEY", "AIzaDefaultChatGeminiKey1234", "provider", "test")
+        .unwrap();
+    secrets
+        .set_secret(
+            "JARVIS_OPENAI_API_KEY",
+            "sk-default-chat-openai-1234",
+            "provider",
+            "test",
+        )
+        .unwrap();
+
+    let mut voice_cfg = rt.voice_config();
+
+    // Strict isolation: chat LLM keys MUST NOT satisfy Voice Gemini or Voice OpenAI.
+    assert!(resolve_gemini_voice_secret(&rt, &voice_cfg).is_none());
+    assert!(!is_gemini_voice_key_configured(&rt, &voice_cfg));
+    assert!(resolve_openai_voice_secret(&rt, &voice_cfg).is_none());
+    assert!(!is_openai_voice_key_configured(&rt, &voice_cfg));
+    assert!(!is_azure_voice_key_configured(&rt, &voice_cfg));
+
+    // Even if dedicated voice env names are cleared to defaults, chat keys still must not leak.
+    let mut default_env_voice = voice_cfg.clone();
+    default_env_voice.gemini_api_key_env.clear();
+    default_env_voice.openai_api_key_env.clear();
+    if std::env::var("VOICE_GEMINI_API_KEY").is_err() {
+        assert!(resolve_gemini_voice_secret(&rt, &default_env_voice).is_none());
+        assert!(!is_gemini_voice_key_configured(&rt, &default_env_voice));
+    }
+    if std::env::var("VOICE_OPENAI_API_KEY").is_err() {
+        assert!(resolve_openai_voice_secret(&rt, &default_env_voice).is_none());
+        assert!(!is_openai_voice_key_configured(&rt, &default_env_voice));
+    }
+
+    // Setting dedicated Voice Gemini / OpenAI keys activates ONLY their respective providers.
+    secrets
+        .set_secret(&voice_gemini_env, "AIzaDedicatedVoiceGemini9999", "voice", "test")
+        .unwrap();
+    let resolved_gemini = resolve_gemini_voice_secret(&rt, &voice_cfg).unwrap();
+    assert_eq!(resolved_gemini.0, voice_gemini_env);
+    assert_eq!(resolved_gemini.1, "AIzaDedicatedVoiceGemini9999");
+    assert!(is_gemini_voice_key_configured(&rt, &voice_cfg));
+    assert!(!is_openai_voice_key_configured(&rt, &voice_cfg));
+
+    secrets
+        .set_secret(&voice_openai_env, "sk-dedicated-voice-openai-8888", "voice", "test")
+        .unwrap();
+    let resolved_openai = resolve_openai_voice_secret(&rt, &voice_cfg).unwrap();
+    assert_eq!(resolved_openai.0, voice_openai_env);
+    assert_eq!(resolved_openai.1, "sk-dedicated-voice-openai-8888");
+    assert!(is_openai_voice_key_configured(&rt, &voice_cfg));
+
+    // Azure OpenAI: full Target URI containing `/openai/deployments/<dep>` works even when `azure_deployment` is empty.
+    voice_cfg.azure_endpoint =
+        "https://my-voice.cognitiveservices.azure.com/openai/deployments/gpt-4o-mini-transcribe/audio/transcriptions?api-version=2025-03-01-preview"
+            .to_string();
+    voice_cfg.azure_deployment.clear();
+    assert_eq!(
+        extract_azure_deployment_from_url(&voice_cfg.azure_endpoint).as_deref(),
+        Some("gpt-4o-mini-transcribe")
+    );
+    assert_eq!(
+        extract_azure_deployment_from_url(
+            "https://my-voice.openai.azure.com/OPENAI/DEPLOYMENTS/whisper#section"
+        )
+        .as_deref(),
+        Some("whisper")
+    );
+    assert_eq!(
+        extract_azure_deployment_from_url("https://my-voice.openai.azure.com/openai/deployments/"),
+        None
+    );
+
+    // Placeholder Azure key must NOT mark Azure Voice as configured or available.
+    secrets
+        .set_secret(&voice_azure_env, "sk-your-key-here", "voice", "test")
+        .unwrap();
+    assert!(!is_azure_voice_key_configured(&rt, &voice_cfg));
+    assert!(!is_azure_openai_available(&rt, &voice_cfg));
+
+    // Real Azure key + full Target URI (with empty azure_deployment) makes Azure Voice available.
+    secrets
+        .set_secret(&voice_azure_env, "az-real-voice-key-12345678", "voice", "test")
+        .unwrap();
+    assert!(is_azure_voice_key_configured(&rt, &voice_cfg));
+    assert!(is_azure_openai_available(&rt, &voice_cfg));
+
+    // Explicit /openai/v1/audio/transcriptions endpoint requires azure_deployment to be set.
+    voice_cfg.azure_endpoint =
+        "https://my-foundry.services.ai.azure.com/openai/v1/audio/transcriptions".to_string();
+    voice_cfg.azure_deployment.clear();
+    assert!(!is_azure_openai_available(&rt, &voice_cfg));
+    voice_cfg.azure_deployment = "gpt-4o-mini-transcribe".to_string();
+    assert!(is_azure_openai_available(&rt, &voice_cfg));
+
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decode_audio_payload_validates_data_urls_and_enforces_size_limit() {
+    let sample = b"hello audio bytes";
+    let b64 = BASE64_STANDARD.encode(sample);
+
+    // Standard base64
+    let decoded = decode_audio_payload(&b64, "audio/webm;codecs=opus", MAX_AUDIO_BYTES)
+        .expect("valid base64");
+    assert_eq!(decoded.bytes, sample);
+    assert_eq!(decoded.clean_mime, "audio/webm");
+    assert_eq!(decoded.extension, "webm");
+
+    // Data URL prefix with empty mime_type inherits MIME from data URL
+    let data_url = format!("data:audio/wav;base64,{b64}");
+    let decoded_url =
+        decode_audio_payload(&data_url, "", MAX_AUDIO_BYTES).expect("valid data url");
+    assert_eq!(decoded_url.bytes, sample);
+    assert_eq!(decoded_url.clean_mime, "audio/wav");
+    assert_eq!(decoded_url.extension, "wav");
+
+    // Rejects empty
+    assert!(matches!(
+        decode_audio_payload("   ", "audio/webm", MAX_AUDIO_BYTES),
+        Err(AudioDecodeError::BadRequest(_))
+    ));
+
+    // Rejects invalid base64
+    assert!(matches!(
+        decode_audio_payload("!!!not-base64!!!", "audio/webm", MAX_AUDIO_BYTES),
+        Err(AudioDecodeError::BadRequest(_))
+    ));
+
+    // Rejects decoded payload exceeding limit (both exact limit + 1 and large encoded)
+    let exact_over = vec![0u8; 33];
+    let exact_over_b64 = BASE64_STANDARD.encode(&exact_over);
+    assert!(matches!(
+        decode_audio_payload(&exact_over_b64, "audio/wav", 32),
+        Err(AudioDecodeError::PayloadTooLarge(_))
+    ));
+
+    let way_over = vec![0u8; 256];
+    let way_over_b64 = BASE64_STANDARD.encode(&way_over);
+    assert!(matches!(
+        decode_audio_payload(&way_over_b64, "audio/wav", 32),
+        Err(AudioDecodeError::PayloadTooLarge(_))
+    ));
+
+    // Real 15 MB + 1 byte rejection
+    let over_15mb_b64 = BASE64_STANDARD.encode(vec![1u8; MAX_AUDIO_BYTES + 1]);
+    assert!(matches!(
+        decode_audio_payload(&over_15mb_b64, "audio/webm", MAX_AUDIO_BYTES),
+        Err(AudioDecodeError::PayloadTooLarge(_))
+    ));
+}
+
+#[test]
+fn clean_whisper_transcript_strips_blank_audio_markers() {
+    let raw = "  [BLANK_AUDIO]\n  Hello Jarvis  \n  how are you? \n[blank_audio]\n";
+    assert_eq!(clean_whisper_transcript(raw), "Hello Jarvis how are you?");
+}
+
+#[test]
+fn sanitize_error_text_redacts_api_keys() {
+    let raw =
+        "Upstream error with Authorization: Bearer sk-1234567890abcdef and AIzaSyDummyKey123456";
+    let sanitized = sanitize_error_text(raw);
+    assert!(!sanitized.contains("sk-1234567890abcdef"));
+    assert!(!sanitized.contains("AIzaSyDummyKey123456"));
+    assert!(sanitized.contains(redact::REDACTED));
+}
+
+fn make_voice_test_runtime() -> (PathBuf, Arc<AgentRuntime>) {
+    make_voice_test_runtime_with_profiles(None, None)
+}
+
+fn make_voice_test_runtime_with_profiles(
+    personality: Option<PersonalityProfile>,
+    voice: Option<VoiceProfile>,
+) -> (PathBuf, Arc<AgentRuntime>) {
+    use crate::bus::EventBus;
+    use crate::harness::copilot::CopilotSdkHarness;
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use jarvis_core::JarvisConfig;
+    use std::sync::RwLock as StdRwLock;
+
+    let dir = std::env::temp_dir().join(format!("jarvis-voice-p5-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+    cfg.providers.copilot.mock_mode = true;
+    cfg.providers.openai_compat.api_key_env = format!("VOICE_P5_OPENAI_FB_{suffix}");
+    cfg.providers.gemini.api_key_env = format!("VOICE_P5_GEMINI_FB_{suffix}");
+    cfg.voice.openai_api_key_env = format!("VOICE_P5_OPENAI_{suffix}");
+    cfg.voice.azure_api_key_env = format!("VOICE_P5_AZURE_{suffix}");
+    cfg.voice.gemini_api_key_env = format!("VOICE_P5_GEMINI_{suffix}");
+    cfg.voice.custom_api_key_env = format!("VOICE_P5_CUSTOM_{suffix}");
+    cfg.voice.custom_base_url.clear();
+    cfg.voice.azure_endpoint.clear();
+
+    let db = Arc::new(crate::db::Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+    let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), true));
+    let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+    let mcp_store = Arc::new(
+        McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+            .unwrap()
+            .with_secrets(Arc::clone(&secrets)),
+    );
+    let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+    let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+    let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+        Arc::clone(&live_copilot),
+        Arc::clone(&secrets),
+    ));
+
+    let jarvis_agent = AgentDefinition {
+        meta: AgentFrontmatter {
+            id: "jarvis".to_string(),
+            name: "Jarvis".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Primary assistant".to_string(),
+            enabled: true,
+            provider: None,
+            model: None,
+            working_directory: None,
+            permission_mode: None,
+            agent_mode: None,
+            fresh_thread_per_run: None,
+            max_steps: 8,
+            triggers: vec![TriggerSpec::Manual],
+            mcp_servers: Vec::new(),
+            tools: Vec::new(),
+            permissions: AgentPermissions::default(),
+            archived: false,
+            archived_at: None,
+            archetype: None,
+            autonomy_tier: Some(AutonomyTier::Recommend),
+            default_budget: None,
+            memory_scope: None,
+            tags: Vec::new(),
+            draft: false,
+            last_dry_run_at: None,
+            last_dry_run_passed: None,
+            personality,
+            voice,
+        },
+        instructions: "You are Jarvis.".to_string(),
+        source_path: dir.join("AGENT.md"),
+    };
+
+    let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
+        cfg,
+        db,
+        bus,
+        harness,
+        live_copilot,
+        mcp_store,
+        secrets,
+        kb,
+        vec![jarvis_agent],
+    ));
+    (dir, rt)
+}
+
+#[test]
+fn voice_status_detects_tts_providers_and_realtime_bridge() {
+    let mut cfg = VoiceConfig::default();
+
+    // None configured -> browser fallback, realtime bridge still available
+    let none = resolve_voice_status(&cfg, false, false, false, false, false);
+    assert!(!none.tts_available);
+    assert_eq!(none.tts_provider, "browser");
+    assert!(none.realtime_bridge_available);
+    assert!(none.supported_tts_voices.is_empty());
+
+    // OpenAI configured -> openai neural TTS
+    let openai = resolve_voice_status(&cfg, false, false, true, false, false);
+    assert!(openai.tts_available);
+    assert_eq!(openai.tts_provider, "openai");
+    assert!(openai.supported_tts_voices.iter().any(|v| v == "nova"));
+
+    // Azure only -> azure_openai neural TTS
+    let azure = resolve_voice_status(&cfg, true, false, false, false, false);
+    assert!(azure.tts_available);
+    assert_eq!(azure.tts_provider, "azure_openai");
+    assert!(!azure.supported_tts_voices.is_empty());
+
+    // Custom OpenAI only -> custom_openai neural TTS
+    let custom = resolve_voice_status(&cfg, false, false, false, false, true);
+    assert!(custom.tts_available);
+    assert_eq!(custom.tts_provider, "custom_openai");
+
+    // Explicit Azure preference wins when both OpenAI and Azure are configured
+    cfg.stt_provider = "azure_openai".to_string();
+    let pref_az = resolve_voice_status(&cfg, true, false, true, false, false);
+    assert!(pref_az.tts_available);
+    assert_eq!(pref_az.tts_provider, "azure_openai");
+
+    // Backward-compatible JSON deserialization when new fields are omitted
+    let legacy_json = json!({
+        "stt_available": false,
+        "active_provider": "browser",
+        "available_providers": [],
+        "azure_openai_available": false,
+        "openai_stt_available": false,
+        "gemini_stt_available": false,
+        "custom_openai_available": false,
+        "local_whisper_available": false,
+        "default_auto_send": false,
+        "default_auto_speak": false,
+        "silence_timeout_ms": 1400
+    });
+    let parsed: VoiceStatusResponse = serde_json::from_value(legacy_json).unwrap();
+    assert!(!parsed.tts_available);
+    assert_eq!(parsed.tts_provider, "browser");
+    assert!(!parsed.realtime_bridge_available);
+    assert!(parsed.supported_tts_voices.is_empty());
+}
+
+#[tokio::test]
+async fn speak_endpoint_validates_input_redacts_secrets_and_returns_fallback_when_unconfigured() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    // Unit-level text sanitization, clamping, and secret redaction
+    assert!(sanitize_tts_text("   \n\t ").is_err());
+    let long_text = "a".repeat(MAX_TTS_TEXT_CHARS + 500);
+    let clamped = sanitize_tts_text(&long_text).unwrap();
+    assert_eq!(clamped.chars().count(), MAX_TTS_TEXT_CHARS);
+    let secret_text = "Use key sk-1234567890abcdef123456 to connect.";
+    let clean = sanitize_tts_text(secret_text).unwrap();
+    assert!(!clean.contains("sk-1234567890abcdef123456"));
+    assert!(clean.contains(redact::REDACTED));
+
+    assert_eq!(
+        build_openai_speech_url("https://api.openai.com/v1").unwrap(),
+        "https://api.openai.com/v1/audio/speech"
+    );
+    assert_eq!(
+        build_openai_speech_url("https://api.openai.com/v1/audio/transcriptions").unwrap(),
+        "https://api.openai.com/v1/audio/speech"
+    );
+    assert_eq!(
+        build_azure_speech_url(
+            "https://my-voice.openai.azure.com",
+            "tts",
+            "2025-03-01-preview"
+        )
+        .unwrap(),
+        "https://my-voice.openai.azure.com/openai/deployments/tts/audio/speech?api-version=2025-03-01-preview"
+    );
+
+    let (dir, rt) = make_voice_test_runtime();
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. Empty text -> 400 BAD_REQUEST with browser fallback hint
+    let empty_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/speak")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "text": "   " }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+    let empty_bytes = empty_resp.into_body().collect().await.unwrap().to_bytes();
+    let empty_json: Value = serde_json::from_slice(&empty_bytes).unwrap();
+    assert_eq!(empty_json["fallback"], "browser");
+
+    // 2. Valid text with no cloud TTS key configured -> 503 SERVICE_UNAVAILABLE + fallback: browser
+    let unconf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/speak")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "text": "Hello Jarvis", "voice": "nova", "speed": 1.1 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unconf_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unconf_bytes = unconf_resp.into_body().collect().await.unwrap().to_bytes();
+    let unconf_json: Value = serde_json::from_slice(&unconf_bytes).unwrap();
+    assert_eq!(unconf_json["fallback"], "browser");
+
+    // 3. Unknown provider -> 400 BAD_REQUEST
+    let bad_prov = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/speak")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "text": "Hello", "provider": "invalid_tts" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_prov.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mission_briefing_formats_concise_spoken_summary_and_counts() {
+    use crate::db::missions::NewMissionParams;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. Empty state -> "All clear..."
+    let empty_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/voice/mission-briefing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::OK);
+    let body = empty_resp.into_body().collect().await.unwrap().to_bytes();
+    let b0: MissionVoiceBriefingResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(b0.active_count, 0);
+    assert_eq!(b0.paused_budget_count, 0);
+    assert!(b0.spoken_summary.contains("All clear"));
+
+    // 2. Seed one running mission + one paused_budget mission + one pending approval
+    let _m1 = rt
+        .db
+        .create_mission(NewMissionParams {
+            title: "Refactor auth layer".to_string(),
+            goal: "Clean up auth middleware".to_string(),
+            mode: MissionMode::Single,
+            status: MissionStatus::Running,
+            source: MissionSource::Manual,
+            source_ref: None,
+            idempotency_key: None,
+            owner_agent_id: "jarvis".to_string(),
+            coordinator_thread_id: None,
+            swarm_id: None,
+            working_directory: None,
+            model: None,
+            autonomy_tier: AutonomyTier::Recommend,
+            priority: "normal".to_string(),
+            budget: MissionBudget::standard(),
+            correlation_id: Uuid::new_v4().to_string(),
+            metadata: json!({}),
+        })
+        .unwrap();
+
+    let _m2 = rt
+        .db
+        .create_mission(NewMissionParams {
+            title: "Deep repo audit".to_string(),
+            goal: "Audit all crates".to_string(),
+            mode: MissionMode::Swarm,
+            status: MissionStatus::PausedBudget,
+            source: MissionSource::Manual,
+            source_ref: None,
+            idempotency_key: None,
+            owner_agent_id: "jarvis".to_string(),
+            coordinator_thread_id: None,
+            swarm_id: None,
+            working_directory: None,
+            model: None,
+            autonomy_tier: AutonomyTier::Recommend,
+            priority: "normal".to_string(),
+            budget: MissionBudget::standard(),
+            correlation_id: Uuid::new_v4().to_string(),
+            metadata: json!({}),
+        })
+        .unwrap();
+
+    let thread = rt.db.create_thread("jarvis", "Voice test thread").unwrap();
+    let run = rt
+        .db
+        .create_run("jarvis", &thread.id, &Uuid::new_v4().to_string(), "chat")
+        .unwrap();
+    rt.db
+        .create_approval_full(
+            &Uuid::new_v4().to_string(),
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "powershell",
+            json!({ "command": "git status" }),
+            "Run shell command",
+            None,
+            None,
+        )
+        .unwrap();
+
+    let filled_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/voice/mission-briefing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filled_resp.status(), StatusCode::OK);
+    let body2 = filled_resp.into_body().collect().await.unwrap().to_bytes();
+    let b1: MissionVoiceBriefingResponse = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(b1.active_count, 1);
+    assert_eq!(b1.paused_budget_count, 1);
+    assert_eq!(b1.pending_approvals.len(), 1);
+    assert!(b1.spoken_summary.contains("Refactor auth layer"));
+    assert!(b1.spoken_summary.contains("Deep repo audit"));
+    assert!(b1.spoken_summary.contains("paused at its budget limit"));
+    assert!(b1.spoken_summary.contains("powershell"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn realtime_tool_call_dispatches_mission_tools_and_rejects_unknown_or_shell_tools() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. Rejects arbitrary shell / unknown tools with 403 FORBIDDEN
+    for blocked in ["shell", "powershell", "write_file", "unknown_tool"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/tool-call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool": blocked, "arguments": { "cmd": "whoami" } }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "realtime bridge must reject `{blocked}`"
+        );
+    }
+
+    // 2. Rejects elevated `execute` autonomy tier creation via PolicyEngine gate
+    let escalated = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "create_mission",
+                        "arguments": {
+                            "goal": "Escalate privileges",
+                            "autonomy_tier": "execute",
+                            "auto_start": false
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(escalated.status(), StatusCode::FORBIDDEN);
+
+    // 3. Dispatches create_mission (auto_start: false) cleanly
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "create_mission",
+                        "arguments": {
+                            "title": "Summarize PRs",
+                            "goal": "Summarize open pull requests",
+                            "auto_start": false
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_bytes = created.into_body().collect().await.unwrap().to_bytes();
+    let created_json: RealtimeVoiceToolCallResponse =
+        serde_json::from_slice(&created_bytes).unwrap();
+    assert!(created_json.ok);
+    assert!(created_json
+        .spoken_summary
+        .as_deref()
+        .unwrap_or("")
+        .contains("Summarize PRs"));
+    let mission_id = created_json
+        .result
+        .as_ref()
+        .and_then(|v| v.pointer("/mission/id"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    // 4. Dispatches list_missions & mission_briefing
+    let listed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "tool": "list_missions", "arguments": {} }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_bytes = listed.into_body().collect().await.unwrap().to_bytes();
+    let listed_json: RealtimeVoiceToolCallResponse =
+        serde_json::from_slice(&listed_bytes).unwrap();
+    assert!(listed_json.ok);
+    assert_eq!(
+        listed_json
+            .result
+            .as_ref()
+            .and_then(|v| v.get("missions"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(1)
+    );
+
+    let briefing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "tool": "mission_briefing", "arguments": {} }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(briefing.status(), StatusCode::OK);
+    let brief_bytes = briefing.into_body().collect().await.unwrap().to_bytes();
+    let brief_json: RealtimeVoiceToolCallResponse =
+        serde_json::from_slice(&brief_bytes).unwrap();
+    assert!(brief_json.ok);
+    assert!(brief_json
+        .spoken_summary
+        .as_deref()
+        .unwrap_or("")
+        .contains("Summarize PRs"));
+
+    // 5. Dispatches cancel_mission cleanly
+    let canceled = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "cancel_mission",
+                        "arguments": { "mission_id": mission_id }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(canceled.status(), StatusCode::OK);
+    let cancel_bytes = canceled.into_body().collect().await.unwrap().to_bytes();
+    let cancel_json: RealtimeVoiceToolCallResponse =
+        serde_json::from_slice(&cancel_bytes).unwrap();
+    assert!(cancel_json.ok);
+    assert_eq!(
+        cancel_json
+            .result
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str()),
+        Some("canceled")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn realtime_session_tool_schemas_match_allowlist_and_urls_normalize() {
+    let openai_tools = build_realtime_voice_tools_openai();
+    let gemini_tools = build_realtime_voice_tools_gemini();
+
+    assert_eq!(openai_tools.len(), ALLOWED_REALTIME_VOICE_TOOLS.len());
+    assert_eq!(gemini_tools.len(), ALLOWED_REALTIME_VOICE_TOOLS.len());
+
+    let openai_names: Vec<&str> = openai_tools
+        .iter()
+        .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+        .collect();
+    let gemini_names: Vec<&str> = gemini_tools
+        .iter()
+        .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+        .collect();
+
+    assert_eq!(openai_names, ALLOWED_REALTIME_VOICE_TOOLS);
+    assert_eq!(gemini_names, ALLOWED_REALTIME_VOICE_TOOLS);
+
+    for tool in &openai_tools {
+        assert_eq!(tool.get("type").and_then(|v| v.as_str()), Some("function"));
+        assert!(!tool
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty());
+        assert_eq!(
+            tool.pointer("/parameters/type").and_then(|v| v.as_str()),
+            Some("object")
+        );
+    }
+
+    // Gemini Schema proto rejects `additionalProperties`; ensure it is stripped cleanly.
+    for decl in &gemini_tools {
+        let serialized = decl.to_string();
+        assert!(!serialized.contains("additionalProperties"));
+        assert_eq!(
+            decl.pointer("/parameters/type").and_then(|v| v.as_str()),
+            Some("object")
+        );
+    }
+
+    assert_eq!(
+        build_openai_realtime_sessions_url("https://api.openai.com/v1/"),
+        "https://api.openai.com/v1/realtime/sessions"
+    );
+    assert_eq!(
+        build_openai_realtime_sessions_url("https://api.openai.com/v1/audio/transcriptions"),
+        "https://api.openai.com/v1/realtime/sessions"
+    );
+    assert_eq!(
+        build_openai_realtime_webrtc_url("https://api.openai.com/v1", "gpt-4o-realtime-preview"),
+        "https://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview"
+    );
+    assert_eq!(
+        build_gemini_live_ws_url("https://generativelanguage.googleapis.com/v1beta"),
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    );
+    assert_eq!(sanitize_openai_realtime_voice(Some("CORAL")), "coral");
+    assert_eq!(
+        sanitize_openai_realtime_voice(Some("nova")),
+        DEFAULT_OPENAI_REALTIME_VOICE
+    );
+    assert_eq!(sanitize_gemini_live_voice(Some("kore")), "Kore");
+    assert_eq!(
+        sanitize_gemini_live_voice(Some("nova")),
+        DEFAULT_GEMINI_LIVE_VOICE
+    );
+}
+
+#[tokio::test]
+async fn realtime_session_endpoint_returns_503_fallback_and_detects_realtime_providers() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    // Isolate both dedicated voice envs AND fallback provider envs from host environment
+    let (dir, rt) = {
+        use crate::bus::EventBus;
+        use crate::harness::copilot::CopilotSdkHarness;
+        use crate::mcp_store::McpStore;
+        use crate::wiki::KnowledgeBase;
+        use jarvis_core::JarvisConfig;
+        use std::sync::RwLock as StdRwLock;
+
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-rt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.providers.copilot.mock_mode = true;
+        cfg.providers.openai_compat.api_key_env = format!("TEST_RT_OPENAI_FB_{suffix}");
+        cfg.providers.gemini.api_key_env = format!("TEST_RT_GEMINI_FB_{suffix}");
+        cfg.voice.openai_api_key_env = format!("TEST_RT_OPENAI_{suffix}");
+        cfg.voice.gemini_api_key_env = format!("TEST_RT_GEMINI_{suffix}");
+        cfg.voice.azure_api_key_env = format!("TEST_RT_AZURE_{suffix}");
+        cfg.voice.custom_api_key_env = format!("TEST_RT_CUSTOM_{suffix}");
+        cfg.voice.custom_base_url.clear();
+        cfg.voice.azure_endpoint.clear();
+
+        let db = Arc::new(crate::db::Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), true));
+        let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+        let mcp_store = Arc::new(
+            McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+                .unwrap()
+                .with_secrets(Arc::clone(&secrets)),
+        );
+        let kb =
+            Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+        let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+        let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+            Arc::clone(&live_copilot),
+            Arc::clone(&secrets),
+        ));
+        let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
+            cfg,
+            db,
+            bus,
+            harness,
+            live_copilot,
+            mcp_store,
+            secrets,
+            kb,
+            Vec::new(),
+        ));
+        (dir, rt)
+    };
+
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. No keys configured -> compute_voice_status reports empty realtime_providers
+    let status_empty = compute_voice_status(&rt);
+    assert!(status_empty.realtime_providers.is_empty());
+
+    // 2. POST /api/voice/realtime/session with no keys -> 503 with turn_based fallback JSON
+    let unconf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/session")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "provider": "auto" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unconf_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unconf_bytes = unconf_resp.into_body().collect().await.unwrap().to_bytes();
+    let unconf_json: Value = serde_json::from_slice(&unconf_bytes).unwrap();
+    assert_eq!(unconf_json["fallback"], "turn_based");
+    assert_eq!(
+        unconf_json["supported_providers"],
+        json!(["openai", "gemini"])
+    );
+    assert!(!unconf_json["error"].as_str().unwrap_or("").is_empty());
+
+    // 3. Invalid provider -> 400 BAD_REQUEST with fallback metadata
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/session")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "provider": "unsupported" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Configure Gemini fallback key -> realtime_providers detects ["gemini"] and returns WS session
+    let gemini_fb_env = rt.cfg.providers.gemini.api_key_env.clone();
+    rt.secrets
+        .set_secret(
+            &gemini_fb_env,
+            "AIzaSyTestRealtimeGeminiKey9999",
+            "provider",
+            "test",
+        )
+        .unwrap();
+    let status_gemini = compute_voice_status(&rt);
+    assert_eq!(status_gemini.realtime_providers, vec!["gemini"]);
+
+    let gem_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/session")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "provider": "auto", "voice": "Kore" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gem_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gem_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let gem_bytes = gem_resp.into_body().collect().await.unwrap().to_bytes();
+    let gem_session: RealtimeSessionResponse = serde_json::from_slice(&gem_bytes).unwrap();
+    assert_eq!(gem_session.provider, "gemini");
+    assert_eq!(gem_session.transport, "websocket");
+    assert_eq!(gem_session.model, DEFAULT_GEMINI_LIVE_MODEL);
+    assert_eq!(gem_session.voice, "Kore");
+    assert!(gem_session
+        .ws_url
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("wss://"));
+    assert_eq!(
+        gem_session.api_key_ephemeral_token_or_ws_auth.as_deref(),
+        Some("AIzaSyTestRealtimeGeminiKey9999")
+    );
+    assert_eq!(gem_session.tools.len(), ALLOWED_REALTIME_VOICE_TOOLS.len());
+    assert!(!gem_session.instructions.is_empty());
+
+    // 5. Configure OpenAI fallback key too -> realtime_providers detects ["openai", "gemini"]
+    let openai_fb_env = rt.cfg.providers.openai_compat.api_key_env.clone();
+    rt.secrets
+        .set_secret(
+            &openai_fb_env,
+            "sk-test-realtime-openai-1234",
+            "provider",
+            "test",
+        )
+        .unwrap();
+    let status_both = compute_voice_status(&rt);
+    assert_eq!(status_both.realtime_providers, vec!["openai", "gemini"]);
+
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn realtime_instructions_pick_up_jarvis_personality_and_voice_profile() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let personality = PersonalityProfile {
+        tone: Some("razor-sharp executive".to_string()),
+        style: Some("crisp operational summaries".to_string()),
+        conciseness: Some("two sentences max".to_string()),
+        traits: vec!["composed".to_string(), "proactive".to_string()],
+        guardrails: vec!["Never fabricate approval state".to_string()],
+    };
+    let voice = VoiceProfile {
+        persona: Some(
+            "You are Jarvis Prime, the user's dedicated voice Chief of Staff.".to_string(),
+        ),
+        speaking_style: Some("Speak naturally and never read UUIDs aloud.".to_string()),
+        brevity: Some("1 to 2 spoken sentences by default.".to_string()),
+        realtime_instructions: Some(
+            "Always call mission_briefing before quoting mission counts.".to_string(),
+        ),
+        preferred_voice: Some("Kore".to_string()),
+    };
+
+    let (dir, rt) = make_voice_test_runtime_with_profiles(Some(personality), Some(voice));
+
+    // Direct helper picks up Jarvis's structured personality + voice profile dynamically
+    let instructions = build_realtime_voice_instructions(&rt).await;
+    assert!(instructions.contains("You are Jarvis Prime, the user's dedicated voice Chief of Staff."));
+    assert!(instructions.contains("Tone: razor-sharp executive."));
+    assert!(instructions.contains("Style: crisp operational summaries."));
+    assert!(instructions.contains("Conciseness: two sentences max."));
+    assert!(instructions.contains("Traits: composed, proactive."));
+    assert!(instructions.contains("Guardrails: Never fabricate approval state."));
+    assert!(instructions.contains("Speaking style: Speak naturally and never read UUIDs aloud."));
+    assert!(instructions.contains("Brevity: 1 to 2 spoken sentences by default."));
+    assert!(instructions.contains("Always call mission_briefing before quoting mission counts."));
+
+    // Realtime session endpoint uses those dynamic instructions and picks up preferred_voice when omitted
+    let gemini_fb_env = rt.cfg.providers.gemini.api_key_env.clone();
+    rt.secrets
+        .set_secret(
+            &gemini_fb_env,
+            "AIzaSyTestProfileVoiceGemini1234",
+            "provider",
+            "test",
+        )
+        .unwrap();
+
+    let app = router().with_state(Arc::clone(&rt));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/session")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "provider": "gemini" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let session: RealtimeSessionResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(session.voice, "Kore");
+    assert!(session
+        .instructions
+        .contains("You are Jarvis Prime, the user's dedicated voice Chief of Staff."));
+    assert!(session
+        .instructions
+        .contains("Always call mission_briefing before quoting mission counts."));
+
+    // Minimal fallback when no Jarvis agent or profile is present
+    let fallback = resolve_base_realtime_voice_instructions(None);
+    assert!(fallback.contains("Jarvis"));
+    assert!(fallback.contains("decide_approval"));
+
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn realtime_instructions_compose_from_repo_jarvis_agent_md() {
+    let jarvis_md = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("agents")
+        .join("jarvis")
+        .join("AGENT.md");
+    if !jarvis_md.exists() {
+        return;
+    }
+    let def = AgentDefinition::from_markdown_file(&jarvis_md)
+        .expect("load repo agents/jarvis/AGENT.md");
+    let composed = resolve_base_realtime_voice_instructions(Some(&def));
+    assert!(composed.contains("Chief of Staff"));
+    assert!(composed.contains("Tone: calm, sharp, executive."));
+    assert!(composed.contains("Traits: composed, proactive, precise."));
+    assert!(composed.contains("mission_briefing"));
+    assert!(composed.contains("decide_approval"));
+}

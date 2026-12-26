@@ -1,0 +1,445 @@
+import fs from "node:fs";
+import type {
+  CopilotClient,
+  CopilotClientOptions,
+  ProviderConfig,
+} from "@github/copilot-sdk";
+import {
+  getMockAuthStatus,
+  getMockModels,
+  getMockQuota,
+  MOCK_BUILTIN_TOOLS,
+} from "./mockMode.js";
+import {
+  activeSessions,
+  cancelPendingForTarget,
+  type HarnessToolsParams,
+  type IncomingByokProvider,
+} from "./protocol.js";
+
+// ---------------------------------------------------------------------------
+// BYOK Provider Resolution (e.g., Gemini OpenAI-Compatible Endpoint)
+// ---------------------------------------------------------------------------
+
+export function resolveByokProvider(
+  param?: IncomingByokProvider | null
+): ProviderConfig | undefined {
+  // Explicit `null` means the caller selected native GitHub Copilot mode — do not fall back to env vars.
+  if (param === null) {
+    return undefined;
+  }
+
+  const baseUrl = (
+    param?.baseUrl ??
+    param?.base_url ??
+    process.env.JARVIS_COPILOT_BYOK_BASE_URL ??
+    ""
+  ).trim();
+
+  if (!baseUrl) {
+    return undefined;
+  }
+
+  const rawType = (
+    param?.type ??
+    process.env.JARVIS_COPILOT_BYOK_TYPE ??
+    "openai"
+  )
+    .trim()
+    .toLowerCase();
+  const type: "openai" | "azure" | "anthropic" =
+    rawType === "azure" || rawType === "anthropic" ? rawType : "openai";
+
+  const rawWireApi = (
+    param?.wireApi ??
+    param?.wire_api ??
+    process.env.JARVIS_COPILOT_BYOK_WIRE_API ??
+    "completions"
+  )
+    .trim()
+    .toLowerCase();
+  const wireApi: "completions" | "responses" =
+    rawWireApi === "responses" ? "responses" : "completions";
+
+  const envKeyName = process.env.JARVIS_COPILOT_BYOK_API_KEY_ENV?.trim();
+  const apiKey = (
+    param?.apiKey ??
+    param?.api_key ??
+    process.env.JARVIS_COPILOT_BYOK_API_KEY ??
+    (envKeyName ? process.env[envKeyName] : undefined) ??
+    ""
+  ).trim();
+
+  const bearerToken = (
+    param?.bearerToken ??
+    param?.bearer_token ??
+    process.env.JARVIS_COPILOT_BYOK_BEARER_TOKEN ??
+    ""
+  ).trim();
+
+  const config: ProviderConfig = {
+    type,
+    baseUrl,
+  };
+
+  if (type === "openai" || type === "azure") {
+    config.wireApi = wireApi;
+  }
+
+  if (bearerToken) {
+    config.bearerToken = bearerToken;
+  } else if (apiKey) {
+    config.apiKey = apiKey;
+  }
+
+  if (type === "azure") {
+    const apiVersion = (
+      param?.azure?.apiVersion ??
+      param?.azure?.api_version ??
+      process.env.JARVIS_COPILOT_BYOK_AZURE_API_VERSION ??
+      ""
+    ).trim();
+    if (apiVersion) {
+      config.azure = { apiVersion };
+    }
+  }
+
+  return config;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Shared CopilotClient (supports parallel sessions & A2A fan-out)
+// ---------------------------------------------------------------------------
+
+type ClientAuthMode = "byok" | "github";
+type CopilotClientConstructor = new (options?: CopilotClientOptions) => CopilotClient;
+
+export interface CopilotSdkModule {
+  CopilotClient?: CopilotClientConstructor;
+  default?: {
+    CopilotClient?: CopilotClientConstructor;
+  };
+}
+
+let sharedSdkModule: CopilotSdkModule | null = null;
+let sharedClient: CopilotClient | null = null;
+let sharedClientMode: ClientAuthMode | null = null;
+let clientStartPromise: Promise<CopilotClient> | null = null;
+
+export async function getCopilotSdk(): Promise<CopilotSdkModule> {
+  if (sharedSdkModule) return sharedSdkModule;
+  const sdk: CopilotSdkModule = await import("@github/copilot-sdk");
+  sharedSdkModule = sdk;
+  return sdk;
+}
+
+export function buildClientLogLevel(): NonNullable<CopilotClientOptions["logLevel"]> {
+  const raw = (process.env.JARVIS_COPILOT_LOG_LEVEL ?? "error").trim().toLowerCase();
+  if (
+    raw === "none" ||
+    raw === "error" ||
+    raw === "warning" ||
+    raw === "info" ||
+    raw === "debug" ||
+    raw === "all"
+  ) {
+    return raw;
+  }
+  return "error";
+}
+
+export async function disconnectAllManagedSessions(): Promise<void> {
+  cancelPendingForTarget({ all: true });
+  const sessions = Array.from(activeSessions.values());
+  activeSessions.clear();
+  for (const managed of sessions) {
+    try {
+      await managed.session.disconnect();
+    } catch {
+      // ignore disconnect race
+    }
+  }
+}
+
+export function resolveGithubToken(): string | undefined {
+  const raw = process.env.GITHUB_TOKEN?.trim();
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase();
+  if (
+    lower === "ghp_your_token_here" ||
+    lower.includes("your_token_here") ||
+    lower.includes("replace_me")
+  ) {
+    return undefined;
+  }
+  return raw;
+}
+
+export function getCurrentSharedClient(): CopilotClient | null {
+  return sharedClient;
+}
+
+export async function stopSharedClient(): Promise<void> {
+  const client = sharedClient;
+  sharedClient = null;
+  sharedClientMode = null;
+  clientStartPromise = null;
+  if (!client) return;
+  try {
+    await client.stop();
+  } catch {
+    // ignore stop race
+  }
+}
+
+export async function getSharedClient(
+  isByok: boolean
+): Promise<{ sdk: CopilotSdkModule; client: CopilotClient }> {
+  const sdk = await getCopilotSdk();
+  const desiredMode: ClientAuthMode = isByok ? "byok" : "github";
+
+  if (sharedClient && sharedClientMode === desiredMode) {
+    return { sdk, client: sharedClient };
+  }
+
+  // If switching between BYOK and GitHub Copilot modes, close active sessions and stop old client cleanly
+  if (sharedClient && sharedClientMode !== desiredMode) {
+    await disconnectAllManagedSessions();
+    const oldClient = sharedClient;
+    sharedClient = null;
+    sharedClientMode = null;
+    clientStartPromise = null;
+    try {
+      await oldClient.stop();
+    } catch {
+      // ignore stop race when switching auth mode
+    }
+  }
+
+  if (!clientStartPromise) {
+    sharedClientMode = desiredMode;
+    clientStartPromise = (async () => {
+      const CopilotClientCtor = sdk.CopilotClient ?? sdk.default?.CopilotClient;
+      if (!CopilotClientCtor) {
+        throw new Error(
+          "Could not find CopilotClient export in @github/copilot-sdk. Verify package version or set JARVIS_COPILOT_MOCK=1."
+        );
+      }
+      const clientOpts: CopilotClientOptions = {
+        logLevel: buildClientLogLevel(),
+      };
+      const cliOverride = process.env.JARVIS_COPILOT_CLI_PATH?.trim();
+      if (cliOverride && fs.existsSync(cliOverride)) {
+        clientOpts.connection = { kind: "stdio", path: cliOverride };
+      }
+      if (isByok) {
+        // In BYOK mode, Copilot runtime does not need GitHub authentication;
+        // disabling logged-in user auth ignores ambient GITHUB_TOKEN/GH_TOKEN env vars.
+        clientOpts.useLoggedInUser = false;
+      } else {
+        const ghToken = resolveGithubToken();
+        if (ghToken) {
+          clientOpts.gitHubToken = ghToken;
+        }
+      }
+      const client: CopilotClient = new CopilotClientCtor(clientOpts);
+      await client.start();
+      sharedClient = client;
+      return client;
+    })().catch((err) => {
+      clientStartPromise = null;
+      sharedClient = null;
+      sharedClientMode = null;
+      throw err;
+    });
+  }
+
+  const client = await clientStartPromise;
+  return { sdk, client };
+}
+
+// ---------------------------------------------------------------------------
+// Account, Quota, Model & Built-In Tool Queries
+// ---------------------------------------------------------------------------
+
+export async function handleCopilotAuthStatus(): Promise<{
+  is_authenticated: boolean;
+  auth_type: string | null;
+  host: string | null;
+  login: string | null;
+  status_message: string | null;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return getMockAuthStatus();
+  }
+
+  const { client } = await getSharedClient(false);
+  const auth = await client.getAuthStatus();
+  return {
+    is_authenticated: Boolean(auth?.isAuthenticated),
+    auth_type: auth?.authType ?? null,
+    host: auth?.host ?? null,
+    login: auth?.login ?? null,
+    status_message: auth?.statusMessage ?? null,
+  };
+}
+
+export function formatQuotaLabel(key: string): string {
+  switch (key.trim().toLowerCase()) {
+    case "premium_interactions":
+      return "Premium Requests";
+    case "chat":
+      return "Chat";
+    case "completions":
+      return "Code Completions";
+    default:
+      return key
+        .split(/[_\-\s]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(" ");
+  }
+}
+
+export async function handleCopilotQuota(): Promise<{
+  available: boolean;
+  mode: string;
+  note: string | null;
+  snapshots: Array<{
+    key: string;
+    label: string;
+    is_unlimited: boolean;
+    entitlement_requests: number;
+    used_requests: number;
+    remaining_percentage: number;
+    overage: number;
+    overage_allowed: boolean;
+    usage_allowed_when_exhausted: boolean;
+    reset_date: string | null;
+  }>;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return getMockQuota();
+  }
+
+  const { client } = await getSharedClient(false);
+  const rpcAccount = client.rpc?.account;
+  if (!rpcAccount || typeof rpcAccount.getQuota !== "function") {
+    return {
+      available: false,
+      mode: "unavailable",
+      note: "account.getQuota RPC is not supported by this Copilot runtime version.",
+      snapshots: [],
+    };
+  }
+
+  const res = await rpcAccount.getQuota({});
+  const rawMap = res?.quotaSnapshots ?? {};
+
+  const snapshots = Object.entries(rawMap)
+    .filter(
+      (entry): entry is [string, NonNullable<(typeof rawMap)[string]>] =>
+        Boolean(entry[1] && typeof entry[1] === "object")
+    )
+    .map(([key, snap]) => ({
+      key,
+      label: formatQuotaLabel(key),
+      is_unlimited: Boolean(snap.isUnlimitedEntitlement),
+      entitlement_requests:
+        typeof snap.entitlementRequests === "number" &&
+        Number.isFinite(snap.entitlementRequests)
+          ? snap.entitlementRequests
+          : 0,
+      used_requests:
+        typeof snap.usedRequests === "number" && Number.isFinite(snap.usedRequests)
+          ? snap.usedRequests
+          : 0,
+      remaining_percentage:
+        typeof snap.remainingPercentage === "number" &&
+        Number.isFinite(snap.remainingPercentage)
+          ? Math.max(0, Math.min(100, snap.remainingPercentage))
+          : 0,
+      overage:
+        typeof snap.overage === "number" && Number.isFinite(snap.overage)
+          ? snap.overage
+          : 0,
+      overage_allowed: Boolean(snap.overageAllowedWithExhaustedQuota),
+      usage_allowed_when_exhausted: Boolean(snap.usageAllowedWithExhaustedQuota),
+      reset_date:
+        typeof snap.resetDate === "string" && snap.resetDate.trim()
+          ? snap.resetDate
+          : null,
+    }))
+    .sort((a, b) => {
+      const rank = (k: string) =>
+        k === "premium_interactions" ? 0 : k === "chat" ? 1 : k === "completions" ? 2 : 3;
+      return rank(a.key) - rank(b.key) || a.key.localeCompare(b.key);
+    });
+
+  return {
+    available: snapshots.length > 0,
+    mode: "github",
+    note:
+      snapshots.length > 0
+        ? null
+        : "No quota snapshots returned for the signed-in GitHub account.",
+    snapshots,
+  };
+}
+
+export async function handleCopilotModels(): Promise<{
+  models: Array<{
+    id: string;
+    name: string;
+    policy_state: string | null;
+    billing_multiplier: number | null;
+    supports_vision: boolean;
+    supports_reasoning_effort: boolean;
+  }>;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return getMockModels();
+  }
+
+  const { client } = await getSharedClient(false);
+  const rawModels = await client.listModels();
+  const list = Array.isArray(rawModels) ? rawModels : [];
+  const filtered = list.filter((m) => {
+    const id = typeof m?.id === "string" ? m.id.trim() : "";
+    if (!id) return false;
+    const state = m?.policy?.state;
+    return state !== "disabled";
+  });
+
+  return {
+    models: filtered.map((m) => ({
+      id: m.id.trim(),
+      name: (m.name ?? m.id).trim(),
+      policy_state: m.policy?.state ?? null,
+      billing_multiplier:
+        typeof m.billing?.multiplier === "number" ? m.billing.multiplier : null,
+      supports_vision: Boolean(m.capabilities?.supports?.vision),
+      supports_reasoning_effort: Boolean(m.capabilities?.supports?.reasoningEffort),
+    })),
+  };
+}
+
+export async function handleHarnessTools(params: HarnessToolsParams): Promise<{
+  tools: Array<{ name: string; description: string }>;
+}> {
+  if (process.env.JARVIS_COPILOT_MOCK === "1") {
+    return { tools: MOCK_BUILTIN_TOOLS };
+  }
+
+  const byokProvider = resolveByokProvider(params.provider);
+  const { client } = await getSharedClient(Boolean(byokProvider));
+  const listParams = params.model?.trim() ? { model: params.model.trim() } : {};
+  const result = await client.rpc.tools.list(listParams);
+  const tools = Array.isArray(result?.tools) ? result.tools : [];
+  return {
+    tools: tools.map((t) => ({
+      name: t.name,
+      description: t.description ?? "",
+    })),
+  };
+}

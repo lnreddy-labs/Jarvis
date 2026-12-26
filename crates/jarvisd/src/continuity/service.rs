@@ -133,7 +133,10 @@ impl ContinuityPort for DefaultContinuityEngine {
                 resolution_ms: 0,
             });
         }
-        resolver::resolve_context(&self.db, req, &cfg)
+        let req_owned = req.clone();
+        self.db
+            .read_blocking(move |db| resolver::resolve_context(db, &req_owned, &cfg))
+            .await
     }
 
     fn render_injection(
@@ -227,7 +230,16 @@ impl ContinuityPort for DefaultContinuityEngine {
         .await;
         let used_llm = batch.used_llm;
 
-        let stats = match consolidate_extraction(&self.db, &normalized, batch) {
+        let db_for_consolidate = Arc::clone(&self.db);
+        let normalized_for_consolidate = normalized.clone();
+        let consolidate_res = tokio::task::spawn_blocking(move || {
+            consolidate_extraction(&db_for_consolidate, &normalized_for_consolidate, batch)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("continuity consolidation task failed: {err}"))
+        .and_then(|res| res);
+
+        let stats = match consolidate_res {
             Ok(s) => s,
             Err(err) => {
                 let _ = self
@@ -418,11 +430,18 @@ impl ContinuityPort for DefaultContinuityEngine {
 
     async fn recall(&self, query: &ContinuityQuery) -> Result<Vec<ScoredMemory>> {
         let cfg = self.continuity_cfg();
-        resolver::recall_scored(&self.db, query, cfg.open_loop_stale_days)
+        let query_owned = query.clone();
+        let stale_days = cfg.open_loop_stale_days;
+        self.db
+            .read_blocking(move |db| resolver::recall_scored(db, &query_owned, stale_days))
+            .await
     }
 
     async fn list_memories(&self, query: &ContinuityQuery) -> Result<Vec<ContinuityMemory>> {
-        self.db.list_continuity_memories(query)
+        let query_owned = query.clone();
+        self.db
+            .read_blocking(move |db| db.list_continuity_memories(&query_owned))
+            .await
     }
 
     async fn list_open_loops(
@@ -430,33 +449,37 @@ impl ContinuityPort for DefaultContinuityEngine {
         zone: Option<ContextZone>,
         include_resolved: bool,
     ) -> Result<Vec<ContinuityMemory>> {
-        let zones = zone.map(|z| vec![z]).unwrap_or_default();
-        if !include_resolved {
-            return self.db.list_active_open_loops(&zones, 100);
-        }
-        let mut items = self.db.list_continuity_memories(&ContinuityQuery {
-            query: None,
-            categories: vec![MemoryCategory::Goal],
-            zones,
-            scopes: Vec::new(),
-            statuses: vec![MemoryStatus::Active, MemoryStatus::Resolved],
-            visibilities: Vec::new(),
-            limit: 100,
-        })?;
-        items.sort_by(|a, b| {
-            let a_active = a.status == MemoryStatus::Active;
-            let b_active = b.status == MemoryStatus::Active;
-            b_active
-                .cmp(&a_active)
-                .then_with(|| match (a.due_at, b.due_at) {
-                    (Some(da), Some(db_t)) => da.cmp(&db_t),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                })
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
-        Ok(items)
+        self.db
+            .read_blocking(move |db| {
+                let zones = zone.map(|z| vec![z]).unwrap_or_default();
+                if !include_resolved {
+                    return db.list_active_open_loops(&zones, 100);
+                }
+                let mut items = db.list_continuity_memories(&ContinuityQuery {
+                    query: None,
+                    categories: vec![MemoryCategory::Goal],
+                    zones,
+                    scopes: Vec::new(),
+                    statuses: vec![MemoryStatus::Active, MemoryStatus::Resolved],
+                    visibilities: Vec::new(),
+                    limit: 100,
+                })?;
+                items.sort_by(|a, b| {
+                    let a_active = a.status == MemoryStatus::Active;
+                    let b_active = b.status == MemoryStatus::Active;
+                    b_active
+                        .cmp(&a_active)
+                        .then_with(|| match (a.due_at, b.due_at) {
+                            (Some(da), Some(db_t)) => da.cmp(&db_t),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        })
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+                Ok(items)
+            })
+            .await
     }
 
     async fn resolve_open_loop(
@@ -490,18 +513,25 @@ impl ContinuityPort for DefaultContinuityEngine {
         limit: usize,
     ) -> Result<Vec<ContinuityEntity>> {
         let effective_limit = if limit == 0 { 50 } else { limit.clamp(1, 500) };
-        let fetch_limit = if kind.is_some() {
+        let kind_filter = kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let fetch_limit = if kind_filter.is_some() {
             effective_limit.saturating_mul(3).clamp(50, 500)
         } else {
             effective_limit
         };
-        let mut entities = self.db.list_continuity_entities(zone, fetch_limit)?;
-        if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty()) {
-            let k_lower = k.to_ascii_lowercase();
-            entities.retain(|e| e.kind.eq_ignore_ascii_case(&k_lower));
-        }
-        entities.truncate(effective_limit);
-        Ok(entities)
+        self.db
+            .read_blocking(move |db| {
+                let mut entities = db.list_continuity_entities(zone, fetch_limit)?;
+                if let Some(ref k_lower) = kind_filter {
+                    entities.retain(|e| e.kind.eq_ignore_ascii_case(k_lower));
+                }
+                entities.truncate(effective_limit);
+                Ok(entities)
+            })
+            .await
     }
 
     async fn get_continuity_brief(
@@ -509,72 +539,75 @@ impl ContinuityPort for DefaultContinuityEngine {
         zone: Option<ContextZone>,
         scope: Option<&str>,
     ) -> Result<ContinuityStateBrief> {
-        let counts_by_category = self.db.count_continuity_by_category(zone)?;
-        let entities_count = self.db.count_continuity_entities(zone)?;
-        let snapshots_count = self.db.count_continuity_snapshots(zone)?;
-
-        let zone_list = zone.map(|z| vec![z]).unwrap_or_default();
-        let scope_filter = scope.map(str::trim).filter(|s| !s.is_empty());
-
-        let mut open_loops = self.db.list_active_open_loops(&zone_list, 50)?;
-        if let Some(sc) = scope_filter {
-            open_loops.retain(|m| m.scope.eq_ignore_ascii_case(sc) || m.scope == "global");
-        }
-        let active_open_loops_count = open_loops.len();
-        let top_open_loops: Vec<ContinuityMemory> = open_loops.into_iter().take(8).collect();
-
-        let mut recent_decisions = self.db.list_continuity_memories(&ContinuityQuery {
-            query: None,
-            categories: vec![MemoryCategory::Episodic],
-            zones: zone_list,
-            scopes: scope_filter.map(|s| vec![s.to_string()]).unwrap_or_default(),
-            statuses: vec![MemoryStatus::Active],
-            visibilities: Vec::new(),
-            limit: 12,
-        })?;
-        recent_decisions.truncate(8);
-
-        let identity_summary = self
-            .db
-            .get_continuity_snapshot("identity:core")?
-            .map(|s| s.content_md);
-
-        let work_key = format!(
-            "work:active_state:{}",
-            zone.unwrap_or(ContextZone::Global).as_str()
-        );
-        let active_work_summary = self
-            .db
-            .get_continuity_snapshot(&work_key)?
-            .or_else(|| {
-                self.db
-                    .list_continuity_snapshots(zone)
-                    .ok()
-                    .and_then(|snaps| {
-                        snaps
-                            .into_iter()
-                            .find(|s| s.snapshot_key.starts_with("work:active_state:"))
-                    })
-            })
-            .map(|s| s.content_md);
-
+        let scope_owned = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let last_maintenance_at = *self
             .last_maintenance_at
             .read()
-            .expect("last_maintenance_at rwlock poisoned");
+            .map_err(|_| anyhow::anyhow!("last_maintenance_at rwlock poisoned"))?;
 
-        Ok(ContinuityStateBrief {
-            zone,
-            counts_by_category,
-            active_open_loops_count,
-            entities_count,
-            snapshots_count,
-            identity_summary,
-            active_work_summary,
-            top_open_loops,
-            recent_decisions,
-            last_maintenance_at,
-        })
+        self.db
+            .read_blocking(move |db| {
+                let counts_by_category = db.count_continuity_by_category(zone)?;
+                let entities_count = db.count_continuity_entities(zone)?;
+                let snapshots_count = db.count_continuity_snapshots(zone)?;
+
+                let zone_list = zone.map(|z| vec![z]).unwrap_or_default();
+                let scope_filter = scope_owned.as_deref();
+
+                let mut open_loops = db.list_active_open_loops(&zone_list, 50)?;
+                if let Some(sc) = scope_filter {
+                    open_loops.retain(|m| m.scope.eq_ignore_ascii_case(sc) || m.scope == "global");
+                }
+                let active_open_loops_count = open_loops.len();
+                let top_open_loops: Vec<ContinuityMemory> = open_loops.into_iter().take(8).collect();
+
+                let mut recent_decisions = db.list_continuity_memories(&ContinuityQuery {
+                    query: None,
+                    categories: vec![MemoryCategory::Episodic],
+                    zones: zone_list,
+                    scopes: scope_filter.map(|s| vec![s.to_string()]).unwrap_or_default(),
+                    statuses: vec![MemoryStatus::Active],
+                    visibilities: Vec::new(),
+                    limit: 12,
+                })?;
+                recent_decisions.truncate(8);
+
+                let identity_summary = db
+                    .get_continuity_snapshot("identity:core")?
+                    .map(|s| s.content_md);
+
+                let work_key = format!(
+                    "work:active_state:{}",
+                    zone.unwrap_or(ContextZone::Global).as_str()
+                );
+                let active_work_summary = db
+                    .get_continuity_snapshot(&work_key)?
+                    .or_else(|| {
+                        db.list_continuity_snapshots(zone).ok().and_then(|snaps| {
+                            snaps
+                                .into_iter()
+                                .find(|s| s.snapshot_key.starts_with("work:active_state:"))
+                        })
+                    })
+                    .map(|s| s.content_md);
+
+                Ok(ContinuityStateBrief {
+                    zone,
+                    counts_by_category,
+                    active_open_loops_count,
+                    entities_count,
+                    snapshots_count,
+                    identity_summary,
+                    active_work_summary,
+                    top_open_loops,
+                    recent_decisions,
+                    last_maintenance_at,
+                })
+            })
+            .await
     }
 
     async fn preview_resolution(
@@ -615,7 +648,10 @@ impl ContinuityPort for DefaultContinuityEngine {
     }
 
     async fn list_run_provenance(&self, run_id: &str) -> Result<Vec<ContinuityInjectionRecord>> {
-        self.db.list_continuity_injections_for_run(run_id)
+        let run_id_owned = run_id.to_string();
+        self.db
+            .read_blocking(move |db| db.list_continuity_injections_for_run(&run_id_owned))
+            .await
     }
 
     async fn run_maintenance_tick(&self, sync_wiki: bool) -> Result<MaintenanceReport> {
@@ -640,7 +676,12 @@ impl ContinuityPort for DefaultContinuityEngine {
             summarizer::refresh_snapshots(&self.db, self.providers.as_deref(), &cfg).await?;
 
         let wiki_pages_synced = if sync_wiki && cfg.wiki_sync_enabled {
-            summarizer::sync_to_wiki(&self.db, &self.kb, &cfg)?
+            let db = Arc::clone(&self.db);
+            let kb = Arc::clone(&self.kb);
+            let cfg_clone = cfg.clone();
+            tokio::task::spawn_blocking(move || summarizer::sync_to_wiki(&db, &kb, &cfg_clone))
+                .await
+                .map_err(|err| anyhow::anyhow!("continuity wiki sync task failed: {err}"))??
         } else {
             0
         };
@@ -649,7 +690,7 @@ impl ContinuityPort for DefaultContinuityEngine {
             let mut guard = self
                 .last_maintenance_at
                 .write()
-                .expect("last_maintenance_at rwlock poisoned");
+                .map_err(|_| anyhow::anyhow!("last_maintenance_at rwlock poisoned"))?;
             *guard = Some(ran_at);
         }
 

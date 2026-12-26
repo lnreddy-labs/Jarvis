@@ -62,80 +62,84 @@ impl Database {
         };
 
         let tags_json = serde_json::to_string(&record.tags)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO tasks (
-                id, title, notes, status, priority, due_at, remind_at, reminded_at,
-                project, tags_json, notify_teams, source_thread_id, mission_id, created_at, updated_at, completed_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                record.id,
-                record.title,
-                record.notes,
-                record.status,
-                record.priority,
-                record.due_at.map(|d| d.to_rfc3339()),
-                record.remind_at.map(|d| d.to_rfc3339()),
-                record.reminded_at.map(|d| d.to_rfc3339()),
-                record.project,
-                tags_json,
-                if record.notify_teams { 1 } else { 0 },
-                record.source_thread_id,
-                record.mission_id,
-                record.created_at.to_rfc3339(),
-                record.updated_at.to_rfc3339(),
-                record.completed_at.map(|d| d.to_rfc3339()),
-            ],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO tasks (
+                    id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                    project, tags_json, notify_teams, source_thread_id, mission_id, created_at, updated_at, completed_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    record.id,
+                    record.title,
+                    record.notes,
+                    record.status,
+                    record.priority,
+                    record.due_at.map(|d| d.to_rfc3339()),
+                    record.remind_at.map(|d| d.to_rfc3339()),
+                    record.reminded_at.map(|d| d.to_rfc3339()),
+                    record.project,
+                    tags_json,
+                    if record.notify_teams { 1 } else { 0 },
+                    record.source_thread_id,
+                    record.mission_id,
+                    record.created_at.to_rfc3339(),
+                    record.updated_at.to_rfc3339(),
+                    record.completed_at.map(|d| d.to_rfc3339()),
+                ],
+            )?;
+            Ok(record)
+        })
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<TaskRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
-                    project, tags_json, notify_teams, source_thread_id,
-                    created_at, updated_at, completed_at, mission_id
-             FROM tasks
-             WHERE id = ?1",
-        )?;
-        let res = stmt.query_row(params![id], row_to_task).optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                        project, tags_json, notify_teams, source_thread_id,
+                        created_at, updated_at, completed_at, mission_id
+                 FROM tasks
+                 WHERE id = ?1",
+            )?;
+            let res = stmt.query_row(params![id], row_to_task).optional()?;
+            Ok(res)
+        })
     }
 
     fn load_all_tasks(&self) -> Result<Vec<TaskRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
-                    project, tags_json, notify_teams, source_thread_id,
-                    created_at, updated_at, completed_at, mission_id
-             FROM tasks",
-        )?;
-        let rows = stmt.query_map([], row_to_task)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                        project, tags_json, notify_teams, source_thread_id,
+                        created_at, updated_at, completed_at, mission_id
+                 FROM tasks",
+            )?;
+            let rows = stmt.query_map([], row_to_task)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_tasks_for_mission(&self, mission_id: &str) -> Result<Vec<TaskRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
-                    project, tags_json, notify_teams, source_thread_id,
-                    created_at, updated_at, completed_at, mission_id
-             FROM tasks
-             WHERE mission_id = ?1
-             ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map(params![mission_id], row_to_task)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                        project, tags_json, notify_teams, source_thread_id,
+                        created_at, updated_at, completed_at, mission_id
+                 FROM tasks
+                 WHERE mission_id = ?1
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![mission_id], row_to_task)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn find_task_by_id_or_title(&self, id_or_query: &str) -> Result<Option<TaskRecord>> {
@@ -419,86 +423,91 @@ impl Database {
         current.updated_at = now;
         let tags_json = serde_json::to_string(&current.tags)?;
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE tasks
-             SET title = ?1,
-                 notes = ?2,
-                 status = ?3,
-                 priority = ?4,
-                 due_at = ?5,
-                 remind_at = ?6,
-                 reminded_at = ?7,
-                 project = ?8,
-                 tags_json = ?9,
-                 notify_teams = ?10,
-                 updated_at = ?11,
-                 completed_at = ?12,
-                 mission_id = ?13
-             WHERE id = ?14",
-            params![
-                current.title,
-                current.notes,
-                current.status,
-                current.priority,
-                current.due_at.map(|d| d.to_rfc3339()),
-                current.remind_at.map(|d| d.to_rfc3339()),
-                current.reminded_at.map(|d| d.to_rfc3339()),
-                current.project,
-                tags_json,
-                if current.notify_teams { 1 } else { 0 },
-                current.updated_at.to_rfc3339(),
-                current.completed_at.map(|d| d.to_rfc3339()),
-                current.mission_id,
-                id,
-            ],
-        )?;
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE tasks
+                 SET title = ?1,
+                     notes = ?2,
+                     status = ?3,
+                     priority = ?4,
+                     due_at = ?5,
+                     remind_at = ?6,
+                     reminded_at = ?7,
+                     project = ?8,
+                     tags_json = ?9,
+                     notify_teams = ?10,
+                     updated_at = ?11,
+                     completed_at = ?12,
+                     mission_id = ?13
+                 WHERE id = ?14",
+                params![
+                    current.title,
+                    current.notes,
+                    current.status,
+                    current.priority,
+                    current.due_at.map(|d| d.to_rfc3339()),
+                    current.remind_at.map(|d| d.to_rfc3339()),
+                    current.reminded_at.map(|d| d.to_rfc3339()),
+                    current.project,
+                    tags_json,
+                    if current.notify_teams { 1 } else { 0 },
+                    current.updated_at.to_rfc3339(),
+                    current.completed_at.map(|d| d.to_rfc3339()),
+                    current.mission_id,
+                    id,
+                ],
+            )?;
+            Ok(())
+        })?;
 
         Ok(Some(current))
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let changed = conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
-        Ok(changed > 0)
+        self.with_writer(|conn| {
+            let changed = conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+            Ok(changed > 0)
+        })
     }
 
     pub fn list_due_task_reminders(&self, now: DateTime<Utc>) -> Result<Vec<TaskRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
-                    project, tags_json, notify_teams, source_thread_id,
-                    created_at, updated_at, completed_at, mission_id
-             FROM tasks
-             WHERE status NOT IN ('done', 'canceled')
-               AND reminded_at IS NULL
-               AND (remind_at IS NOT NULL OR due_at IS NOT NULL)",
-        )?;
-        let rows = stmt.query_map([], row_to_task)?;
-        let mut due = Vec::new();
-        for r in rows {
-            let task = r?;
-            let is_due = match (task.remind_at, task.due_at) {
-                (Some(remind_at), _) => remind_at <= now,
-                (None, Some(due_at)) => due_at <= now,
-                (None, None) => false,
-            };
-            if is_due {
-                due.push(task);
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, notes, status, priority, due_at, remind_at, reminded_at,
+                        project, tags_json, notify_teams, source_thread_id,
+                        created_at, updated_at, completed_at, mission_id
+                 FROM tasks
+                 WHERE status NOT IN ('done', 'canceled')
+                   AND reminded_at IS NULL
+                   AND (remind_at IS NOT NULL OR due_at IS NOT NULL)",
+            )?;
+            let rows = stmt.query_map([], row_to_task)?;
+            let mut due = Vec::new();
+            for r in rows {
+                let task = r?;
+                let is_due = match (task.remind_at, task.due_at) {
+                    (Some(remind_at), _) => remind_at <= now,
+                    (None, Some(due_at)) => due_at <= now,
+                    (None, None) => false,
+                };
+                if is_due {
+                    due.push(task);
+                }
             }
-        }
-        due.sort_by_key(|t| t.remind_at.or(t.due_at));
-        Ok(due)
+            due.sort_by_key(|t| t.remind_at.or(t.due_at));
+            Ok(due)
+        })
     }
 
     pub fn mark_task_reminded(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
         let ts = now.to_rfc3339();
-        conn.execute(
-            "UPDATE tasks SET reminded_at = ?1, updated_at = ?1 WHERE id = ?2",
-            params![ts, id],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE tasks SET reminded_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )?;
+            Ok(())
+        })
     }
 }
 

@@ -238,7 +238,11 @@ impl AgentRuntime {
         let custom_tools = if let Some(executor) = self.tool_executor.get() {
             executor.specs_for_spec(&capability_spec)
         } else {
-            crate::app_tools::harness_specs_for_agent(agent)
+            warn!(
+                agent_id = %agent.meta.id,
+                "No ToolExecutor registered on AgentRuntime; exposing zero custom app tools to harness"
+            );
+            Vec::new()
         };
         let custom_agents = self.build_custom_agents_for_session().await;
         let selected_agent = if agent.meta.id != "jarvis"
@@ -257,7 +261,7 @@ impl AgentRuntime {
 
         let mut additional_directories = vec![self.kb.root_dir_display()];
         if !attachments.is_empty() {
-            if let Some(att_dir) = crate::attachments::thread_attachments_dir_for_db(
+            if let Some(att_dir) = crate::attachment_store::thread_attachments_dir_for_db(
                 &self.cfg.daemon.db_path,
                 &thread.id,
             ) {
@@ -1093,8 +1097,26 @@ impl AgentRuntime {
                         tool_name,
                         tool_args,
                         reason,
+                        outside_workspace,
+                        advisory_judge,
                     } => {
-                        let outside_workspace = reason.contains("outside working folder");
+                        let outside_workspace =
+                            outside_workspace || reason.contains("outside working folder");
+                        let advisory_approved = advisory_judge.as_ref().is_some_and(|j| {
+                            j.status
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("completed"))
+                                && j.recommendation
+                                    .as_deref()
+                                    .is_some_and(|r| r.eq_ignore_ascii_case("approve"))
+                        });
+                        let advisory_recommendation = advisory_judge
+                            .as_ref()
+                            .and_then(|j| j.recommendation.clone());
+                        let advisory_rationale = advisory_judge
+                            .as_ref()
+                            .and_then(|j| j.rationale.clone())
+                            .filter(|s| !s.trim().is_empty());
                         let (category, risk) =
                             classify_harness_permission(&kind, &tool_name, outside_workspace);
                         let eval_ctx = PolicyEvalContext {
@@ -1108,6 +1130,8 @@ impl AgentRuntime {
                             source: PolicyCallSource::HarnessPermissionRpc {
                                 kind: kind.clone(),
                                 outside_workspace,
+                                advisory_approved,
+                                advisory_rationale,
                             },
                             tool_name: tool_name.clone(),
                             arguments: tool_args.clone(),
@@ -1189,9 +1213,12 @@ impl AgentRuntime {
                                         c_corr.clone(),
                                         json!({
                                             "tool_name": tool_name,
+                                            "kind": kind,
                                             "outcome": "allow",
                                             "source": source,
                                             "audit_note": audit_note,
+                                            "advisory_approved": advisory_approved,
+                                            "advisory_recommendation": advisory_recommendation,
                                         }),
                                     )
                                     .with_mission_id(c_mission_id.clone()),
@@ -1220,9 +1247,12 @@ impl AgentRuntime {
                                         c_corr.clone(),
                                         json!({
                                             "tool_name": tool_name,
+                                            "kind": kind,
                                             "outcome": "deny",
                                             "code": code,
                                             "reason": deny_reason,
+                                            "advisory_approved": advisory_approved,
+                                            "advisory_recommendation": advisory_recommendation,
                                         }),
                                     )
                                     .with_mission_id(c_mission_id.clone()),

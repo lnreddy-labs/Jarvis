@@ -1,0 +1,590 @@
+//! Layer 4B — Agent Swarm orchestration, lifecycle, and submodule exports.
+//!
+//! Decomposed into cohesive submodules:
+//! - [`board`] — Swarm message board persistence, `@mention` parsing, and wake routing.
+//! - [`workers`] — Worker roster management, capability narrowing, stop/retry, and model switching.
+//! - [`dispatch`] — Worker turn execution, auto-retry, queued steers, fair concurrency, and coordinator wakeups.
+//! - [`worktrees`] — Isolated git worktree creation, cleanup, diff inspection, and cherry-pick merge.
+//! - [`watchdog`] — Startup orphan recovery and background stall/orphan-recovery watchdog.
+
+mod board;
+mod dispatch;
+mod watchdog;
+mod workers;
+mod worktrees;
+
+#[cfg(test)]
+mod tests;
+
+pub use board::{
+    board_post_coordinator_wake_mode, has_queued_worker_mentions, normalize_message_kind,
+    parse_swarm_mentions, post_board_message,
+};
+pub use dispatch::{
+    is_recoverable_worker_error, schedule_coordinator_wakeup, should_wake_coordinator,
+};
+pub(crate) use watchdog::run_swarm_watchdog_tick;
+pub use watchdog::{recover_orphaned_swarms_on_startup, spawn_swarm_watchdog};
+pub use workers::{
+    add_worker, resolve_worker_capability_spec, retry_worker, sanitize_roster_name,
+    set_worker_model, stop_worker,
+};
+pub use worktrees::{get_worker_worktree_diff, merge_worker_worktree};
+
+use crate::db::{derive_thread_title_from_prompt, CreateThreadOptions};
+use crate::state::AgentRuntime;
+use anyhow::{anyhow, Result};
+use jarvis_core::{
+    BusEvent, CorrelationContext, CreateSwarmRequest, EventKind, SwarmDetailResponse,
+    SwarmMessageRecord, SwarmRecord,
+};
+use serde_json::json;
+use std::sync::Arc;
+use tracing::warn;
+
+pub fn normalize_swarm_status(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "active" => Ok("active"),
+        "paused" => Ok("paused"),
+        "completed" | "done" => Ok("completed"),
+        "failed" | "error" => Ok("failed"),
+        other => Err(anyhow!(
+            "invalid swarm status `{other}`; expected active, paused, completed, or failed"
+        )),
+    }
+}
+
+pub fn build_coordinator_prompt(rt: &AgentRuntime, swarm: &SwarmRecord) -> String {
+    let specialists: Vec<String> = rt
+        .list_agent_summaries()
+        .into_iter()
+        .filter(|a| a.id != "jarvis" && a.enabled)
+        .map(|a| format!("- `{}` ({}): {}", a.id, a.name, a.description))
+        .collect();
+
+    let specialist_block = if specialists.is_empty() {
+        "- (No custom specialist agents enabled; you can spawn `jarvis` workers with distinct roles.)"
+            .to_string()
+    } else {
+        specialists.join("\n")
+    };
+
+    let workdir = swarm
+        .working_directory
+        .as_deref()
+        .unwrap_or("(default workspace)");
+
+    format!(
+        "You are the coordinator for Jarvis Swarm `{}` (id: `{}`).\n\
+         Working directory: `{}`\n\n\
+         ## Swarm Goal\n\
+         {}\n\n\
+         ## Available Specialist Agents\n\
+         {}\n\n\
+         ## Orchestration Instructions\n\
+         1. Decompose the goal into clear, non-overlapping slices for parallel workers.\n\
+         2. Spawn workers with `jarvis_swarm_add_worker` (passing `swarm_id: \"{}\"`), choosing descriptive `roster_name`s (e.g. `backend`, `frontend`, `verifier`), matching `agent_id` (or `jarvis`), `workspace_mode` (`\"inherit\"` for readers/verifiers or `\"worktree\"` for parallel editors), and a self-contained `brief`.\n\
+         3. After spawning workers via `jarvis_swarm_add_worker`, briefly tell the user what workers were launched and end your turn — Jarvis will automatically wake you in this main thread once workers finish or need your input (do NOT poll or sleep in a loop!).\n\
+         4. Use `jarvis_swarm_read_board`, `jarvis_swarm_read_worker` (to inspect any worker's full transcript, reasoning, and tool calls), and `jarvis_swarm_post` (with `sender: \"coordinator\"` and `@<roster_name>` mentions) to steer workers, review outputs, and coordinate handoffs.\n\
+         5. Once all work is verified and complete, call `jarvis_swarm_update_status` (with `status: \"completed\"`) and deliver a clear synthesized answer directly to the user.",
+        swarm.title,
+        swarm.id,
+        workdir,
+        swarm.goal,
+        specialist_block,
+        swarm.id,
+    )
+}
+
+pub fn get_swarm_detail(rt: &AgentRuntime, swarm_id: &str) -> Result<Option<SwarmDetailResponse>> {
+    let Some(swarm) = rt.db.get_swarm(swarm_id)? else {
+        return Ok(None);
+    };
+    let messages = rt.db.list_swarm_messages(swarm_id, None, 200)?;
+    Ok(Some(SwarmDetailResponse { swarm, messages }))
+}
+
+pub async fn create_swarm(
+    rt: &Arc<AgentRuntime>,
+    req: CreateSwarmRequest,
+) -> Result<SwarmDetailResponse> {
+    let goal = req.goal.trim();
+    if goal.is_empty() {
+        return Err(anyhow!("swarm `goal` must not be empty"));
+    }
+
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            let derived = derive_thread_title_from_prompt(goal);
+            if derived == "New thread" {
+                "Agent Swarm".to_string()
+            } else {
+                derived
+            }
+        });
+
+    let coordinator_thread_id = req
+        .coordinator_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let working_directory = req
+        .working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            coordinator_thread_id
+                .as_deref()
+                .and_then(|tid| rt.db.get_thread(tid).ok().flatten())
+                .and_then(|t| t.working_directory)
+        })
+        .unwrap_or_else(|| rt.current_default_working_directory());
+
+    let swarm = rt.db.create_swarm(
+        &title,
+        goal,
+        coordinator_thread_id.as_deref(),
+        Some(&working_directory),
+    )?;
+
+    let _ = rt.bus.publish(BusEvent::new(
+        format!("swarm.{}.created", swarm.id),
+        EventKind::SwarmCreated,
+        None,
+        swarm.coordinator_thread_id.clone(),
+        None,
+        CorrelationContext::root(),
+        json!({ "swarm": swarm }),
+    ));
+
+    // Post initial goal message #1 on the shared board
+    let init_msg = rt
+        .db
+        .post_swarm_message(&swarm.id, "user", &[], goal, "brief")?;
+    let _ = rt.db.set_swarm_coordinator_seen_seq(&swarm.id, init_msg.seq);
+    let _ = rt.bus.publish(BusEvent::new(
+        format!("swarm.{}.message", swarm.id),
+        EventKind::SwarmMessagePosted,
+        None,
+        swarm.coordinator_thread_id.clone(),
+        None,
+        CorrelationContext::root(),
+        json!({ "swarm_id": swarm.id, "message": init_msg }),
+    ));
+
+    // Spawn any initial workers supplied in the request
+    let pre_added_count = req.workers.len();
+    for worker_req in req.workers {
+        let _ = add_worker(rt, &swarm.id, worker_req).await?;
+    }
+
+    // Optionally kick off coordinator planning when no initial workers were pre-added
+    if req.auto_start_coordinator && pre_added_count == 0 {
+        let coord_tid = match coordinator_thread_id {
+            Some(tid) if rt.db.get_thread(&tid)?.is_some() => tid,
+            _ => {
+                let default_mcp = rt.default_chat_mcp_names();
+                let created = rt.db.create_thread_with_options(
+                    "jarvis",
+                    &format!("Swarm: {}", swarm.title),
+                    CreateThreadOptions {
+                        harness: None,
+                        working_directory: Some(working_directory.clone()),
+                        permission_mode: Some("assisted".to_string()),
+                        agent_mode: Some("autopilot".to_string()),
+                        enabled_mcp_servers: Some(default_mcp.clone()),
+                        model: None,
+                    },
+                    Some(&working_directory),
+                    &default_mcp,
+                )?;
+                let _ = rt.db.set_swarm_coordinator_thread(&swarm.id, &created.id);
+                created.id
+            }
+        };
+
+        let prompt = build_coordinator_prompt(rt, &swarm);
+        if let Err(err) = rt
+            .trigger_agent(
+                "jarvis",
+                Some(prompt),
+                Some(coord_tid),
+                "swarm_coordinator",
+                CorrelationContext::root(),
+                false,
+                Vec::new(),
+            )
+            .await
+        {
+            warn!(swarm_id = %swarm.id, %err, "Failed to auto-start swarm coordinator");
+        }
+    }
+
+    get_swarm_detail(rt, &swarm.id)?
+        .ok_or_else(|| anyhow!("swarm `{}` disappeared after creation", swarm.id))
+}
+
+pub async fn stop_swarm(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    reason: Option<&str>,
+    next_status: Option<&str>,
+) -> Result<Option<SwarmRecord>> {
+    let Some(swarm) = rt.db.get_swarm(swarm_id)? else {
+        return Ok(None);
+    };
+
+    let target_status = match next_status.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let norm = normalize_swarm_status(raw)?;
+            if !matches!(norm, "paused" | "completed" | "failed") {
+                return Err(anyhow!(
+                    "invalid stop target status `{raw}`; expected paused, completed, or failed"
+                ));
+            }
+            norm
+        }
+        None => "paused",
+    };
+
+    let previous_status = swarm.status.clone();
+    let stop_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Swarm stopped.");
+
+    let pending_approvals = rt.db.list_approvals(true).unwrap_or_default();
+
+    for w in &swarm.workers {
+        if let Some(ref rid) = w.active_run_id {
+            let _ = rt.cancel_run(rid, Some(stop_reason.to_string()));
+        }
+        let _ = rt.cancel_thread_runs(&w.thread_id, Some(stop_reason.to_string()));
+
+        for approval in pending_approvals
+            .iter()
+            .filter(|a| a.thread_id == w.thread_id)
+        {
+            let _ = rt
+                .resolve_approval(&approval.id, false, "once", Some(stop_reason.to_string()))
+                .await;
+        }
+
+        if matches!(w.status.as_str(), "working" | "blocked" | "waiting") {
+            if let Ok(Some(updated_worker)) = rt.db.update_swarm_worker_state(
+                &w.id,
+                Some("stopped"),
+                Some(None),
+                None,
+                None,
+            ) {
+                let _ = rt.bus.publish(BusEvent::new(
+                    format!("swarm.{swarm_id}.worker"),
+                    EventKind::SwarmWorkerUpdated,
+                    Some(updated_worker.agent_id.clone()),
+                    Some(updated_worker.thread_id.clone()),
+                    None,
+                    CorrelationContext::root(),
+                    json!({ "swarm_id": swarm_id, "worker": updated_worker }),
+                ));
+            }
+        }
+    }
+
+    let _ = rt.db.update_swarm_status(swarm_id, target_status)?;
+
+    let board_note = format!("[stopped] Swarm set to `{target_status}`: {stop_reason}");
+    let _ = board::post_board_message_internal(
+        rt,
+        swarm_id,
+        "coordinator",
+        &board_note,
+        "update",
+        false,
+        false,
+    )
+    .await;
+
+    let refreshed = rt.db.get_swarm(swarm_id)?;
+    if let Some(ref updated_swarm) = refreshed {
+        let _ = rt.bus.publish(BusEvent::new(
+            format!("swarm.{swarm_id}.updated"),
+            EventKind::SwarmUpdated,
+            None,
+            updated_swarm.coordinator_thread_id.clone(),
+            None,
+            CorrelationContext::root(),
+            json!({ "swarm": updated_swarm }),
+        ));
+        if target_status == "completed" && previous_status != "completed" {
+            let _ = archive_completed_swarm(rt, updated_swarm);
+        }
+    }
+
+    Ok(refreshed)
+}
+
+pub async fn update_swarm_status(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    status: &str,
+) -> Result<Option<SwarmRecord>> {
+    let normalized = normalize_swarm_status(status)?;
+    let existing = rt.db.get_swarm(swarm_id)?;
+    let previous_status = existing.as_ref().map(|s| s.status.clone());
+
+    if let Some(ref current_swarm) = existing {
+        if matches!(normalized, "paused" | "completed" | "failed") {
+            let cancel_reason = format!("Swarm status changed to `{normalized}`.");
+            let pending_approvals = rt.db.list_approvals(true).unwrap_or_default();
+            for w in &current_swarm.workers {
+                if !matches!(w.status.as_str(), "working" | "blocked") {
+                    continue;
+                }
+                if let Some(ref rid) = w.active_run_id {
+                    let _ = rt.cancel_run(rid, Some(cancel_reason.clone()));
+                }
+                let _ = rt.cancel_thread_runs(&w.thread_id, Some(cancel_reason.clone()));
+                for approval in pending_approvals
+                    .iter()
+                    .filter(|a| a.thread_id == w.thread_id)
+                {
+                    let _ = rt
+                        .resolve_approval(&approval.id, false, "once", Some(cancel_reason.clone()))
+                        .await;
+                }
+                if let Ok(Some(updated_worker)) = rt.db.update_swarm_worker_state(
+                    &w.id,
+                    Some("stopped"),
+                    Some(None),
+                    None,
+                    None,
+                ) {
+                    let _ = rt.bus.publish(BusEvent::new(
+                        format!("swarm.{swarm_id}.worker"),
+                        EventKind::SwarmWorkerUpdated,
+                        Some(updated_worker.agent_id.clone()),
+                        Some(updated_worker.thread_id.clone()),
+                        None,
+                        CorrelationContext::root(),
+                        json!({ "swarm_id": swarm_id, "worker": updated_worker }),
+                    ));
+                }
+            }
+        }
+    }
+
+    let _ = rt.db.update_swarm_status(swarm_id, normalized)?;
+    let updated = rt.db.get_swarm(swarm_id)?;
+    if let Some(ref swarm) = updated {
+        let _ = rt.bus.publish(BusEvent::new(
+            format!("swarm.{swarm_id}.updated"),
+            EventKind::SwarmUpdated,
+            None,
+            swarm.coordinator_thread_id.clone(),
+            None,
+            CorrelationContext::root(),
+            json!({ "swarm": swarm }),
+        ));
+        if normalized == "completed" && previous_status.as_deref() != Some("completed") {
+            // Best-effort compounding memory: never fail the status update.
+            let _ = archive_completed_swarm(rt, swarm);
+        }
+    }
+    Ok(updated)
+}
+
+/// Build a concise Markdown digest of a swarm's goal, workers, and final board summaries.
+pub fn build_swarm_digest_markdown(swarm: &SwarmRecord, messages: &[SwarmMessageRecord]) -> String {
+    fn clip(s: &str, max: usize) -> String {
+        let t = s.trim();
+        if t.chars().count() <= max {
+            t.to_string()
+        } else {
+            let mut out: String = t.chars().take(max).collect();
+            out.push('…');
+            out
+        }
+    }
+
+    let mut md = String::new();
+    md.push_str(&format!("**Swarm ID:** `{}`  \n", swarm.id));
+    md.push_str(&format!("**Status:** {}  \n", swarm.status));
+    if let Some(ref wd) = swarm.working_directory {
+        md.push_str(&format!("**Working directory:** `{wd}`  \n"));
+    }
+    md.push_str(&format!(
+        "**Started:** {} · **Finished:** {}\n\n",
+        swarm.created_at.format("%Y-%m-%d %H:%M UTC"),
+        swarm.updated_at.format("%Y-%m-%d %H:%M UTC")
+    ));
+
+    md.push_str("## Goal\n\n");
+    md.push_str(&clip(&swarm.goal, 2000));
+    md.push_str("\n\n");
+
+    md.push_str("## Workers\n\n");
+    if swarm.workers.is_empty() {
+        md.push_str("_No workers were added._\n");
+    }
+    for w in &swarm.workers {
+        let model = w
+            .model
+            .as_deref()
+            .map(|m| format!(", model `{m}`"))
+            .unwrap_or_default();
+        md.push_str(&format!(
+            "- **{}** (`{}`, {}{}) — {}",
+            w.roster_name, w.agent_id, w.role, model, w.status
+        ));
+        if let Some(ref summary) = w.last_summary {
+            if !summary.trim().is_empty() {
+                md.push_str(&format!(": {}", clip(summary, 300).replace('\n', " ")));
+            }
+        }
+        md.push('\n');
+    }
+    md.push('\n');
+
+    let done: Vec<&SwarmMessageRecord> = messages
+        .iter()
+        .filter(|m| m.kind == "done" || m.content.contains("[done]"))
+        .collect();
+    let selected: Vec<&SwarmMessageRecord> = if done.is_empty() {
+        let skip = messages.len().saturating_sub(5);
+        messages.iter().skip(skip).collect()
+    } else {
+        let skip = done.len().saturating_sub(10);
+        done.into_iter().skip(skip).collect()
+    };
+    md.push_str("## Final Board Summaries\n\n");
+    if selected.is_empty() {
+        md.push_str("_No board messages were posted._\n");
+    }
+    for m in selected {
+        md.push_str(&format!(
+            "- **#{} {}** ({}): {}\n",
+            m.seq,
+            m.sender,
+            m.kind,
+            clip(&m.content, 600).replace('\n', " ")
+        ));
+    }
+    md
+}
+
+fn archive_completed_swarm(rt: &Arc<AgentRuntime>, swarm: &SwarmRecord) -> Result<String> {
+    let messages = rt
+        .db
+        .list_swarm_messages(&swarm.id, None, 500)
+        .unwrap_or_default();
+    let digest = build_swarm_digest_markdown(swarm, &messages);
+    let short_id: String = swarm.id.chars().take(8).collect();
+    let title_part = if swarm.title.trim().is_empty() {
+        "swarm".to_string()
+    } else {
+        swarm.title.trim().to_string()
+    };
+    let title_slug: String = title_part.chars().take(32).collect();
+    let slug_prefix = format!("swarm-{title_slug}-{short_id}");
+    let title = format!("Swarm Outcome: {title_part}");
+    let source = format!("swarm:{}", swarm.id);
+    match rt.kb.archive_digest_to_raw(&slug_prefix, &title, &source, &digest) {
+        Ok(path) => {
+            rt.bus.publish_ephemeral(BusEvent::new(
+                "control_plane.kb_updated",
+                EventKind::CustomTopic,
+                None,
+                swarm.coordinator_thread_id.clone(),
+                None,
+                CorrelationContext::root(),
+                json!({ "path": path, "title": title, "source": "swarm_archive" }),
+            ));
+            Ok(path)
+        }
+        Err(err) => {
+            warn!(swarm_id = %swarm.id, %err, "Failed to archive completed swarm digest");
+            Err(err)
+        }
+    }
+}
+
+pub async fn delete_swarm(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+) -> Result<Option<SwarmRecord>> {
+    let Some(existing) = rt.db.get_swarm(swarm_id)? else {
+        return Ok(None);
+    };
+
+    for worker in &existing.workers {
+        if let Some(ref rid) = worker.active_run_id {
+            let _ = rt.cancel_run(rid, Some("Swarm deleted.".to_string()));
+        }
+        let _ = rt.cancel_thread_runs(&worker.thread_id, Some("Swarm deleted.".to_string()));
+        if worker.workspace_mode == "worktree" {
+            if let Some(ref wt) = worker.worktree_path {
+                worktrees::remove_git_worktree(existing.working_directory.as_deref(), wt, true);
+            }
+        }
+    }
+
+    let deleted = rt.db.delete_swarm(swarm_id)?;
+    if deleted.is_some() {
+        for worker in &existing.workers {
+            if existing.coordinator_thread_id.as_deref() == Some(worker.thread_id.as_str()) {
+                continue;
+            }
+            if let Ok(Some(thread)) = rt.db.get_thread(&worker.thread_id) {
+                if let Some(ref sid) = thread.harness_session_id {
+                    if let Err(err) = rt.harness.delete_session(sid).await {
+                        warn!(
+                            swarm_id = %swarm_id,
+                            thread_id = %worker.thread_id,
+                            session_id = %sid,
+                            %err,
+                            "Failed to delete harness session for deleted swarm worker thread"
+                        );
+                    }
+                }
+            }
+            let _ = rt.db.delete_thread(&worker.thread_id);
+            crate::attachment_store::delete_thread_attachments(
+                &rt.cfg.daemon.db_path,
+                &worker.thread_id,
+            );
+        }
+        let _ = rt.bus.publish(BusEvent::new(
+            format!("swarm.{swarm_id}.updated"),
+            EventKind::SwarmUpdated,
+            None,
+            existing.coordinator_thread_id.clone(),
+            None,
+            CorrelationContext::root(),
+            json!({ "swarm_id": swarm_id, "deleted": true }),
+        ));
+    }
+    Ok(deleted)
+}
+
+fn truncate_summary(raw: &str, max_chars: usize) -> String {
+    let compact = raw.trim();
+    if compact.chars().count() <= max_chars {
+        return compact.to_string();
+    }
+    let head: String = compact.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+fn normalize_worker_lookup(raw: &str) -> &str {
+    raw.trim().trim_start_matches('@').trim()
+}

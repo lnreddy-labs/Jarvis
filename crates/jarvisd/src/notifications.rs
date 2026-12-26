@@ -1,17 +1,45 @@
+use crate::api::relay_transport;
 use crate::bus::EventBus;
-use crate::policy::relay;
+use crate::policy::{relay, PolicyEngine};
 use crate::secrets::SecretStore;
 use crate::teams_webhook;
-use chrono::{Datelike, Local, Timelike, Weekday};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc, Weekday};
 use jarvis_core::{BusEvent, EventKind, NotificationsConfig};
+pub use jarvis_core::build_action_url;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
 const MAX_BODY_CHARS: usize = 500;
+const SEEN_EVENT_CACHE_CAPACITY: usize = 512;
+
+/// Bounded FIFO set tracking recently handled durable event IDs so SQLite catch-up
+/// on broadcast lag never double-dispatches an already-seen event.
+#[derive(Debug, Default)]
+struct SeenEventIds {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenEventIds {
+    fn record(&mut self, id: &str) -> bool {
+        if self.set.contains(id) {
+            return false;
+        }
+        let owned = id.to_string();
+        self.set.insert(owned.clone());
+        self.order.push_back(owned);
+        while self.order.len() > SEEN_EVENT_CACHE_CAPACITY {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+}
 
 /// Formatted notification ready to broadcast to UI clients and external channels.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,9 +102,10 @@ impl DedupCache {
     }
 }
 
-/// Subscribes to the in-process `EventBus` and routes high-signal human-in-the-loop
-/// events (approvals, clarifications, SSO auth waits, run failures) to the desktop UI
-/// (as ephemeral `NotificationDispatched` events) and optionally Microsoft Teams.
+/// Subscribes to the durable `EventBus` channel (with SQLite lag catch-up) and routes
+/// high-signal human-in-the-loop events (approvals, clarifications, SSO auth waits,
+/// browser handoffs, task reminders, run failures, mission alerts) to the desktop UI
+/// (as ephemeral `NotificationDispatched` events) and external channels (Teams, Slack, Telegram).
 pub struct NotificationRouter;
 
 impl NotificationRouter {
@@ -84,13 +113,14 @@ impl NotificationRouter {
         cfg: Arc<RwLock<NotificationsConfig>>,
         bus: Arc<EventBus>,
         secrets: Arc<SecretStore>,
+        policy: Arc<dyn PolicyEngine>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let initial = cfg
             .read()
             .expect("notifications config rwlock poisoned")
             .clone();
-        let mut rx = bus.subscribe();
+        let mut rx = bus.subscribe_durable();
         info!(
             enabled = initial.enabled,
             teams_env = %initial.teams_webhook_url_env,
@@ -103,6 +133,8 @@ impl NotificationRouter {
 
         tokio::spawn(async move {
             let mut dedup = DedupCache::new(initial.dedup_window_secs);
+            let mut seen_ids = SeenEventIds::default();
+            let mut last_seen_at: DateTime<Utc> = Utc::now();
 
             loop {
                 tokio::select! {
@@ -115,6 +147,12 @@ impl NotificationRouter {
                     recv = rx.recv() => {
                         match recv {
                             Ok(event) => {
+                                if !seen_ids.record(&event.id) {
+                                    continue;
+                                }
+                                if event.created_at > last_seen_at {
+                                    last_seen_at = event.created_at;
+                                }
                                 let snapshot = cfg
                                     .read()
                                     .expect("notifications config rwlock poisoned")
@@ -122,10 +160,59 @@ impl NotificationRouter {
                                 if !snapshot.enabled {
                                     continue;
                                 }
-                                Self::handle_event(&snapshot, &bus, &secrets, &mut dedup, &event);
+                                Self::handle_event(
+                                    &snapshot,
+                                    &bus,
+                                    &secrets,
+                                    &policy,
+                                    &mut dedup,
+                                    &event,
+                                );
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(skipped, "NotificationRouter lagged behind EventBus");
+                                warn!(
+                                    skipped,
+                                    "NotificationRouter lagged behind durable EventBus; catching up from SQLite"
+                                );
+                                let fetch_limit = (skipped.min(500) as usize).saturating_add(64);
+                                match bus.db().list_events(fetch_limit) {
+                                    Ok(mut recent) => {
+                                        // `list_events` returns newest first; replay chronologically.
+                                        recent.reverse();
+                                        let snapshot = cfg
+                                            .read()
+                                            .expect("notifications config rwlock poisoned")
+                                            .clone();
+                                        for event in recent {
+                                            if event.created_at < last_seen_at {
+                                                continue;
+                                            }
+                                            if !seen_ids.record(&event.id) {
+                                                continue;
+                                            }
+                                            if event.created_at > last_seen_at {
+                                                last_seen_at = event.created_at;
+                                            }
+                                            if snapshot.enabled {
+                                                Self::handle_event(
+                                                    &snapshot,
+                                                    &bus,
+                                                    &secrets,
+                                                    &policy,
+                                                    &mut dedup,
+                                                    &event,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            %err,
+                                            skipped,
+                                            "Failed to catch up lagged NotificationRouter events from SQLite"
+                                        );
+                                    }
+                                }
                             }
                             Err(broadcast::error::RecvError::Closed) => {
                                 info!("EventBus closed; stopping NotificationRouter");
@@ -142,6 +229,7 @@ impl NotificationRouter {
         cfg: &NotificationsConfig,
         bus: &Arc<EventBus>,
         secrets: &Arc<SecretStore>,
+        policy: &Arc<dyn PolicyEngine>,
         dedup: &mut DedupCache,
         event: &BusEvent,
     ) {
@@ -172,8 +260,34 @@ impl NotificationRouter {
             None
         };
 
+        let clarification_id = if event.kind == EventKind::ClarificationRequested {
+            event
+                .payload
+                .pointer("/clarification/id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        let task_id = if event.kind == EventKind::TaskReminderDue {
+            event
+                .payload
+                .pointer("/task/id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
         let dedup_run_or_entity = approval_id
             .clone()
+            .or_else(|| clarification_id.clone())
+            .or_else(|| task_id.clone())
             .or_else(|| event.run_id.clone())
             .or_else(|| event.mission_id.clone());
 
@@ -221,15 +335,13 @@ impl NotificationRouter {
         let is_approval_event =
             event.kind == EventKind::ApprovalRequested && approval_id.is_some();
         // Teams & Slack use HTTPS callback URLs (require public_callback_base_url).
-        let should_mint_url_relay = cfg.relay_enabled && !public_base.is_empty() && is_approval_event;
+        let should_mint_url_relay =
+            cfg.relay_enabled && !public_base.is_empty() && is_approval_event;
         // Telegram uses compact inline `callback_data` delivered via outbound Long-Polling
         // (or webhook when configured), so it works with zero public URL!
         let should_mint_telegram_relay = cfg.relay_enabled && is_approval_event;
         let signing_secret = if should_mint_url_relay || should_mint_telegram_relay {
-            Some(relay::resolve_relay_signing_secret(
-                secrets,
-                &cfg.relay_signing_secret_env,
-            ))
+            Some(policy.resolve_relay_signing_secret(secrets, &cfg.relay_signing_secret_env))
         } else {
             None
         };
@@ -240,9 +352,26 @@ impl NotificationRouter {
         };
         let db = bus.db();
 
+        // For task reminders, honor the per-task `notify_teams` opt-in flag.
+        let teams_allowed_for_event = if event.kind == EventKind::TaskReminderDue {
+            event
+                .payload
+                .pointer("/task/notify_teams")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        } else {
+            true
+        };
+
         // 2. Optionally dispatch an Adaptive Card to Microsoft Teams without blocking.
-        let teams_env = cfg.teams_webhook_url_env.trim();
-        if !teams_env.is_empty() {
+        let teams_env = if cfg.teams_webhook_url_env.trim().is_empty()
+            && event.kind == EventKind::TaskReminderDue
+        {
+            "TEAMS_WEBHOOK_URL"
+        } else {
+            cfg.teams_webhook_url_env.trim()
+        };
+        if teams_allowed_for_event && !teams_env.is_empty() {
             if let Some(webhook_url) = secrets.get_non_placeholder(teams_env) {
                 let relay_actions = if let (Some(ref appr_id), Some(secret)) =
                     (&approval_id, url_signing_secret)
@@ -329,7 +458,7 @@ impl NotificationRouter {
                 let source_kind = notification.source_kind;
                 let facts = notification.facts.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = relay::post_slack_notification(
+                    if let Err(err) = relay_transport::post_slack_notification(
                         &slack_url,
                         &title,
                         &body,
@@ -355,6 +484,125 @@ impl NotificationRouter {
         let tg_chat_id = cfg.telegram_chat_id.trim().to_string();
         if !tg_env.is_empty() && !tg_chat_id.is_empty() {
             if let Some(bot_token) = secrets.get_non_placeholder(tg_env) {
+                // 4a. Structured 1-tap clarification choices when relay is enabled and options exist.
+                if event.kind == EventKind::ClarificationRequested && cfg.relay_enabled {
+                    let options: Vec<String> = event
+                        .payload
+                        .pointer("/clarification/options")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if let (Some(cl_id), true) = (clarification_id.clone(), !options.is_empty()) {
+                        let tg_agent = event
+                            .payload
+                            .pointer("/clarification/agent_name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or(event.agent_id.as_deref())
+                            .unwrap_or("Jarvis")
+                            .to_string();
+                        let tg_question = event
+                            .payload
+                            .pointer("/clarification/question")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&notification.body)
+                            .to_string();
+                        let tg_context = event
+                            .payload
+                            .pointer("/clarification/context")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let recommended_index = event
+                            .payload
+                            .get("recommended_index")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize);
+                        let action_url = notification.action_url;
+                        let source_kind = notification.source_kind;
+                        tokio::spawn(async move {
+                            if let Err(err) = relay_transport::post_telegram_clarification_choices(
+                                &bot_token,
+                                &tg_chat_id,
+                                &tg_agent,
+                                &tg_question,
+                                tg_context.as_deref(),
+                                &options,
+                                recommended_index,
+                                &cl_id,
+                                Some(&action_url),
+                            )
+                            .await
+                            {
+                                warn!(
+                                    source_kind,
+                                    error = %err,
+                                    "Failed to post Telegram clarification choice notification"
+                                );
+                            }
+                        });
+                        return;
+                    }
+                }
+
+                // 4b. Concise browser handoff alert when relay is enabled.
+                if is_browser_handoff_event(event) && cfg.relay_enabled {
+                    let reason = event
+                        .payload
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&notification.body)
+                        .to_string();
+                    let handoff_url = event
+                        .payload
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let agent_name = event
+                        .payload
+                        .get("agent_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(event.agent_id.as_deref())
+                        .map(str::to_string);
+                    let action_url = notification.action_url;
+                    let source_kind = notification.source_kind;
+                    tokio::spawn(async move {
+                        if let Err(err) = relay_transport::post_telegram_browser_handoff_alert(
+                            &bot_token,
+                            &tg_chat_id,
+                            &reason,
+                            handoff_url.as_deref(),
+                            agent_name.as_deref(),
+                            Some(&action_url),
+                        )
+                        .await
+                        {
+                            warn!(
+                                source_kind,
+                                error = %err,
+                                "Failed to post Telegram browser handoff alert"
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                // 4c. Standard Telegram notification (with Approve/Reject callback buttons if applicable).
                 let callback_buttons = if let (Some(ref appr_id), Some(ref secret)) =
                     (&approval_id, &signing_secret)
                 {
@@ -384,7 +632,7 @@ impl NotificationRouter {
                 let source_kind = notification.source_kind;
                 let facts = notification.facts;
                 tokio::spawn(async move {
-                    if let Err(err) = relay::post_telegram_notification(
+                    if let Err(err) = relay_transport::post_telegram_notification(
                         &bot_token,
                         &tg_chat_id,
                         &title,
@@ -406,6 +654,11 @@ impl NotificationRouter {
             }
         }
     }
+}
+
+fn is_browser_handoff_event(event: &BusEvent) -> bool {
+    event.kind == EventKind::BrowserHandoffRequested
+        || (event.kind == EventKind::CustomTopic && event.topic == "browser.handoff_requested")
 }
 
 /// Checks whether notifications should be suppressed based on local `hour` (0..=23),
@@ -435,31 +688,6 @@ pub fn is_suppressed_by_schedule(cfg: &NotificationsConfig, hour: u8, weekday: W
     }
 
     false
-}
-
-/// Constructs a UI deep-link URL such as `{ui_base_url}/?thread={thread_id}&tab={tab}`.
-pub fn build_action_url(
-    ui_base_url: &str,
-    thread_id: Option<&str>,
-    tab: Option<&str>,
-) -> String {
-    let base = ui_base_url.trim().trim_end_matches('/');
-    let thread = thread_id.map(str::trim).filter(|s| !s.is_empty());
-    let tab = tab.map(str::trim).filter(|s| !s.is_empty());
-
-    let mut params: Vec<String> = Vec::new();
-    if let Some(tid) = thread {
-        params.push(format!("thread={tid}"));
-    }
-    if let Some(t) = tab {
-        params.push(format!("tab={t}"));
-    }
-
-    if params.is_empty() {
-        format!("{base}/")
-    } else {
-        format!("{base}/?{}", params.join("&"))
-    }
 }
 
 /// Formats a supported `BusEvent` into a `NotificationMessage` if the corresponding
@@ -553,11 +781,19 @@ pub fn format_notification(
                 facts.push(("Run", rid.to_string()));
             }
 
+            let action_thread = event
+                .payload
+                .pointer("/clarification/parent_thread_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(thread_id);
+
             Some(NotificationMessage {
                 title: format!("Input needed · {display_agent}"),
                 body: truncate_chars(question, MAX_BODY_CHARS),
                 severity: "info",
-                action_url: build_action_url(&cfg.ui_base_url, thread_id, Some("chat")),
+                action_url: build_action_url(&cfg.ui_base_url, action_thread, Some("chat")),
                 source_kind: "clarification_requested",
                 facts,
             })
@@ -777,6 +1013,137 @@ pub fn format_notification(
                 severity: "success",
                 action_url,
                 source_kind: "mission_completed",
+                facts,
+            })
+        }
+        EventKind::TaskReminderDue => {
+            let task_title = event
+                .payload
+                .pointer("/task/title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    event
+                        .payload
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("Task Reminder");
+            let notes = event
+                .payload
+                .pointer("/task/notes")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let summary = match notes {
+                Some(n) => n.to_string(),
+                None => format!("Your task \"{task_title}\" is due."),
+            };
+            let priority = event
+                .payload
+                .pointer("/task/priority")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("medium");
+            let severity = match priority.to_ascii_lowercase().as_str() {
+                "urgent" | "high" => "warning",
+                _ => "info",
+            };
+
+            let mut facts = vec![("Priority", priority.to_ascii_uppercase())];
+            if let Some(due_raw) = event
+                .payload
+                .pointer("/task/due_at")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let due_display = DateTime::parse_from_rfc3339(due_raw)
+                    .map(|dt| {
+                        dt.with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M %Z")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| due_raw.to_string());
+                facts.push(("Due", due_display));
+            }
+            if let Some(project) = event
+                .payload
+                .pointer("/task/project")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                facts.push(("Project", project.to_string()));
+            }
+
+            let source_thread = thread_id.or_else(|| {
+                event
+                    .payload
+                    .pointer("/task/source_thread_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+
+            Some(NotificationMessage {
+                title: format!("Task Reminder: {task_title}"),
+                body: truncate_chars(&summary, MAX_BODY_CHARS),
+                severity,
+                action_url: build_action_url(&cfg.ui_base_url, source_thread, Some("today")),
+                source_kind: "task_reminder_due",
+                facts,
+            })
+        }
+        EventKind::BrowserHandoffRequested
+        | EventKind::CustomTopic
+            if is_browser_handoff_event(event) =>
+        {
+            if !cfg.notify_on_auth_required {
+                return None;
+            }
+            let display_agent = event
+                .payload
+                .get("agent_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(agent_label);
+            let reason = event
+                .payload
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Browser automation paused and requires your input.");
+            let handoff_url = event
+                .payload
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut facts = vec![("Agent", display_agent.to_string())];
+            if let Some(u) = handoff_url {
+                facts.push(("URL", u.to_string()));
+            }
+            if let Some(tid) = thread_id {
+                facts.push(("Thread", tid.to_string()));
+            }
+            if let Some(rid) = run_id {
+                facts.push(("Run", rid.to_string()));
+            }
+
+            Some(NotificationMessage {
+                title: format!("Browser input needed · {display_agent}"),
+                body: truncate_chars(reason, MAX_BODY_CHARS),
+                severity: "warning",
+                action_url: build_action_url(&cfg.ui_base_url, thread_id, Some("browser")),
+                source_kind: "browser_handoff_requested",
                 facts,
             })
         }
@@ -1096,5 +1463,114 @@ mod tests {
             }),
         );
         assert!(format_notification(&with_completion, &running_evt).is_none());
+    }
+
+    #[test]
+    fn format_notification_handles_task_reminder_and_browser_handoff() {
+        let cfg = NotificationsConfig {
+            ui_base_url: "http://127.0.0.1:5173".to_string(),
+            ..NotificationsConfig::default()
+        };
+
+        // 1. TaskReminderDue (urgent -> warning, tab=today, facts include Priority & Project)
+        let reminder_evt = BusEvent::new(
+            "task.task-9.reminder",
+            EventKind::TaskReminderDue,
+            None,
+            Some("t-9".to_string()),
+            None,
+            CorrelationContext::root(),
+            json!({
+                "task": {
+                    "id": "task-9",
+                    "title": "Submit quarterly report",
+                    "notes": "Include Q4 metrics summary.",
+                    "priority": "urgent",
+                    "project": "Finance",
+                    "notify_teams": true
+                },
+                "message": "Reminder: Submit quarterly report"
+            }),
+        );
+        let rem_msg = format_notification(&cfg, &reminder_evt).expect("reminder notification");
+        assert_eq!(rem_msg.source_kind, "task_reminder_due");
+        assert_eq!(rem_msg.severity, "warning");
+        assert_eq!(rem_msg.title, "Task Reminder: Submit quarterly report");
+        assert_eq!(rem_msg.body, "Include Q4 metrics summary.");
+        assert_eq!(
+            rem_msg.action_url,
+            "http://127.0.0.1:5173/?thread=t-9&tab=today"
+        );
+        assert!(rem_msg
+            .facts
+            .iter()
+            .any(|(k, v)| *k == "Priority" && v == "URGENT"));
+        assert!(rem_msg
+            .facts
+            .iter()
+            .any(|(k, v)| *k == "Project" && v == "Finance"));
+
+        // 2. BrowserHandoffRequested (typed EventKind + tab=browser + toggleable via notify_on_auth_required)
+        let handoff_evt = BusEvent::new(
+            "browser.handoff_requested",
+            EventKind::BrowserHandoffRequested,
+            Some("timesheet".to_string()),
+            Some("t-10".to_string()),
+            Some("r-10".to_string()),
+            CorrelationContext::root(),
+            json!({
+                "reason": "Complete SSO MFA prompt",
+                "url": "https://login.example.com/mfa",
+                "agent_name": "Timesheet Assistant"
+            }),
+        );
+        let handoff_msg =
+            format_notification(&cfg, &handoff_evt).expect("browser handoff notification");
+        assert_eq!(handoff_msg.source_kind, "browser_handoff_requested");
+        assert_eq!(handoff_msg.severity, "warning");
+        assert_eq!(handoff_msg.title, "Browser input needed · Timesheet Assistant");
+        assert_eq!(handoff_msg.body, "Complete SSO MFA prompt");
+        assert_eq!(
+            handoff_msg.action_url,
+            "http://127.0.0.1:5173/?thread=t-10&tab=browser"
+        );
+        assert!(handoff_msg
+            .facts
+            .iter()
+            .any(|(k, v)| *k == "URL" && v == "https://login.example.com/mfa"));
+
+        // Legacy CustomTopic with topic="browser.handoff_requested" also formats cleanly
+        let legacy_handoff = BusEvent::new(
+            "browser.handoff_requested",
+            EventKind::CustomTopic,
+            Some("jarvis".to_string()),
+            Some("t-11".to_string()),
+            None,
+            CorrelationContext::root(),
+            json!({ "reason": "Solve CAPTCHA" }),
+        );
+        let legacy_msg =
+            format_notification(&cfg, &legacy_handoff).expect("legacy handoff notification");
+        assert_eq!(legacy_msg.source_kind, "browser_handoff_requested");
+
+        // Respects notify_on_auth_required toggle
+        let mut muted = cfg.clone();
+        muted.notify_on_auth_required = false;
+        assert!(format_notification(&muted, &handoff_evt).is_none());
+    }
+
+    #[test]
+    fn seen_event_ids_deduplicates_and_stays_bounded() {
+        let mut seen = SeenEventIds::default();
+        assert!(seen.record("evt-1"));
+        assert!(!seen.record("evt-1"));
+        assert!(seen.record("evt-2"));
+
+        for i in 0..(SEEN_EVENT_CACHE_CAPACITY + 20) {
+            seen.record(&format!("bulk-{i}"));
+        }
+        assert!(seen.set.len() <= SEEN_EVENT_CACHE_CAPACITY);
+        // Evicted earliest ID can be recorded again without leaking memory
+        assert!(seen.record("evt-1"));
     }
 }

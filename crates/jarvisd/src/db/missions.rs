@@ -91,8 +91,7 @@ impl Database {
         let started_at = matches!(input.status, MissionStatus::Running).then_some(now_str.clone());
         let resumed_at = started_at.clone();
 
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "INSERT INTO missions (
                     id, title, goal, mode, status, source, source_ref, idempotency_key,
@@ -144,39 +143,42 @@ impl Database {
                     params![id, sid],
                 );
             }
-        }
+            Ok(())
+        })?;
 
         self.get_mission(&id)?
             .ok_or_else(|| anyhow::anyhow!("created mission `{id}` disappeared"))
     }
 
     pub fn get_mission(&self, mission_id: &str) -> Result<Option<MissionRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(MISSION_SELECT_BY_ID)?;
-        let maybe = stmt
-            .query_row(params![mission_id], row_to_mission)
-            .optional()?;
-        drop(stmt);
-        let Some(mut rec) = maybe else {
-            return Ok(None);
-        };
-        hydrate_mission_counts(&conn, &mut rec)?;
-        Ok(Some(rec))
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(MISSION_SELECT_BY_ID)?;
+            let maybe = stmt
+                .query_row(params![mission_id], row_to_mission)
+                .optional()?;
+            drop(stmt);
+            let Some(mut rec) = maybe else {
+                return Ok(None);
+            };
+            hydrate_mission_counts(conn, &mut rec)?;
+            Ok(Some(rec))
+        })
     }
 
     pub fn find_mission_by_idempotency_key(
         &self,
         idempotency_key: &str,
     ) -> Result<Option<MissionRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM missions WHERE idempotency_key = ?1",
-                params![idempotency_key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        drop(conn);
+        let id: Option<String> = self.with_reader(|conn| {
+            let id = conn
+                .query_row(
+                    "SELECT id FROM missions WHERE idempotency_key = ?1",
+                    params![idempotency_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(id)
+        })?;
         match id {
             Some(mid) => self.get_mission(&mid),
             None => Ok(None),
@@ -185,15 +187,16 @@ impl Database {
 
     #[allow(dead_code)]
     pub fn get_mission_by_swarm_id(&self, swarm_id: &str) -> Result<Option<MissionRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM missions WHERE swarm_id = ?1",
-                params![swarm_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        drop(conn);
+        let id: Option<String> = self.with_reader(|conn| {
+            let id = conn
+                .query_row(
+                    "SELECT id FROM missions WHERE swarm_id = ?1",
+                    params![swarm_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(id)
+        })?;
         match id {
             Some(mid) => self.get_mission(&mid),
             None => Ok(None),
@@ -201,63 +204,64 @@ impl Database {
     }
 
     pub fn list_missions(&self, filter: &MissionListFilter) -> Result<Vec<MissionRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(MISSION_SELECT_ALL)?;
-        let rows = stmt.query_map([], row_to_mission)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let rec = r?;
-            if let Some(st) = filter.status {
-                if rec.status != st {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(MISSION_SELECT_ALL)?;
+            let rows = stmt.query_map([], row_to_mission)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let rec = r?;
+                if let Some(st) = filter.status {
+                    if rec.status != st {
+                        continue;
+                    }
+                } else if !filter.include_terminal && rec.status.is_terminal() {
                     continue;
                 }
-            } else if !filter.include_terminal && rec.status.is_terminal() {
-                continue;
-            }
-            if let Some(mode) = filter.mode {
-                if rec.mode != mode {
-                    continue;
+                if let Some(mode) = filter.mode {
+                    if rec.mode != mode {
+                        continue;
+                    }
                 }
-            }
-            if let Some(ref owner) = filter.owner_agent_id {
-                if !rec.owner_agent_id.eq_ignore_ascii_case(owner.trim()) {
-                    continue;
+                if let Some(ref owner) = filter.owner_agent_id {
+                    if !rec.owner_agent_id.eq_ignore_ascii_case(owner.trim()) {
+                        continue;
+                    }
                 }
-            }
-            if let Some(src) = filter.source {
-                if rec.source != src {
-                    continue;
+                if let Some(src) = filter.source {
+                    if rec.source != src {
+                        continue;
+                    }
                 }
+                out.push(rec);
             }
-            out.push(rec);
-        }
-        drop(stmt);
+            drop(stmt);
 
-        // Sort active/paused missions first, then by updated_at DESC
-        out.sort_by(|a, b| {
-            let rank = |s: MissionStatus| -> u8 {
-                if s.is_active() {
-                    0
-                } else if s.is_paused() {
-                    1
-                } else {
-                    2
-                }
-            };
-            rank(a.status)
-                .cmp(&rank(b.status))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
+            // Sort active/paused missions first, then by updated_at DESC
+            out.sort_by(|a, b| {
+                let rank = |s: MissionStatus| -> u8 {
+                    if s.is_active() {
+                        0
+                    } else if s.is_paused() {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                rank(a.status)
+                    .cmp(&rank(b.status))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
 
-        if let Some(limit) = filter.limit {
-            out.truncate(limit.clamp(1, 500));
-        }
+            if let Some(limit) = filter.limit {
+                out.truncate(limit.clamp(1, 500));
+            }
 
-        for rec in &mut out {
-            hydrate_mission_counts(&conn, rec)?;
-        }
+            for rec in &mut out {
+                hydrate_mission_counts(conn, rec)?;
+            }
 
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn list_active_missions(&self, limit: usize) -> Result<Vec<MissionRecord>> {
@@ -269,24 +273,25 @@ impl Database {
     }
 
     pub fn count_active_missions_by_agent(&self) -> Result<HashMap<String, usize>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT owner_agent_id, COUNT(*)
-             FROM missions
-             WHERE status NOT IN ('completed', 'failed', 'canceled')
-             GROUP BY owner_agent_id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let agent_id: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            Ok((agent_id, count.max(0) as usize))
-        })?;
-        let mut map = HashMap::new();
-        for r in rows {
-            let (k, v) = r?;
-            map.insert(k, v);
-        }
-        Ok(map)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT owner_agent_id, COUNT(*)
+                 FROM missions
+                 WHERE status NOT IN ('completed', 'failed', 'canceled')
+                 GROUP BY owner_agent_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let agent_id: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                Ok((agent_id, count.max(0) as usize))
+            })?;
+            let mut map = HashMap::new();
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+            Ok(map)
+        })
     }
 
     pub fn update_mission_fields(
@@ -340,8 +345,7 @@ impl Database {
 
         let now_str = Utc::now().to_rfc3339();
         let budget_json = serde_json::to_string(&cur.budget)?;
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "UPDATE missions
                  SET title = ?1,
@@ -369,7 +373,8 @@ impl Database {
                     mission_id,
                 ],
             )?;
-        }
+            Ok(())
+        })?;
         self.get_mission(mission_id)
     }
 
@@ -389,8 +394,7 @@ impl Database {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
 
-        let prev_status = {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let prev_status = self.with_writer(|conn| {
             let row: Option<(String, i64, Option<String>, Option<String>)> = conn
                 .query_row(
                     "SELECT status, elapsed_active_ms, resumed_at, started_at
@@ -483,8 +487,8 @@ impl Database {
             if changed == 0 {
                 anyhow::bail!("concurrent status change detected for mission `{mission_id}`");
             }
-            current
-        };
+            Ok(current)
+        })?;
 
         let updated = self
             .get_mission(mission_id)?
@@ -496,30 +500,31 @@ impl Database {
     pub fn checkpoint_mission_active_ms(&self, mission_id: &str) -> Result<u64> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let row: Option<(String, i64, Option<String>)> = conn
-            .query_row(
-                "SELECT status, elapsed_active_ms, resumed_at FROM missions WHERE id = ?1",
-                params![mission_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((status_str, elapsed_ms, resumed_at_str)) = row else {
-            return Ok(0);
-        };
-        if status_str != "running" {
-            return Ok(elapsed_ms.max(0) as u64);
-        }
-        let delta = resumed_at_str
-            .as_deref()
-            .map(|s| (now - parse_dt(s)).num_milliseconds().max(0))
-            .unwrap_or(0);
-        let next_elapsed = elapsed_ms.saturating_add(delta);
-        conn.execute(
-            "UPDATE missions SET elapsed_active_ms = ?1, resumed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
-            params![next_elapsed, now_str, mission_id],
-        )?;
-        Ok(next_elapsed.max(0) as u64)
+        self.with_writer(|conn| {
+            let row: Option<(String, i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT status, elapsed_active_ms, resumed_at FROM missions WHERE id = ?1",
+                    params![mission_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((status_str, elapsed_ms, resumed_at_str)) = row else {
+                return Ok(0);
+            };
+            if status_str != "running" {
+                return Ok(elapsed_ms.max(0) as u64);
+            }
+            let delta = resumed_at_str
+                .as_deref()
+                .map(|s| (now - parse_dt(s)).num_milliseconds().max(0))
+                .unwrap_or(0);
+            let next_elapsed = elapsed_ms.saturating_add(delta);
+            conn.execute(
+                "UPDATE missions SET elapsed_active_ms = ?1, resumed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
+                params![next_elapsed, now_str, mission_id],
+            )?;
+            Ok(next_elapsed.max(0) as u64)
+        })
     }
 
     pub fn update_mission_usage_snapshot(
@@ -529,126 +534,129 @@ impl Database {
     ) -> Result<()> {
         let usage_json = serde_json::to_string(usage)?;
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE missions SET usage_json = ?1, elapsed_active_ms = ?2, updated_at = ?3 WHERE id = ?4",
-            params![usage_json, usage.elapsed_active_ms as i64, now_str, mission_id],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE missions SET usage_json = ?1, elapsed_active_ms = ?2, updated_at = ?3 WHERE id = ?4",
+                params![usage_json, usage.elapsed_active_ms as i64, now_str, mission_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Recomputes authoritative `MissionUsageSnapshot` directly from `usage_records`, `runs`,
     /// `mission_steps`, and `missions.elapsed_active_ms`, persisting the materialized JSON snapshot.
     pub fn recompute_mission_usage(&self, mission_id: &str) -> Result<MissionUsageSnapshot> {
         let now = Utc::now();
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
+            let (elapsed_base, resumed_at_str, status_str): (i64, Option<String>, String) = conn
+                .query_row(
+                    "SELECT elapsed_active_ms, resumed_at, status FROM missions WHERE id = ?1",
+                    params![mission_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .unwrap_or((0, None, "queued".to_string()));
 
-        let (elapsed_base, resumed_at_str, status_str): (i64, Option<String>, String) = conn
-            .query_row(
-                "SELECT elapsed_active_ms, resumed_at, status FROM missions WHERE id = ?1",
-                params![mission_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .unwrap_or((0, None, "queued".to_string()));
-
-        let mut elapsed_active_ms = elapsed_base.max(0) as u64;
-        if status_str == "running" {
-            if let Some(ref r_str) = resumed_at_str {
-                let delta = (now - parse_dt(r_str)).num_milliseconds().max(0) as u64;
-                elapsed_active_ms = elapsed_active_ms.saturating_add(delta);
-            }
-        }
-
-        let mut snap = MissionUsageSnapshot {
-            elapsed_active_ms,
-            ..Default::default()
-        };
-
-        let mut stmt = conn.prepare(
-            "SELECT u.input_tokens, u.output_tokens, u.cache_read_tokens, u.reasoning_tokens,
-                    u.premium_cost, u.nano_aiu, u.ai_credits_status
-             FROM usage_records u
-             INNER JOIN runs r ON r.id = u.run_id
-             WHERE r.mission_id = ?1",
-        )?;
-        let mut rows = stmt.query(params![mission_id])?;
-        let mut premium_sum = 0.0f64;
-        let mut has_premium = false;
-        let mut credits_sum = 0.0f64;
-        let mut has_credits = false;
-
-        while let Some(row) = rows.next()? {
-            snap.calls = snap.calls.saturating_add(1);
-            let inp = row.get::<_, i64>(0)?.max(0) as u64;
-            let outp = row.get::<_, i64>(1)?.max(0) as u64;
-            let cache_r = row.get::<_, i64>(2)?.max(0) as u64;
-            let reason = row.get::<_, i64>(3)?.max(0) as u64;
-            let prem: Option<f64> = row.get(4)?;
-            let nano: Option<f64> = row.get(5)?;
-            let status: Option<String> = row.get(6)?;
-
-            snap.input_tokens = snap.input_tokens.saturating_add(inp);
-            snap.output_tokens = snap.output_tokens.saturating_add(outp);
-            snap.cache_read_tokens = snap.cache_read_tokens.saturating_add(cache_r);
-            snap.reasoning_tokens = snap.reasoning_tokens.saturating_add(reason);
-
-            if let Some(p) = prem.filter(|v| v.is_finite() && *v >= 0.0) {
-                premium_sum += p;
-                has_premium = true;
-            }
-            if !matches!(status.as_deref(), Some("unavailable")) {
-                if let Some(n) = nano.filter(|v| v.is_finite() && *v >= 0.0) {
-                    credits_sum += n / 1_000_000_000.0;
-                    has_credits = true;
+            let mut elapsed_active_ms = elapsed_base.max(0) as u64;
+            if status_str == "running" {
+                if let Some(ref r_str) = resumed_at_str {
+                    let delta = (now - parse_dt(r_str)).num_milliseconds().max(0) as u64;
+                    elapsed_active_ms = elapsed_active_ms.saturating_add(delta);
                 }
             }
-        }
-        drop(rows);
-        drop(stmt);
 
-        snap.total_tokens = snap.input_tokens.saturating_add(snap.output_tokens);
-        snap.premium_requests = has_premium.then_some(premium_sum);
-        snap.ai_credits = has_credits.then_some(credits_sum);
+            let mut snap = MissionUsageSnapshot {
+                elapsed_active_ms,
+                ..Default::default()
+            };
 
-        let step_tools: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(tool_calls_count), 0) FROM mission_steps WHERE mission_id = ?1",
-            params![mission_id],
-            |r| r.get(0),
-        )?;
-        let run_steps: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(steps_taken), 0) FROM runs WHERE mission_id = ?1",
-            params![mission_id],
-            |r| r.get(0),
-        )?;
-        snap.tool_calls = step_tools.max(run_steps).max(0) as u32;
+            let mut stmt = conn.prepare(
+                "SELECT u.input_tokens, u.output_tokens, u.cache_read_tokens, u.reasoning_tokens,
+                        u.premium_cost, u.nano_aiu, u.ai_credits_status
+                 FROM usage_records u
+                 INNER JOIN runs r ON r.id = u.run_id
+                 WHERE r.mission_id = ?1",
+            )?;
+            let mut rows = stmt.query(params![mission_id])?;
+            let mut premium_sum = 0.0f64;
+            let mut has_premium = false;
+            let mut credits_sum = 0.0f64;
+            let mut has_credits = false;
 
-        let active_workers: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM mission_steps WHERE mission_id = ?1 AND step_kind = 'worker' AND status = 'running'",
-            params![mission_id],
-            |r| r.get(0),
-        )?;
-        let total_workers: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM mission_steps WHERE mission_id = ?1 AND step_kind = 'worker'",
-            params![mission_id],
-            |r| r.get(0),
-        )?;
-        snap.active_workers = active_workers.max(0) as u32;
-        snap.total_workers_spawned = total_workers.max(0) as u32;
+            while let Some(row) = rows.next()? {
+                snap.calls = snap.calls.saturating_add(1);
+                let inp = row.get::<_, i64>(0)?.max(0) as u64;
+                let outp = row.get::<_, i64>(1)?.max(0) as u64;
+                let cache_r = row.get::<_, i64>(2)?.max(0) as u64;
+                let reason = row.get::<_, i64>(3)?.max(0) as u64;
+                let prem: Option<f64> = row.get(4)?;
+                let nano: Option<f64> = row.get(5)?;
+                let status: Option<String> = row.get(6)?;
 
-        let usage_json = serde_json::to_string(&snap)?;
-        let _ = conn.execute(
-            "UPDATE missions SET usage_json = ?1 WHERE id = ?2",
-            params![usage_json, mission_id],
-        );
+                snap.input_tokens = snap.input_tokens.saturating_add(inp);
+                snap.output_tokens = snap.output_tokens.saturating_add(outp);
+                snap.cache_read_tokens = snap.cache_read_tokens.saturating_add(cache_r);
+                snap.reasoning_tokens = snap.reasoning_tokens.saturating_add(reason);
 
-        Ok(snap)
+                if let Some(p) = prem.filter(|v| v.is_finite() && *v >= 0.0) {
+                    premium_sum += p;
+                    has_premium = true;
+                }
+                if !matches!(status.as_deref(), Some("unavailable")) {
+                    if let Some(n) = nano.filter(|v| v.is_finite() && *v >= 0.0) {
+                        credits_sum += n / 1_000_000_000.0;
+                        has_credits = true;
+                    }
+                }
+            }
+            drop(rows);
+            drop(stmt);
+
+            snap.total_tokens = snap.input_tokens.saturating_add(snap.output_tokens);
+            snap.premium_requests = has_premium.then_some(premium_sum);
+            snap.ai_credits = has_credits.then_some(credits_sum);
+
+            let step_tools: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(tool_calls_count), 0) FROM mission_steps WHERE mission_id = ?1",
+                params![mission_id],
+                |r| r.get(0),
+            )?;
+            let run_steps: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(steps_taken), 0) FROM runs WHERE mission_id = ?1",
+                params![mission_id],
+                |r| r.get(0),
+            )?;
+            snap.tool_calls = step_tools.max(run_steps).max(0) as u32;
+
+            let active_workers: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mission_steps WHERE mission_id = ?1 AND step_kind = 'worker' AND status = 'running'",
+                params![mission_id],
+                |r| r.get(0),
+            )?;
+            let total_workers: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mission_steps WHERE mission_id = ?1 AND step_kind = 'worker'",
+                params![mission_id],
+                |r| r.get(0),
+            )?;
+            snap.active_workers = active_workers.max(0) as u32;
+            snap.total_workers_spawned = total_workers.max(0) as u32;
+
+            let usage_json = serde_json::to_string(&snap)?;
+            let _ = conn.execute(
+                "UPDATE missions SET usage_json = ?1 WHERE id = ?2",
+                params![usage_json, mission_id],
+            );
+
+            Ok(snap)
+        })
     }
 
     pub fn delete_mission(&self, mission_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let affected = conn.execute("DELETE FROM missions WHERE id = ?1", params![mission_id])?;
-        Ok(affected > 0)
+        self.with_writer(|conn| {
+            let affected =
+                conn.execute("DELETE FROM missions WHERE id = ?1", params![mission_id])?;
+            Ok(affected > 0)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -659,9 +667,9 @@ impl Database {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let id = Uuid::new_v4().to_string();
-        let started_at = matches!(input.status, MissionStepStatus::Running).then_some(now_str.clone());
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let started_at =
+            matches!(input.status, MissionStepStatus::Running).then_some(now_str.clone());
+        self.with_writer(|conn| {
             let next_index = if input.step_index > 0 {
                 input.step_index
             } else {
@@ -696,36 +704,39 @@ impl Database {
                     now_str,
                 ],
             )?;
-        }
+            Ok(())
+        })?;
         self.get_mission_step(&id)?
             .ok_or_else(|| anyhow::anyhow!("created mission_step `{id}` disappeared"))
     }
 
     pub fn get_mission_step(&self, step_id: &str) -> Result<Option<MissionStepRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(MISSION_STEP_SELECT_BY_ID)?;
-        let res = stmt
-            .query_row(params![step_id], row_to_mission_step)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(MISSION_STEP_SELECT_BY_ID)?;
+            let res = stmt
+                .query_row(params![step_id], row_to_mission_step)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn list_mission_steps(&self, mission_id: &str) -> Result<Vec<MissionStepRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, mission_id, step_index, step_kind, title, agent_id, archetype,
-                    roster_name, status, thread_id, run_id, swarm_worker_id, model,
-                    tool_calls_count, summary, error, started_at, finished_at, created_at, updated_at
-             FROM mission_steps
-             WHERE mission_id = ?1
-             ORDER BY step_index ASC, created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![mission_id], row_to_mission_step)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, mission_id, step_index, step_kind, title, agent_id, archetype,
+                        roster_name, status, thread_id, run_id, swarm_worker_id, model,
+                        tool_calls_count, summary, error, started_at, finished_at, created_at, updated_at
+                 FROM mission_steps
+                 WHERE mission_id = ?1
+                 ORDER BY step_index ASC, created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![mission_id], row_to_mission_step)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -758,8 +769,7 @@ impl Database {
             current.finished_at.map(|d| d.to_rfc3339())
         };
 
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "UPDATE mission_steps
                  SET status = ?1,
@@ -783,7 +793,8 @@ impl Database {
                     step_id,
                 ],
             )?;
-        }
+            Ok(())
+        })?;
         self.get_mission_step(step_id)
     }
 
@@ -808,8 +819,7 @@ impl Database {
         let metadata_json =
             serde_json::to_string(&req.metadata).unwrap_or_else(|_| "{}".to_string());
 
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "INSERT INTO mission_deliverables (
                     id, mission_id, step_id, run_id, thread_id, agent_id, kind, title,
@@ -841,60 +851,63 @@ impl Database {
                 "UPDATE missions SET updated_at = ?1 WHERE id = ?2",
                 params![now_str, mission_id],
             );
-        }
+            Ok(())
+        })?;
 
         self.get_mission_deliverable(&id)?
             .ok_or_else(|| anyhow::anyhow!("created deliverable `{id}` disappeared"))
     }
 
     pub fn get_mission_deliverable(&self, id: &str) -> Result<Option<MissionDeliverable>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(DELIVERABLE_SELECT_BY_ID)?;
-        let res = stmt
-            .query_row(params![id], row_to_deliverable)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(DELIVERABLE_SELECT_BY_ID)?;
+            let res = stmt
+                .query_row(params![id], row_to_deliverable)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn list_mission_deliverables(
         &self,
         filter: &DeliverableListFilter,
     ) -> Result<Vec<MissionDeliverable>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, mission_id, step_id, run_id, thread_id, agent_id, kind, title,
-                    summary, content, file_path, uri, mime_type, size_bytes, checksum_sha256,
-                    status, metadata_json, created_at, updated_at
-             FROM mission_deliverables
-             ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([], row_to_deliverable)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let item = r?;
-            if let Some(ref mid) = filter.mission_id {
-                if item.mission_id != *mid {
-                    continue;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, mission_id, step_id, run_id, thread_id, agent_id, kind, title,
+                        summary, content, file_path, uri, mime_type, size_bytes, checksum_sha256,
+                        status, metadata_json, created_at, updated_at
+                 FROM mission_deliverables
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_deliverable)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let item = r?;
+                if let Some(ref mid) = filter.mission_id {
+                    if item.mission_id != *mid {
+                        continue;
+                    }
+                }
+                if let Some(k) = filter.kind {
+                    if item.kind != k {
+                        continue;
+                    }
+                }
+                if let Some(st) = filter.status {
+                    if item.status != st {
+                        continue;
+                    }
+                }
+                out.push(item);
+                if let Some(limit) = filter.limit {
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
-            if let Some(k) = filter.kind {
-                if item.kind != k {
-                    continue;
-                }
-            }
-            if let Some(st) = filter.status {
-                if item.status != st {
-                    continue;
-                }
-            }
-            out.push(item);
-            if let Some(limit) = filter.limit {
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn list_recent_deliverables(&self, limit: usize) -> Result<Vec<MissionDeliverable>> {
@@ -929,8 +942,7 @@ impl Database {
             cur.status = st;
         }
         let now_str = Utc::now().to_rfc3339();
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "UPDATE mission_deliverables
                  SET title = ?1, summary = ?2, content = ?3, size_bytes = ?4, status = ?5, updated_at = ?6
@@ -945,17 +957,19 @@ impl Database {
                     deliverable_id,
                 ],
             )?;
-        }
+            Ok(())
+        })?;
         self.get_mission_deliverable(deliverable_id)
     }
 
     pub fn delete_mission_deliverable(&self, deliverable_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let affected = conn.execute(
-            "DELETE FROM mission_deliverables WHERE id = ?1",
-            params![deliverable_id],
-        )?;
-        Ok(affected > 0)
+        self.with_writer(|conn| {
+            let affected = conn.execute(
+                "DELETE FROM mission_deliverables WHERE id = ?1",
+                params![deliverable_id],
+            )?;
+            Ok(affected > 0)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -978,35 +992,37 @@ impl Database {
         let now = Utc::now();
         let id = Uuid::new_v4().to_string();
         let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-        let mut conn = self.conn.lock().expect("db mutex poisoned");
-        let tx = conn.transaction()?;
-        let next_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM mission_events WHERE mission_id = ?1",
-            params![mission_id],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO mission_events (
-                id, mission_id, seq, kind, actor, from_status, to_status,
-                run_id, step_id, summary, payload_json, created_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                id,
-                mission_id,
-                next_seq,
-                kind,
-                actor,
-                from_status.map(|s| s.as_str().to_string()),
-                to_status.map(|s| s.as_str().to_string()),
-                run_id,
-                step_id,
-                summary,
-                payload_json,
-                now.to_rfc3339(),
-            ],
-        )?;
-        tx.commit()?;
+        let next_seq = self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM mission_events WHERE mission_id = ?1",
+                params![mission_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO mission_events (
+                    id, mission_id, seq, kind, actor, from_status, to_status,
+                    run_id, step_id, summary, payload_json, created_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    id,
+                    mission_id,
+                    next_seq,
+                    kind,
+                    actor,
+                    from_status.map(|s| s.as_str().to_string()),
+                    to_status.map(|s| s.as_str().to_string()),
+                    run_id,
+                    step_id,
+                    summary,
+                    payload_json,
+                    now.to_rfc3339(),
+                ],
+            )?;
+            tx.commit()?;
+            Ok(next_seq)
+        })?;
         Ok(MissionEventRecord {
             id,
             mission_id: mission_id.to_string(),
@@ -1030,36 +1046,38 @@ impl Database {
         limit: usize,
     ) -> Result<Vec<MissionEventRecord>> {
         let capped = limit.clamp(1, 500) as i64;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut out = Vec::new();
-        if let Some(since) = since_seq {
-            let mut stmt = conn.prepare(
-                "SELECT id, mission_id, seq, kind, actor, from_status, to_status,
-                        run_id, step_id, summary, payload_json, created_at
-                 FROM mission_events
-                 WHERE mission_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![mission_id, since, capped], row_to_mission_event)?;
-            for r in rows {
-                out.push(r?);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(since) = since_seq {
+                let mut stmt = conn.prepare(
+                    "SELECT id, mission_id, seq, kind, actor, from_status, to_status,
+                            run_id, step_id, summary, payload_json, created_at
+                     FROM mission_events
+                     WHERE mission_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC
+                     LIMIT ?3",
+                )?;
+                let rows =
+                    stmt.query_map(params![mission_id, since, capped], row_to_mission_event)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, mission_id, seq, kind, actor, from_status, to_status,
+                            run_id, step_id, summary, payload_json, created_at
+                     FROM mission_events
+                     WHERE mission_id = ?1
+                     ORDER BY seq ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![mission_id, capped], row_to_mission_event)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, mission_id, seq, kind, actor, from_status, to_status,
-                        run_id, step_id, summary, payload_json, created_at
-                 FROM mission_events
-                 WHERE mission_id = ?1
-                 ORDER BY seq ASC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![mission_id, capped], row_to_mission_event)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1068,27 +1086,28 @@ impl Database {
 
     pub fn get_idempotency_record(&self, key: &str) -> Result<Option<IdempotencyRecord>> {
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT key, scope, resource_type, resource_id, request_hash, response_json, created_at, expires_at
-             FROM idempotency_records
-             WHERE key = ?1 AND expires_at > ?2",
-        )?;
-        let res = stmt
-            .query_row(params![key, now_str], |row| {
-                Ok(IdempotencyRecord {
-                    key: row.get(0)?,
-                    scope: row.get(1)?,
-                    resource_type: row.get(2)?,
-                    resource_id: row.get(3)?,
-                    request_hash: row.get(4)?,
-                    response_json: row.get(5)?,
-                    created_at: parse_dt(&row.get::<_, String>(6)?),
-                    expires_at: parse_dt(&row.get::<_, String>(7)?),
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key, scope, resource_type, resource_id, request_hash, response_json, created_at, expires_at
+                 FROM idempotency_records
+                 WHERE key = ?1 AND expires_at > ?2",
+            )?;
+            let res = stmt
+                .query_row(params![key, now_str], |row| {
+                    Ok(IdempotencyRecord {
+                        key: row.get(0)?,
+                        scope: row.get(1)?,
+                        resource_type: row.get(2)?,
+                        resource_id: row.get(3)?,
+                        request_hash: row.get(4)?,
+                        response_json: row.get(5)?,
+                        created_at: parse_dt(&row.get::<_, String>(6)?),
+                        expires_at: parse_dt(&row.get::<_, String>(7)?),
+                    })
                 })
-            })
-            .optional()?;
-        Ok(res)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1104,39 +1123,41 @@ impl Database {
     ) -> Result<()> {
         let now = Utc::now();
         let expires = now + ChronoDuration::seconds(ttl_secs.max(60) as i64);
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO idempotency_records (
-                key, scope, resource_type, resource_id, request_hash, response_json, created_at, expires_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(key) DO UPDATE SET
-                resource_id = excluded.resource_id,
-                request_hash = COALESCE(excluded.request_hash, idempotency_records.request_hash),
-                response_json = COALESCE(excluded.response_json, idempotency_records.response_json),
-                expires_at = excluded.expires_at",
-            params![
-                key,
-                scope,
-                resource_type,
-                resource_id,
-                request_hash,
-                response_json,
-                now.to_rfc3339(),
-                expires.to_rfc3339(),
-            ],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO idempotency_records (
+                    key, scope, resource_type, resource_id, request_hash, response_json, created_at, expires_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(key) DO UPDATE SET
+                    resource_id = excluded.resource_id,
+                    request_hash = COALESCE(excluded.request_hash, idempotency_records.request_hash),
+                    response_json = COALESCE(excluded.response_json, idempotency_records.response_json),
+                    expires_at = excluded.expires_at",
+                params![
+                    key,
+                    scope,
+                    resource_type,
+                    resource_id,
+                    request_hash,
+                    response_json,
+                    now.to_rfc3339(),
+                    expires.to_rfc3339(),
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn prune_expired_idempotency_records(&self) -> Result<usize> {
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let deleted = conn.execute(
-            "DELETE FROM idempotency_records WHERE expires_at <= ?1",
-            params![now_str],
-        )?;
-        Ok(deleted)
+        self.with_writer(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM idempotency_records WHERE expires_at <= ?1",
+                params![now_str],
+            )?;
+            Ok(deleted)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1148,8 +1169,7 @@ impl Database {
         let now_str = now.to_rfc3339();
         let mut report = MissionRecoveryReport::default();
 
-        let swept_mission_ids: Vec<String> = {
-            let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let swept_mission_ids: Vec<String> = self.with_writer(|conn| {
             let tx = conn.transaction()?;
 
             report.recovered_runs = tx.execute(
@@ -1215,8 +1235,7 @@ impl Database {
                         elapsed_ms = elapsed_ms.saturating_add(delta);
                     }
                 }
-                let pause_reason =
-                    format!("Daemon restarted while mission was {prev_status}");
+                let pause_reason = format!("Daemon restarted while mission was {prev_status}");
                 tx.execute(
                     "UPDATE missions
                      SET status = 'interrupted',
@@ -1276,8 +1295,8 @@ impl Database {
             }
 
             tx.commit()?;
-            ids
-        };
+            Ok(ids)
+        })?;
 
         for mid in swept_mission_ids {
             if let Ok(Some(m)) = self.get_mission(&mid) {

@@ -217,6 +217,8 @@ use tokio::sync::{mpsc, watch};
                 draft: false,
                 last_dry_run_at: None,
                 last_dry_run_passed: None,
+                personality: None,
+                voice: None,
             },
             instructions: format!("Instructions for {id}"),
             source_path: dir.join(format!("{id}/AGENT.md")),
@@ -294,6 +296,8 @@ use tokio::sync::{mpsc, watch};
                 draft: false,
                 last_dry_run_at: None,
                 last_dry_run_passed: None,
+                personality: None,
+                voice: None,
             },
             instructions: "Remind the user to brush teeth.".to_string(),
             source_path: reminder_dir.join("AGENT.md"),
@@ -462,6 +466,8 @@ use tokio::sync::{mpsc, watch};
                 draft: false,
                 last_dry_run_at: None,
                 last_dry_run_passed: None,
+                personality: None,
+                voice: None,
             },
             instructions: "Be helpful.".to_string(),
             source_path: dir.join("jarvis/AGENT.md"),
@@ -519,6 +525,47 @@ use tokio::sync::{mpsc, watch};
             assistant_msgs[1].content,
             "Launching two workers to inspect the repo."
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_harness_app_tool_errors_explicitly_without_registered_tool_executor() {
+        let dir = std::env::temp_dir().join(format!("jarvis-no-tool-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 8));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            db,
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            Vec::new(),
+        ));
+
+        let ctx = crate::execution::ports::AppToolCallContext {
+            agent_id: "jarvis".to_string(),
+            thread_id: "thread-1".to_string(),
+            run_id: "run-1".to_string(),
+            mission_id: None,
+            correlation: CorrelationContext::root(),
+        };
+        let (ok, output, err) = rt
+            .execute_harness_app_tool(&ctx, "jarvis_list_tasks", &json!({}), 0)
+            .await;
+
+        assert!(!ok, "expected failure when no ToolExecutor is registered");
+        assert!(output.contains("No ToolExecutor registered"), "got: {output}");
+        assert!(err
+            .as_deref()
+            .unwrap_or("")
+            .contains("No ToolExecutor registered"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,44 +5,45 @@ impl Database {
     pub fn insert_usage_record(&self, input: &UsageRecordInput) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO usage_records (
-                id, thread_id, run_id, agent_id, subagent_id, model, is_byok,
-                interaction_type, initiator, input_tokens, output_tokens,
-                cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                premium_cost, nano_aiu, ai_credits_status, duration_ms, api_call_id, created_at
-             )
-             VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20
-             )",
-            params![
-                id,
-                input.thread_id,
-                input.run_id,
-                input.agent_id,
-                input.subagent_id,
-                input.model,
-                if input.is_byok { 1i64 } else { 0i64 },
-                input.interaction_type,
-                input.initiator,
-                input.input_tokens as i64,
-                input.output_tokens as i64,
-                input.cache_read_tokens as i64,
-                input.cache_write_tokens as i64,
-                input.reasoning_tokens as i64,
-                input.premium_cost,
-                input.nano_aiu,
-                input.ai_credits_status,
-                input.duration_ms.map(|v| v as i64),
-                input.api_call_id,
-                now,
-            ],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO usage_records (
+                    id, thread_id, run_id, agent_id, subagent_id, model, is_byok,
+                    interaction_type, initiator, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                    premium_cost, nano_aiu, ai_credits_status, duration_ms, api_call_id, created_at
+                 )
+                 VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14,
+                    ?15, ?16, ?17, ?18, ?19, ?20
+                 )",
+                params![
+                    id,
+                    input.thread_id,
+                    input.run_id,
+                    input.agent_id,
+                    input.subagent_id,
+                    input.model,
+                    if input.is_byok { 1i64 } else { 0i64 },
+                    input.interaction_type,
+                    input.initiator,
+                    input.input_tokens as i64,
+                    input.output_tokens as i64,
+                    input.cache_read_tokens as i64,
+                    input.cache_write_tokens as i64,
+                    input.reasoning_tokens as i64,
+                    input.premium_cost,
+                    input.nano_aiu,
+                    input.ai_credits_status,
+                    input.duration_ms.map(|v| v as i64),
+                    input.api_call_id,
+                    now,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn update_thread_context_usage(
@@ -51,38 +52,41 @@ impl Database {
         snapshot: &ContextUsageSnapshot,
     ) -> Result<()> {
         let json_str = serde_json::to_string(snapshot)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE threads SET context_usage_json = ?1 WHERE id = ?2",
-            params![json_str, thread_id],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE threads SET context_usage_json = ?1 WHERE id = ?2",
+                params![json_str, thread_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_thread_usage(&self, thread_id: &str) -> Result<ThreadUsageResponse> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let context: Option<ContextUsageSnapshot> = conn
-            .query_row(
-                "SELECT context_usage_json FROM threads WHERE id = ?1",
-                params![thread_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok());
+        self.with_reader(|conn| {
+            let context: Option<ContextUsageSnapshot> = conn
+                .query_row(
+                    "SELECT context_usage_json FROM threads WHERE id = ?1",
+                    params![thread_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok());
 
-        let summary = query_usage_summary(&conn, "WHERE thread_id = ?1", params![thread_id])?;
-        Ok(ThreadUsageResponse {
-            thread_id: thread_id.to_string(),
-            summary,
-            context,
+            let summary = query_usage_summary(conn, "WHERE thread_id = ?1", params![thread_id])?;
+            Ok(ThreadUsageResponse {
+                thread_id: thread_id.to_string(),
+                summary,
+                context,
+            })
         })
     }
 
     pub fn get_run_usage(&self, run_id: &str) -> Result<Option<UsageSummary>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let summary = query_usage_summary(&conn, "WHERE run_id = ?1", params![run_id])?;
-        Ok((summary.calls > 0).then_some(summary))
+        self.with_reader(|conn| {
+            let summary = query_usage_summary(conn, "WHERE run_id = ?1", params![run_id])?;
+            Ok((summary.calls > 0).then_some(summary))
+        })
     }
 
     pub fn get_subagent_usage(
@@ -90,13 +94,14 @@ impl Database {
         run_id: &str,
         subagent_id: &str,
     ) -> Result<Option<UsageSummary>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let summary = query_usage_summary(
-            &conn,
-            "WHERE run_id = ?1 AND subagent_id = ?2",
-            params![run_id, subagent_id],
-        )?;
-        Ok((summary.calls > 0).then_some(summary))
+        self.with_reader(|conn| {
+            let summary = query_usage_summary(
+                conn,
+                "WHERE run_id = ?1 AND subagent_id = ?2",
+                params![run_id, subagent_id],
+            )?;
+            Ok((summary.calls > 0).then_some(summary))
+        })
     }
 
     pub fn get_global_usage(
@@ -117,7 +122,7 @@ impl Database {
                 let start_naive = now_local
                     .date_naive()
                     .and_hms_opt(0, 0, 0)
-                    .expect("valid midnight");
+                    .unwrap_or_else(|| now_local.naive_local());
                 let start_local = Local
                     .from_local_datetime(&start_naive)
                     .earliest()
@@ -129,290 +134,290 @@ impl Database {
             _ => None,
         };
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = if since_utc.is_some() {
-            "SELECT u.thread_id,
-                    COALESCE(CASE WHEN t.status = 'deleted' THEN t.title || ' (deleted)' ELSE t.title END, u.thread_id),
-                    u.run_id, u.agent_id,
-                    u.subagent_id, u.model, u.is_byok, u.input_tokens, u.output_tokens,
-                    u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
-                    u.premium_cost, u.nano_aiu, u.ai_credits_status, u.created_at
-             FROM usage_records u
-             LEFT JOIN threads t ON t.id = u.thread_id
-             WHERE u.created_at >= ?1
-             ORDER BY u.created_at ASC"
-        } else {
-            "SELECT u.thread_id,
-                    COALESCE(CASE WHEN t.status = 'deleted' THEN t.title || ' (deleted)' ELSE t.title END, u.thread_id),
-                    u.run_id, u.agent_id,
-                    u.subagent_id, u.model, u.is_byok, u.input_tokens, u.output_tokens,
-                    u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
-                    u.premium_cost, u.nano_aiu, u.ai_credits_status, u.created_at
-             FROM usage_records u
-             LEFT JOIN threads t ON t.id = u.thread_id
-             ORDER BY u.created_at ASC"
-        };
-
-        #[derive(Default)]
-        struct AgentAcc {
-            runs: HashSet<String>,
-            calls: u64,
-            input_tokens: u64,
-            output_tokens: u64,
-            cache_read_tokens: u64,
-            reasoning_tokens: u64,
-            premium_sum: f64,
-            has_premium: bool,
-            ai_credits_sum: f64,
-            has_ai_credits: bool,
-        }
-
-        #[derive(Default)]
-        struct DayAcc {
-            calls: u64,
-            input_tokens: u64,
-            output_tokens: u64,
-            cache_read_tokens: u64,
-            premium_sum: f64,
-            has_premium: bool,
-            ai_credits_sum: f64,
-            has_ai_credits: bool,
-        }
-
-        struct ThreadAcc {
-            title: String,
-            agent_id: String,
-            calls: u64,
-            total_tokens: u64,
-            cache_read_tokens: u64,
-            premium_sum: f64,
-            has_premium: bool,
-            ai_credits_sum: f64,
-            has_ai_credits: bool,
-            last_used_at: DateTime<Utc>,
-        }
-
-        let mut total_acc = UsageAccumulator::default();
-        let mut distinct_runs: HashSet<String> = HashSet::new();
-        let mut distinct_threads: HashSet<String> = HashSet::new();
-        let mut by_agent_map: HashMap<String, AgentAcc> = HashMap::new();
-        let mut by_day_map: BTreeMap<String, DayAcc> = BTreeMap::new();
-        let mut by_thread_map: HashMap<String, ThreadAcc> = HashMap::new();
-
-        // Pre-seed continuous daily buckets for 7d / 30d so charts always have clean axes
-        if matches!(normalized_range, "7d" | "30d") {
-            let days = if normalized_range == "7d" { 7 } else { 30 };
-            for offset in (0..days).rev() {
-                let d = (now_local - ChronoDuration::days(offset))
-                    .format("%Y-%m-%d")
-                    .to_string();
-                by_day_map.entry(d).or_default();
-            }
-        } else if normalized_range == "today" {
-            let d = now_local.format("%Y-%m-%d").to_string();
-            by_day_map.entry(d).or_default();
-        }
-
-        let mut stmt = conn.prepare(sql)?;
-        let since_str = since_utc.map(|dt| dt.to_rfc3339());
-        let mut rows = if let Some(ref s) = since_str {
-            stmt.query(params![s])?
-        } else {
-            stmt.query([])?
-        };
-
-        while let Some(row) = rows.next()? {
-            let thread_id: String = row.get(0)?;
-            let thread_title: String = row.get(1)?;
-            let run_id: String = row.get(2)?;
-            let agent_id: String = row.get(3)?;
-            let subagent_id: Option<String> = row.get(4)?;
-            let model: String = row.get(5)?;
-            let is_byok = row.get::<_, i64>(6)? != 0;
-            let input_tokens = row.get::<_, i64>(7)?.max(0) as u64;
-            let output_tokens = row.get::<_, i64>(8)?.max(0) as u64;
-            let cache_read_tokens = row.get::<_, i64>(9)?.max(0) as u64;
-            let cache_write_tokens = row.get::<_, i64>(10)?.max(0) as u64;
-            let reasoning_tokens = row.get::<_, i64>(11)?.max(0) as u64;
-            let premium_cost: Option<f64> = row.get(12)?;
-            let nano_aiu: Option<f64> = row.get(13)?;
-            let ai_credits_status: Option<String> = row.get(14)?;
-            let created_at = parse_dt(&row.get::<_, String>(15)?);
-
-            let call_total = input_tokens.saturating_add(output_tokens);
-            let clean_premium = premium_cost.filter(|v| v.is_finite() && *v >= 0.0);
-            let status_unavail = matches!(ai_credits_status.as_deref(), Some("unavailable"));
-            let call_credits = if status_unavail {
-                None
+        self.with_reader(|conn| {
+            let sql = if since_utc.is_some() {
+                "SELECT u.thread_id,
+                        COALESCE(CASE WHEN t.status = 'deleted' THEN t.title || ' (deleted)' ELSE t.title END, u.thread_id),
+                        u.run_id, u.agent_id,
+                        u.subagent_id, u.model, u.is_byok, u.input_tokens, u.output_tokens,
+                        u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
+                        u.premium_cost, u.nano_aiu, u.ai_credits_status, u.created_at
+                 FROM usage_records u
+                 LEFT JOIN threads t ON t.id = u.thread_id
+                 WHERE u.created_at >= ?1
+                 ORDER BY u.created_at ASC"
             } else {
-                nano_aiu
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(|n| n / NANO_AIU_PER_CREDIT)
+                "SELECT u.thread_id,
+                        COALESCE(CASE WHEN t.status = 'deleted' THEN t.title || ' (deleted)' ELSE t.title END, u.thread_id),
+                        u.run_id, u.agent_id,
+                        u.subagent_id, u.model, u.is_byok, u.input_tokens, u.output_tokens,
+                        u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
+                        u.premium_cost, u.nano_aiu, u.ai_credits_status, u.created_at
+                 FROM usage_records u
+                 LEFT JOIN threads t ON t.id = u.thread_id
+                 ORDER BY u.created_at ASC"
             };
 
-            total_acc.push(
-                model,
-                is_byok,
-                subagent_id.as_deref(),
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                reasoning_tokens,
-                premium_cost,
-                nano_aiu,
-                ai_credits_status.as_deref(),
-            );
-
-            distinct_runs.insert(run_id.clone());
-            distinct_threads.insert(thread_id.clone());
-
-            let ag = by_agent_map.entry(agent_id.clone()).or_default();
-            ag.runs.insert(run_id);
-            ag.calls = ag.calls.saturating_add(1);
-            ag.input_tokens = ag.input_tokens.saturating_add(input_tokens);
-            ag.output_tokens = ag.output_tokens.saturating_add(output_tokens);
-            ag.cache_read_tokens = ag.cache_read_tokens.saturating_add(cache_read_tokens);
-            ag.reasoning_tokens = ag.reasoning_tokens.saturating_add(reasoning_tokens);
-            if let Some(p) = clean_premium {
-                ag.premium_sum += p;
-                ag.has_premium = true;
-            }
-            if let Some(c) = call_credits {
-                ag.ai_credits_sum += c;
-                ag.has_ai_credits = true;
+            #[derive(Default)]
+            struct AgentAcc {
+                runs: HashSet<String>,
+                calls: u64,
+                input_tokens: u64,
+                output_tokens: u64,
+                cache_read_tokens: u64,
+                reasoning_tokens: u64,
+                premium_sum: f64,
+                has_premium: bool,
+                ai_credits_sum: f64,
+                has_ai_credits: bool,
             }
 
-            let local_day = created_at
-                .with_timezone(&Local)
-                .format("%Y-%m-%d")
-                .to_string();
-            let day = by_day_map.entry(local_day).or_default();
-            day.calls = day.calls.saturating_add(1);
-            day.input_tokens = day.input_tokens.saturating_add(input_tokens);
-            day.output_tokens = day.output_tokens.saturating_add(output_tokens);
-            day.cache_read_tokens = day.cache_read_tokens.saturating_add(cache_read_tokens);
-            if let Some(p) = clean_premium {
-                day.premium_sum += p;
-                day.has_premium = true;
-            }
-            if let Some(c) = call_credits {
-                day.ai_credits_sum += c;
-                day.has_ai_credits = true;
+            #[derive(Default)]
+            struct DayAcc {
+                calls: u64,
+                input_tokens: u64,
+                output_tokens: u64,
+                cache_read_tokens: u64,
+                premium_sum: f64,
+                has_premium: bool,
+                ai_credits_sum: f64,
+                has_ai_credits: bool,
             }
 
-            let th = by_thread_map.entry(thread_id).or_insert_with(|| ThreadAcc {
-                title: thread_title.clone(),
-                agent_id: agent_id.clone(),
-                calls: 0,
-                total_tokens: 0,
-                cache_read_tokens: 0,
-                premium_sum: 0.0,
-                has_premium: false,
-                ai_credits_sum: 0.0,
-                has_ai_credits: false,
-                last_used_at: created_at,
+            struct ThreadAcc {
+                title: String,
+                agent_id: String,
+                calls: u64,
+                total_tokens: u64,
+                cache_read_tokens: u64,
+                premium_sum: f64,
+                has_premium: bool,
+                ai_credits_sum: f64,
+                has_ai_credits: bool,
+                last_used_at: DateTime<Utc>,
+            }
+
+            let mut total_acc = UsageAccumulator::default();
+            let mut distinct_runs: HashSet<String> = HashSet::new();
+            let mut distinct_threads: HashSet<String> = HashSet::new();
+            let mut by_agent_map: HashMap<String, AgentAcc> = HashMap::new();
+            let mut by_day_map: BTreeMap<String, DayAcc> = BTreeMap::new();
+            let mut by_thread_map: HashMap<String, ThreadAcc> = HashMap::new();
+
+            // Pre-seed continuous daily buckets for 7d / 30d so charts always have clean axes
+            if matches!(normalized_range, "7d" | "30d") {
+                let days = if normalized_range == "7d" { 7 } else { 30 };
+                for offset in (0..days).rev() {
+                    let d = (now_local - ChronoDuration::days(offset))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    by_day_map.entry(d).or_default();
+                }
+            } else if normalized_range == "today" {
+                let d = now_local.format("%Y-%m-%d").to_string();
+                by_day_map.entry(d).or_default();
+            }
+
+            let mut stmt = conn.prepare(sql)?;
+            let since_str = since_utc.map(|dt| dt.to_rfc3339());
+            let mut rows = if let Some(ref s) = since_str {
+                stmt.query(params![s])?
+            } else {
+                stmt.query([])?
+            };
+
+            while let Some(row) = rows.next()? {
+                let thread_id: String = row.get(0)?;
+                let thread_title: String = row.get(1)?;
+                let run_id: String = row.get(2)?;
+                let agent_id: String = row.get(3)?;
+                let subagent_id: Option<String> = row.get(4)?;
+                let model: String = row.get(5)?;
+                let is_byok = row.get::<_, i64>(6)? != 0;
+                let input_tokens = row.get::<_, i64>(7)?.max(0) as u64;
+                let output_tokens = row.get::<_, i64>(8)?.max(0) as u64;
+                let cache_read_tokens = row.get::<_, i64>(9)?.max(0) as u64;
+                let cache_write_tokens = row.get::<_, i64>(10)?.max(0) as u64;
+                let reasoning_tokens = row.get::<_, i64>(11)?.max(0) as u64;
+                let premium_cost: Option<f64> = row.get(12)?;
+                let nano_aiu: Option<f64> = row.get(13)?;
+                let ai_credits_status: Option<String> = row.get(14)?;
+                let created_at = parse_dt(&row.get::<_, String>(15)?);
+
+                let call_total = input_tokens.saturating_add(output_tokens);
+                let clean_premium = premium_cost.filter(|v| v.is_finite() && *v >= 0.0);
+                let status_unavail = matches!(ai_credits_status.as_deref(), Some("unavailable"));
+                let call_credits = if status_unavail {
+                    None
+                } else {
+                    nano_aiu
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|n| n / NANO_AIU_PER_CREDIT)
+                };
+
+                total_acc.push(
+                    model,
+                    is_byok,
+                    subagent_id.as_deref(),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    reasoning_tokens,
+                    premium_cost,
+                    nano_aiu,
+                    ai_credits_status.as_deref(),
+                );
+
+                distinct_runs.insert(run_id.clone());
+                distinct_threads.insert(thread_id.clone());
+
+                let ag = by_agent_map.entry(agent_id.clone()).or_default();
+                ag.runs.insert(run_id);
+                ag.calls = ag.calls.saturating_add(1);
+                ag.input_tokens = ag.input_tokens.saturating_add(input_tokens);
+                ag.output_tokens = ag.output_tokens.saturating_add(output_tokens);
+                ag.cache_read_tokens = ag.cache_read_tokens.saturating_add(cache_read_tokens);
+                ag.reasoning_tokens = ag.reasoning_tokens.saturating_add(reasoning_tokens);
+                if let Some(p) = clean_premium {
+                    ag.premium_sum += p;
+                    ag.has_premium = true;
+                }
+                if let Some(c) = call_credits {
+                    ag.ai_credits_sum += c;
+                    ag.has_ai_credits = true;
+                }
+
+                let local_day = created_at
+                    .with_timezone(&Local)
+                    .format("%Y-%m-%d")
+                    .to_string();
+                let day = by_day_map.entry(local_day).or_default();
+                day.calls = day.calls.saturating_add(1);
+                day.input_tokens = day.input_tokens.saturating_add(input_tokens);
+                day.output_tokens = day.output_tokens.saturating_add(output_tokens);
+                day.cache_read_tokens = day.cache_read_tokens.saturating_add(cache_read_tokens);
+                if let Some(p) = clean_premium {
+                    day.premium_sum += p;
+                    day.has_premium = true;
+                }
+                if let Some(c) = call_credits {
+                    day.ai_credits_sum += c;
+                    day.has_ai_credits = true;
+                }
+
+                let th = by_thread_map.entry(thread_id).or_insert_with(|| ThreadAcc {
+                    title: thread_title.clone(),
+                    agent_id: agent_id.clone(),
+                    calls: 0,
+                    total_tokens: 0,
+                    cache_read_tokens: 0,
+                    premium_sum: 0.0,
+                    has_premium: false,
+                    ai_credits_sum: 0.0,
+                    has_ai_credits: false,
+                    last_used_at: created_at,
+                });
+                th.calls = th.calls.saturating_add(1);
+                th.total_tokens = th.total_tokens.saturating_add(call_total);
+                th.cache_read_tokens = th.cache_read_tokens.saturating_add(cache_read_tokens);
+                if let Some(p) = clean_premium {
+                    th.premium_sum += p;
+                    th.has_premium = true;
+                }
+                if let Some(c) = call_credits {
+                    th.ai_credits_sum += c;
+                    th.has_ai_credits = true;
+                }
+                if created_at > th.last_used_at {
+                    th.last_used_at = created_at;
+                }
+            }
+
+            let mut by_agent: Vec<AgentUsageBreakdown> = by_agent_map
+                .into_iter()
+                .map(|(agent_id, a)| {
+                    let agent_name = agent_names
+                        .get(&agent_id)
+                        .cloned()
+                        .unwrap_or_else(|| agent_id.clone());
+                    AgentUsageBreakdown {
+                        agent_id,
+                        agent_name,
+                        runs: a.runs.len() as u64,
+                        calls: a.calls,
+                        input_tokens: a.input_tokens,
+                        output_tokens: a.output_tokens,
+                        cache_read_tokens: a.cache_read_tokens,
+                        reasoning_tokens: a.reasoning_tokens,
+                        total_tokens: a.input_tokens.saturating_add(a.output_tokens),
+                        premium_requests: a.has_premium.then_some(a.premium_sum),
+                        ai_credits: a.has_ai_credits.then_some(a.ai_credits_sum),
+                    }
+                })
+                .collect();
+            by_agent.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| a.agent_id.cmp(&b.agent_id))
             });
-            th.calls = th.calls.saturating_add(1);
-            th.total_tokens = th.total_tokens.saturating_add(call_total);
-            th.cache_read_tokens = th.cache_read_tokens.saturating_add(cache_read_tokens);
-            if let Some(p) = clean_premium {
-                th.premium_sum += p;
-                th.has_premium = true;
-            }
-            if let Some(c) = call_credits {
-                th.ai_credits_sum += c;
-                th.has_ai_credits = true;
-            }
-            if created_at > th.last_used_at {
-                th.last_used_at = created_at;
-            }
-        }
 
-        let mut by_agent: Vec<AgentUsageBreakdown> = by_agent_map
-            .into_iter()
-            .map(|(agent_id, a)| {
-                let agent_name = agent_names
-                    .get(&agent_id)
-                    .cloned()
-                    .unwrap_or_else(|| agent_id.clone());
-                AgentUsageBreakdown {
-                    agent_id,
-                    agent_name,
-                    runs: a.runs.len() as u64,
-                    calls: a.calls,
-                    input_tokens: a.input_tokens,
-                    output_tokens: a.output_tokens,
-                    cache_read_tokens: a.cache_read_tokens,
-                    reasoning_tokens: a.reasoning_tokens,
-                    total_tokens: a.input_tokens.saturating_add(a.output_tokens),
-                    premium_requests: a.has_premium.then_some(a.premium_sum),
-                    ai_credits: a.has_ai_credits.then_some(a.ai_credits_sum),
-                }
+            let by_day: Vec<DailyUsageBucket> = by_day_map
+                .into_iter()
+                .map(|(date, d)| DailyUsageBucket {
+                    date,
+                    calls: d.calls,
+                    input_tokens: d.input_tokens,
+                    output_tokens: d.output_tokens,
+                    cache_read_tokens: d.cache_read_tokens,
+                    total_tokens: d.input_tokens.saturating_add(d.output_tokens),
+                    premium_requests: d.has_premium.then_some(d.premium_sum),
+                    ai_credits: d.has_ai_credits.then_some(d.ai_credits_sum),
+                })
+                .collect();
+
+            let mut top_threads: Vec<ThreadUsageRankItem> = by_thread_map
+                .into_iter()
+                .map(|(thread_id, t)| {
+                    let agent_name = agent_names
+                        .get(&t.agent_id)
+                        .cloned()
+                        .unwrap_or_else(|| t.agent_id.clone());
+                    ThreadUsageRankItem {
+                        thread_id,
+                        title: t.title,
+                        agent_id: t.agent_id,
+                        agent_name,
+                        calls: t.calls,
+                        total_tokens: t.total_tokens,
+                        cache_read_tokens: t.cache_read_tokens,
+                        premium_requests: t.has_premium.then_some(t.premium_sum),
+                        ai_credits: t.has_ai_credits.then_some(t.ai_credits_sum),
+                        last_used_at: t.last_used_at,
+                    }
+                })
+                .collect();
+            top_threads.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| b.last_used_at.cmp(&a.last_used_at))
+            });
+            top_threads.truncate(15);
+
+            let by_mission = query_mission_usage_breakdown(conn, since_str.as_deref())?;
+
+            Ok(GlobalUsageResponse {
+                range: normalized_range.to_string(),
+                summary: total_acc.finish(),
+                runs: distinct_runs.len() as u64,
+                active_threads: distinct_threads.len() as u64,
+                by_agent,
+                by_day,
+                top_threads,
+                by_mission,
             })
-            .collect();
-        by_agent.sort_by(|a, b| {
-            b.total_tokens
-                .cmp(&a.total_tokens)
-                .then_with(|| a.agent_id.cmp(&b.agent_id))
-        });
-
-        let by_day: Vec<DailyUsageBucket> = by_day_map
-            .into_iter()
-            .map(|(date, d)| DailyUsageBucket {
-                date,
-                calls: d.calls,
-                input_tokens: d.input_tokens,
-                output_tokens: d.output_tokens,
-                cache_read_tokens: d.cache_read_tokens,
-                total_tokens: d.input_tokens.saturating_add(d.output_tokens),
-                premium_requests: d.has_premium.then_some(d.premium_sum),
-                ai_credits: d.has_ai_credits.then_some(d.ai_credits_sum),
-            })
-            .collect();
-
-        let mut top_threads: Vec<ThreadUsageRankItem> = by_thread_map
-            .into_iter()
-            .map(|(thread_id, t)| {
-                let agent_name = agent_names
-                    .get(&t.agent_id)
-                    .cloned()
-                    .unwrap_or_else(|| t.agent_id.clone());
-                ThreadUsageRankItem {
-                    thread_id,
-                    title: t.title,
-                    agent_id: t.agent_id,
-                    agent_name,
-                    calls: t.calls,
-                    total_tokens: t.total_tokens,
-                    cache_read_tokens: t.cache_read_tokens,
-                    premium_requests: t.has_premium.then_some(t.premium_sum),
-                    ai_credits: t.has_ai_credits.then_some(t.ai_credits_sum),
-                    last_used_at: t.last_used_at,
-                }
-            })
-            .collect();
-        top_threads.sort_by(|a, b| {
-            b.total_tokens
-                .cmp(&a.total_tokens)
-                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-        });
-        top_threads.truncate(15);
-
-        let by_mission = query_mission_usage_breakdown(&conn, since_str.as_deref())?;
-
-        Ok(GlobalUsageResponse {
-            range: normalized_range.to_string(),
-            summary: total_acc.finish(),
-            runs: distinct_runs.len() as u64,
-            active_threads: distinct_threads.len() as u64,
-            by_agent,
-            by_day,
-            top_threads,
-            by_mission,
         })
     }
-
 }
 
 fn query_mission_usage_breakdown(

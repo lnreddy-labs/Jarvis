@@ -94,7 +94,7 @@ impl Drop for TestDir {
     }
 }
 
-fn make_test_runtime() -> (TestDir, Arc<AgentRuntime>, AppToolContext) {
+fn make_test_runtime() -> (TestDir, Arc<AgentRuntime>, AppToolCallContext) {
     let dir = TestDir::new();
     let mut cfg = JarvisConfig::default();
     cfg.daemon.db_path = dir.path().join("jarvis.db").to_string_lossy().to_string();
@@ -128,13 +128,29 @@ fn make_test_runtime() -> (TestDir, Arc<AgentRuntime>, AppToolContext) {
     let run = db
         .create_run("jarvis", &thread.id, "corr-1", "test")
         .unwrap();
-    let ctx = AppToolContext {
+    let ctx = AppToolCallContext {
         agent_id: "jarvis".to_string(),
         thread_id: thread.id,
         run_id: run.id,
-        correlation: CorrelationContext::root(),
+        mission_id: None,
+        correlation: jarvis_core::CorrelationContext::root(),
     };
     (dir, rt, ctx)
+}
+
+fn specs_for_agent(rt: &Arc<AgentRuntime>, agent: &AgentDefinition) -> Vec<HarnessCustomToolSpec> {
+    let spec = resolve_for_agent(
+        agent,
+        None,
+        None,
+        &[],
+        &[],
+        PathBuf::from("."),
+        &MissionBudget::standard(),
+        false,
+        false,
+    );
+    AppToolRegistry::new(Arc::clone(rt)).specs_for_spec(&spec)
 }
 
 #[tokio::test]
@@ -493,7 +509,7 @@ async fn harness_app_tool_approval_gate_blocks_reject_and_runs_approve() {
 
     // 1. Rejection leaves `time` disabled and returns explicit rejection error to LLM
     let rt_call = Arc::clone(&rt);
-    let ctx_call = crate::execution::ports::AppToolCallContext::from(&ctx);
+    let ctx_call = ctx.clone();
     let reject_task = tokio::spawn(async move {
         rt_call
             .execute_harness_app_tool(
@@ -536,7 +552,7 @@ async fn harness_app_tool_approval_gate_blocks_reject_and_runs_approve() {
 
     // 2. Approval enables `time` and attaches it to the thread
     let rt_call2 = Arc::clone(&rt);
-    let ctx_call2 = crate::execution::ports::AppToolCallContext::from(&ctx);
+    let ctx_call2 = ctx.clone();
     let approve_task = tokio::spawn(async move {
         rt_call2
             .execute_harness_app_tool(
@@ -874,7 +890,7 @@ async fn swarm_read_worker_and_update_status_tools() {
     assert_eq!(updated["swarm"]["status"], "completed");
 
     let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
-    let jarvis_specs = harness_specs_for_agent(&jarvis_agent);
+    let jarvis_specs = specs_for_agent(&rt, &jarvis_agent);
     let jarvis_tools: Vec<String> = jarvis_specs.iter().map(|s| s.name.clone()).collect();
     assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_read_worker"));
     assert!(jarvis_tools.iter().any(|t| t == "jarvis_swarm_update_status"));
@@ -908,7 +924,7 @@ async fn swarm_read_worker_and_update_status_tools() {
     let mut worker_agent = jarvis_agent.clone();
     worker_agent.meta.id = "specialist-reviewer".to_string();
     worker_agent.meta.tools.clear();
-    let worker_tools: Vec<String> = harness_specs_for_agent(&worker_agent)
+    let worker_tools: Vec<String> = specs_for_agent(&rt, &worker_agent)
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -1004,7 +1020,7 @@ async fn task_tools_lifecycle_and_visibility() {
     assert_eq!(after_delete["summary"]["open"], 2);
 
     let jarvis_agent = rt.get_agent("jarvis").expect("jarvis");
-    let jarvis_tools: Vec<String> = harness_specs_for_agent(&jarvis_agent)
+    let jarvis_tools: Vec<String> = specs_for_agent(&rt, &jarvis_agent)
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -1020,7 +1036,7 @@ async fn task_tools_lifecycle_and_visibility() {
     let mut specialist = jarvis_agent.clone();
     specialist.meta.id = "daily-briefing".to_string();
     specialist.meta.tools.clear();
-    let specialist_tools: Vec<String> = harness_specs_for_agent(&specialist)
+    let specialist_tools: Vec<String> = specs_for_agent(&rt, &specialist)
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -1033,13 +1049,13 @@ async fn emit_event_validates_topics_matches_subscribers_and_enforces_hops() {
     let (_dir, rt, ctx) = make_test_runtime();
 
     let jarvis_agent = rt.get_agent("jarvis").expect("jarvis");
-    assert!(harness_specs_for_agent(&jarvis_agent)
+    assert!(specs_for_agent(&rt, &jarvis_agent)
         .iter()
         .any(|s| s.name == "jarvis_emit_event" && s.skip_permission));
     let mut specialist = jarvis_agent.clone();
     specialist.meta.id = "watcher".to_string();
     specialist.meta.tools.clear();
-    assert!(harness_specs_for_agent(&specialist)
+    assert!(specs_for_agent(&rt, &specialist)
         .iter()
         .any(|s| s.name == "jarvis_emit_event"));
 
@@ -1150,7 +1166,7 @@ async fn mission_tools_full_lifecycle_and_idempotency() {
 
     // Verify all 7 jarvis_mission_* tools are registered for Jarvis
     let jarvis = rt.get_agent("jarvis").unwrap();
-    let specs = harness_specs_for_agent(&jarvis);
+    let specs = specs_for_agent(&rt, &jarvis);
     for tool in [
         "jarvis_mission_create",
         "jarvis_mission_get",
@@ -1544,7 +1560,7 @@ async fn ask_user_choices_registration_validation_and_persistence() {
         "jarvis_ask_user_choices must be registered in all_app_tool_specs"
     );
     let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
-    assert!(harness_specs_for_agent(&jarvis_agent)
+    assert!(specs_for_agent(&rt, &jarvis_agent)
         .iter()
         .any(|s| s.name == "jarvis_ask_user_choices"));
 
@@ -1949,7 +1965,7 @@ async fn browser_request_handoff_schema_registration_and_caption_helpers() {
 
     // 2. Exposed to both Jarvis AND specialist agents (including restricted specs)
     let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
-    assert!(harness_specs_for_agent(&jarvis_agent)
+    assert!(specs_for_agent(&rt, &jarvis_agent)
         .iter()
         .any(|s| s.name == "jarvis_browser_request_handoff"));
 
@@ -1981,11 +1997,13 @@ async fn browser_request_handoff_schema_registration_and_caption_helpers() {
             draft: false,
             last_dry_run_at: None,
             last_dry_run_passed: None,
+            personality: None,
+            voice: None,
         },
         instructions: String::new(),
         source_path: PathBuf::new(),
     };
-    assert!(harness_specs_for_agent(&specialist)
+    assert!(specs_for_agent(&rt, &specialist)
         .iter()
         .any(|s| s.name == "jarvis_browser_request_handoff"));
 
@@ -2036,4 +2054,44 @@ async fn browser_request_handoff_schema_registration_and_caption_helpers() {
     );
     assert!(fill_label.contains("Hours"));
     assert!(!fill_label.contains("super-secret-value"));
+}
+
+#[tokio::test]
+async fn specs_for_spec_is_pure_filter_over_allowed_app_tools() {
+    let (_dir, rt, _ctx) = make_test_runtime();
+    let jarvis_agent = rt.get_agent("jarvis").expect("jarvis agent");
+    let mut cap_spec = resolve_for_agent(
+        &jarvis_agent,
+        None,
+        None,
+        &[],
+        &[],
+        PathBuf::from("."),
+        &MissionBudget::standard(),
+        false,
+        false,
+    );
+    let reg = AppToolRegistry::new(Arc::clone(&rt));
+
+    // Narrow allowlist to a single tool; no hardcoded baseline tools may leak through.
+    cap_spec.allowed_app_tools = ["jarvis_list_tasks".to_string()].into_iter().collect();
+    let filtered: Vec<String> = reg
+        .specs_for_spec(&cap_spec)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(filtered, vec!["jarvis_list_tasks".to_string()]);
+
+    // Wildcard allowlist still honors permissions.denied_tools.
+    cap_spec.allowed_app_tools = ["*".to_string()].into_iter().collect();
+    cap_spec.permissions.denied_tools = vec!["jarvis_browser_*".to_string()];
+    let wildcard_filtered: Vec<String> = reg
+        .specs_for_spec(&cap_spec)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(wildcard_filtered.iter().any(|t| t == "jarvis_list_tasks"));
+    assert!(!wildcard_filtered
+        .iter()
+        .any(|t| t.starts_with("jarvis_browser_")));
 }

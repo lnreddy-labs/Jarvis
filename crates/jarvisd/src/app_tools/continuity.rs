@@ -1,9 +1,7 @@
-use super::{
-    emit_ui_refresh, opt_bool, opt_str, opt_string_vec, opt_usize, spec, AppToolContext,
-};
+use super::{emit_ui_refresh, opt_bool, opt_str, opt_string_vec, opt_usize, spec};
 use crate::db::parse_task_timestamp;
 use crate::harness::HarnessCustomToolSpec;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use anyhow::{anyhow, Result};
 use jarvis_core::{
     ContextZone, ContinuityQuery, MemoryCategory, MemoryStatus, UpsertContinuityMemory,
@@ -200,7 +198,7 @@ pub(crate) async fn tool_continuity_recall(
 
 pub(crate) async fn tool_continuity_remember(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let title = opt_str(args, "title").ok_or_else(|| anyhow!("`title` is required"))?;
@@ -274,7 +272,7 @@ pub(crate) async fn tool_continuity_remember(
 
 pub(crate) async fn tool_continuity_close_loop(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let memory_id = opt_str(args, "memory_id").ok_or_else(|| anyhow!("`memory_id` is required"))?;

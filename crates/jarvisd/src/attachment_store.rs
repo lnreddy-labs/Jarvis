@@ -1,97 +1,52 @@
+//! Layer 0 durable thread attachment storage, validation, and path-safe resolution.
+//!
+//! Pure filesystem and payload normalization helpers with zero HTTP/Axum or higher-layer
+//! dependencies. HTTP upload/download routes live in Layer 6 (`crate::api::attachments`).
+
 use crate::harness::HarnessAttachment;
-use crate::runtime::AgentRuntime;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use jarvis_core::AttachmentRecord;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::fmt;
 use std::fs;
-use std::path::{Path as StdPath, PathBuf};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Maximum decoded attachment payload size (20 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 /// HTTP body limit for base64 JSON upload payloads (~26.7 MiB base64 + JSON overhead).
-const UPLOAD_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+pub const UPLOAD_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const PREVIEW_MAX_CHARS: usize = 600;
-
-#[derive(Debug, Deserialize)]
-pub struct UploadAttachmentRequest {
-    #[serde(default, alias = "label")]
-    pub name: String,
-    #[serde(default)]
-    pub mime_type: String,
-    #[serde(default)]
-    pub data_base64: Option<String>,
-    #[serde(default)]
-    pub data_url: Option<String>,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub source: Option<String>,
-    #[serde(default)]
-    pub preview_text: Option<String>,
-    #[serde(default)]
-    pub line_count: Option<usize>,
-}
 
 #[derive(Debug)]
 pub enum AttachmentError {
     BadRequest(String),
     PayloadTooLarge(String),
+    #[allow(dead_code)]
     NotFound(String),
     Internal(String),
 }
 
-impl AttachmentError {
-    fn into_response(self) -> axum::response::Response {
+impl fmt::Display for AttachmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadRequest(msg) => {
-                (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
-            }
-            Self::PayloadTooLarge(msg) => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": msg })),
-            )
-                .into_response(),
-            Self::NotFound(msg) => {
-                (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response()
-            }
-            Self::Internal(msg) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": msg })),
-            )
-                .into_response(),
+            Self::BadRequest(msg)
+            | Self::PayloadTooLarge(msg)
+            | Self::NotFound(msg)
+            | Self::Internal(msg) => f.write_str(msg),
         }
     }
 }
 
-pub fn router() -> Router<Arc<AgentRuntime>> {
-    Router::new()
-        .route(
-            "/api/threads/:id/attachments",
-            post(upload_attachment).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT_BYTES)),
-        )
-        .route(
-            "/api/attachments/:thread_id/:attachment_id",
-            get(download_attachment),
-        )
-}
+impl std::error::Error for AttachmentError {}
 
 /// Returns `<db_parent>/attachments` (defaulting to `./data/attachments`).
 pub fn attachments_root_for_db(db_path: &str) -> PathBuf {
-    let parent = StdPath::new(db_path)
+    let parent = Path::new(db_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| StdPath::new("./data"));
+        .unwrap_or_else(|| Path::new("./data"));
     parent.join("attachments")
 }
 
@@ -122,7 +77,7 @@ pub fn is_safe_id(id: &str) -> bool {
 }
 
 /// Strips Windows extended-length UNC prefix (`\\?\`) so Node/Copilot SDK paths stay portable.
-fn clean_abs_path_string(path: &StdPath) -> String {
+fn clean_abs_path_string(path: &Path) -> String {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -142,11 +97,7 @@ fn clean_abs_path_string(path: &StdPath) -> String {
 }
 
 fn sanitize_filename(raw: &str, force_ext: Option<&str>) -> String {
-    let base_component = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base_component = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
 
     let mut cleaned = String::with_capacity(base_component.len());
     for ch in base_component.chars() {
@@ -198,7 +149,7 @@ fn sanitize_filename(raw: &str, force_ext: Option<&str>) -> String {
 }
 
 fn extension_lower(name: &str) -> Option<String> {
-    StdPath::new(name)
+    Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.trim().to_ascii_lowercase())
@@ -503,7 +454,12 @@ fn is_text_like(kind: &str, mime: &str, ext: Option<&str>) -> bool {
     )
 }
 
-fn validate_supported_type(kind: &str, name: &str, mime: &str, bytes: &[u8]) -> Result<(), AttachmentError> {
+fn validate_supported_type(
+    kind: &str,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<(), AttachmentError> {
     if kind == "pasted_text" {
         return Ok(());
     }
@@ -556,7 +512,8 @@ fn validate_supported_type(kind: &str, name: &str, mime: &str, bytes: &[u8]) -> 
     )))
 }
 
-fn parse_data_url_or_base64(
+/// Decodes a raw base64 string or `data:<mime>;base64,...` payload, enforcing `MAX_ATTACHMENT_BYTES`.
+pub fn parse_data_url_or_base64(
     raw_b64: Option<&str>,
     raw_data_url: Option<&str>,
 ) -> Result<(Option<String>, Vec<u8>), AttachmentError> {
@@ -637,7 +594,7 @@ fn cap_preview(raw: &str) -> String {
 /// and returns a fully populated `AttachmentRecord`.
 #[allow(clippy::too_many_arguments)]
 pub fn save_attachment_bytes(
-    root: &StdPath,
+    root: &Path,
     thread_id: &str,
     raw_name: &str,
     raw_mime: &str,
@@ -664,7 +621,8 @@ pub fn save_attachment_bytes(
         .map(|k| k.trim().to_ascii_lowercase())
         .filter(|k| !k.is_empty());
 
-    let prelim_ext = extension_lower(raw_name).or_else(|| ext_for_mime(raw_mime).map(str::to_string));
+    let prelim_ext =
+        extension_lower(raw_name).or_else(|| ext_for_mime(raw_mime).map(str::to_string));
     let resolved_kind = match requested_kind_norm.as_deref() {
         Some("pasted_text") => "pasted_text".to_string(),
         Some("image") => "image".to_string(),
@@ -774,7 +732,7 @@ pub fn save_attachment_bytes(
 
 /// Materializes a `data:...;base64,...` string onto durable disk storage for a thread.
 pub fn save_data_url_attachment(
-    root: &StdPath,
+    root: &Path,
     thread_id: &str,
     data_url: &str,
     name_hint: Option<&str>,
@@ -803,7 +761,7 @@ pub fn save_data_url_attachment(
 
 /// Resolves a stored attachment file on disk with strict path traversal protection.
 pub fn resolve_attachment_file(
-    root: &StdPath,
+    root: &Path,
     thread_id: &str,
     attachment_id: &str,
 ) -> Result<Option<(PathBuf, String)>, AttachmentError> {
@@ -961,17 +919,15 @@ pub fn normalize_and_persist_incoming_attachments(
             }
         }
 
-        let has_disk_path = rec
+        // Case 2: Already has a disk path (pre-uploaded attachment or workspace @mention file/dir)
+        if let Some(disk_path) = rec
             .path
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
-            .is_some();
-
-        // Case 2: Already has a disk path (pre-uploaded attachment or workspace @mention file/dir)
-        if has_disk_path {
-            let disk_path = rec.path.as_deref().unwrap().trim().to_string();
-            let path_obj = StdPath::new(&disk_path);
+            .map(str::to_string)
+        {
+            let path_obj = Path::new(&disk_path);
             let is_dir = rec.kind.eq_ignore_ascii_case("directory") || path_obj.is_dir();
 
             if rec.id.trim().is_empty() {
@@ -1094,52 +1050,55 @@ pub fn normalize_and_persist_incoming_attachments(
         }
 
         // Case 4: Inline `data_base64` or `text` (e.g., offline fallback `pasted_text`)
-        if raw_b64.is_some() || raw_text.is_some() {
-            let decoded_res = if let Some(b64) = raw_b64 {
-                parse_data_url_or_base64(Some(b64), None)
+        let decoded_res = if let Some(b64) = raw_b64 {
+            Some(parse_data_url_or_base64(Some(b64), None))
+        } else if let Some(text) = raw_text {
+            Some(Ok((
+                Some("text/plain".to_string()),
+                text.as_bytes().to_vec(),
+            )))
+        } else {
+            None
+        };
+        if let Some(Ok((parsed_mime, bytes))) = decoded_res {
+            let mime = if !rec.mime_type.trim().is_empty() {
+                rec.mime_type.clone()
             } else {
-                Ok((Some("text/plain".to_string()), raw_text.unwrap().as_bytes().to_vec()))
+                parsed_mime.unwrap_or_else(|| "text/plain".to_string())
             };
-            if let Ok((parsed_mime, bytes)) = decoded_res {
-                let mime = if !rec.mime_type.trim().is_empty() {
-                    rec.mime_type.clone()
+            let kind_opt = if rec.kind.trim().is_empty() {
+                if raw_text.is_some() {
+                    Some("pasted_text")
                 } else {
-                    parsed_mime.unwrap_or_else(|| "text/plain".to_string())
-                };
-                let kind_opt = if rec.kind.trim().is_empty() {
-                    if raw_text.is_some() {
-                        Some("pasted_text")
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(rec.kind.as_str())
-                };
-                let name = if rec.name.trim().is_empty() {
-                    format!("pasted-{}.txt", idx + 1)
-                } else {
-                    rec.name.clone()
-                };
-                if let Ok(saved) = save_attachment_bytes(
-                    &root,
-                    thread_id,
-                    &name,
-                    &mime,
-                    &bytes,
-                    kind_opt,
-                    rec.source.clone().or_else(|| Some("paste".to_string())),
-                    rec.preview_text.clone(),
-                    rec.line_count,
-                ) {
-                    harness_list.push(HarnessAttachment {
-                        kind: "file".to_string(),
-                        path: saved.path.clone(),
-                        display_name: Some(saved.name.clone()),
-                        mime_type: Some(saved.mime_type.clone()),
-                        data_url: None,
-                    });
-                    persisted.push(saved);
+                    None
                 }
+            } else {
+                Some(rec.kind.as_str())
+            };
+            let name = if rec.name.trim().is_empty() {
+                format!("pasted-{}.txt", idx + 1)
+            } else {
+                rec.name.clone()
+            };
+            if let Ok(saved) = save_attachment_bytes(
+                &root,
+                thread_id,
+                &name,
+                &mime,
+                &bytes,
+                kind_opt,
+                rec.source.clone().or_else(|| Some("paste".to_string())),
+                rec.preview_text.clone(),
+                rec.line_count,
+            ) {
+                harness_list.push(HarnessAttachment {
+                    kind: "file".to_string(),
+                    path: saved.path.clone(),
+                    display_name: Some(saved.name.clone()),
+                    mime_type: Some(saved.mime_type.clone()),
+                    data_url: None,
+                });
+                persisted.push(saved);
             }
         }
     }
@@ -1147,274 +1106,21 @@ pub fn normalize_and_persist_incoming_attachments(
     (persisted, harness_list)
 }
 
-async fn upload_attachment(
-    State(rt): State<Arc<AgentRuntime>>,
-    Path(thread_id): Path<String>,
-    Json(req): Json<UploadAttachmentRequest>,
-) -> impl IntoResponse {
-    if !is_safe_id(&thread_id) {
-        return AttachmentError::BadRequest("invalid thread_id".to_string()).into_response();
-    }
-
-    match rt.db.get_thread(&thread_id) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return AttachmentError::NotFound(format!("thread `{thread_id}` not found"))
-                .into_response();
-        }
-        Err(err) => {
-            return AttachmentError::Internal(err.to_string()).into_response();
-        }
-    }
-
-    let (parsed_mime, bytes) = if req.data_base64.is_some() || req.data_url.is_some() {
-        match parse_data_url_or_base64(req.data_base64.as_deref(), req.data_url.as_deref()) {
-            Ok(v) => v,
-            Err(err) => return err.into_response(),
-        }
-    } else if let Some(text) = req.text.as_deref() {
-        (Some("text/plain".to_string()), text.as_bytes().to_vec())
-    } else {
-        return AttachmentError::BadRequest(
-            "attachment upload requires `data_base64` (or `text` for pasted_text)".to_string(),
-        )
-        .into_response();
-    };
-
-    let effective_mime = if !req.mime_type.trim().is_empty() {
-        req.mime_type.clone()
-    } else {
-        parsed_mime.unwrap_or_default()
-    };
-
-    let root = attachments_root_for_db(&rt.cfg.daemon.db_path);
-    match save_attachment_bytes(
-        &root,
-        &thread_id,
-        &req.name,
-        &effective_mime,
-        &bytes,
-        req.kind.as_deref(),
-        req.source,
-        req.preview_text,
-        req.line_count,
-    ) {
-        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn download_attachment(
-    State(rt): State<Arc<AgentRuntime>>,
-    Path((thread_id, attachment_id)): Path<(String, String)>,
-) -> impl IntoResponse {
-    let root = attachments_root_for_db(&rt.cfg.daemon.db_path);
-    let (file_path, file_name) = match resolve_attachment_file(&root, &thread_id, &attachment_id) {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            return AttachmentError::NotFound(format!("attachment `{attachment_id}` not found"))
-                .into_response();
-        }
-        Err(err) => return err.into_response(),
-    };
-
-    let bytes = match tokio::fs::read(&file_path).await {
-        Ok(b) => b,
-        Err(err) => {
-            return AttachmentError::Internal(format!("failed to read attachment: {err}"))
-                .into_response();
-        }
-    };
-
-    let content_type = content_type_for_download(&file_name);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
-    );
-    (StatusCode::OK, headers, bytes).into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::build_router;
-    use crate::bus::EventBus;
-    use crate::db::Database;
-    use crate::harness::copilot::CopilotSdkHarness;
-    use crate::mcp_store::McpStore;
-    use crate::secrets::SecretStore;
-    use crate::wiki::KnowledgeBase;
-    use axum::body::Body;
-    use axum::http::{Method, Request};
-    use http_body_util::BodyExt;
-    use jarvis_core::JarvisConfig;
-    use std::collections::HashMap;
-    use std::sync::RwLock as StdRwLock;
-    use tower::ServiceExt;
+    use serde_json::json;
 
-    fn build_test_app() -> (Router, Arc<AgentRuntime>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("jarvis-attachments-test-{}", Uuid::new_v4()));
+    #[test]
+    fn path_traversal_and_oversize_storage_are_rejected() {
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-attachment-store-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-
-        let mut cfg = JarvisConfig::default();
-        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
-        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
-        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
-        cfg.providers.copilot.mock_mode = true;
-
-        let db = Arc::new(Database::open(StdPath::new(&cfg.daemon.db_path)).unwrap());
-        let secrets = Arc::new(SecretStore::new_with_key(
-            Arc::clone(&db),
-            [0x33u8; 32],
-            true,
-            dir.join(".env"),
-            HashMap::new(),
-        ));
-        let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
-        let mcp_store = Arc::new(
-            McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
-                .unwrap()
-                .with_secrets(Arc::clone(&secrets)),
-        );
-        let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
-        let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
-        let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
-            Arc::clone(&live_copilot),
-            Arc::clone(&secrets),
-        ));
-        let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
-            cfg,
-            db,
-            bus,
-            harness,
-            live_copilot,
-            mcp_store,
-            secrets,
-            kb,
-            Vec::new(),
-        ));
-        let router = build_router(Arc::clone(&rt));
-        (router, rt, dir)
-    }
-
-    #[tokio::test]
-    async fn upload_and_download_roundtrip_image_and_pasted_text() {
-        let (app, rt, dir) = build_test_app();
-        let thread = rt.db.create_thread("jarvis", "Attach Test").unwrap();
-
-        // 1. Upload PNG image
-        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
-        let b64_png = BASE64_STANDARD.encode(png_bytes);
-        let upload_req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("/api/threads/{}/attachments", thread.id))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "name": "diagram (v1).png",
-                    "mime_type": "image/png",
-                    "data_base64": b64_png,
-                    "source": "upload"
-                })
-                .to_string(),
-            ))
-            .unwrap();
-
-        let resp = app.clone().oneshot(upload_req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let record: AttachmentRecord = serde_json::from_slice(&body).unwrap();
-        assert_eq!(record.kind, "image");
-        assert_eq!(record.mime_type, "image/png");
-        assert_eq!(record.size_bytes, png_bytes.len() as u64);
-        assert!(record.path.as_deref().map(|p| StdPath::new(p).is_file()).unwrap_or(false));
-        let url = record.url.clone().expect("url populated");
-        assert_eq!(url, format!("/api/attachments/{}/{}", thread.id, record.id));
-
-        // 2. Round-trip download
-        let dl_req = Request::builder()
-            .method(Method::GET)
-            .uri(&url)
-            .body(Body::empty())
-            .unwrap();
-        let dl_resp = app.clone().oneshot(dl_req).await.unwrap();
-        assert_eq!(dl_resp.status(), StatusCode::OK);
-        assert_eq!(
-            dl_resp.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/png"
-        );
-        assert_eq!(
-            dl_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
-            "nosniff"
-        );
-        let dl_bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(dl_bytes.as_ref(), png_bytes);
-
-        // 3. Upload pasted_text (saved as .txt on disk with preview_text & line_count)
-        let pasted = "line 1\nline 2\nline 3\n";
-        let paste_req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("/api/threads/{}/attachments", thread.id))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "name": "stacktrace",
-                    "mime_type": "text/plain",
-                    "data_base64": BASE64_STANDARD.encode(pasted.as_bytes()),
-                    "kind": "pasted_text",
-                    "source": "paste"
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let paste_resp = app.clone().oneshot(paste_req).await.unwrap();
-        assert_eq!(paste_resp.status(), StatusCode::CREATED);
-        let paste_rec: AttachmentRecord =
-            serde_json::from_slice(&paste_resp.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(paste_rec.kind, "pasted_text");
-        assert!(paste_rec.path.as_deref().unwrap().ends_with(".txt"));
-        assert_eq!(paste_rec.line_count, Some(3));
-        assert!(paste_rec.preview_text.as_deref().unwrap().contains("line 1"));
-
-        // 4. Reject disallowed executable extension
-        let exe_req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("/api/threads/{}/attachments", thread.id))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "name": "malware.exe",
-                    "mime_type": "application/octet-stream",
-                    "data_base64": BASE64_STANDARD.encode(b"MZ")
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let exe_resp = app.clone().oneshot(exe_req).await.unwrap();
-        assert_eq!(exe_resp.status(), StatusCode::BAD_REQUEST);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn path_traversal_and_oversize_attachments_are_rejected() {
-        let (app, rt, dir) = build_test_app();
-        let root = attachments_root_for_db(&rt.cfg.daemon.db_path);
+        let db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        let root = attachments_root_for_db(&db_path);
         fs::create_dir_all(&root).unwrap();
-        // Put a secret file outside thread dir to ensure it can never be read
         fs::write(dir.join("secret.txt"), "top-secret").unwrap();
 
-        // Direct resolver checks for traversal attempts
         assert!(resolve_attachment_file(&root, "..", "secret").is_err());
         assert!(resolve_attachment_file(&root, "../data", "abc").is_err());
         assert!(resolve_attachment_file(&root, "thread-1", "../secret.txt").is_err());
@@ -1422,27 +1128,6 @@ mod tests {
         assert!(resolve_attachment_file(&root, "thread.1", "abc").is_err());
         assert!(resolve_attachment_file(&root, "thread-1", "id.with.dot").is_err());
 
-        // HTTP endpoint path traversal attempts
-        for bad_uri in [
-            "/api/attachments/..%2F/secret",
-            "/api/attachments/thread-1/..%2Fsecret",
-            "/api/attachments/thread.dot/att-1",
-            "/api/attachments/thread-1/att.dot",
-        ] {
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri(bad_uri)
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::BAD_REQUEST,
-                "expected 400 for traversal URI `{bad_uri}`"
-            );
-        }
-
-        // Oversize (> 20 MB) rejected
         let oversized = vec![b'A'; MAX_ATTACHMENT_BYTES + 1];
         let err = save_attachment_bytes(
             &root,
@@ -1488,7 +1173,7 @@ mod tests {
             .unwrap()
             .starts_with(&format!("/api/attachments/{thread_id}/")));
         let disk_path = persisted[0].path.as_deref().unwrap();
-        assert!(StdPath::new(disk_path).is_file());
+        assert!(Path::new(disk_path).is_file());
         assert_eq!(harness_atts[0].kind, "file");
         assert_eq!(harness_atts[0].path.as_deref(), Some(disk_path));
 

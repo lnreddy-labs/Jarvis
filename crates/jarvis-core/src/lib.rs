@@ -5,11 +5,14 @@ pub mod events;
 pub mod missions;
 pub mod policy;
 pub mod protocol;
+pub mod utils;
 pub mod workforce;
+
+pub use utils::{build_action_url, parse_leading_agent_mention, parse_swarm_slash_command};
 
 pub use agent::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ExecutionMode, FilesystemScope,
-    NetworkScope, TriggerSpec,
+    NetworkScope, PersonalityProfile, TriggerSpec, VoiceProfile,
 };
 pub use config::{
     ContinuityConfig, GuardrailsConfig, JarvisConfig, MemoryConfig, NotificationsConfig,

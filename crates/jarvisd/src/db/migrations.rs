@@ -99,6 +99,12 @@ pub(super) fn apply_additive_migrations(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_clarifications_status_created
             ON clarifications (status, created_at DESC);
+        CREATE TABLE IF NOT EXISTS clarification_meta (
+            clarification_id TEXT PRIMARY KEY,
+            recommended_index INTEGER,
+            mission_id TEXT,
+            FOREIGN KEY (clarification_id) REFERENCES clarifications(id) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS subagent_runs (
             id TEXT PRIMARY KEY,
             subagent_id TEXT NOT NULL,

@@ -323,7 +323,7 @@ async fn secrets_api_import_dotenv_and_live_api_token_rotation() {
 #[tokio::test]
 async fn voice_settings_patch_round_trip_and_live_secret_activation() {
     let (app, rt, dir) = build_test_router(None);
-    let mut bus_rx = rt.bus.subscribe();
+    let mut bus_rx = rt.bus.subscribe_ephemeral();
 
     // 1. GET /api/secrets includes purpose-named Voice slots in "voice" scope
     let secrets_req = Request::builder()
@@ -899,7 +899,7 @@ async fn today_briefing_aggregates_runs_swarms_wiki_and_latest_briefing() {
 #[tokio::test]
 async fn kb_capture_saves_raw_source_with_provenance() {
     let (app, rt, dir) = build_test_router(None);
-    let mut events = rt.bus.subscribe();
+    let mut events = rt.bus.subscribe_ephemeral();
 
     let resp = app
         .clone()
@@ -973,11 +973,11 @@ async fn completing_swarm_archives_digest_into_raw_once() {
         )
         .unwrap();
 
-    crate::swarm::update_swarm_status(&rt, &swarm.id, "completed")
+    crate::missions::swarm::update_swarm_status(&rt, &swarm.id, "completed")
         .await
         .unwrap()
         .unwrap();
-    crate::swarm::update_swarm_status(&rt, &swarm.id, "completed")
+    crate::missions::swarm::update_swarm_status(&rt, &swarm.id, "completed")
         .await
         .unwrap();
 
@@ -1171,6 +1171,8 @@ async fn event_recipes_and_test_event_matched_agent_detection() {
                     draft: false,
                     last_dry_run_at: None,
                     last_dry_run_passed: None,
+                    personality: None,
+                    voice: None,
                 },
                 instructions: "Triage emails".to_string(),
                 source_path: dir.join("agents/outlook-triage/AGENT.md"),
@@ -1210,6 +1212,8 @@ async fn event_recipes_and_test_event_matched_agent_detection() {
                     draft: false,
                     last_dry_run_at: None,
                     last_dry_run_passed: None,
+                    personality: None,
+                    voice: None,
                 },
                 instructions: "Process PDFs".to_string(),
                 source_path: dir.join("agents/downloads-sorter/AGENT.md"),
@@ -1247,6 +1251,8 @@ async fn event_recipes_and_test_event_matched_agent_detection() {
                     draft: false,
                     last_dry_run_at: None,
                     last_dry_run_passed: None,
+                    personality: None,
+                    voice: None,
                 },
                 instructions: "Paused".to_string(),
                 source_path: dir.join("agents/paused-listener/AGENT.md"),
@@ -1402,6 +1408,8 @@ async fn automation_events_endpoint_filters_wildcard_and_watch_folder_triggers()
             draft: false,
             last_dry_run_at: None,
             last_dry_run_passed: None,
+            personality: None,
+            voice: None,
         },
         instructions: "Handle event".to_string(),
         source_path: dir.join(format!("{id}.md")),
@@ -1550,6 +1558,8 @@ async fn missions_crud_idempotency_promote_deliverables_wiki_and_usage() {
                 draft: false,
                 last_dry_run_at: None,
                 last_dry_run_passed: None,
+                personality: None,
+                voice: None,
             },
             instructions: "# Jarvis\n".to_string(),
             source_path: dir.join("agents/jarvis/AGENT.md"),

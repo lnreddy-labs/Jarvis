@@ -974,10 +974,10 @@ use jarvis_core::agent::load_agents_from_dir;
 
         // Verify PRAGMA foreign_keys = ON is active
         let fk_on: i64 = db
-            .conn
-            .lock()
-            .unwrap()
-            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .with_writer(|conn| {
+                let v: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+                Ok(v)
+            })
             .unwrap();
         assert_eq!(fk_on, 1);
 
@@ -1267,10 +1267,9 @@ use jarvis_core::agent::load_agents_from_dir;
         db.update_swarm_status(&swarm.id, "completed").unwrap();
 
         // 3. Run backfill via migrations helper directly
-        let backfilled_first = {
-            let conn = db.conn.lock().unwrap();
-            crate::db::migrations::backfill_legacy_swarms_to_missions(&conn).unwrap()
-        };
+        let backfilled_first = db
+            .with_writer(|conn| crate::db::migrations::backfill_legacy_swarms_to_missions(conn))
+            .unwrap();
         assert_eq!(backfilled_first, 1);
 
         // Verify swarm, threads, runs, and steps were linked to the new mission
@@ -1297,10 +1296,9 @@ use jarvis_core::agent::load_agents_from_dir;
         assert!(fetched_task.mission_id.is_none());
 
         // 4. Second run must be a strict no-op (idempotent)
-        let backfilled_second = {
-            let conn = db.conn.lock().unwrap();
-            crate::db::migrations::backfill_legacy_swarms_to_missions(&conn).unwrap()
-        };
+        let backfilled_second = db
+            .with_writer(|conn| crate::db::migrations::backfill_legacy_swarms_to_missions(conn))
+            .unwrap();
         assert_eq!(backfilled_second, 0);
 
         drop(db);

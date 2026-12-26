@@ -1,5 +1,6 @@
 use crate::harness::{
-    AgentHarness, HarnessAttachment, HarnessAuthStatus, HarnessEvent, HarnessTurnRequest,
+    is_local_byok, resolve_byok_credentials, AgentHarness, HarnessAttachment, HarnessAuthStatus,
+    HarnessEvent, HarnessTurnRequest,
 };
 use crate::providers::{
     ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolSpec,
@@ -61,29 +62,10 @@ impl CopilotSidecarProvider {
         Self::has_real_github_token_in(&self.secrets)
     }
 
-    fn is_local_byok(byok: &CopilotByokConfig) -> bool {
-        byok.base_url.contains("localhost") || byok.base_url.contains("127.0.0.1")
-    }
-
     fn is_gemini_byok(byok: &CopilotByokConfig) -> bool {
         byok.base_url
             .to_ascii_lowercase()
             .contains("generativelanguage.googleapis.com")
-    }
-
-    fn resolve_byok_credentials(&self, byok: &CopilotByokConfig) -> (Option<String>, Option<String>) {
-        let api_key = if !byok.api_key_env.trim().is_empty() {
-            self.secrets.get(byok.api_key_env.trim())
-        } else {
-            None
-        };
-        let bearer_token = byok
-            .bearer_token_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .and_then(|name| self.secrets.get(name));
-        (api_key, bearer_token)
     }
 }
 
@@ -195,8 +177,8 @@ impl ModelProvider for CopilotSidecarProvider {
 
         let (configured, status_note, default_label, fallback_models) = if let Some(ref byok) = byok
         {
-            let (api_key, bearer_token) = self.resolve_byok_credentials(byok);
-            let is_local = Self::is_local_byok(byok);
+            let (api_key, bearer_token) = resolve_byok_credentials(&self.secrets, byok);
+            let is_local = is_local_byok(byok);
             let is_gemini = Self::is_gemini_byok(byok);
             let ready =
                 cfg.mock_mode || is_local || api_key.is_some() || bearer_token.is_some();
@@ -360,9 +342,9 @@ impl ModelProvider for CopilotSidecarProvider {
             ));
         }
 
-        let (api_key, bearer_token) = self.resolve_byok_credentials(&byok);
+        let (api_key, bearer_token) = resolve_byok_credentials(&self.secrets, &byok);
         let auth_token = bearer_token.or(api_key);
-        if auth_token.is_none() && !Self::is_local_byok(&byok) {
+        if auth_token.is_none() && !is_local_byok(&byok) {
             return Err(anyhow!(
                 "missing BYOK credentials for Copilot SDK model discovery"
             ));

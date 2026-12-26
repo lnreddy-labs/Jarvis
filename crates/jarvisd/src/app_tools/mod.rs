@@ -11,38 +11,18 @@ mod workforce;
 mod tests;
 
 use crate::harness::HarnessCustomToolSpec;
-use crate::policy::{evaluate_control_plane_gate, PolicyEvalContext};
-use crate::runtime::AgentRuntime;
-use crate::workforce::{resolve_for_agent, READ_AND_MEMORY_APP_TOOLS};
+use crate::policy::PolicyEvalContext;
+use crate::state::{AgentRuntime, AppToolCallContext, ToolExecutor};
+use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
-    AgentDefinition, AgentFrontmatter, AgentPermissions, AutonomyTier, BusEvent,
-    CorrelationContext, EventKind, MissionBudget, RunStatus, TriggerSpec,
+    AgentDefinition, AgentFrontmatter, AgentPermissions, AutonomyTier, BusEvent, EventKind,
+    MissionBudget, RunStatus, TriggerSpec,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-#[derive(Debug, Clone)]
-pub struct AppToolContext {
-    pub agent_id: String,
-    pub thread_id: String,
-    pub run_id: String,
-    pub correlation: CorrelationContext,
-}
-
-impl From<&AppToolContext> for crate::execution::ports::AppToolCallContext {
-    fn from(ctx: &AppToolContext) -> Self {
-        Self {
-            agent_id: ctx.agent_id.clone(),
-            thread_id: ctx.thread_id.clone(),
-            run_id: ctx.run_id.clone(),
-            mission_id: None,
-            correlation: ctx.correlation.clone(),
-        }
-    }
-}
 
 /// Concrete `ToolExecutor` implementation wired into `AgentRuntime` at startup, breaking the
 /// `execution <-> app_tools` dependency cycle.
@@ -57,27 +37,16 @@ impl AppToolRegistry {
 }
 
 #[async_trait::async_trait]
-impl crate::execution::ports::ToolExecutor for AppToolRegistry {
+impl ToolExecutor for AppToolRegistry {
     fn specs_for_spec(
         &self,
         spec: &crate::workforce::EffectiveCapabilitySpec,
     ) -> Vec<HarnessCustomToolSpec> {
         let all = all_app_tool_specs();
-        if spec.allowed_app_tools.contains("*") {
-            return all;
-        }
+        let is_wildcard = spec.allowed_app_tools.contains("*");
         all.into_iter()
             .filter(|t| {
-                let allowed = spec.allowed_app_tools.contains(&t.name)
-                    || t.name == "jarvis_continuity_recall"
-                    || t.name == "jarvis_continuity_state"
-                    || t.name == "jarvis_ask_user_choices"
-                    || t.name == "jarvis_browser_open"
-                    || t.name == "jarvis_browser_screenshot"
-                    || t.name == "jarvis_show_image"
-                    || t.name == "jarvis_browser_request_handoff"
-                    || (t.name == "jarvis_mission_record_deliverable"
-                        && spec.allowed_app_tools.contains("jarvis_mission_add_deliverable"));
+                let allowed = is_wildcard || spec.allowed_app_tools.contains(&t.name);
                 allowed
                     && !spec
                         .permissions
@@ -90,64 +59,22 @@ impl crate::execution::ports::ToolExecutor for AppToolRegistry {
 
     async fn execute(
         &self,
-        ctx: &crate::execution::ports::AppToolCallContext,
+        ctx: &AppToolCallContext,
         tool_name: &str,
         arguments: &Value,
     ) -> Result<Value> {
-        let legacy_ctx = AppToolContext {
-            agent_id: ctx.agent_id.clone(),
-            thread_id: ctx.thread_id.clone(),
-            run_id: ctx.run_id.clone(),
-            correlation: ctx.correlation.clone(),
-        };
-        execute_app_tool(&self.rt, &legacy_ctx, tool_name, arguments).await
+        execute_app_tool(&self.rt, ctx, tool_name, arguments).await
     }
-}
-
-/// Returns all Jarvis native control-plane & memory/KB tool specs available to the given agent.
-/// - The primary `jarvis` assistant receives the full Jarvis app control-plane suite.
-/// - Specialist agents & automations receive Memory/KB tools + read-only observability & mission
-///   reporting tools (plus any additional `jarvis_*` tools explicitly listed in their AGENT.md `tools`).
-pub fn harness_specs_for_agent(agent: &AgentDefinition) -> Vec<HarnessCustomToolSpec> {
-    let all = all_app_tool_specs();
-    if agent.meta.id == "jarvis" {
-        return all;
-    }
-    all.into_iter()
-        .filter(|spec| {
-            READ_AND_MEMORY_APP_TOOLS.contains(&spec.name.as_str())
-                || matches!(
-                    spec.name.as_str(),
-                    "jarvis_continuity_recall"
-                        | "jarvis_continuity_state"
-                        | "jarvis_mission_record_deliverable"
-                        | "jarvis_workforce_list_templates"
-                        | "jarvis_ask_user_choices"
-                        | "jarvis_browser_open"
-                        | "jarvis_browser_screenshot"
-                        | "jarvis_show_image"
-                        | "jarvis_browser_request_handoff"
-                )
-                || agent.meta.tools.iter().any(|t| {
-                    t == &spec.name
-                        || t == "*"
-                        || (spec.name == "jarvis_send_teams_notification"
-                            && t == "teams_post_message")
-                        || (spec.name == "jarvis_mission_record_deliverable"
-                            && t == "jarvis_mission_add_deliverable")
-                })
-        })
-        .collect()
 }
 
 /// Evaluates whether a Jarvis control-plane app tool call requires explicit human approval
-/// before execution by delegating cleanly to `crate::policy::control_plane::evaluate_control_plane_gate`.
+/// before execution by delegating cleanly to `rt.policy.evaluate_control_plane_gate`.
 /// Enforced directly inside `jarvisd` across all thread permission modes (`manual`, `assisted`,
 /// and `allow-all`) with zero duplicated gate logic.
 #[allow(dead_code)]
 pub fn app_tool_approval_reason(
     rt: &AgentRuntime,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     tool_name: &str,
     args: &Value,
 ) -> Option<String> {
@@ -193,6 +120,8 @@ pub fn app_tool_approval_reason(
             draft: false,
             last_dry_run_at: None,
             last_dry_run_passed: None,
+            personality: None,
+            voice: None,
         },
         instructions: String::new(),
         source_path: PathBuf::new(),
@@ -213,7 +142,10 @@ pub fn app_tool_approval_reason(
     let eval_ctx = PolicyEvalContext {
         thread_id: ctx.thread_id.clone(),
         run_id: ctx.run_id.clone(),
-        mission_id: thread.and_then(|t| t.mission_id),
+        mission_id: ctx
+            .mission_id
+            .clone()
+            .or_else(|| thread.and_then(|t| t.mission_id)),
         default_mission_budget: guardrails.default_mission_budget.clone(),
         budgets_enabled: guardrails.budgets_enabled,
     };
@@ -256,15 +188,9 @@ pub fn app_tool_approval_reason(
         }
     }
 
-    evaluate_control_plane_gate(
-        &rt.db,
-        &rt.mcp_store,
-        &subject,
-        &eval_ctx,
-        canonical_tool,
-        &effective_args,
-    )
-    .map(|(reason, _, _)| reason)
+    rt.policy
+        .evaluate_control_plane_gate(&subject, &eval_ctx, canonical_tool, &effective_args)
+        .map(|(reason, _, _)| reason)
 }
 
 pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
@@ -286,7 +212,7 @@ pub fn all_app_tool_specs() -> Vec<HarnessCustomToolSpec> {
 
 pub async fn execute_app_tool(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     tool_name: &str,
     args: &Value,
 ) -> Result<Value> {
@@ -431,19 +357,22 @@ pub(crate) fn spec(
 
 pub(crate) fn emit_ui_refresh(
     rt: &AgentRuntime,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     topic: &str,
     payload: Value,
 ) {
-    rt.bus.publish_ephemeral(BusEvent::new(
-        topic,
-        EventKind::CustomTopic,
-        Some(ctx.agent_id.clone()),
-        Some(ctx.thread_id.clone()),
-        Some(ctx.run_id.clone()),
-        ctx.correlation.clone(),
-        payload,
-    ));
+    rt.bus.publish_ephemeral(
+        BusEvent::new(
+            topic,
+            EventKind::CustomTopic,
+            Some(ctx.agent_id.clone()),
+            Some(ctx.thread_id.clone()),
+            Some(ctx.run_id.clone()),
+            ctx.correlation.clone(),
+            payload,
+        )
+        .with_mission_id(ctx.mission_id.clone()),
+    );
 }
 
 pub(crate) fn is_active_run_status(status: &RunStatus) -> bool {

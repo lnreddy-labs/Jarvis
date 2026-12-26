@@ -1,20 +1,13 @@
 //! Phase 2 Mission Idempotency & Payload Fingerprint Deduplication (`01-mission-schema.md` §4.1).
 
 use crate::db::Database;
+use crate::state::MissionCoordinationState;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use jarvis_core::{CreateMissionRequest, InboxEventRequest, MissionRecord};
 use ring::digest::{digest, SHA256};
 use serde_json::json;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-static DEDUP_EVENT_RATE_LIMIT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-
-fn dedup_event_rate_limit() -> &'static Mutex<HashMap<String, Instant>> {
-    DEDUP_EVENT_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 #[derive(Debug, Clone)]
 pub enum MissionIdempotencyOutcome {
@@ -124,6 +117,7 @@ pub fn derive_inbox_idempotency_key(
 /// `idempotency_records` (TTL-bound) and `missions.idempotency_key` (lifetime partial unique index).
 pub fn check_mission_idempotency(
     db: &Database,
+    coord: &MissionCoordinationState,
     req: &CreateMissionRequest,
     idempotency_header: Option<&str>,
 ) -> Result<Option<MissionIdempotencyOutcome>> {
@@ -157,7 +151,7 @@ pub fn check_mission_idempotency(
                 }
             }
             if let Some(existing) = db.get_mission(&rec.resource_id)? {
-                maybe_log_dedup_event(db, &key, &existing.id);
+                maybe_log_dedup_event(db, coord, &key, &existing.id);
                 return Ok(Some(MissionIdempotencyOutcome::Replay { mission: existing }));
             }
         }
@@ -173,7 +167,7 @@ pub fn check_mission_idempotency(
                 existing_mission_id: existing.id,
             }));
         }
-        maybe_log_dedup_event(db, &key, &existing.id);
+        maybe_log_dedup_event(db, coord, &key, &existing.id);
         return Ok(Some(MissionIdempotencyOutcome::Replay { mission: existing }));
     }
 
@@ -229,9 +223,15 @@ fn hash_existing_mission(m: &MissionRecord) -> String {
 }
 
 /// Logs `mission_events(kind='idempotency_deduped')` at most once per 60s per key to avoid event bloat.
-fn maybe_log_dedup_event(db: &Database, key: &str, mission_id: &str) {
+fn maybe_log_dedup_event(
+    db: &Database,
+    coord: &MissionCoordinationState,
+    key: &str,
+    mission_id: &str,
+) {
     let should_log = {
-        let mut guard = dedup_event_rate_limit()
+        let mut guard = coord
+            .dedup_event_rate_limit
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();

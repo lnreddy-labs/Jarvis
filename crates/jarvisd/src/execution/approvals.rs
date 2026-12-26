@@ -230,8 +230,8 @@ impl AgentRuntime {
                     "explicit_human_feedback": true,
                 });
                 let scope_str =
-                    crate::continuity::infer_scope_from_context(workdir.as_deref(), &meta);
-                let zone = crate::continuity::infer_zone_from_context(
+                    jarvis_core::infer_scope_from_context(workdir.as_deref(), &meta);
+                let zone = jarvis_core::infer_zone_from_context(
                     workdir.as_deref(),
                     Some(&scope_str),
                     &default_zone,
@@ -651,13 +651,9 @@ impl AgentRuntime {
         let exec_result = if let Some(executor) = self.tool_executor.get() {
             executor.execute(ctx, tool_name, arguments).await
         } else {
-            let legacy_ctx = crate::app_tools::AppToolContext {
-                agent_id: ctx.agent_id.clone(),
-                thread_id: ctx.thread_id.clone(),
-                run_id: ctx.run_id.clone(),
-                correlation: ctx.correlation.clone(),
-            };
-            crate::app_tools::execute_app_tool(self, &legacy_ctx, tool_name, arguments).await
+            Err(anyhow!(
+                "No ToolExecutor registered on AgentRuntime; cannot execute app tool `{tool_name}`"
+            ))
         };
 
         match exec_result {
@@ -731,8 +727,8 @@ impl AgentRuntime {
                         "explicit_human_feedback": true,
                     });
                     let scope_str =
-                        crate::continuity::infer_scope_from_context(workdir.as_deref(), &meta);
-                    let zone = crate::continuity::infer_zone_from_context(
+                        jarvis_core::infer_scope_from_context(workdir.as_deref(), &meta);
+                    let zone = jarvis_core::infer_zone_from_context(
                         workdir.as_deref(),
                         Some(&scope_str),
                         &default_zone,

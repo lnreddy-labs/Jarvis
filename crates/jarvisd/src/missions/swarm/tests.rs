@@ -1,0 +1,1025 @@
+use super::*;
+use crate::db::CreateThreadOptions;
+use crate::state::AgentRuntime;
+use anyhow::Result;
+use chrono::Utc;
+use jarvis_core::{
+    AddSwarmWorkerRequest, CreateSwarmRequest, MergeSwarmWorktreeRequest, SwarmMessageRecord,
+    SwarmRecord, SwarmWorkerRecord,
+};
+use serde_json::json;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[test]
+fn swarm_digest_markdown_prefers_done_posts_and_falls_back_to_recent() {
+    let now = Utc::now();
+    let mk_msg = |seq: i64, kind: &str, content: &str| SwarmMessageRecord {
+        id: format!("m{seq}"),
+        swarm_id: "sw".into(),
+        seq,
+        sender: "backend".into(),
+        mentions: vec![],
+        content: content.into(),
+        kind: kind.into(),
+        created_at: now,
+    };
+    let swarm = SwarmRecord {
+        id: "sw".into(),
+        title: "Digest".into(),
+        goal: "Ship digest".into(),
+        status: "completed".into(),
+        coordinator_thread_id: None,
+        mission_id: None,
+        working_directory: Some("/repo".into()),
+        workers: vec![SwarmWorkerRecord {
+            id: "w1".into(),
+            swarm_id: "sw".into(),
+            roster_name: "backend".into(),
+            agent_id: "jarvis".into(),
+            archetype: None,
+            role: "Backend".into(),
+            model: Some("gpt-5".into()),
+            workspace_mode: "inherit".into(),
+            worktree_path: None,
+            status: "done".into(),
+            thread_id: "t1".into(),
+            active_run_id: None,
+            last_seen_seq: 0,
+            last_summary: Some("Landed API\nwith tests".into()),
+            created_at: now,
+            updated_at: now,
+        }],
+        message_count: 3,
+        created_at: now,
+        updated_at: now,
+    };
+    let msgs = vec![
+        mk_msg(1, "brief", "@backend build it"),
+        mk_msg(2, "update", "working"),
+        mk_msg(3, "done", "@coordinator [done] shipped"),
+    ];
+    let md = build_swarm_digest_markdown(&swarm, &msgs);
+    assert!(md.contains("## Goal\n\nShip digest"));
+    assert!(md.contains("- **backend** (`jarvis`, Backend, model `gpt-5`) — done: Landed API with tests"));
+    assert!(md.contains("**#3 backend** (done): @coordinator [done] shipped"));
+    assert!(!md.contains("build it"));
+
+    let fallback = build_swarm_digest_markdown(&swarm, &msgs[..2]);
+    assert!(fallback.contains("**#1 backend** (brief): @backend build it"));
+    assert!(fallback.contains("**#2 backend** (update): working"));
+
+    let empty = build_swarm_digest_markdown(&swarm, &[]);
+    assert!(empty.contains("_No board messages were posted._"));
+}
+
+#[test]
+fn parse_swarm_mentions_extracts_valid_tokens_and_ignores_emails_and_paths() {
+    assert_eq!(
+        parse_swarm_mentions("@backend please review with @verifier and @ALL."),
+        vec!["backend", "verifier", "all"]
+    );
+    // Deduplicates preserving order and normalizes case
+    assert_eq!(
+        parse_swarm_mentions("@Coder-1 check @coder-1 and @qa_2!"),
+        vec!["coder-1", "qa_2"]
+    );
+    // Ignores email addresses and file/path references
+    assert_eq!(
+        parse_swarm_mentions(
+            "Contact dev@example.com about @crates/jarvisd/src/main.rs and @Cargo.toml, cc @backend"
+        ),
+        vec!["backend"]
+    );
+    assert!(parse_swarm_mentions("No mentions here, email a.b@corp.io").is_empty());
+}
+
+#[test]
+fn sanitize_roster_name_normalizes_length_and_reserved_words() {
+    assert_eq!(sanitize_roster_name("Backend Worker!"), "backend-worker");
+    assert_eq!(sanitize_roster_name("  QA_Runner_1 "), "qa_runner_1");
+    assert_eq!(sanitize_roster_name("all"), "worker-all");
+    assert_eq!(sanitize_roster_name("USER"), "worker-user");
+    assert_eq!(sanitize_roster_name("!!!"), "worker");
+    let long = sanitize_roster_name("super-long-worker-roster-name-exceeding-limit");
+    assert!(long.len() <= 24);
+    assert!(long
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'));
+}
+
+#[test]
+fn coordinator_wakeup_coalescing_and_post_rules() {
+    // 1 of 2 workers done -> do not wake yet (coalesce)
+    assert!(!should_wake_coordinator("active", 1, 4, 2, false));
+
+    // 2 of 2 workers done -> wake coordinator
+    assert!(should_wake_coordinator("active", 0, 5, 2, false));
+
+    // Nothing new since last coordinator wakeup -> do not re-wake
+    assert!(!should_wake_coordinator("active", 0, 5, 5, false));
+
+    // Worker error while sibling is still working -> wake immediately
+    assert!(should_wake_coordinator("active", 1, 5, 2, true));
+
+    // Non-active swarm never wakes
+    assert!(!should_wake_coordinator("completed", 0, 6, 2, true));
+    assert!(!should_wake_coordinator("paused", 0, 6, 2, false));
+
+    // User mentioning @coordinator -> wake immediately (even if workers are active)
+    let user_mentions = parse_swarm_mentions("@coordinator give me an update");
+    assert_eq!(
+        board_post_coordinator_wake_mode(
+            "user",
+            &user_mentions,
+            "@coordinator give me an update",
+            "user_steer"
+        ),
+        Some(true)
+    );
+    assert!(should_wake_coordinator("active", 2, 6, 2, true));
+
+    // Coordinator's own post -> never wakes itself
+    let coord_mentions = parse_swarm_mentions("@coordinator note to self and @all");
+    assert_eq!(
+        board_post_coordinator_wake_mode(
+            "coordinator",
+            &coord_mentions,
+            "@coordinator note to self and @all",
+            "update"
+        ),
+        None
+    );
+
+    // Worker posting [done] -> coalesced (force_immediate = false)
+    let done_mentions = parse_swarm_mentions("@coordinator [done] API landed");
+    assert_eq!(
+        board_post_coordinator_wake_mode(
+            "backend",
+            &done_mentions,
+            "@coordinator [done] API landed",
+            "done"
+        ),
+        Some(false)
+    );
+
+    // Worker asking @coordinator a mid-turn question (not done) -> wake immediately
+    let question_mentions =
+        parse_swarm_mentions("@coordinator should we use Postgres or SQLite?");
+    assert_eq!(
+        board_post_coordinator_wake_mode(
+            "backend",
+            &question_mentions,
+            "@coordinator should we use Postgres or SQLite?",
+            "update"
+        ),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn delete_swarm_cleans_up_worker_threads_and_preserves_coordinator_thread() {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    struct RecordingHarness {
+        deleted_sessions: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for RecordingHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, session_id: &str) -> Result<()> {
+            self.deleted_sessions
+                .lock()
+                .unwrap()
+                .push(session_id.to_string());
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("jarvis-swarm-del-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.join("agents").join("jarvis");
+    std::fs::create_dir_all(&jarvis_dir).unwrap();
+    std::fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let deleted_sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let harness: Arc<dyn AgentHarness> = Arc::new(RecordingHarness {
+        deleted_sessions: Arc::clone(&deleted_sessions),
+    });
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+
+    let coord_thread = db.create_thread("jarvis", "Main Coordinator Chat").unwrap();
+    db.set_thread_harness_session_id(&coord_thread.id, Some("sess-coordinator"))
+        .unwrap();
+
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Cleanup Test Swarm".to_string()),
+            goal: "Test deleting worker threads".to_string(),
+            coordinator_thread_id: Some(coord_thread.id.clone()),
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let w1 = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "backend".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Backend".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+    let w2 = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "frontend".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Frontend".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Also add a worker row pointing at coordinator_thread_id to verify the preservation guard.
+    let _coord_worker = db
+        .add_swarm_worker(
+            &detail.swarm.id,
+            "coord-guard",
+            "jarvis",
+            "Coordinator",
+            None,
+            "inherit",
+            None,
+            &coord_thread.id,
+        )
+        .unwrap();
+
+    db.set_thread_harness_session_id(&w1.thread_id, Some("sess-worker-1"))
+        .unwrap();
+    let w1_attachments_dir = dir.join("attachments").join(&w1.thread_id);
+    std::fs::create_dir_all(&w1_attachments_dir).unwrap();
+    std::fs::write(w1_attachments_dir.join("note.txt"), b"temp").unwrap();
+
+    assert!(db.get_thread(&w1.thread_id).unwrap().is_some());
+    assert!(db.get_thread(&w2.thread_id).unwrap().is_some());
+    assert!(db.get_thread(&coord_thread.id).unwrap().is_some());
+
+    let deleted = delete_swarm(&rt, &detail.swarm.id).await.unwrap();
+    assert!(deleted.is_some());
+    assert!(db.get_swarm(&detail.swarm.id).unwrap().is_none());
+
+    // Worker threads must be deleted along with their harness sessions & attachments
+    assert!(db.get_thread(&w1.thread_id).unwrap().is_none());
+    assert!(db.get_thread(&w2.thread_id).unwrap().is_none());
+    assert!(!w1_attachments_dir.exists());
+
+    // Coordinator thread and its harness session must be preserved
+    assert!(db.get_thread(&coord_thread.id).unwrap().is_some());
+    let recorded = deleted_sessions.lock().unwrap().clone();
+    assert_eq!(recorded, vec!["sess-worker-1".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn queued_worker_mentions_detects_peer_coordinator_and_all_but_ignores_self() {
+    let now = Utc::now();
+    let make_msg = |seq: i64, sender: &str, mentions: &[&str]| SwarmMessageRecord {
+        id: format!("m-{seq}"),
+        swarm_id: "sw-1".into(),
+        seq,
+        sender: sender.into(),
+        mentions: mentions.iter().map(|s| s.to_string()).collect(),
+        content: String::new(),
+        kind: "update".into(),
+        created_at: now,
+    };
+
+    // Worker's own post mentioning itself or @all must NOT re-trigger itself
+    assert!(!has_queued_worker_mentions(
+        &[
+            make_msg(2, "backend", &["backend"]),
+            make_msg(3, "BACKEND", &["all"]),
+        ],
+        "backend"
+    ));
+
+    // Unrelated peer mention must NOT trigger this worker
+    assert!(!has_queued_worker_mentions(
+        &[make_msg(2, "coordinator", &["frontend"])],
+        "backend"
+    ));
+
+    // Direct mention from coordinator or peer triggers queued steer
+    assert!(has_queued_worker_mentions(
+        &[make_msg(2, "coordinator", &["backend"])],
+        "backend"
+    ));
+    assert!(has_queued_worker_mentions(
+        &[make_msg(2, "verifier", &["BACKEND"])],
+        "backend"
+    ));
+
+    // @all broadcast from another sender triggers queued steer
+    assert!(has_queued_worker_mentions(
+        &[make_msg(2, "user", &["all"])],
+        "backend"
+    ));
+}
+
+#[tokio::test]
+async fn worktree_diff_merge_and_live_model_switch_end_to_end() {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+    use tokio::sync::mpsc;
+
+    struct NoopHarness;
+
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("jarvis-swarm-wt-{}", uuid::Uuid::new_v4()));
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&["init"]);
+    git_ok(&["config", "user.name", "Test User"]);
+    git_ok(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    git_ok(&["add", "-A"]);
+    git_ok(&["commit", "-m", "Initial commit"]);
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.join("agents").join("jarvis");
+    std::fs::create_dir_all(&jarvis_dir).unwrap();
+    std::fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let harness: Arc<dyn AgentHarness> = Arc::new(NoopHarness);
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Worktree Merge Test".to_string()),
+            goal: "Write a file in worktree and merge it".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(repo_dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "coder".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Coder".to_string()),
+            model: Some("gpt-4.1".to_string()),
+            workspace_mode: Some("worktree".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(worker.workspace_mode, "worktree");
+    let wt_path = PathBuf::from(worker.worktree_path.as_ref().expect("worktree created"));
+    assert!(wt_path.is_dir());
+
+    // Write a new file and modify README.md inside the isolated worktree
+    std::fs::write(wt_path.join("feature.txt"), "shipped by @coder\n").unwrap();
+    std::fs::write(wt_path.join("README.md"), "hello\nfrom worktree\n").unwrap();
+
+    // 1. Inspect diff before merge
+    let diff = get_worker_worktree_diff(&rt, &detail.swarm.id, "coder").unwrap();
+    assert!(diff.has_changes);
+    assert!(diff.changed_files.iter().any(|f| f == "feature.txt"));
+    assert!(diff.changed_files.iter().any(|f| f == "README.md"));
+    assert!(diff.diff.contains("from worktree"));
+
+    // Main repo should not have the worktree file yet
+    assert!(!repo_dir.join("feature.txt").exists());
+
+    // 2. Merge worktree into main repo and clean up worktree
+    let merged = merge_worker_worktree(
+        &rt,
+        &detail.swarm.id,
+        "@coder",
+        MergeSwarmWorktreeRequest {
+            commit_message: Some("Add feature from coder worktree".to_string()),
+            cleanup_worktree: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(merged.merged, "expected merge to succeed: {:?}", merged);
+    assert!(merged.commit_sha.is_some());
+    assert!(merged.conflicts.is_empty());
+
+    // File must now exist in main repo and README.md must have the new line
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("feature.txt"))
+            .unwrap()
+            .trim(),
+        "shipped by @coder"
+    );
+    assert!(std::fs::read_to_string(repo_dir.join("README.md"))
+        .unwrap()
+        .contains("from worktree"));
+    assert!(!wt_path.exists(), "worktree should be cleaned up");
+
+    // 3. Live mid-swarm worker model switch
+    let switched = set_worker_model(
+        &rt,
+        &detail.swarm.id,
+        "coder",
+        "claude-sonnet-4.5",
+        Some("quota fallback"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(switched.model.as_deref(), Some("claude-sonnet-4.5"));
+    let worker_thread = db.get_thread(&worker.thread_id).unwrap().unwrap();
+    assert_eq!(worker_thread.model.as_deref(), Some("claude-sonnet-4.5"));
+    // Switching model must NOT wake the worker
+    assert_eq!(switched.status, "waiting");
+
+    let board = db.list_swarm_messages(&detail.swarm.id, None, 50).unwrap();
+    assert!(board.iter().any(|m| m.content.contains("[merge] Merged @coder")));
+    assert!(board
+        .iter()
+        .any(|m| m.content.contains("Switched @coder model to `claude-sonnet-4.5` (quota fallback)")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recoverable_worker_error_classifier_matches_transient_and_rejects_permanent() {
+    // Recoverable / transient errors
+    assert!(is_recoverable_worker_error("Approval request timed out after 300s"));
+    assert!(is_recoverable_worker_error(
+        "HTTP 429 Too Many Requests: rate limit exceeded"
+    ));
+    assert!(is_recoverable_worker_error("Connection reset by peer"));
+    assert!(is_recoverable_worker_error(
+        "Upstream returned 503 Service Temporarily Unavailable"
+    ));
+    assert!(is_recoverable_worker_error("unexpected EOF while reading stream"));
+    assert!(is_recoverable_worker_error("Model is currently overloaded"));
+    assert!(is_recoverable_worker_error("Gateway timeout (504)"));
+
+    // Non-recoverable errors
+    assert!(!is_recoverable_worker_error("Invalid JSON schema in tool call"));
+    assert!(!is_recoverable_worker_error("Permission denied: /etc/shadow"));
+    assert!(!is_recoverable_worker_error("Compilation failed: missing semicolon"));
+    assert!(!is_recoverable_worker_error(""));
+}
+
+#[tokio::test]
+async fn stop_swarm_retry_worker_explicit_revival_and_startup_orphan_recovery() {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+    use tokio::sync::mpsc;
+
+    struct QuickHarness;
+
+    #[async_trait]
+    impl AgentHarness for QuickHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "[done] Resumed and completed.".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("jarvis-swarm-harden-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.join("agents").join("jarvis");
+    std::fs::create_dir_all(&jarvis_dir).unwrap();
+    std::fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let harness: Arc<dyn AgentHarness> = Arc::new(QuickHarness);
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+
+    // Verify coordinator permission_mode inheritance
+    let coord_thread = db
+        .create_thread_with_options(
+            "jarvis",
+            "Coordinator Main",
+            CreateThreadOptions {
+                harness: None,
+                working_directory: Some(dir.to_string_lossy().to_string()),
+                permission_mode: Some("allow-all".to_string()),
+                agent_mode: Some("autopilot".to_string()),
+                enabled_mcp_servers: None,
+                model: None,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Hardening Test".to_string()),
+            goal: "Test stop, retry, revival, and orphan recovery".to_string(),
+            coordinator_thread_id: Some(coord_thread.id.clone()),
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let w1 = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "backend".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Backend".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+    let w2 = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "frontend".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Frontend".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Worker thread should inherit coordinator's allow-all permission mode
+    let w1_thread = db.get_thread(&w1.thread_id).unwrap().unwrap();
+    assert_eq!(w1_thread.permission_mode, "allow-all");
+
+    // Simulate w1 working and w2 blocked with a pending approval
+    let run1 = db
+        .create_run("jarvis", &w1.thread_id, "corr-1", "swarm")
+        .unwrap();
+    let run2 = db
+        .create_run("jarvis", &w2.thread_id, "corr-2", "swarm")
+        .unwrap();
+    let pending_approval = db
+        .create_approval_with_id(
+            "appr-test-1",
+            &run2.id,
+            &w2.thread_id,
+            "jarvis",
+            "shell",
+            json!({ "cmd": "cargo test" }),
+            "Run tests",
+        )
+        .unwrap();
+    db.update_swarm_worker_state(&w1.id, Some("working"), Some(Some(&run1.id)), None, None)
+        .unwrap();
+    db.update_swarm_worker_state(&w2.id, Some("blocked"), Some(Some(&run2.id)), None, None)
+        .unwrap();
+
+    // 1. Atomic stop_swarm cancels workers, denies pending approvals, marks stopped, posts [stopped]
+    let stopped_swarm = stop_swarm(
+        &rt,
+        &detail.swarm.id,
+        Some("User requested abort"),
+        Some("paused"),
+    )
+    .await
+    .unwrap()
+    .expect("swarm should exist");
+    assert_eq!(stopped_swarm.status, "paused");
+    for w in &stopped_swarm.workers {
+        assert_eq!(w.status, "stopped");
+        assert_eq!(w.active_run_id, None);
+    }
+    let approvals_after_stop = db.list_approvals(true).unwrap();
+    assert!(
+        approvals_after_stop.iter().all(|a| a.id != pending_approval.id),
+        "pending approval on stopped worker must be denied"
+    );
+    let board_after_stop = db.list_swarm_messages(&detail.swarm.id, None, 50).unwrap();
+    assert!(board_after_stop
+        .iter()
+        .any(|m| m.content.contains("[stopped]") && m.content.contains("User requested abort")));
+
+    // 2. retry_worker resumes paused swarm back to active and wakes the worker
+    let retried = retry_worker(
+        &rt,
+        &detail.swarm.id,
+        "backend",
+        Some("Pick up where you left off"),
+    )
+    .await
+    .unwrap();
+    let swarm_after_retry = db.get_swarm(&detail.swarm.id).unwrap().unwrap();
+    assert_eq!(swarm_after_retry.status, "active");
+    assert_ne!(retried.status, "stopped");
+    assert_ne!(retried.status, "error");
+
+    // Wait briefly for QuickHarness turn on w1 to settle
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 3. @all skips stopped worker (@frontend), while explicit @frontend from user revives it
+    let _ = post_board_message(&rt, &detail.swarm.id, "user", "@all status check", "user_steer")
+        .await
+        .unwrap();
+    let w2_after_all = db.get_swarm_worker(&w2.id).unwrap().unwrap();
+    assert_eq!(
+        w2_after_all.status, "stopped",
+        "@all must skip stopped workers"
+    );
+
+    let _ = post_board_message(
+        &rt,
+        &detail.swarm.id,
+        "user",
+        "@frontend please resume your UI task",
+        "user_steer",
+    )
+    .await
+    .unwrap();
+    let w2_after_explicit = db.get_swarm_worker(&w2.id).unwrap().unwrap();
+    assert_ne!(
+        w2_after_explicit.status, "stopped",
+        "explicit @<stopped-worker> from user must revive it"
+    );
+
+    // Wait briefly for QuickHarness turn on w2 to settle
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 4. recover_orphaned_swarms_on_startup marks stale working/blocked workers as error
+    db.update_swarm_worker_state(&w1.id, Some("working"), Some(Some("dead-run-1")), None, None)
+        .unwrap();
+    db.update_swarm_worker_state(&w2.id, Some("blocked"), Some(Some("dead-run-2")), None, None)
+        .unwrap();
+
+    recover_orphaned_swarms_on_startup(&rt);
+
+    let w1_recovered = db.get_swarm_worker(&w1.id).unwrap().unwrap();
+    let w2_recovered = db.get_swarm_worker(&w2.id).unwrap().unwrap();
+    assert_eq!(w1_recovered.status, "error");
+    assert_eq!(w1_recovered.active_run_id, None);
+    assert!(w1_recovered
+        .last_summary
+        .as_deref()
+        .unwrap_or("")
+        .contains("Interrupted by daemon restart"));
+    assert_eq!(w2_recovered.status, "error");
+    assert_eq!(w2_recovered.active_run_id, None);
+    assert!(w2_recovered
+        .last_summary
+        .as_deref()
+        .unwrap_or("")
+        .contains("@frontend"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

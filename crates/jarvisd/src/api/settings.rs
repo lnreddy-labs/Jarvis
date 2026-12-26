@@ -2,7 +2,7 @@ use super::default_true_bool;
 use crate::harness::HarnessAuthStatus;
 use crate::mcp_store::probe_mcp_server_with_secrets;
 use crate::providers::copilot_sidecar::CopilotSidecarProvider;
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use crate::secrets::{
     collect_configured_secret_names, default_description_for_key, infer_scope_for_key,
     normalize_scope, validate_secret_name, KnownSecretSlot,

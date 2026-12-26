@@ -1,6 +1,6 @@
-use super::{opt_bool, opt_str, opt_usize, spec, truncate_str, AppToolContext};
+use super::{opt_bool, opt_str, opt_usize, spec, truncate_str};
 use crate::harness::HarnessCustomToolSpec;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use anyhow::{anyhow, Result};
 use jarvis_core::{AddSwarmWorkerRequest, CreateSwarmRequest, MergeSwarmWorktreeRequest};
 use serde_json::{json, Value};
@@ -338,7 +338,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
 
 pub(crate) async fn tool_swarm_create(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let goal = opt_str(args, "goal")
@@ -347,7 +347,7 @@ pub(crate) async fn tool_swarm_create(
     let title = opt_str(args, "title").map(|s| s.to_string());
     let working_directory = opt_str(args, "working_directory").map(|s| s.to_string());
 
-    let detail = crate::swarm::create_swarm(
+    let detail = crate::missions::swarm::create_swarm(
         rt,
         CreateSwarmRequest {
             title,
@@ -376,7 +376,7 @@ pub(crate) async fn tool_swarm_add_worker(rt: &Arc<AgentRuntime>, args: &Value) 
         .ok_or_else(|| anyhow!("`brief` is required"))?
         .to_string();
 
-    let worker = crate::swarm::add_worker(
+    let worker = crate::missions::swarm::add_worker(
         rt,
         swarm_id,
         AddSwarmWorkerRequest {
@@ -406,7 +406,7 @@ pub(crate) async fn tool_swarm_post(rt: &Arc<AgentRuntime>, args: &Value) -> Res
     let content = opt_str(args, "content").ok_or_else(|| anyhow!("`content` is required"))?;
     let kind = opt_str(args, "kind").unwrap_or("update");
 
-    let msg = crate::swarm::post_board_message(rt, swarm_id, sender, content, kind).await?;
+    let msg = crate::missions::swarm::post_board_message(rt, swarm_id, sender, content, kind).await?;
 
     Ok(json!({
         "message": msg,
@@ -515,7 +515,7 @@ pub(crate) async fn tool_swarm_update_status(rt: &Arc<AgentRuntime>, args: &Valu
     let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
     let status = opt_str(args, "status").ok_or_else(|| anyhow!("`status` is required"))?;
 
-    let swarm = crate::swarm::update_swarm_status(rt, swarm_id, status)
+    let swarm = crate::missions::swarm::update_swarm_status(rt, swarm_id, status)
         .await?
         .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
 
@@ -532,7 +532,7 @@ pub(crate) async fn tool_swarm_stop_worker(rt: &Arc<AgentRuntime>, args: &Value)
     let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
     let worker_id = opt_str(args, "worker_id").ok_or_else(|| anyhow!("`worker_id` is required"))?;
 
-    let worker = crate::swarm::stop_worker(rt, swarm_id, worker_id).await?;
+    let worker = crate::missions::swarm::stop_worker(rt, swarm_id, worker_id).await?;
 
     Ok(json!({
         "worker": worker,
@@ -545,7 +545,7 @@ pub(crate) async fn tool_swarm_stop_swarm(rt: &Arc<AgentRuntime>, args: &Value) 
     let reason = opt_str(args, "reason");
     let status = opt_str(args, "status");
 
-    let swarm = crate::swarm::stop_swarm(rt, swarm_id, reason, status)
+    let swarm = crate::missions::swarm::stop_swarm(rt, swarm_id, reason, status)
         .await?
         .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
 
@@ -565,7 +565,7 @@ pub(crate) async fn tool_swarm_retry_worker(rt: &Arc<AgentRuntime>, args: &Value
         .ok_or_else(|| anyhow!("`worker` is required"))?;
     let instruction = opt_str(args, "instruction");
 
-    let updated = crate::swarm::retry_worker(rt, swarm_id, worker, instruction).await?;
+    let updated = crate::missions::swarm::retry_worker(rt, swarm_id, worker, instruction).await?;
 
     Ok(json!({
         "worker": updated,
@@ -582,7 +582,7 @@ pub(crate) fn tool_swarm_worktree_diff(rt: &Arc<AgentRuntime>, args: &Value) -> 
         .or_else(|| opt_str(args, "worker_id"))
         .ok_or_else(|| anyhow!("`worker` is required"))?;
 
-    let diff = crate::swarm::get_worker_worktree_diff(rt, swarm_id, worker)?;
+    let diff = crate::missions::swarm::get_worker_worktree_diff(rt, swarm_id, worker)?;
 
     Ok(json!({
         "diff": diff,
@@ -609,7 +609,7 @@ pub(crate) async fn tool_swarm_merge_worktree(
     let commit_message = opt_str(args, "commit_message").map(|s| s.to_string());
     let cleanup_worktree = opt_bool(args, "cleanup_worktree").unwrap_or(false);
 
-    let result = crate::swarm::merge_worker_worktree(
+    let result = crate::missions::swarm::merge_worker_worktree(
         rt,
         swarm_id,
         worker,
@@ -637,7 +637,7 @@ pub(crate) async fn tool_swarm_set_worker_model(
     let model = opt_str(args, "model").ok_or_else(|| anyhow!("`model` is required"))?;
     let reason = opt_str(args, "reason");
 
-    let updated = crate::swarm::set_worker_model(rt, swarm_id, worker, model, reason).await?;
+    let updated = crate::missions::swarm::set_worker_model(rt, swarm_id, worker, model, reason).await?;
 
     Ok(json!({
         "worker": updated,

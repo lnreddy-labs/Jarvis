@@ -1,4 +1,4 @@
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -461,7 +461,7 @@ pub(super) async fn workspace_image(
                 .into_response();
         }
     };
-    if meta.len() > crate::attachments::MAX_ATTACHMENT_BYTES as u64 {
+    if meta.len() > crate::attachment_store::MAX_ATTACHMENT_BYTES as u64 {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(json!({ "error": "image exceeds 20 MB limit" })),

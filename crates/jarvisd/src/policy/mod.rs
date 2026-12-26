@@ -3,12 +3,11 @@ pub mod engine;
 pub mod relay;
 pub mod standing_rules;
 
-pub use control_plane::{
-    classify_app_tool, classify_harness_permission, evaluate_control_plane_gate,
-};
+pub use control_plane::{classify_app_tool, classify_harness_permission};
 pub use engine::DefaultPolicyEngine;
 pub use standing_rules::glob_matches;
 
+use crate::secrets::SecretStore;
 use crate::workforce::EffectiveCapabilitySpec;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -21,13 +20,15 @@ use serde_json::Value;
 #[derive(Debug, Clone)]
 pub enum PolicyCallSource {
     /// Arrives from `sidecars/copilot-bridge` via `session.permission_request`.
-    /// Note: per `sidecars/copilot-bridge/src/index.ts:1350-1358`, when `effective_harness_permission_mode`
-    /// returns `"assisted"` and the SDK LLM judge recommends approval, Node short-circuits with
-    /// `{ kind: "approve-once" }` and never sends `session.permission_request` to `jarvisd`.
+    /// All non-trivial permissions (including `"assisted"` SDK judge approvals and `"read"`
+    /// requests) route through `jarvisd`'s `PolicyEngine` with optional advisory judge metadata
+    /// so Stages 1–4 invariants and audit logging remain strictly authoritative.
     HarnessPermissionRpc {
         #[allow(dead_code)]
         kind: String,
         outside_workspace: bool,
+        advisory_approved: bool,
+        advisory_rationale: Option<String>,
     },
     ControlPlaneAppTool,
 }
@@ -62,6 +63,16 @@ pub trait PolicyEngine: Send + Sync {
         ctx: &PolicyEvalContext,
         req: &PolicyRequest,
     ) -> PolicyDecision;
+
+    fn evaluate_control_plane_gate(
+        &self,
+        subject: &EffectiveCapabilitySpec,
+        ctx: &PolicyEvalContext,
+        tool_name: &str,
+        args: &Value,
+    ) -> Option<(String, RiskLevel, ActionCategory)>;
+
+    fn resolve_relay_signing_secret(&self, secrets: &SecretStore, env_name: &str) -> Vec<u8>;
 
     fn effective_harness_permission_mode(&self, subject: &EffectiveCapabilitySpec) -> &'static str;
 
@@ -156,6 +167,8 @@ mod tests {
                 draft: false,
                 last_dry_run_at: None,
                 last_dry_run_passed: None,
+                personality: None,
+                voice: None,
             },
             instructions: "test".to_string(),
             source_path: PathBuf::from(format!("agents/{id}/AGENT.md")),
@@ -210,6 +223,8 @@ mod tests {
                     source: PolicyCallSource::HarnessPermissionRpc {
                         kind: "shell".to_string(),
                         outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
                     },
                     tool_name: "shell".to_string(),
                     arguments: json!({}),
@@ -248,6 +263,8 @@ mod tests {
                     source: PolicyCallSource::HarnessPermissionRpc {
                         kind: "write".to_string(),
                         outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
                     },
                     tool_name: "write_file".to_string(),
                     arguments: json!({}),
@@ -286,6 +303,8 @@ mod tests {
                     source: PolicyCallSource::HarnessPermissionRpc {
                         kind: "mcp".to_string(),
                         outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
                     },
                     tool_name: "mcp__disabled-srv__query".to_string(),
                     arguments: json!({}),
@@ -324,6 +343,8 @@ mod tests {
                     source: PolicyCallSource::HarnessPermissionRpc {
                         kind: "write".to_string(),
                         outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
                     },
                     tool_name: "write_file".to_string(),
                     arguments: json!({}),
@@ -364,6 +385,8 @@ mod tests {
                     source: PolicyCallSource::HarnessPermissionRpc {
                         kind: "write".to_string(),
                         outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
                     },
                     tool_name: "write_file".to_string(),
                     arguments: json!({}),
@@ -392,6 +415,8 @@ mod tests {
             source: PolicyCallSource::HarnessPermissionRpc {
                 kind: "shell".to_string(),
                 outside_workspace: false,
+                advisory_approved: false,
+                advisory_rationale: None,
             },
             tool_name: "shell".to_string(),
             arguments: json!({}),
@@ -453,6 +478,190 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assisted_advisory_judge_respects_hard_invariants_and_allows_in_scope_recommend() {
+        let (dir, _db, _mcp, engine) = make_engine();
+        let ctx = eval_ctx();
+
+        let mut assisted_spec = make_spec(
+            "eng",
+            AutonomyTier::Recommend,
+            AgentPermissions {
+                filesystem: FilesystemScope::IsolatedWrite,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                auto_approve_tools: vec![],
+                require_approval_tools: vec!["dangerous_tool".to_string()],
+                denied_tools: vec!["blocked_*".to_string()],
+            },
+            false,
+        );
+        assisted_spec.use_assisted_judge = true;
+
+        // 1. In-scope workspace write with advisory approval -> Allow with audit note
+        let allowed = engine
+            .evaluate(
+                &assisted_spec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        kind: "write".to_string(),
+                        outside_workspace: false,
+                        advisory_approved: true,
+                        advisory_rationale: Some("Safe edit inside workspace".to_string()),
+                    },
+                    tool_name: "write_file".to_string(),
+                    arguments: json!({}),
+                    category: ActionCategory::WorkspaceWrite,
+                    risk: RiskLevel::Medium,
+                    target_resource: Some("src/lib.rs".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            allowed,
+            PolicyDecision::Allow {
+                source: PolicyAllowSource::TierDefault,
+                audit_note: Some(ref note),
+            } if note.contains("Safe edit inside workspace")
+        ));
+
+        // 2. Stage 1 denied_tools ALWAYS overrides advisory approval
+        let denied = engine
+            .evaluate(
+                &assisted_spec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        kind: "write".to_string(),
+                        outside_workspace: false,
+                        advisory_approved: true,
+                        advisory_rationale: Some("Looks safe".to_string()),
+                    },
+                    tool_name: "blocked_write".to_string(),
+                    arguments: json!({}),
+                    category: ActionCategory::WorkspaceWrite,
+                    risk: RiskLevel::Medium,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            denied,
+            PolicyDecision::Deny {
+                code: PolicyDenyCode::ToolExplicitlyDenied,
+                ..
+            }
+        ));
+
+        // 3. Stage 2 outside_workspace ALWAYS overrides advisory approval
+        let outside = engine
+            .evaluate(
+                &assisted_spec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        kind: "write".to_string(),
+                        outside_workspace: true,
+                        advisory_approved: true,
+                        advisory_rationale: Some("Looks safe".to_string()),
+                    },
+                    tool_name: "write_file".to_string(),
+                    arguments: json!({}),
+                    category: ActionCategory::HostWrite,
+                    risk: RiskLevel::High,
+                    target_resource: Some("/etc/hosts".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(outside, PolicyDecision::RequireApproval { .. }));
+
+        // 4. Stage 3 require_approval_tools ALWAYS overrides advisory approval
+        let required = engine
+            .evaluate(
+                &assisted_spec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        kind: "shell".to_string(),
+                        outside_workspace: false,
+                        advisory_approved: true,
+                        advisory_rationale: Some("Looks safe".to_string()),
+                    },
+                    tool_name: "dangerous_tool".to_string(),
+                    arguments: json!({}),
+                    category: ActionCategory::ShellExec,
+                    risk: RiskLevel::High,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(required, PolicyDecision::RequireApproval { .. }));
+
+        // 5. Read requests pass through PolicyEngine and respect denied_tools while auto-allowing otherwise
+        let read_ok = engine
+            .evaluate(
+                &assisted_spec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        kind: "read".to_string(),
+                        outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
+                    },
+                    tool_name: "read_file".to_string(),
+                    arguments: json!({}),
+                    category: ActionCategory::Read,
+                    risk: RiskLevel::Low,
+                    target_resource: Some("README.md".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            read_ok,
+            PolicyDecision::Allow {
+                source: PolicyAllowSource::ReadOnly,
+                ..
+            }
+        ));
+
+        let read_denied = engine
+            .evaluate(
+                &assisted_spec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        kind: "read".to_string(),
+                        outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
+                    },
+                    tool_name: "blocked_read".to_string(),
+                    arguments: json!({}),
+                    category: ActionCategory::Read,
+                    risk: RiskLevel::Low,
+                    target_resource: Some("secret.txt".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            read_denied,
+            PolicyDecision::Deny {
+                code: PolicyDenyCode::ToolExplicitlyDenied,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn anti_self_escalation_blocks_mission_budget_and_autonomy_bypass() {
         let (dir, db, _mcp, engine) = make_engine();
         let ctx = eval_ctx();
@@ -469,6 +678,18 @@ mod tests {
             },
             false,
         );
+
+        // PolicyEngine::evaluate_control_plane_gate trait method works directly (F-10)
+        let gate = engine.evaluate_control_plane_gate(
+            &jarvis_spec,
+            &ctx,
+            "jarvis_delete_mcp",
+            &json!({ "name": "github" }),
+        );
+        assert!(matches!(
+            gate,
+            Some((_, RiskLevel::Critical, ActionCategory::ControlPlaneDestructive))
+        ));
 
         // 1. jarvis_mission_create with Execute tier -> RequireApproval
         let create_exec = engine

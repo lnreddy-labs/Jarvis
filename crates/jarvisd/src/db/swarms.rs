@@ -33,151 +33,160 @@ impl Database {
             created_at: now,
             updated_at: now,
         };
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO swarms (id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                record.id,
-                record.title,
-                record.goal,
-                record.status,
-                record.coordinator_thread_id,
-                record.working_directory,
-                record.created_at.to_rfc3339(),
-                record.updated_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO swarms (id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record.id,
+                    record.title,
+                    record.goal,
+                    record.status,
+                    record.coordinator_thread_id,
+                    record.working_directory,
+                    record.created_at.to_rfc3339(),
+                    record.updated_at.to_rfc3339(),
+                ],
+            )?;
+            Ok(record)
+        })
     }
 
     pub fn list_swarms(&self) -> Result<Vec<SwarmRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at, mission_id
-             FROM swarms
-             ORDER BY updated_at DESC
-             LIMIT 100",
-        )?;
-        let rows = stmt.query_map([], row_to_swarm)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        drop(stmt);
-        for swarm in &mut out {
-            swarm.workers = query_swarm_workers(&conn, &swarm.id)?;
-            swarm.message_count = query_swarm_message_count(&conn, &swarm.id)?;
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at, mission_id
+                 FROM swarms
+                 ORDER BY updated_at DESC
+                 LIMIT 100",
+            )?;
+            let rows = stmt.query_map([], row_to_swarm)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            drop(stmt);
+            for swarm in &mut out {
+                swarm.workers = query_swarm_workers(conn, &swarm.id)?;
+                swarm.message_count = query_swarm_message_count(conn, &swarm.id)?;
+            }
+            Ok(out)
+        })
     }
 
     pub fn get_swarm(&self, swarm_id: &str) -> Result<Option<SwarmRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at, mission_id
-             FROM swarms WHERE id = ?1",
-        )?;
-        let maybe = stmt
-            .query_row(params![swarm_id], row_to_swarm)
-            .optional()?;
-        drop(stmt);
-        let Some(mut swarm) = maybe else {
-            return Ok(None);
-        };
-        swarm.workers = query_swarm_workers(&conn, &swarm.id)?;
-        swarm.message_count = query_swarm_message_count(&conn, &swarm.id)?;
-        Ok(Some(swarm))
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at, mission_id
+                 FROM swarms WHERE id = ?1",
+            )?;
+            let maybe = stmt
+                .query_row(params![swarm_id], row_to_swarm)
+                .optional()?;
+            drop(stmt);
+            let Some(mut swarm) = maybe else {
+                return Ok(None);
+            };
+            swarm.workers = query_swarm_workers(conn, &swarm.id)?;
+            swarm.message_count = query_swarm_message_count(conn, &swarm.id)?;
+            Ok(Some(swarm))
+        })
     }
 
     pub fn update_swarm_status(&self, swarm_id: &str, status: &str) -> Result<Option<SwarmRecord>> {
         let now = Utc::now().to_rfc3339();
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let changed = self.with_writer(|conn| {
             let changed = conn.execute(
                 "UPDATE swarms SET status = ?1, updated_at = ?2 WHERE id = ?3",
                 params![status, now, swarm_id],
             )?;
-            if changed == 0 {
-                return Ok(None);
-            }
+            Ok(changed)
+        })?;
+        if changed == 0 {
+            return Ok(None);
         }
         self.get_swarm(swarm_id)
     }
 
     pub fn set_swarm_coordinator_thread(&self, swarm_id: &str, thread_id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE swarms SET coordinator_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![thread_id, now, swarm_id],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE swarms SET coordinator_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![thread_id, now, swarm_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_swarm_coordinator_seen_seq(&self, swarm_id: &str) -> Result<i64> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let seq: Option<i64> = conn
-            .query_row(
-                "SELECT coordinator_last_seen_seq FROM swarms WHERE id = ?1",
-                params![swarm_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(seq.unwrap_or(0))
+        self.with_reader(|conn| {
+            let seq: Option<i64> = conn
+                .query_row(
+                    "SELECT coordinator_last_seen_seq FROM swarms WHERE id = ?1",
+                    params![swarm_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(seq.unwrap_or(0))
+        })
     }
 
     pub fn set_swarm_coordinator_seen_seq(&self, swarm_id: &str, seq: i64) -> Result<()> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE swarms SET coordinator_last_seen_seq = ?1 WHERE id = ?2",
-            params![seq, swarm_id],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE swarms SET coordinator_last_seen_seq = ?1 WHERE id = ?2",
+                params![seq, swarm_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_swarm_latest_seq(&self, swarm_id: &str) -> Result<i64> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM swarm_messages WHERE swarm_id = ?1",
-            params![swarm_id],
-            |row| row.get(0),
-        )?;
-        Ok(seq)
+        self.with_reader(|conn| {
+            let seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM swarm_messages WHERE swarm_id = ?1",
+                params![swarm_id],
+                |row| row.get(0),
+            )?;
+            Ok(seq)
+        })
     }
 
     pub fn list_swarms_for_coordinator_thread(&self, thread_id: &str) -> Result<Vec<SwarmRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at, mission_id
-             FROM swarms
-             WHERE coordinator_thread_id = ?1
-             ORDER BY updated_at DESC
-             LIMIT 50",
-        )?;
-        let rows = stmt.query_map(params![thread_id], row_to_swarm)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        drop(stmt);
-        for swarm in &mut out {
-            swarm.workers = query_swarm_workers(&conn, &swarm.id)?;
-            swarm.message_count = query_swarm_message_count(&conn, &swarm.id)?;
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at, mission_id
+                 FROM swarms
+                 WHERE coordinator_thread_id = ?1
+                 ORDER BY updated_at DESC
+                 LIMIT 50",
+            )?;
+            let rows = stmt.query_map(params![thread_id], row_to_swarm)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            drop(stmt);
+            for swarm in &mut out {
+                swarm.workers = query_swarm_workers(conn, &swarm.id)?;
+                swarm.message_count = query_swarm_message_count(conn, &swarm.id)?;
+            }
+            Ok(out)
+        })
     }
 
     pub fn has_active_run_for_thread(&self, thread_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM runs
-             WHERE thread_id = ?1
-               AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input', 'waiting_auth')",
-            params![thread_id],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
+        self.with_reader(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM runs
+                 WHERE thread_id = ?1
+                   AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input', 'waiting_auth')",
+                params![thread_id],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
     }
 
     pub fn delete_swarm(&self, swarm_id: &str) -> Result<Option<SwarmRecord>> {
@@ -185,8 +194,10 @@ impl Database {
         if existing.is_none() {
             return Ok(None);
         }
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute("DELETE FROM swarms WHERE id = ?1", params![swarm_id])?;
+        self.with_writer(|conn| {
+            conn.execute("DELETE FROM swarms WHERE id = ?1", params![swarm_id])?;
+            Ok(())
+        })?;
         Ok(existing)
     }
 
@@ -254,50 +265,52 @@ impl Database {
             created_at: now,
             updated_at: now,
         };
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO swarm_workers (
-                id, swarm_id, roster_name, agent_id, archetype, role, model, workspace_mode, worktree_path,
-                status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                record.id,
-                record.swarm_id,
-                record.roster_name,
-                record.agent_id,
-                record.archetype.map(|a| a.as_str().to_string()),
-                record.role,
-                record.model,
-                record.workspace_mode,
-                record.worktree_path,
-                record.status,
-                record.thread_id,
-                record.active_run_id,
-                record.last_seen_seq,
-                record.last_summary,
-                record.created_at.to_rfc3339(),
-                record.updated_at.to_rfc3339(),
-            ],
-        )?;
-        conn.execute(
-            "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
-            params![now.to_rfc3339(), swarm_id],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO swarm_workers (
+                    id, swarm_id, roster_name, agent_id, archetype, role, model, workspace_mode, worktree_path,
+                    status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    record.id,
+                    record.swarm_id,
+                    record.roster_name,
+                    record.agent_id,
+                    record.archetype.map(|a| a.as_str().to_string()),
+                    record.role,
+                    record.model,
+                    record.workspace_mode,
+                    record.worktree_path,
+                    record.status,
+                    record.thread_id,
+                    record.active_run_id,
+                    record.last_seen_seq,
+                    record.last_summary,
+                    record.created_at.to_rfc3339(),
+                    record.updated_at.to_rfc3339(),
+                ],
+            )?;
+            conn.execute(
+                "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
+                params![now.to_rfc3339(), swarm_id],
+            )?;
+            Ok(record)
+        })
     }
 
     pub fn get_swarm_worker(&self, worker_id: &str) -> Result<Option<SwarmWorkerRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
-                    status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
-             FROM swarm_workers WHERE id = ?1",
-        )?;
-        let res = stmt
-            .query_row(params![worker_id], row_to_swarm_worker)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
+                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
+                 FROM swarm_workers WHERE id = ?1",
+            )?;
+            let res = stmt
+                .query_row(params![worker_id], row_to_swarm_worker)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn find_swarm_worker(
@@ -305,23 +318,23 @@ impl Database {
         swarm_id: &str,
         worker_id_or_roster: &str,
     ) -> Result<Option<SwarmWorkerRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
-                    status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
-             FROM swarm_workers
-             WHERE swarm_id = ?1 AND (id = ?2 OR LOWER(roster_name) = LOWER(?2))
-             LIMIT 1",
-        )?;
-        let res = stmt
-            .query_row(params![swarm_id, worker_id_or_roster], row_to_swarm_worker)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
+                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
+                 FROM swarm_workers
+                 WHERE swarm_id = ?1 AND (id = ?2 OR LOWER(roster_name) = LOWER(?2))
+                 LIMIT 1",
+            )?;
+            let res = stmt
+                .query_row(params![swarm_id, worker_id_or_roster], row_to_swarm_worker)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn list_swarm_workers(&self, swarm_id: &str) -> Result<Vec<SwarmWorkerRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        query_swarm_workers(&conn, swarm_id)
+        self.with_reader(|conn| query_swarm_workers(conn, swarm_id))
     }
 
     pub fn update_swarm_worker_state(
@@ -351,8 +364,7 @@ impl Database {
                 .map(|s| s.to_string());
         }
         current.updated_at = Utc::now();
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "UPDATE swarm_workers
                  SET status = ?1,
@@ -374,7 +386,8 @@ impl Database {
                 "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
                 params![current.updated_at.to_rfc3339(), current.swarm_id],
             )?;
-        }
+            Ok(())
+        })?;
         Ok(Some(current))
     }
 
@@ -390,8 +403,7 @@ impl Database {
         current.model = Some(clean_model.clone());
         current.updated_at = Utc::now();
         let now_str = current.updated_at.to_rfc3339();
-        {
-            let mut conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             let tx = conn.transaction()?;
             tx.execute(
                 "UPDATE swarm_workers
@@ -412,7 +424,8 @@ impl Database {
                 params![now_str, current.swarm_id],
             )?;
             tx.commit()?;
-        }
+            Ok(())
+        })?;
         Ok(Some(current))
     }
 
@@ -427,32 +440,34 @@ impl Database {
         let now = Utc::now();
         let id = Uuid::new_v4().to_string();
         let mentions_json = serde_json::to_string(mentions)?;
-        let mut conn = self.conn.lock().expect("db mutex poisoned");
-        let tx = conn.transaction()?;
-        let next_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM swarm_messages WHERE swarm_id = ?1",
-            params![swarm_id],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO swarm_messages (id, swarm_id, seq, sender, mentions_json, content, kind, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                id,
-                swarm_id,
-                next_seq,
-                sender,
-                mentions_json,
-                content,
-                kind,
-                now.to_rfc3339(),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
-            params![now.to_rfc3339(), swarm_id],
-        )?;
-        tx.commit()?;
+        let next_seq = self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM swarm_messages WHERE swarm_id = ?1",
+                params![swarm_id],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO swarm_messages (id, swarm_id, seq, sender, mentions_json, content, kind, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    swarm_id,
+                    next_seq,
+                    sender,
+                    mentions_json,
+                    content,
+                    kind,
+                    now.to_rfc3339(),
+                ],
+            )?;
+            tx.execute(
+                "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
+                params![now.to_rfc3339(), swarm_id],
+            )?;
+            tx.commit()?;
+            Ok(next_seq)
+        })?;
         Ok(SwarmMessageRecord {
             id,
             swarm_id: swarm_id.to_string(),
@@ -472,34 +487,35 @@ impl Database {
         limit: usize,
     ) -> Result<Vec<SwarmMessageRecord>> {
         let capped = limit.clamp(1, 500) as i64;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut out = Vec::new();
-        if let Some(since) = since_seq {
-            let mut stmt = conn.prepare(
-                "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
-                 FROM swarm_messages
-                 WHERE swarm_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![swarm_id, since, capped], row_to_swarm_message)?;
-            for r in rows {
-                out.push(r?);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(since) = since_seq {
+                let mut stmt = conn.prepare(
+                    "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
+                     FROM swarm_messages
+                     WHERE swarm_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![swarm_id, since, capped], row_to_swarm_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
+                     FROM swarm_messages
+                     WHERE swarm_id = ?1
+                     ORDER BY seq ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![swarm_id, capped], row_to_swarm_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
-                 FROM swarm_messages
-                 WHERE swarm_id = ?1
-                 ORDER BY seq ASC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![swarm_id, capped], row_to_swarm_message)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn list_swarm_messages_by_sender_since(
@@ -508,21 +524,21 @@ impl Database {
         sender: &str,
         since_seq: i64,
     ) -> Result<Vec<SwarmMessageRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
-             FROM swarm_messages
-             WHERE swarm_id = ?1 AND seq > ?2 AND LOWER(sender) = LOWER(?3)
-             ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![swarm_id, since_seq, sender], row_to_swarm_message)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
+                 FROM swarm_messages
+                 WHERE swarm_id = ?1 AND seq > ?2 AND LOWER(sender) = LOWER(?3)
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![swarm_id, since_seq, sender], row_to_swarm_message)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
-
 }
 
 fn row_to_swarm(row: &Row<'_>) -> rusqlite::Result<SwarmRecord> {

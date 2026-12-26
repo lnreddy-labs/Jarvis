@@ -1,4 +1,4 @@
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use crate::scheduler::{
     claim_scheduler_slot, ensure_scheduled_mission, watch_folder_idempotency_key,
 };

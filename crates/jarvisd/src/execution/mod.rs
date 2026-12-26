@@ -164,11 +164,11 @@ impl AgentRuntime {
                     "thread_id": thread.id,
                     "mission_id": mission_id,
                 });
-                let inferred_scope = crate::continuity::infer_scope_from_context(
+                let inferred_scope = jarvis_core::infer_scope_from_context(
                     Some(working_directory),
                     &scope_meta,
                 );
-                let inferred_zone = crate::continuity::infer_zone_from_context(
+                let inferred_zone = jarvis_core::infer_zone_from_context(
                     Some(working_directory),
                     Some(&inferred_scope),
                     &continuity_cfg.default_zone,
@@ -895,65 +895,4 @@ pub(crate) fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Op
     }
 }
 
-/// Parses a leading `@<agent-id>` prefix against the loaded agent IDs (case-insensitive).
-/// Returns `(canonical_agent_id, remaining_prompt)` only when the token immediately after `@`
-/// exactly matches a loaded agent ID and is followed by whitespace, `:`, `,`, or end-of-string
-/// (never mistaking `@file/path` or `@Cargo.toml` for an agent).
-pub fn parse_leading_agent_mention<'a>(
-    content: &'a str,
-    loaded_agent_ids: &[String],
-) -> Option<(String, &'a str)> {
-    let trimmed = content.trim_start();
-    let after_at = trimmed.strip_prefix('@')?;
-    let mut end = 0;
-    for (idx, ch) in after_at.char_indices() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        return None;
-    }
-    let token = &after_at[..end];
-    let rest = &after_at[end..];
-    // Reject file/path references like `@crates/foo` or `@foo.rs`
-    if let Some(next_ch) = rest.chars().next() {
-        if !next_ch.is_whitespace() && next_ch != ':' && next_ch != ',' {
-            return None;
-        }
-    }
-    let matched = loaded_agent_ids
-        .iter()
-        .find(|id| id.eq_ignore_ascii_case(token))?
-        .clone();
-    let cleaned_rest = rest
-        .trim_start_matches(|c: char| c == ':' || c == ',')
-        .trim_start();
-    Some((matched, cleaned_rest))
-}
-
-/// Parses a leading `/swarm <goal>` chat command (case-insensitive).
-/// Returns `Some(goal)` when a non-empty goal is provided after `/swarm`.
-pub fn parse_swarm_slash_command(content: &str) -> Option<String> {
-    let trimmed = content.trim();
-    if trimmed.len() < 7 {
-        return None;
-    }
-    let prefix = trimmed.get(..6)?;
-    if !prefix.eq_ignore_ascii_case("/swarm") {
-        return None;
-    }
-    let rest = &trimmed[6..];
-    let first = rest.chars().next()?;
-    if !first.is_whitespace() {
-        return None;
-    }
-    let goal = rest.trim();
-    if goal.is_empty() {
-        None
-    } else {
-        Some(goal.to_string())
-    }
-}
+pub use jarvis_core::{parse_leading_agent_mention, parse_swarm_slash_command};

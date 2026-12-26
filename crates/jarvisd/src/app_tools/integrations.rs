@@ -1,10 +1,9 @@
 use super::{
     emit_ui_refresh, is_active_run_status, opt_bool, opt_str, opt_string_map, opt_string_vec, spec,
-    AppToolContext,
 };
 use crate::harness::HarnessCustomToolSpec;
 use crate::mcp_store::probe_mcp_server;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use anyhow::{anyhow, Result};
 use jarvis_core::config::McpServerConfig;
 use jarvis_core::{
@@ -196,7 +195,7 @@ pub(crate) fn event_specs() -> Vec<HarnessCustomToolSpec> {
 
 pub(crate) async fn tool_system_status(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let refresh = opt_bool(args, "refresh_models").unwrap_or(false);
@@ -315,7 +314,7 @@ pub(crate) async fn tool_system_status(
 
 pub(crate) fn tool_select_provider(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let provider = opt_str(args, "provider").ok_or_else(|| anyhow!("`provider` is required"))?;
@@ -378,7 +377,7 @@ fn redact_mcp_api_json(mut val: Value, enabled_on_thread: bool) -> Value {
     val
 }
 
-pub(crate) fn tool_list_mcps(rt: &Arc<AgentRuntime>, ctx: &AppToolContext) -> Result<Value> {
+pub(crate) fn tool_list_mcps(rt: &Arc<AgentRuntime>, ctx: &AppToolCallContext) -> Result<Value> {
     let thread_mcps = rt
         .db
         .get_thread(&ctx.thread_id)
@@ -434,7 +433,7 @@ pub(crate) fn sync_mcp_on_thread(
 
 pub(crate) async fn tool_manage_mcp(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let action = opt_str(args, "action").ok_or_else(|| anyhow!("`action` is required"))?;
@@ -613,7 +612,7 @@ pub(crate) async fn tool_manage_mcp(
 
 pub(crate) fn tool_delete_mcp(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let name = opt_str(args, "name").ok_or_else(|| anyhow!("`name` is required"))?;
@@ -636,7 +635,7 @@ pub(crate) fn tool_delete_mcp(
 
 pub(crate) async fn tool_send_teams_notification(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let title = opt_str(args, "title").ok_or_else(|| anyhow!("`title` is required"))?;
@@ -693,7 +692,7 @@ pub(crate) async fn tool_send_teams_notification(
         .collect();
 
     let action_url = if include_thread_link && !notif_cfg.ui_base_url.trim().is_empty() {
-        Some(crate::notifications::build_action_url(
+        Some(jarvis_core::build_action_url(
             &notif_cfg.ui_base_url,
             Some(&ctx.thread_id),
             Some("chat"),
@@ -735,7 +734,7 @@ const RESERVED_CUSTOM_EVENT_PREFIXES: &[&str] = &[
 
 pub(crate) fn tool_emit_event(
     rt: &AgentRuntime,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let raw_topic = opt_str(args, "topic").ok_or_else(|| anyhow!("`topic` is required"))?;

@@ -1,12 +1,58 @@
 pub mod copilot;
 
+use crate::secrets::SecretStore;
 use anyhow::Result;
 use async_trait::async_trait;
+use jarvis_core::config::CopilotByokConfig;
 use jarvis_core::{AccountQuotaResponse, HarnessCapabilities, HarnessToolSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use tokio::sync::mpsc;
+
+/// Returns `true` when the BYOK endpoint targets a loopback host (`localhost` / `127.0.0.1`)
+/// where API credentials may legitimately be omitted.
+pub fn is_local_byok(byok: &CopilotByokConfig) -> bool {
+    byok.base_url.contains("localhost") || byok.base_url.contains("127.0.0.1")
+}
+
+/// Resolves `(api_key, bearer_token)` for a Copilot BYOK profile from `SecretStore`.
+pub fn resolve_byok_credentials(
+    secrets: &SecretStore,
+    byok: &CopilotByokConfig,
+) -> (Option<String>, Option<String>) {
+    let api_key = if !byok.api_key_env.trim().is_empty() {
+        secrets.get(byok.api_key_env.trim())
+    } else {
+        None
+    };
+    let bearer_token = byok
+        .bearer_token_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .and_then(|name| secrets.get(name));
+    (api_key, bearer_token)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarnessAdvisoryJudge {
+    pub status: Option<String>,
+    pub recommendation: Option<String>,
+    pub rationale: Option<String>,
+}
+
+impl HarnessAdvisoryJudge {
+    pub fn is_approved(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("completed"))
+            && self
+                .recommendation
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("approve"))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessMcpServer {
@@ -138,6 +184,8 @@ pub enum HarnessEvent {
         tool_name: String,
         tool_args: Value,
         reason: String,
+        outside_workspace: bool,
+        advisory_judge: Option<HarnessAdvisoryJudge>,
     },
     UserInputRequest {
         clarification_id: String,

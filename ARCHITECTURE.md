@@ -15,47 +15,54 @@ Jarvis is a local-first personal AI Chief of Staff and multi-session control pla
    - Direct non-harness LLM providers (`gemini`, `openai_compat`, `[providers.custom.*]`) remain supported via `ProviderRegistry` and `execution/direct_loop.rs`.
 3. **Single-Binary Durability (SQLite WAL + Dual Event Bus)**:
    - All durable records (threads, messages, missions, steps, deliverables, swarms, runs, approvals, clarifications, standing rules, idempotency records, traces, memory, usage, encrypted secrets) live in a single SQLite WAL database (`./data/jarvis.db`).
-   - `EventBus` pairs a `tokio::sync::broadcast` stream with durable SQLite `events` logging and high-frequency `publish_ephemeral(...)` deltas (`message_delta`, `reasoning_delta`) so token streaming never stalls disk I/O.
+   - `EventBus` isolates durable domain events (`publish(...)` + SQLite `events` outbox on `durable_tx`) from high-frequency transient streaming deltas (`publish_ephemeral(...)` on `ephemeral_tx`) so token streaming never stalls disk I/O or evicts durable approval, mission, continuity, or notification events.
 4. **Encrypted Secrets Vault & Subprocess Isolation**:
    - Secrets are encrypted at rest with AES-256-GCM using a 32-byte master key in Windows Credential Manager (fallback: DPAPI `./data/.jarvis_master.dpapi`).
    - Sensitive `.env` entries are isolated inside `SecretStore` (never exported into `std::env`), and `scrub_subprocess_env = true` strips ambient secrets from child sidecars and MCP servers while supporting `${secret:NAME}` template interpolation in `data/mcp.json`.
 
 ---
 
-## 6-Layer Strictly Acyclic `jarvisd` Module Tree
+## 7-Layer Strictly Acyclic `jarvisd` Module Tree
 
-Dependencies flow strictly downward from Layer 6 to Layer 0 with zero circular imports between layers:
+Dependencies flow strictly downward from Layer 6 to Layer 0 with zero circular imports between layers (inward/upward inversion uses Layer 3 ports `ToolExecutor` and `SchedulerPort` wired in `main.rs`):
 
 ```text
+Composition Root
+         └── main.rs    (startup wiring, non-loopback auth guard, port injection & registration)
+                    │
 Layer 6  API, Voice, Notifications & OS Integration
-         ├── api/ (health, settings, workforce, threads, missions, memory,
-         │         activity, relay, inbox, workspace, browser, ws)
+         ├── api/ (health, settings, workforce, threads, attachments, missions, memory,
+         │         continuity, activity, relay, relay_transport, inbox, workspace, browser, ws)
          ├── voice.rs          (STT, Neural TTS, Mission Briefing, Realtime Mission-Bridge)
-         ├── attachments.rs    (20 MiB thread attachment upload/download, path-safe IDs)
          ├── notifications.rs  (Teams/Slack/Telegram routing, quiet hours, dedup)
-         └── windows_service.rs (Windows SCM `JarvisDaemon` lifecycle)
+         └── windows_service.rs (Windows SCM `JarvisDaemon` lifecycle via injected runner closure)
                     │
 Layer 5  Control-Plane Tools & Background Scheduler
-         ├── app_tools/ (missions, workforce, threads, tasks, swarm, memory_kb, integrations)
-         └── scheduler/ (cron_interval, events, reminders, librarian, watch_folder)
+         ├── app_tools/ (missions, workforce, threads, tasks, swarm, memory_kb, continuity, integrations)
+         └── scheduler/ (SchedulerManager implementing SchedulerPort; cron_interval, events,
+                         reminders, continuity, librarian, watch_folder)
                     │
 Layer 4  Execution Loops & Mission Engine
          ├── execution/ (harness_loop, direct_loop, approvals, ports)
          └── missions/  (lifecycle, budget, idempotency, recovery, swarm)
                     │
 Layer 3  Shared Runtime State & Coordination
-         └── state.rs   (AgentRuntime, CancelReason, concurrency permits, wakeups, live RwLocks)
-             (re-exported via runtime.rs)
+         └── state.rs   (AgentRuntime, ToolExecutor port, SchedulerPort, MissionCoordinationState,
+                         CancelReason, concurrency permits, wakeups, live RwLocks)
                     │
-Layer 2  Unified Autonomy & Policy Engine
-         └── policy/    (engine, control_plane, standing_rules, relay)
+Layer 2  Unified Autonomy, Policy & Continuity Engines
+         ├── policy/    (PolicyEngine trait, DefaultPolicyEngine, control_plane, standing_rules,
+         │               HMAC relay signing/nonce verification)
+         └── continuity/ (ContinuityPort trait, DefaultContinuityEngine, collector, consolidator,
+                          extractor, injector, resolver, summarizer, temporal)
                     │
 Layer 1  Unified Workforce & Capability Resolution
          └── workforce/ (archetypes, builder, registry, spec)
                     │
 Layer 0  Storage, Bus, Secrets, Wiki, Harness & Providers
-         ├── db/        (migrations, threads, runs, missions, swarms, approvals,
+         ├── db/        (migrations, threads, runs, missions, swarms, approvals, continuity,
          │               standing_rules, tasks, memory, events, usage, secrets)
+         ├── attachment_store.rs (20 MiB path-safe thread attachment disk storage & validation)
          ├── bus.rs · secrets.rs · redact.rs · mcp_store.rs · wiki.rs
          └── harness/ · providers/ · browser.rs · teams_webhook.rs
 ```
@@ -125,7 +132,7 @@ Desktop shell (`apps/jarvis-ui/src-tauri/src/main.rs`) provides:
 - **Spoken Mission Briefings (`GET /api/voice/mission-briefing`)**: Concise spoken status of active missions, budget pauses, and pending approvals.
 - **Live Full-Duplex Realtime Voice (`POST /api/voice/realtime/session` + `POST /api/voice/realtime/tool-call`)**:
   - Brokers ephemeral **OpenAI Realtime WebRTC** or **Gemini Live WebSocket** sessions configured with Jarvis's Chief-of-Staff instructions and JSON schemas for the **7 strictly allowlisted Mission & Gate tools**: `mission_briefing`, `create_mission`, `list_missions`, `resume_mission`, `cancel_mission`, `list_pending_approvals`, `decide_approval`.
-  - Any non-allowlisted tool (such as shell or filesystem tools) is hard-rejected with `403 Forbidden`, and gate-mutating calls still pass through `evaluate_control_plane_gate`.
+  - Any non-allowlisted tool (such as shell or filesystem tools) is hard-rejected with `403 Forbidden`, and gate-mutating calls pass through `PolicyEngine::evaluate_control_plane_gate`.
 
 ### 6. Windows Dev DX & Packaging
 
@@ -137,7 +144,7 @@ Desktop shell (`apps/jarvis-ui/src-tauri/src/main.rs`) provides:
 
 ## Complete REST & WebSocket API Reference (`127.0.0.1:4789`)
 
-All `/api/*` and `/ws` routes honor optional `Authorization: Bearer <JARVIS_API_TOKEN>` (or `X-Jarvis-Token` / `?token=`) when `JARVIS_API_TOKEN` is configured, except `/api/health`, CORS `OPTIONS`, `/api/inbox/*` (validated via `X-Jarvis-Inbox-Secret`), and `/api/relay/approvals/*` + `/api/relay/telegram/webhook` (validated via HMAC-SHA256 + single-use DB nonces / authorized Telegram chat ID).
+All `/api/*` routes honor optional `Authorization: Bearer <JARVIS_API_TOKEN>` (or `X-Jarvis-Token`) with constant-time comparison when `JARVIS_API_TOKEN` is configured (`?token=` query-string auth is restricted to `/ws*` upgrade routes only; non-loopback `bind_addr` requires `JARVIS_API_TOKEN` at startup), except `/api/health`, CORS `OPTIONS`, `/api/inbox/*` (validated via `X-Jarvis-Inbox-Secret`), and `/api/relay/approvals/*` + `/api/relay/telegram/webhook` (validated via HMAC-SHA256 + single-use DB nonces / authorized Telegram chat ID).
 
 ### Health & Harness
 

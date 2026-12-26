@@ -35,7 +35,7 @@ import { missionsActions, missionsStore } from "./missionsStore";
 import { navigationActions, navigationStore, resolveTargetString } from "./navigationStore";
 import { workforceActions } from "./workforceStore";
 
-function normalizeNotificationSourceKind(raw?: string | null): string {
+export function normalizeNotificationSourceKind(raw?: string | null): string {
   const normalized = (raw ?? "").trim().toLowerCase();
   switch (normalized) {
     case "approval":
@@ -60,7 +60,7 @@ function normalizeNotificationSourceKind(raw?: string | null): string {
   }
 }
 
-function buildNotificationDedupeKey(
+export function buildNotificationDedupeKey(
   sourceKind?: string | null,
   threadId?: string | null,
   runId?: string | null,
@@ -128,12 +128,13 @@ export function navigateFromNotification(
 }
 
 /**
- * Starts the single WebSocket event stream and dispatches every BusEvent
- * directly to its owning domain store (zero 19-endpoint refreshAll storms).
+ * Creates the BusEvent dispatcher function and its timer cleanup handle
+ * without initiating shell hydration or opening a WebSocket stream.
  */
-export function startEventDispatcher(): () => void {
-  void hydrateCriticalShell();
-
+export function createEventDispatcher(): {
+  handleEvent: (evt: BusEvent) => void;
+  dispose: () => void;
+} {
   let usageTimer: number | undefined;
   const scheduleTodayUsageRefresh = () => {
     if (usageTimer !== undefined) return;
@@ -1080,6 +1081,28 @@ export function startEventDispatcher(): () => void {
     }
   };
 
+  const dispose = () => {
+    if (usageTimer !== undefined) {
+      window.clearTimeout(usageTimer);
+      usageTimer = undefined;
+    }
+    if (swarmTimer !== undefined) {
+      window.clearTimeout(swarmTimer);
+      swarmTimer = undefined;
+    }
+  };
+
+  return { handleEvent, dispose };
+}
+
+/**
+ * Starts the single WebSocket event stream and dispatches every BusEvent
+ * directly to its owning domain store (zero 19-endpoint refreshAll storms).
+ */
+export function startEventDispatcher(): () => void {
+  void hydrateCriticalShell();
+
+  const { handleEvent, dispose } = createEventDispatcher();
   const disconnect = jarvisClient.connectEventStream(handleEvent, (isConnected) => {
     connectionActions.setConnected(isConnected);
     if (isConnected) {
@@ -1088,8 +1111,7 @@ export function startEventDispatcher(): () => void {
   });
 
   return () => {
-    if (usageTimer !== undefined) window.clearTimeout(usageTimer);
-    if (swarmTimer !== undefined) window.clearTimeout(swarmTimer);
+    dispose();
     disconnect();
   };
 }

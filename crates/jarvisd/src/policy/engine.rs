@@ -1,8 +1,10 @@
 use crate::db::Database;
 use crate::mcp_store::McpStore;
 use crate::policy::control_plane::evaluate_control_plane_gate;
+use crate::policy::relay::{generate_ephemeral_relay_secret, resolve_relay_signing_secret};
 use crate::policy::standing_rules::{find_matching_standing_rule, glob_matches};
 use crate::policy::{PolicyCallSource, PolicyEngine, PolicyEvalContext, PolicyRequest};
+use crate::secrets::SecretStore;
 use crate::workforce::EffectiveCapabilitySpec;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -11,16 +13,22 @@ use jarvis_core::{
     CreateStandingRuleRequest, ExecutionMode, FilesystemScope, NetworkScope, PolicyAllowSource,
     PolicyDecision, PolicyDenyCode, RiskLevel, StandingRuleRecord,
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 pub struct DefaultPolicyEngine {
     db: Arc<Database>,
     mcp_store: Arc<McpStore>,
+    ephemeral_relay_secret: Vec<u8>,
 }
 
 impl DefaultPolicyEngine {
     pub fn new(db: Arc<Database>, mcp_store: Arc<McpStore>) -> Self {
-        Self { db, mcp_store }
+        Self {
+            db,
+            mcp_store,
+            ephemeral_relay_secret: generate_ephemeral_relay_secret(),
+        }
     }
 }
 
@@ -147,13 +155,19 @@ impl PolicyEngine for DefaultPolicyEngine {
         // =====================================================================
         // Stage 2: Capability Scope Clamps (`AgentPermissions`)
         // =====================================================================
-        let outside_workspace = matches!(
-            req.source,
+        let (outside_workspace, advisory_approved, advisory_rationale) = match &req.source {
             PolicyCallSource::HarnessPermissionRpc {
-                outside_workspace: true,
+                outside_workspace,
+                advisory_approved,
+                advisory_rationale,
                 ..
-            }
-        );
+            } => (
+                *outside_workspace,
+                *advisory_approved,
+                advisory_rationale.as_deref(),
+            ),
+            PolicyCallSource::ControlPlaneAppTool => (false, false, None),
+        };
         match req.category {
             ActionCategory::WorkspaceWrite | ActionCategory::HostWrite => {
                 if subject.permissions.filesystem == FilesystemScope::ReadOnly {
@@ -342,24 +356,53 @@ impl PolicyEngine for DefaultPolicyEngine {
                 ),
                 code: PolicyDenyCode::ObserveTierViolation,
             },
-            AutonomyTier::Recommend => PolicyDecision::RequireApproval {
-                reason: req
-                    .harness_reason
-                    .clone()
-                    .unwrap_or_else(|| format!("Approve `{}` ({:?})", req.tool_name, req.category)),
-                risk: req.risk,
-                category: req.category,
-                suggested_scopes: vec![
-                    ApprovalScopeKind::Once,
-                    ApprovalScopeKind::Session,
-                    ApprovalScopeKind::Standing,
-                ],
-            },
+            AutonomyTier::Recommend => {
+                if subject.use_assisted_judge && advisory_approved && !outside_workspace {
+                    let note = match advisory_rationale.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(r) => format!("Allowed by assisted safety judge: {r}"),
+                        None => "Allowed by assisted safety judge within declared scope".to_string(),
+                    };
+                    PolicyDecision::Allow {
+                        source: PolicyAllowSource::TierDefault,
+                        audit_note: Some(note),
+                    }
+                } else {
+                    PolicyDecision::RequireApproval {
+                        reason: req
+                            .harness_reason
+                            .clone()
+                            .unwrap_or_else(|| {
+                                format!("Approve `{}` ({:?})", req.tool_name, req.category)
+                            }),
+                        risk: req.risk,
+                        category: req.category,
+                        suggested_scopes: vec![
+                            ApprovalScopeKind::Once,
+                            ApprovalScopeKind::Session,
+                            ApprovalScopeKind::Standing,
+                        ],
+                    }
+                }
+            }
             AutonomyTier::Execute => PolicyDecision::Allow {
                 source: PolicyAllowSource::TierDefault,
                 audit_note: Some("Allowed by Execute autonomy tier within declared scope".to_string()),
             },
         }
+    }
+
+    fn evaluate_control_plane_gate(
+        &self,
+        subject: &EffectiveCapabilitySpec,
+        ctx: &PolicyEvalContext,
+        tool_name: &str,
+        args: &Value,
+    ) -> Option<(String, RiskLevel, ActionCategory)> {
+        evaluate_control_plane_gate(&self.db, &self.mcp_store, subject, ctx, tool_name, args)
+    }
+
+    fn resolve_relay_signing_secret(&self, secrets: &SecretStore, env_name: &str) -> Vec<u8> {
+        resolve_relay_signing_secret(secrets, env_name, &self.ephemeral_relay_secret)
     }
 
     fn effective_harness_permission_mode(&self, subject: &EffectiveCapabilitySpec) -> &'static str {

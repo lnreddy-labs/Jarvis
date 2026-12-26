@@ -23,8 +23,7 @@ impl Database {
             .flatten();
         let max_risk_str = risk_to_str(req.max_risk);
 
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "INSERT INTO standing_rules (
                     id, agent_id, tool_pattern, category, resource_pattern, max_risk,
@@ -53,24 +52,26 @@ impl Database {
                     expires_at.map(|d| d.to_rfc3339()),
                 ],
             )?;
-        }
+            Ok(())
+        })?;
 
         self.get_standing_rule(&id)?
             .ok_or_else(|| anyhow::anyhow!("created standing rule `{id}` disappeared"))
     }
 
     pub fn get_standing_rule(&self, id: &str) -> Result<Option<StandingRuleRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, tool_pattern, category, resource_pattern, max_risk,
-                    enabled, note, created_at, expires_at, last_matched_at, match_count
-             FROM standing_rules
-             WHERE id = ?1",
-        )?;
-        let res = stmt
-            .query_row(params![id], row_to_standing_rule)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, tool_pattern, category, resource_pattern, max_risk,
+                        enabled, note, created_at, expires_at, last_matched_at, match_count
+                 FROM standing_rules
+                 WHERE id = ?1",
+            )?;
+            let res = stmt
+                .query_row(params![id], row_to_standing_rule)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn list_standing_rules(
@@ -79,35 +80,36 @@ impl Database {
         only_active: bool,
     ) -> Result<Vec<StandingRuleRecord>> {
         let now = Utc::now();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, tool_pattern, category, resource_pattern, max_risk,
-                    enabled, note, created_at, expires_at, last_matched_at, match_count
-             FROM standing_rules
-             ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([], row_to_standing_rule)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let rule = r?;
-            if only_active {
-                if !rule.enabled {
-                    continue;
-                }
-                if rule.expires_at.is_some_and(|exp| exp <= now) {
-                    continue;
-                }
-            }
-            if let Some(target_agent) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(ref rule_agent) = rule.agent_id {
-                    if !rule_agent.eq_ignore_ascii_case(target_agent) {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, tool_pattern, category, resource_pattern, max_risk,
+                        enabled, note, created_at, expires_at, last_matched_at, match_count
+                 FROM standing_rules
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_standing_rule)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let rule = r?;
+                if only_active {
+                    if !rule.enabled {
+                        continue;
+                    }
+                    if rule.expires_at.is_some_and(|exp| exp <= now) {
                         continue;
                     }
                 }
+                if let Some(target_agent) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(ref rule_agent) = rule.agent_id {
+                        if !rule_agent.eq_ignore_ascii_case(target_agent) {
+                            continue;
+                        }
+                    }
+                }
+                out.push(rule);
             }
-            out.push(rule);
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn update_standing_rule(
@@ -148,8 +150,7 @@ impl Database {
         let category_str = cur
             .category
             .and_then(|c| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)));
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "UPDATE standing_rules
                  SET tool_pattern = ?1,
@@ -171,27 +172,30 @@ impl Database {
                     id,
                 ],
             )?;
-        }
+            Ok(())
+        })?;
         self.get_standing_rule(id)
     }
 
     pub fn delete_standing_rule(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let affected = conn.execute("DELETE FROM standing_rules WHERE id = ?1", params![id])?;
-        Ok(affected > 0)
+        self.with_writer(|conn| {
+            let affected = conn.execute("DELETE FROM standing_rules WHERE id = ?1", params![id])?;
+            Ok(affected > 0)
+        })
     }
 
     pub fn record_standing_rule_match(&self, id: &str) -> Result<()> {
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE standing_rules
-             SET match_count = match_count + 1,
-                 last_matched_at = ?1
-             WHERE id = ?2",
-            params![now_str, id],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE standing_rules
+                 SET match_count = match_count + 1,
+                     last_matched_at = ?1
+                 WHERE id = ?2",
+                params![now_str, id],
+            )?;
+            Ok(())
+        })
     }
 }
 

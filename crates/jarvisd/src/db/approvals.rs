@@ -60,8 +60,8 @@ impl Database {
         let now = Utc::now();
         let risk_str = risk.map(risk_to_str);
         let category_str = category.map(category_to_str);
-        let mission_id: Option<String> = {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let tool_args_json = serde_json::to_string(&tool_args)?;
+        let mission_id: Option<String> = self.with_writer(|conn| {
             let mid: Option<String> = conn
                 .query_row(
                     "SELECT mission_id FROM runs WHERE id = ?1",
@@ -79,15 +79,15 @@ impl Database {
                     thread_id,
                     agent_id,
                     tool_name,
-                    serde_json::to_string(&tool_args)?,
+                    tool_args_json,
                     reason,
                     risk_str,
                     category_str,
                     now.to_rfc3339(),
                 ],
             )?;
-            mid
-        };
+            Ok(mid)
+        })?;
 
         Ok(ApprovalRecord {
             id: id.to_string(),
@@ -119,45 +119,49 @@ impl Database {
             ApprovalStatus::Rejected
         };
         let now = Utc::now();
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let updated = self.with_writer(|conn| {
             let updated = conn.execute(
                 "UPDATE approvals
                  SET status = ?1, decision_note = ?2, decided_at = ?3
                  WHERE id = ?4 AND status = 'pending'",
                 params![status.as_str(), note, now.to_rfc3339(), approval_id],
             )?;
-            if updated == 0 {
-                return Ok(None);
-            }
+            Ok(updated)
+        })?;
+        if updated == 0 {
+            return Ok(None);
         }
         self.get_approval(approval_id)
     }
 
     pub fn get_approval(&self, approval_id: &str) -> Result<Option<ApprovalRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!("{APPROVAL_SELECT} WHERE a.id = ?1");
-        let mut stmt = conn.prepare(&sql)?;
-        let res = stmt
-            .query_row(params![approval_id], row_to_approval)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let sql = format!("{APPROVAL_SELECT} WHERE a.id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let res = stmt
+                .query_row(params![approval_id], row_to_approval)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn list_approvals(&self, only_pending: bool) -> Result<Vec<ApprovalRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = if only_pending {
-            format!("{APPROVAL_SELECT} WHERE a.status = 'pending' ORDER BY a.created_at DESC LIMIT 100")
-        } else {
-            format!("{APPROVAL_SELECT} ORDER BY a.created_at DESC LIMIT 100")
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], row_to_approval)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let sql = if only_pending {
+                format!(
+                    "{APPROVAL_SELECT} WHERE a.status = 'pending' ORDER BY a.created_at DESC LIMIT 100"
+                )
+            } else {
+                format!("{APPROVAL_SELECT} ORDER BY a.created_at DESC LIMIT 100")
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], row_to_approval)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_approvals_for_mission(
@@ -165,31 +169,33 @@ impl Database {
         mission_id: &str,
         only_pending: bool,
     ) -> Result<Vec<ApprovalRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = if only_pending {
-            format!(
-                "{APPROVAL_SELECT} WHERE r.mission_id = ?1 AND a.status = 'pending' ORDER BY a.created_at DESC"
-            )
-        } else {
-            format!("{APPROVAL_SELECT} WHERE r.mission_id = ?1 ORDER BY a.created_at DESC")
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![mission_id], row_to_approval)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let sql = if only_pending {
+                format!(
+                    "{APPROVAL_SELECT} WHERE r.mission_id = ?1 AND a.status = 'pending' ORDER BY a.created_at DESC"
+                )
+            } else {
+                format!("{APPROVAL_SELECT} WHERE r.mission_id = ?1 ORDER BY a.created_at DESC")
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![mission_id], row_to_approval)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn count_pending_approvals(&self) -> Result<usize> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(count.max(0) as usize)
+        self.with_reader(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM approvals WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
     }
 
     pub fn create_clarification(
@@ -197,85 +203,88 @@ impl Database {
         mut record: ClarificationRecord,
     ) -> Result<ClarificationRecord> {
         let options_json = serde_json::to_string(&record.options)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        if record.mission_id.is_none() {
-            record.mission_id = conn
-                .query_row(
-                    "SELECT mission_id FROM runs WHERE id = ?1",
-                    params![record.run_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
-        }
-        conn.execute(
-            "INSERT INTO clarifications (
-                id, run_id, thread_id, parent_thread_id, parent_run_id, correlation_id,
-                agent_id, agent_name, question, context, options_json, remember_key,
-                status, answer, remembered, created_at, answered_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![
-                record.id,
-                record.run_id,
-                record.thread_id,
-                record.parent_thread_id,
-                record.parent_run_id,
-                record.correlation_id,
-                record.agent_id,
-                record.agent_name,
-                record.question,
-                record.context,
-                options_json,
-                record.remember_key,
-                record.status,
-                record.answer,
-                if record.remembered { 1i64 } else { 0i64 },
-                record.created_at.to_rfc3339(),
-                record.answered_at.map(|dt| dt.to_rfc3339()),
-            ],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            if record.mission_id.is_none() {
+                record.mission_id = conn
+                    .query_row(
+                        "SELECT mission_id FROM runs WHERE id = ?1",
+                        params![record.run_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+            }
+            conn.execute(
+                "INSERT INTO clarifications (
+                    id, run_id, thread_id, parent_thread_id, parent_run_id, correlation_id,
+                    agent_id, agent_name, question, context, options_json, remember_key,
+                    status, answer, remembered, created_at, answered_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    record.id,
+                    record.run_id,
+                    record.thread_id,
+                    record.parent_thread_id,
+                    record.parent_run_id,
+                    record.correlation_id,
+                    record.agent_id,
+                    record.agent_name,
+                    record.question,
+                    record.context,
+                    options_json,
+                    record.remember_key,
+                    record.status,
+                    record.answer,
+                    if record.remembered { 1i64 } else { 0i64 },
+                    record.created_at.to_rfc3339(),
+                    record.answered_at.map(|dt| dt.to_rfc3339()),
+                ],
+            )?;
+            Ok(record)
+        })
     }
 
     pub fn get_clarification(&self, id: &str) -> Result<Option<ClarificationRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!("{CLARIFICATION_SELECT} WHERE c.id = ?1");
-        let mut stmt = conn.prepare(&sql)?;
-        let mut res = stmt
-            .query_row(params![id], row_to_clarification)
-            .optional()?;
-        if let Some(ref mut rec) = res {
-            if rec.mission_id.is_none() {
-                rec.mission_id = query_clarification_meta_mission(&conn, &rec.id)?;
+        self.with_reader(|conn| {
+            let sql = format!("{CLARIFICATION_SELECT} WHERE c.id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut res = stmt
+                .query_row(params![id], row_to_clarification)
+                .optional()?;
+            if let Some(ref mut rec) = res {
+                if rec.mission_id.is_none() {
+                    rec.mission_id = query_clarification_meta_mission(conn, &rec.id)?;
+                }
             }
-        }
-        Ok(res)
+            Ok(res)
+        })
     }
 
     pub fn list_clarifications(&self, pending_only: bool) -> Result<Vec<ClarificationRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = if pending_only {
-            format!(
-                "{CLARIFICATION_SELECT} WHERE c.status = 'pending' ORDER BY c.created_at DESC LIMIT 100"
-            )
-        } else {
-            format!("{CLARIFICATION_SELECT} ORDER BY c.created_at DESC LIMIT 100")
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], row_to_clarification)?;
-        let meta_missions = query_clarification_meta_missions(&conn)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let mut rec = r?;
-            if rec.mission_id.is_none() {
-                if let Some(mid) = meta_missions.get(&rec.id) {
-                    rec.mission_id = Some(mid.clone());
+        self.with_reader(|conn| {
+            let sql = if pending_only {
+                format!(
+                    "{CLARIFICATION_SELECT} WHERE c.status = 'pending' ORDER BY c.created_at DESC LIMIT 100"
+                )
+            } else {
+                format!("{CLARIFICATION_SELECT} ORDER BY c.created_at DESC LIMIT 100")
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], row_to_clarification)?;
+            let meta_missions = query_clarification_meta_missions(conn)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let mut rec = r?;
+                if rec.mission_id.is_none() {
+                    if let Some(mid) = meta_missions.get(&rec.id) {
+                        rec.mission_id = Some(mid.clone());
+                    }
                 }
+                out.push(rec);
             }
-            out.push(rec);
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn list_clarifications_for_mission(
@@ -283,34 +292,44 @@ impl Database {
         mission_id: &str,
         pending_only: bool,
     ) -> Result<Vec<ClarificationRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        ensure_clarification_meta_table(&conn)?;
-        let sql = if pending_only {
-            format!(
-                "{CLARIFICATION_SELECT}
-                 LEFT JOIN clarification_meta cm ON cm.clarification_id = c.id
-                 WHERE COALESCE(r.mission_id, cm.mission_id) = ?1 AND c.status = 'pending'
-                 ORDER BY c.created_at DESC"
-            )
-        } else {
-            format!(
-                "{CLARIFICATION_SELECT}
-                 LEFT JOIN clarification_meta cm ON cm.clarification_id = c.id
-                 WHERE COALESCE(r.mission_id, cm.mission_id) = ?1
-                 ORDER BY c.created_at DESC"
-            )
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![mission_id], row_to_clarification)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let mut rec = r?;
-            if rec.mission_id.is_none() {
-                rec.mission_id = Some(mission_id.to_string());
+        self.with_reader(|conn| {
+            let has_meta = clarification_meta_table_exists(conn)?;
+            let sql = match (has_meta, pending_only) {
+                (true, true) => format!(
+                    "{CLARIFICATION_SELECT}
+                     LEFT JOIN clarification_meta cm ON cm.clarification_id = c.id
+                     WHERE COALESCE(r.mission_id, cm.mission_id) = ?1 AND c.status = 'pending'
+                     ORDER BY c.created_at DESC"
+                ),
+                (true, false) => format!(
+                    "{CLARIFICATION_SELECT}
+                     LEFT JOIN clarification_meta cm ON cm.clarification_id = c.id
+                     WHERE COALESCE(r.mission_id, cm.mission_id) = ?1
+                     ORDER BY c.created_at DESC"
+                ),
+                (false, true) => format!(
+                    "{CLARIFICATION_SELECT}
+                     WHERE r.mission_id = ?1 AND c.status = 'pending'
+                     ORDER BY c.created_at DESC"
+                ),
+                (false, false) => format!(
+                    "{CLARIFICATION_SELECT}
+                     WHERE r.mission_id = ?1
+                     ORDER BY c.created_at DESC"
+                ),
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![mission_id], row_to_clarification)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let mut rec = r?;
+                if rec.mission_id.is_none() {
+                    rec.mission_id = Some(mission_id.to_string());
+                }
+                out.push(rec);
             }
-            out.push(rec);
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn set_clarification_meta(
@@ -319,60 +338,63 @@ impl Database {
         recommended_index: Option<usize>,
         mission_id: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        ensure_clarification_meta_table(&conn)?;
         let rec_idx_i64 = recommended_index.map(|i| i as i64);
         let clean_mid = mission_id.map(str::trim).filter(|s| !s.is_empty());
-        conn.execute(
-            "INSERT INTO clarification_meta (clarification_id, recommended_index, mission_id)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(clarification_id) DO UPDATE SET
-                recommended_index = COALESCE(excluded.recommended_index, clarification_meta.recommended_index),
-                mission_id = COALESCE(excluded.mission_id, clarification_meta.mission_id)",
-            params![clarification_id, rec_idx_i64, clean_mid],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            ensure_clarification_meta_table(conn)?;
+            conn.execute(
+                "INSERT INTO clarification_meta (clarification_id, recommended_index, mission_id)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(clarification_id) DO UPDATE SET
+                    recommended_index = COALESCE(excluded.recommended_index, clarification_meta.recommended_index),
+                    mission_id = COALESCE(excluded.mission_id, clarification_meta.mission_id)",
+                params![clarification_id, rec_idx_i64, clean_mid],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_clarification_recommended_index(
         &self,
         clarification_id: &str,
     ) -> Result<Option<usize>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        if !clarification_meta_table_exists(&conn)? {
-            return Ok(None);
-        }
-        let val: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT recommended_index FROM clarification_meta WHERE clarification_id = ?1",
-                params![clarification_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(val.flatten().and_then(|v| usize::try_from(v).ok()))
+        self.with_reader(|conn| {
+            if !clarification_meta_table_exists(conn)? {
+                return Ok(None);
+            }
+            let val: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT recommended_index FROM clarification_meta WHERE clarification_id = ?1",
+                    params![clarification_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(val.flatten().and_then(|v| usize::try_from(v).ok()))
+        })
     }
 
     pub fn list_clarification_recommended_indices(&self) -> Result<HashMap<String, usize>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        if !clarification_meta_table_exists(&conn)? {
-            return Ok(HashMap::new());
-        }
-        let mut stmt = conn.prepare(
-            "SELECT clarification_id, recommended_index
-             FROM clarification_meta
-             WHERE recommended_index IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        let mut out = HashMap::new();
-        for r in rows {
-            let (id, idx) = r?;
-            if let Ok(u) = usize::try_from(idx) {
-                out.insert(id, u);
+        self.with_reader(|conn| {
+            if !clarification_meta_table_exists(conn)? {
+                return Ok(HashMap::new());
             }
-        }
-        Ok(out)
+            let mut stmt = conn.prepare(
+                "SELECT clarification_id, recommended_index
+                 FROM clarification_meta
+                 WHERE recommended_index IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut out = HashMap::new();
+            for r in rows {
+                let (id, idx) = r?;
+                if let Ok(u) = usize::try_from(idx) {
+                    out.insert(id, u);
+                }
+            }
+            Ok(out)
+        })
     }
 
     pub fn find_clarifications_by_prefix(
@@ -408,8 +430,7 @@ impl Database {
     ) -> Result<Option<ClarificationRecord>> {
         let status = if dismissed { "dismissed" } else { "answered" };
         let now = Utc::now().to_rfc3339();
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let updated = self.with_writer(|conn| {
             let updated = conn.execute(
                 "UPDATE clarifications
                  SET status = ?1, answer = ?2, remembered = ?3, answered_at = ?4
@@ -422,35 +443,39 @@ impl Database {
                     id,
                 ],
             )?;
-            if updated == 0 {
-                return Ok(None);
-            }
+            Ok(updated)
+        })?;
+        if updated == 0 {
+            return Ok(None);
         }
         self.get_clarification(id)
     }
 
     pub fn list_approvals_for_run(&self, run_id: &str) -> Result<Vec<ApprovalRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!("{APPROVAL_SELECT} WHERE a.run_id = ?1 ORDER BY a.created_at ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![run_id], row_to_approval)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let sql = format!("{APPROVAL_SELECT} WHERE a.run_id = ?1 ORDER BY a.created_at ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![run_id], row_to_approval)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_clarifications_for_run(&self, run_id: &str) -> Result<Vec<ClarificationRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!("{CLARIFICATION_SELECT} WHERE c.run_id = ?1 ORDER BY c.created_at ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![run_id], row_to_clarification)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let sql =
+                format!("{CLARIFICATION_SELECT} WHERE c.run_id = ?1 ORDER BY c.created_at ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![run_id], row_to_clarification)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -466,19 +491,21 @@ impl Database {
         expires_at: DateTime<Utc>,
     ) -> Result<ApprovalRelayTokenRecord> {
         let now = Utc::now();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO approval_relay_tokens (token_hash, approval_id, action, channel, expires_at, consumed_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-            params![
-                token_hash,
-                approval_id,
-                action,
-                channel,
-                expires_at.to_rfc3339(),
-                now.to_rfc3339(),
-            ],
-        )?;
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO approval_relay_tokens (token_hash, approval_id, action, channel, expires_at, consumed_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                params![
+                    token_hash,
+                    approval_id,
+                    action,
+                    channel,
+                    expires_at.to_rfc3339(),
+                    now.to_rfc3339(),
+                ],
+            )?;
+            Ok(())
+        })?;
         Ok(ApprovalRelayTokenRecord {
             token_hash: token_hash.to_string(),
             approval_id: approval_id.to_string(),
@@ -491,17 +518,18 @@ impl Database {
     }
 
     pub fn get_relay_token(&self, token_hash: &str) -> Result<Option<ApprovalRelayTokenRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let row = conn
-            .query_row(
-                "SELECT token_hash, approval_id, action, channel, expires_at, consumed_at, created_at
-                 FROM approval_relay_tokens
-                 WHERE token_hash = ?1",
-                params![token_hash],
-                row_to_relay_token,
-            )
-            .optional()?;
-        Ok(row)
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT token_hash, approval_id, action, channel, expires_at, consumed_at, created_at
+                     FROM approval_relay_tokens
+                     WHERE token_hash = ?1",
+                    params![token_hash],
+                    row_to_relay_token,
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// Atomically marks an unconsumed, non-expired relay token as consumed.
@@ -509,50 +537,52 @@ impl Database {
     /// does not exist, was already consumed, or has expired.
     pub fn consume_relay_token(&self, token_hash: &str) -> Result<Option<ApprovalRelayTokenRecord>> {
         let now = Utc::now();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let existing = conn
-            .query_row(
-                "SELECT token_hash, approval_id, action, channel, expires_at, consumed_at, created_at
-                 FROM approval_relay_tokens
-                 WHERE token_hash = ?1",
-                params![token_hash],
-                row_to_relay_token,
-            )
-            .optional()?;
+        self.with_writer(|conn| {
+            let existing = conn
+                .query_row(
+                    "SELECT token_hash, approval_id, action, channel, expires_at, consumed_at, created_at
+                     FROM approval_relay_tokens
+                     WHERE token_hash = ?1",
+                    params![token_hash],
+                    row_to_relay_token,
+                )
+                .optional()?;
 
-        let Some(mut rec) = existing else {
-            return Ok(None);
-        };
-        if rec.consumed_at.is_some() || rec.expires_at <= now {
-            return Ok(None);
-        }
+            let Some(mut rec) = existing else {
+                return Ok(None);
+            };
+            if rec.consumed_at.is_some() || rec.expires_at <= now {
+                return Ok(None);
+            }
 
-        let updated = conn.execute(
-            "UPDATE approval_relay_tokens
-             SET consumed_at = ?1
-             WHERE token_hash = ?2 AND consumed_at IS NULL",
-            params![now.to_rfc3339(), token_hash],
-        )?;
-        if updated == 0 {
-            return Ok(None);
-        }
+            let updated = conn.execute(
+                "UPDATE approval_relay_tokens
+                 SET consumed_at = ?1
+                 WHERE token_hash = ?2 AND consumed_at IS NULL",
+                params![now.to_rfc3339(), token_hash],
+            )?;
+            if updated == 0 {
+                return Ok(None);
+            }
 
-        rec.consumed_at = Some(now);
-        Ok(Some(rec))
+            rec.consumed_at = Some(now);
+            Ok(Some(rec))
+        })
     }
 
     /// Marks any remaining unconsumed relay tokens for `approval_id` as consumed once the
     /// approval has been decided so sibling Approve/Reject links cannot be replayed.
     pub fn revoke_relay_tokens_for_approval(&self, approval_id: &str) -> Result<usize> {
         let now = Utc::now();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let updated = conn.execute(
-            "UPDATE approval_relay_tokens
-             SET consumed_at = ?1
-             WHERE approval_id = ?2 AND consumed_at IS NULL",
-            params![now.to_rfc3339(), approval_id],
-        )?;
-        Ok(updated)
+        self.with_writer(|conn| {
+            let updated = conn.execute(
+                "UPDATE approval_relay_tokens
+                 SET consumed_at = ?1
+                 WHERE approval_id = ?2 AND consumed_at IS NULL",
+                params![now.to_rfc3339(), approval_id],
+            )?;
+            Ok(updated)
+        })
     }
 }
 

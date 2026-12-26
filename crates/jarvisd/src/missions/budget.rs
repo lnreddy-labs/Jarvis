@@ -13,17 +13,11 @@ use jarvis_core::{
     RunStatus,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
-
-static ACTIVE_WATCHDOGS: OnceLock<StdMutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
-
-fn active_watchdogs() -> &'static StdMutex<HashMap<String, watch::Sender<bool>>> {
-    ACTIVE_WATCHDOGS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
 
 pub(crate) fn dimension_label(dim: BudgetDimension) -> &'static str {
     match dim {
@@ -414,7 +408,7 @@ pub async fn enforce_budget_pause(
 
 /// Stops any active `MissionBudgetWatchdog` task for `mission_id` and unregisters its signal channel.
 pub fn stop_mission_budget_watchdog(rt: &AgentRuntime, mission_id: &str) {
-    if let Ok(mut guard) = active_watchdogs().lock() {
+    if let Ok(mut guard) = rt.mission_coord.active_watchdogs.lock() {
         if let Some(tx) = guard.remove(mission_id) {
             let _ = tx.send(true);
         }
@@ -436,7 +430,9 @@ pub fn spawn_mission_budget_watchdog_with_tick(
     // Supersede any existing watchdog for this mission cleanly
     let (stop_tx, mut stop_rx) = watch::channel(false);
     {
-        let mut guard = active_watchdogs()
+        let mut guard = rt
+            .mission_coord
+            .active_watchdogs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(old_tx) = guard.insert(mission_id.clone(), stop_tx) {
@@ -679,7 +675,7 @@ pub fn spawn_mission_budget_watchdog_with_tick(
         }
 
         // Clean up registry slot only if we are still the active watchdog for this mission
-        if let Ok(mut guard) = active_watchdogs().lock() {
+        if let Ok(mut guard) = rt.mission_coord.active_watchdogs.lock() {
             if guard
                 .get(&mission_id)
                 .is_some_and(|tx| tx.is_closed() || *tx.borrow())

@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (jarvis-core & jarvisd)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Note: `apps/jarvis-ui/src-tauri` is excluded from the root Cargo workspace
+      # (`Cargo.toml`), so workspace checks/tests cover `jarvis-core` and `jarvisd`
+      # on Linux without requiring Tauri desktop GTK/WebKit2GTK system packages.
+      - name: Check Rust workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+  sidecar:
+    name: Sidecar (@jarvis/copilot-bridge)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Typecheck and build copilot-bridge
+        run: npm run sidecar:build
+
+      - name: Run copilot-bridge unit tests
+        run: npm run test --workspace=sidecars/copilot-bridge
+
+  frontend:
+    name: Frontend (jarvis-ui)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Typecheck frontend (tsc --noEmit)
+        run: npm run ui:lint
+
+      - name: Build frontend (tsc && vite build)
+        run: npm run ui:build
+
+      - name: Run frontend unit tests
+        run: npm run test --workspace=apps/jarvis-ui

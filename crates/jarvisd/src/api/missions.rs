@@ -1,7 +1,7 @@
 use super::default_true_bool;
 use crate::db::missions::{DeliverableListFilter, MissionListFilter};
 use crate::missions::MissionService;
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -713,7 +713,7 @@ pub(super) async fn create_swarm(
     State(rt): State<Arc<AgentRuntime>>,
     Json(req): Json<CreateSwarmRequest>,
 ) -> impl IntoResponse {
-    match crate::swarm::create_swarm(&rt, req).await {
+    match crate::missions::swarm::create_swarm(&rt, req).await {
         Ok(detail) => (StatusCode::OK, Json(json!(detail))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -727,7 +727,7 @@ pub(super) async fn get_swarm(
     State(rt): State<Arc<AgentRuntime>>,
     Path(swarm_id): Path<String>,
 ) -> impl IntoResponse {
-    match crate::swarm::get_swarm_detail(&rt, &swarm_id) {
+    match crate::missions::swarm::get_swarm_detail(&rt, &swarm_id) {
         Ok(Some(detail)) => (StatusCode::OK, Json(json!(detail))).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -747,7 +747,7 @@ pub(super) async fn update_swarm_status(
     Path(swarm_id): Path<String>,
     Json(req): Json<UpdateSwarmStatusRequest>,
 ) -> impl IntoResponse {
-    match crate::swarm::update_swarm_status(&rt, &swarm_id, &req.status).await {
+    match crate::missions::swarm::update_swarm_status(&rt, &swarm_id, &req.status).await {
         Ok(Some(swarm)) => (StatusCode::OK, Json(json!(swarm))).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -768,7 +768,7 @@ pub(super) async fn stop_swarm(
     req: Option<Json<StopSwarmRequest>>,
 ) -> impl IntoResponse {
     let payload = req.map(|Json(r)| r).unwrap_or_default();
-    match crate::swarm::stop_swarm(
+    match crate::missions::swarm::stop_swarm(
         &rt,
         &swarm_id,
         payload.reason.as_deref(),
@@ -794,7 +794,7 @@ pub(super) async fn delete_swarm(
     State(rt): State<Arc<AgentRuntime>>,
     Path(swarm_id): Path<String>,
 ) -> impl IntoResponse {
-    match crate::swarm::delete_swarm(&rt, &swarm_id).await {
+    match crate::missions::swarm::delete_swarm(&rt, &swarm_id).await {
         Ok(Some(_)) => (
             StatusCode::OK,
             Json(json!({ "deleted": true, "id": swarm_id })),
@@ -822,7 +822,7 @@ pub(super) async fn add_swarm_worker(
     Path(swarm_id): Path<String>,
     Json(req): Json<AddSwarmWorkerRequest>,
 ) -> impl IntoResponse {
-    match crate::swarm::add_worker(&rt, &swarm_id, req).await {
+    match crate::missions::swarm::add_worker(&rt, &swarm_id, req).await {
         Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
         Err(err) => {
             let msg = err.to_string();
@@ -840,7 +840,7 @@ pub(super) async fn stop_swarm_worker(
     State(rt): State<Arc<AgentRuntime>>,
     Path((swarm_id, worker_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    match crate::swarm::stop_worker(&rt, &swarm_id, &worker_id).await {
+    match crate::missions::swarm::stop_worker(&rt, &swarm_id, &worker_id).await {
         Ok(worker) => (StatusCode::OK, Json(json!(worker))).into_response(),
         Err(err) => {
             let msg = err.to_string();
@@ -860,7 +860,7 @@ pub(super) async fn retry_swarm_worker(
     req: Option<Json<RetrySwarmWorkerRequest>>,
 ) -> impl IntoResponse {
     let payload = req.map(|Json(r)| r).unwrap_or_default();
-    match crate::swarm::retry_worker(
+    match crate::missions::swarm::retry_worker(
         &rt,
         &swarm_id,
         &worker_id,
@@ -885,7 +885,7 @@ pub(super) async fn get_swarm_worker_diff(
     State(rt): State<Arc<AgentRuntime>>,
     Path((swarm_id, worker_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    match crate::swarm::get_worker_worktree_diff(&rt, &swarm_id, &worker_id) {
+    match crate::missions::swarm::get_worker_worktree_diff(&rt, &swarm_id, &worker_id) {
         Ok(diff) => (StatusCode::OK, Json(json!(diff))).into_response(),
         Err(err) => {
             let msg = err.to_string();
@@ -905,7 +905,7 @@ pub(super) async fn merge_swarm_worker_worktree(
     req: Option<Json<MergeSwarmWorktreeRequest>>,
 ) -> impl IntoResponse {
     let payload = req.map(|Json(r)| r).unwrap_or_default();
-    match crate::swarm::merge_worker_worktree(&rt, &swarm_id, &worker_id, payload).await {
+    match crate::missions::swarm::merge_worker_worktree(&rt, &swarm_id, &worker_id, payload).await {
         Ok(result) => (StatusCode::OK, Json(json!(result))).into_response(),
         Err(err) => {
             let msg = err.to_string();
@@ -924,7 +924,7 @@ pub(super) async fn update_swarm_worker_model(
     Path((swarm_id, worker_id)): Path<(String, String)>,
     Json(req): Json<UpdateSwarmWorkerModelRequest>,
 ) -> impl IntoResponse {
-    match crate::swarm::set_worker_model(
+    match crate::missions::swarm::set_worker_model(
         &rt,
         &swarm_id,
         &worker_id,
@@ -953,7 +953,7 @@ pub(super) async fn post_swarm_message(
 ) -> impl IntoResponse {
     let sender = req.sender.as_deref().unwrap_or("user");
     let kind = req.kind.as_deref().unwrap_or("user_steer");
-    match crate::swarm::post_board_message(&rt, &swarm_id, sender, &req.content, kind).await {
+    match crate::missions::swarm::post_board_message(&rt, &swarm_id, sender, &req.content, kind).await {
         Ok(msg) => (StatusCode::OK, Json(json!(msg))).into_response(),
         Err(err) => {
             let msg = err.to_string();

@@ -115,7 +115,7 @@ pub fn classify_harness_permission(
 ///
 /// Returns `Some((reason, risk, category))` when explicit human approval is required regardless of
 /// `manual` / `assisted` / `allow-all` or `Execute` tier.
-pub fn evaluate_control_plane_gate(
+pub(super) fn evaluate_control_plane_gate(
     db: &Database,
     mcp_store: &McpStore,
     subject: &EffectiveCapabilitySpec,

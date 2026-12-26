@@ -1,11 +1,12 @@
 use crate::harness::{
-    AgentHarness, HarnessAuthStatus, HarnessContextUsageEvent, HarnessEvent, HarnessToolExecution,
+    is_local_byok, resolve_byok_credentials, AgentHarness, HarnessAdvisoryJudge,
+    HarnessAuthStatus, HarnessContextUsageEvent, HarnessEvent, HarnessToolExecution,
     HarnessTurnRequest, HarnessTurnResult, HarnessUsageEvent,
 };
 use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use jarvis_core::config::{CopilotByokConfig, CopilotSidecarConfig};
+use jarvis_core::config::CopilotSidecarConfig;
 use jarvis_core::{
     AccountQuotaResponse, AccountQuotaSnapshotRecord, HarnessCapabilities, HarnessToolSummary,
 };
@@ -129,25 +130,6 @@ impl CopilotSdkHarness {
             .clone()
     }
 
-    fn is_local_byok(byok: &CopilotByokConfig) -> bool {
-        byok.base_url.contains("localhost") || byok.base_url.contains("127.0.0.1")
-    }
-
-    fn resolve_byok_credentials(&self, byok: &CopilotByokConfig) -> (Option<String>, Option<String>) {
-        let api_key = if !byok.api_key_env.trim().is_empty() {
-            self.secrets.get(byok.api_key_env.trim())
-        } else {
-            None
-        };
-        let bearer_token = byok
-            .bearer_token_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .and_then(|name| self.secrets.get(name));
-        (api_key, bearer_token)
-    }
-
     fn build_byok_payload(&self) -> Result<Option<Value>> {
         let cfg = self.current_cfg();
         if cfg.mock_mode {
@@ -161,8 +143,8 @@ impl CopilotSdkHarness {
             return Ok(None);
         }
 
-        let (api_key, bearer_token) = self.resolve_byok_credentials(byok);
-        if api_key.is_none() && bearer_token.is_none() && !Self::is_local_byok(byok) {
+        let (api_key, bearer_token) = resolve_byok_credentials(&self.secrets, byok);
+        if api_key.is_none() && bearer_token.is_none() && !is_local_byok(byok) {
             let env_hint = byok
                 .bearer_token_env
                 .as_deref()
@@ -643,12 +625,39 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
                 .and_then(|v| v.as_str())
                 .unwrap_or("Permission requested by Copilot SDK session")
                 .to_string();
+            let outside_workspace = params
+                .get("outside_workspace")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| reason.contains("outside working folder"));
+            let advisory_judge = params
+                .get("advisory_judge")
+                .filter(|v| v.is_object())
+                .map(|obj| HarnessAdvisoryJudge {
+                    status: opt_nonempty_str(obj, "status"),
+                    recommendation: opt_nonempty_str(obj, "recommendation"),
+                    rationale: opt_nonempty_str(obj, "rationale"),
+                })
+                .or_else(|| {
+                    let recommendation = opt_nonempty_str(params, "advisory_recommendation");
+                    let rationale = opt_nonempty_str(params, "advisory_rationale");
+                    if recommendation.is_some() || rationale.is_some() {
+                        Some(HarnessAdvisoryJudge {
+                            status: Some("completed".to_string()),
+                            recommendation,
+                            rationale,
+                        })
+                    } else {
+                        None
+                    }
+                });
             Some(HarnessEvent::PermissionRequest {
                 approval_id,
                 kind,
                 tool_name,
                 tool_args,
                 reason,
+                outside_workspace,
+                advisory_judge,
             })
         }
         "session.user_input_request" => {
@@ -1518,5 +1527,64 @@ mod tests {
 
         crate::redact::set_runtime_secrets(Vec::new());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_permission_request_with_advisory_judge_and_outside_workspace() {
+        let params = json!({
+            "approval_id": "appr-1",
+            "kind": "write",
+            "tool_name": "write_file",
+            "tool_args": { "path": "src/main.rs" },
+            "reason": "Write file src/main.rs",
+            "outside_workspace": false,
+            "advisory_judge": {
+                "status": "completed",
+                "recommendation": "approve",
+                "rationale": "Routine in-workspace edit"
+            }
+        });
+        let ev = parse_notification_event("session.permission_request", &params)
+            .expect("permission event");
+        match ev {
+            HarnessEvent::PermissionRequest {
+                approval_id,
+                kind,
+                tool_name,
+                outside_workspace,
+                advisory_judge,
+                ..
+            } => {
+                assert_eq!(approval_id, "appr-1");
+                assert_eq!(kind, "write");
+                assert_eq!(tool_name, "write_file");
+                assert!(!outside_workspace);
+                let judge = advisory_judge.expect("advisory judge present");
+                assert!(judge.is_approved());
+                assert_eq!(judge.rationale.as_deref(), Some("Routine in-workspace edit"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Fallback outside_workspace inference when omitted by older sidecar payloads
+        let legacy_params = json!({
+            "approval_id": "appr-2",
+            "kind": "write",
+            "tool_name": "write_file",
+            "reason": "Write file /etc/hosts (outside working folder)"
+        });
+        let legacy_ev = parse_notification_event("session.permission_request", &legacy_params)
+            .expect("legacy permission event");
+        match legacy_ev {
+            HarnessEvent::PermissionRequest {
+                outside_workspace,
+                advisory_judge,
+                ..
+            } => {
+                assert!(outside_workspace);
+                assert!(advisory_judge.is_none());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

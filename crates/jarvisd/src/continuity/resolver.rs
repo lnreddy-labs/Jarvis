@@ -1,12 +1,11 @@
-use crate::continuity::collector::infer_scope_from_context;
 use crate::continuity::temporal::{build_temporal_cue, recency_score, urgency_score};
 use crate::db::{Database, TaskQueryFilter};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
-    ContextRequest, ContextZone, ContinuityConfig, ContinuityEntity, ContinuityMemory,
-    ContinuityQuery, ContinuitySnapshot, InjectionProfile, LiveOperationalSummary, MemoryCategory,
-    MemoryStatus, MemoryVisibility, ResolvedContext, ScoredMemory,
+    infer_scope_from_context, ContextRequest, ContextZone, ContinuityConfig, ContinuityEntity,
+    ContinuityMemory, ContinuityQuery, ContinuitySnapshot, InjectionProfile, LiveOperationalSummary,
+    MemoryCategory, MemoryStatus, MemoryVisibility, ResolvedContext, ScoredMemory,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};

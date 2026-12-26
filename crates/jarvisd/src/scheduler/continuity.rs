@@ -1,6 +1,8 @@
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jarvis_core::{BusEvent, ContextZone, ContinuitySignal, EventKind, MissionRecord, MissionStatus};
 use serde_json::json;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +13,59 @@ const SIGNAL_QUEUE_CAPACITY: usize = 128;
 const MAX_CONCURRENT_INGESTS: usize = 4;
 const MIN_EXCHANGE_CHARS: usize = 20;
 const MAX_SIGNAL_TEXT_CHARS: usize = 8_000;
+const RECENT_EVENT_ID_CAP: usize = 512;
+
+/// Tracks the continuity collector's durable event cursor and bounded recent-ID set so
+/// SQLite outbox catch-up on broadcast lag replays missed domain events without duplicating
+/// recently seen events.
+struct ContinuityEventCursor {
+    last_seen_at: DateTime<Utc>,
+    recent_ids: VecDeque<String>,
+    recent_id_set: HashSet<String>,
+}
+
+impl ContinuityEventCursor {
+    fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            last_seen_at: now,
+            recent_ids: VecDeque::with_capacity(RECENT_EVENT_ID_CAP),
+            recent_id_set: HashSet::with_capacity(RECENT_EVENT_ID_CAP),
+        }
+    }
+
+    fn catchup_cutoff(&self) -> DateTime<Utc> {
+        self.last_seen_at - ChronoDuration::seconds(1)
+    }
+
+    fn record_and_forward(
+        &mut self,
+        rt: &AgentRuntime,
+        signal_tx: &mpsc::Sender<BusEvent>,
+        event: BusEvent,
+    ) {
+        if !is_relevant_continuity_event(&event.kind) {
+            return;
+        }
+        if !rt.continuity_config().enabled {
+            return;
+        }
+        if !self.recent_id_set.insert(event.id.clone()) {
+            return;
+        }
+        self.recent_ids.push_back(event.id.clone());
+        if self.recent_ids.len() > RECENT_EVENT_ID_CAP {
+            if let Some(evicted) = self.recent_ids.pop_front() {
+                self.recent_id_set.remove(&evicted);
+            }
+        }
+        if event.created_at > self.last_seen_at {
+            self.last_seen_at = event.created_at;
+        }
+        if let Err(err) = signal_tx.try_send(event) {
+            debug!(%err, "Continuity signal queue full; dropping event to avoid backpressure");
+        }
+    }
+}
 
 /// Spawns the event-driven Continuity background pipeline and periodic maintenance ticker.
 pub(crate) fn spawn_continuity_loop(
@@ -20,13 +75,15 @@ pub(crate) fn spawn_continuity_loop(
     let (signal_tx, mut signal_rx) = mpsc::channel::<BusEvent>(SIGNAL_QUEUE_CAPACITY);
     let ingest_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INGESTS));
 
-    // 1. Non-blocking EventBus subscriber that filters durable events and forwards into a bounded queue.
+    // 1. Non-blocking durable EventBus subscriber that filters domain events and forwards into a
+    //    bounded queue, reconciling from the SQLite event outbox if the broadcast channel lags.
     {
         let rt_bus = Arc::clone(&runtime);
-        let mut bus_rx = runtime.bus.subscribe();
+        let mut bus_rx = runtime.bus.subscribe_durable();
         let mut bus_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             info!("Continuity event-driven collector active");
+            let mut cursor = ContinuityEventCursor::new(Utc::now());
             loop {
                 if *bus_shutdown.borrow() {
                     break;
@@ -35,18 +92,26 @@ pub(crate) fn spawn_continuity_loop(
                     recv = bus_rx.recv() => {
                         match recv {
                             Ok(event) => {
-                                if !is_relevant_continuity_event(&event.kind) {
-                                    continue;
-                                }
-                                if !rt_bus.continuity_config().enabled {
-                                    continue;
-                                }
-                                if let Err(err) = signal_tx.try_send(event) {
-                                    debug!(%err, "Continuity signal queue full; dropping event to avoid backpressure");
-                                }
+                                cursor.record_and_forward(&rt_bus, &signal_tx, event);
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(skipped, "Continuity EventBus subscriber lagged");
+                                warn!(skipped, "Continuity durable EventBus subscriber lagged; reconciling from SQLite outbox");
+                                if rt_bus.continuity_config().enabled {
+                                    let fetch_limit = (skipped as usize).clamp(32, 256);
+                                    let cutoff = cursor.catchup_cutoff();
+                                    match rt_bus.db.list_events(fetch_limit) {
+                                        Ok(missed) => {
+                                            for event in missed.into_iter().rev() {
+                                                if event.created_at >= cutoff {
+                                                    cursor.record_and_forward(&rt_bus, &signal_tx, event);
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(%err, "Continuity SQLite outbox catch-up query failed");
+                                        }
+                                    }
+                                }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }

@@ -79,31 +79,32 @@ impl Database {
             updated_at: now,
         };
         let mcp_json = serde_json::to_string(&record.enabled_mcp_servers)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO threads (
-                id, agent_id, title, status, harness, harness_session_id,
-                working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
-                created_at, updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                record.id,
-                record.agent_id,
-                record.title,
-                record.status,
-                record.harness,
-                record.harness_session_id,
-                record.working_directory,
-                record.permission_mode,
-                record.agent_mode,
-                mcp_json,
-                record.model,
-                record.created_at.to_rfc3339(),
-                record.updated_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO threads (
+                    id, agent_id, title, status, harness, harness_session_id,
+                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                    created_at, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    record.id,
+                    record.agent_id,
+                    record.title,
+                    record.status,
+                    record.harness,
+                    record.harness_session_id,
+                    record.working_directory,
+                    record.permission_mode,
+                    record.agent_mode,
+                    mcp_json,
+                    record.model,
+                    record.created_at.to_rfc3339(),
+                    record.updated_at.to_rfc3339(),
+                ],
+            )?;
+            Ok(record)
+        })
     }
 
     #[allow(dead_code)]
@@ -130,8 +131,7 @@ impl Database {
         default_workdir: Option<&str>,
         default_mcp_servers: &[String],
     ) -> Result<ThreadRecord> {
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        if let Some(thread) = self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, agent_id, title, status, harness, harness_session_id,
                         working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
@@ -144,9 +144,9 @@ impl Database {
             let existing = stmt
                 .query_row(params![agent_id], row_to_thread)
                 .optional()?;
-            if let Some(thread) = existing {
-                return Ok(thread);
-            }
+            Ok(existing)
+        })? {
+            return Ok(thread);
         }
         self.create_thread_with_options(
             agent_id,
@@ -178,8 +178,69 @@ impl Database {
             });
         let mcp_json = serde_json::to_string(default_mcp_servers)?;
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let existing = {
+        self.with_writer(|conn| {
+            let existing = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, agent_id, title, status, harness, harness_session_id,
+                            working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                            created_at, updated_at, mission_id
+                     FROM threads
+                     WHERE id = ?1",
+                )?;
+                stmt.query_row(params![MAIN_STREAM_THREAD_ID], row_to_thread)
+                    .optional()?
+            };
+
+            if let Some(mut thread) = existing {
+                let needs_revive = thread.status == "deleted";
+                let needs_mode_fix = thread.agent_mode == "autopilot";
+                if needs_revive || needs_mode_fix {
+                    if needs_revive {
+                        thread.status = "active".to_string();
+                    }
+                    if needs_mode_fix {
+                        thread.agent_mode = "interactive".to_string();
+                    }
+                    thread.updated_at = now;
+                    conn.execute(
+                        "UPDATE threads
+                         SET status = ?1, agent_mode = ?2, updated_at = ?3
+                         WHERE id = ?4",
+                        params![
+                            thread.status,
+                            thread.agent_mode,
+                            now_str,
+                            MAIN_STREAM_THREAD_ID,
+                        ],
+                    )?;
+                }
+                return Ok(thread);
+            }
+
+            conn.execute(
+                "INSERT OR IGNORE INTO threads (
+                    id, agent_id, title, status, harness, harness_session_id,
+                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                    created_at, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    MAIN_STREAM_THREAD_ID,
+                    "jarvis",
+                    MAIN_STREAM_THREAD_TITLE,
+                    "active",
+                    "copilot",
+                    Option::<String>::None,
+                    working_directory,
+                    "manual",
+                    "interactive",
+                    mcp_json,
+                    Option::<String>::None,
+                    now_str,
+                    now_str,
+                ],
+            )?;
+
             let mut stmt = conn.prepare(
                 "SELECT id, agent_id, title, status, harness, harness_session_id,
                         working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
@@ -187,119 +248,62 @@ impl Database {
                  FROM threads
                  WHERE id = ?1",
             )?;
-            stmt.query_row(params![MAIN_STREAM_THREAD_ID], row_to_thread)
-                .optional()?
-        };
-
-        if let Some(mut thread) = existing {
-            let needs_revive = thread.status == "deleted";
-            let needs_mode_fix = thread.agent_mode == "autopilot";
-            if needs_revive || needs_mode_fix {
-                if needs_revive {
-                    thread.status = "active".to_string();
-                }
-                if needs_mode_fix {
-                    thread.agent_mode = "interactive".to_string();
-                }
-                thread.updated_at = now;
-                conn.execute(
-                    "UPDATE threads
-                     SET status = ?1, agent_mode = ?2, updated_at = ?3
-                     WHERE id = ?4",
-                    params![
-                        thread.status,
-                        thread.agent_mode,
-                        now_str,
-                        MAIN_STREAM_THREAD_ID,
-                    ],
-                )?;
-            }
-            return Ok(thread);
-        }
-
-        conn.execute(
-            "INSERT OR IGNORE INTO threads (
-                id, agent_id, title, status, harness, harness_session_id,
-                working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
-                created_at, updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                MAIN_STREAM_THREAD_ID,
-                "jarvis",
-                MAIN_STREAM_THREAD_TITLE,
-                "active",
-                "copilot",
-                Option::<String>::None,
-                working_directory,
-                "manual",
-                "interactive",
-                mcp_json,
-                Option::<String>::None,
-                now_str,
-                now_str,
-            ],
-        )?;
-
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, status, harness, harness_session_id,
-                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
-                    created_at, updated_at, mission_id
-             FROM threads
-             WHERE id = ?1",
-        )?;
-        let record = stmt.query_row(params![MAIN_STREAM_THREAD_ID], row_to_thread)?;
-        Ok(record)
+            let record = stmt.query_row(params![MAIN_STREAM_THREAD_ID], row_to_thread)?;
+            Ok(record)
+        })
     }
 
     /// Fetch a visible (non-deleted) thread. Soft-deleted threads return `None`.
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, status, harness, harness_session_id,
-                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
-                    created_at, updated_at, mission_id
-             FROM threads WHERE id = ?1 AND status != 'deleted'",
-        )?;
-        let res = stmt
-            .query_row(params![thread_id], row_to_thread)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, title, status, harness, harness_session_id,
+                        working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                        created_at, updated_at, mission_id
+                 FROM threads WHERE id = ?1 AND status != 'deleted'",
+            )?;
+            let res = stmt
+                .query_row(params![thread_id], row_to_thread)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     /// Fetch a thread regardless of status (including soft-deleted threads), for audit/usage.
     #[allow(dead_code)]
     pub fn get_thread_any_status(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, status, harness, harness_session_id,
-                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
-                    created_at, updated_at, mission_id
-             FROM threads WHERE id = ?1",
-        )?;
-        let res = stmt
-            .query_row(params![thread_id], row_to_thread)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, title, status, harness, harness_session_id,
+                        working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                        created_at, updated_at, mission_id
+                 FROM threads WHERE id = ?1",
+            )?;
+            let res = stmt
+                .query_row(params![thread_id], row_to_thread)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, status, harness, harness_session_id,
-                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
-                    created_at, updated_at, mission_id
-             FROM threads
-             WHERE status != 'deleted'
-             ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, updated_at DESC
-             LIMIT 100",
-        )?;
-        let rows = stmt.query_map(params![MAIN_STREAM_THREAD_ID], row_to_thread)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, title, status, harness, harness_session_id,
+                        working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                        created_at, updated_at, mission_id
+                 FROM threads
+                 WHERE status != 'deleted'
+                 ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, updated_at DESC
+                 LIMIT 100",
+            )?;
+            let rows = stmt.query_map(params![MAIN_STREAM_THREAD_ID], row_to_thread)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn update_thread(
@@ -343,8 +347,7 @@ impl Database {
         current.updated_at = Utc::now();
         let mcp_json = serde_json::to_string(&current.enabled_mcp_servers)?;
 
-        {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        self.with_writer(|conn| {
             conn.execute(
                 "UPDATE threads
                  SET title = ?1,
@@ -366,7 +369,8 @@ impl Database {
                     thread_id,
                 ],
             )?;
-        }
+            Ok(())
+        })?;
 
         Ok(Some(current))
     }
@@ -384,14 +388,16 @@ impl Database {
             return Ok(None);
         }
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute("DELETE FROM events WHERE thread_id = ?1", params![thread_id])?;
-        let changed = conn.execute(
-            "UPDATE threads
-             SET status = 'deleted', harness_session_id = NULL, updated_at = ?1
-             WHERE id = ?2 AND status != 'deleted'",
-            params![now, thread_id],
-        )?;
+        let changed = self.with_writer(|conn| {
+            conn.execute("DELETE FROM events WHERE thread_id = ?1", params![thread_id])?;
+            let changed = conn.execute(
+                "UPDATE threads
+                 SET status = 'deleted', harness_session_id = NULL, updated_at = ?1
+                 WHERE id = ?2 AND status != 'deleted'",
+                params![now, thread_id],
+            )?;
+            Ok(changed)
+        })?;
         if changed == 0 {
             return Ok(None);
         }
@@ -401,35 +407,37 @@ impl Database {
     /// Thread id -> display title for every thread (all statuses). Soft-deleted threads are
     /// suffixed with ` (deleted)` so historical traces/usage stay readable.
     pub fn list_thread_titles_map(&self) -> Result<std::collections::HashMap<String, String>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id,
-                    CASE WHEN status = 'deleted' THEN title || ' (deleted)' ELSE title END
-             FROM threads",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut map = std::collections::HashMap::new();
-        for r in rows {
-            let (id, title) = r?;
-            map.insert(id, title);
-        }
-        Ok(map)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id,
+                        CASE WHEN status = 'deleted' THEN title || ' (deleted)' ELSE title END
+                 FROM threads",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut map = std::collections::HashMap::new();
+            for r in rows {
+                let (id, title) = r?;
+                map.insert(id, title);
+            }
+            Ok(map)
+        })
     }
 
     pub fn get_latest_user_prompt_for_thread(&self, thread_id: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.query_row(
-            "SELECT content FROM messages
-             WHERE thread_id = ?1 AND role = 'user'
-             ORDER BY created_at DESC
-             LIMIT 1",
-            params![thread_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT content FROM messages
+                 WHERE thread_id = ?1 AND role = 'user'
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+                params![thread_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     pub fn update_thread_title_preserve_time(
@@ -444,19 +452,19 @@ impl Database {
         if clean.is_empty() {
             return Ok(false);
         }
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let changed = conn.execute(
-            "UPDATE threads SET title = ?1 WHERE id = ?2",
-            params![clean, thread_id],
-        )?;
-        Ok(changed > 0)
+        self.with_writer(|conn| {
+            let changed = conn.execute(
+                "UPDATE threads SET title = ?1 WHERE id = ?2",
+                params![clean, thread_id],
+            )?;
+            Ok(changed > 0)
+        })
     }
 
     /// Backfill existing threads that still have generic placeholder titles ("Jarvis", "New thread")
     /// using a clean derived title from their first user message, without altering timestamps.
     pub fn backfill_generic_thread_titles(&self) -> Result<usize> {
-        let candidates: Vec<(String, String)> = {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let candidates: Vec<(String, String)> = self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, title FROM threads
                  WHERE id != ?1
@@ -469,23 +477,24 @@ impl Database {
             for row in rows {
                 out.push(row?);
             }
-            out
-        };
+            Ok(out)
+        })?;
 
         let mut updated = 0usize;
         for (thread_id, _) in candidates {
-            let first_user_msg: Option<String> = {
-                let conn = self.conn.lock().expect("db mutex poisoned");
-                conn.query_row(
-                    "SELECT content FROM messages
-                     WHERE thread_id = ?1 AND role = 'user'
-                     ORDER BY created_at ASC
-                     LIMIT 1",
-                    params![&thread_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            };
+            let first_user_msg: Option<String> = self.with_reader(|conn| {
+                let msg = conn
+                    .query_row(
+                        "SELECT content FROM messages
+                         WHERE thread_id = ?1 AND role = 'user'
+                         ORDER BY created_at ASC
+                         LIMIT 1",
+                        params![&thread_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                Ok(msg)
+            })?;
 
             let Some(prompt) = first_user_msg else {
                 // Empty generic thread: normalize "Jarvis" -> "New thread"
@@ -513,12 +522,13 @@ impl Database {
         session_id: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE threads SET harness_session_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![session_id, now, thread_id],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE threads SET harness_session_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![session_id, now, thread_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn append_message(
@@ -638,108 +648,110 @@ impl Database {
             serde_json::to_string(&record.attachments).ok()
         };
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO messages (id, thread_id, role, content, agent_id, reasoning_text, tool_name, tool_args_json, attachments_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                record.id,
-                record.thread_id,
-                record.role,
-                record.content,
-                record.agent_id,
-                record.reasoning_text,
-                record.tool_name,
-                tool_args_json,
-                attachments_json,
-                record.created_at.to_rfc3339(),
-            ],
-        )?;
-        conn.execute(
-            "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
-            params![now.to_rfc3339(), thread_id],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO messages (id, thread_id, role, content, agent_id, reasoning_text, tool_name, tool_args_json, attachments_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    record.id,
+                    record.thread_id,
+                    record.role,
+                    record.content,
+                    record.agent_id,
+                    record.reasoning_text,
+                    record.tool_name,
+                    tool_args_json,
+                    attachments_json,
+                    record.created_at.to_rfc3339(),
+                ],
+            )?;
+            conn.execute(
+                "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+                params![now.to_rfc3339(), thread_id],
+            )?;
+            Ok(record)
+        })
     }
 
     pub fn list_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, thread_id, role, content, tool_name, tool_args_json, created_at, reasoning_text, attachments_json, agent_id
-             FROM messages
-             WHERE thread_id = ?1
-             ORDER BY created_at ASC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
-            let tool_args_str: Option<String> = row.get(5)?;
-            let tool_args = tool_args_str.and_then(|s| serde_json::from_str(&s).ok());
-            let reasoning_text: Option<String> = row
-                .get::<_, Option<String>>(7)?
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let attachments_str: Option<String> = row.get(8)?;
-            let attachments: Vec<AttachmentRecord> = attachments_str
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            let agent_id: Option<String> = row
-                .get::<_, Option<String>>(9)?
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            Ok(MessageRecord {
-                id: row.get(0)?,
-                thread_id: row.get(1)?,
-                role: row.get(2)?,
-                content: row.get(3)?,
-                agent_id,
-                reasoning_text,
-                tool_name: row.get(4)?,
-                tool_args,
-                attachments,
-                created_at: parse_dt(&row.get::<_, String>(6)?),
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, role, content, tool_name, tool_args_json, created_at, reasoning_text, attachments_json, agent_id
+                 FROM messages
+                 WHERE thread_id = ?1
+                 ORDER BY created_at ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
+                let tool_args_str: Option<String> = row.get(5)?;
+                let tool_args = tool_args_str.and_then(|s| serde_json::from_str(&s).ok());
+                let reasoning_text: Option<String> = row
+                    .get::<_, Option<String>>(7)?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let attachments_str: Option<String> = row.get(8)?;
+                let attachments: Vec<AttachmentRecord> = attachments_str
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let agent_id: Option<String> = row
+                    .get::<_, Option<String>>(9)?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Ok(MessageRecord {
+                    id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    agent_id,
+                    reasoning_text,
+                    tool_name: row.get(4)?,
+                    tool_args,
+                    attachments,
+                    created_at: parse_dt(&row.get::<_, String>(6)?),
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
-
 
     pub fn count_messages_by_thread(&self) -> Result<std::collections::HashMap<String, usize>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt =
-            conn.prepare("SELECT thread_id, COUNT(*) FROM messages GROUP BY thread_id")?;
-        let rows = stmt.query_map([], |row| {
-            let tid: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            Ok((tid, count.max(0) as usize))
-        })?;
-        let mut out = std::collections::HashMap::new();
-        for r in rows {
-            let (tid, count) = r?;
-            out.insert(tid, count);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT thread_id, COUNT(*) FROM messages GROUP BY thread_id")?;
+            let rows = stmt.query_map([], |row| {
+                let tid: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                Ok((tid, count.max(0) as usize))
+            })?;
+            let mut out = std::collections::HashMap::new();
+            for r in rows {
+                let (tid, count) = r?;
+                out.insert(tid, count);
+            }
+            Ok(out)
+        })
     }
-
 
     pub fn get_external_thread(
         &self,
         source: &str,
         external_id: &str,
     ) -> Result<Option<ExternalThreadRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
-             FROM external_threads
-             WHERE source = ?1 AND external_id = ?2",
-        )?;
-        let res = stmt
-            .query_row(params![source, external_id], row_to_external_thread)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
+                 FROM external_threads
+                 WHERE source = ?1 AND external_id = ?2",
+            )?;
+            let res = stmt
+                .query_row(params![source, external_id], row_to_external_thread)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -757,44 +769,45 @@ impl Database {
         let now_str = now.to_rfc3339();
         let meta_json = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".to_string());
         let id = Uuid::new_v4().to_string();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO external_threads (id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
-             ON CONFLICT(source, external_id) DO UPDATE SET
-               thread_id = excluded.thread_id,
-               run_id = COALESCE(excluded.run_id, external_threads.run_id),
-               agent_id = excluded.agent_id,
-               title = COALESCE(excluded.title, external_threads.title),
-               metadata_json = excluded.metadata_json,
-               updated_at = excluded.updated_at",
-            params![id, source, external_id, thread_id, run_id, agent_id, title, meta_json, now_str],
-        )?;
-        let mut stmt = conn.prepare(
-            "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
-             FROM external_threads
-             WHERE source = ?1 AND external_id = ?2",
-        )?;
-        let rec = stmt.query_row(params![source, external_id], row_to_external_thread)?;
-        Ok(rec)
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO external_threads (id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 ON CONFLICT(source, external_id) DO UPDATE SET
+                   thread_id = excluded.thread_id,
+                   run_id = COALESCE(excluded.run_id, external_threads.run_id),
+                   agent_id = excluded.agent_id,
+                   title = COALESCE(excluded.title, external_threads.title),
+                   metadata_json = excluded.metadata_json,
+                   updated_at = excluded.updated_at",
+                params![id, source, external_id, thread_id, run_id, agent_id, title, meta_json, now_str],
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
+                 FROM external_threads
+                 WHERE source = ?1 AND external_id = ?2",
+            )?;
+            let rec = stmt.query_row(params![source, external_id], row_to_external_thread)?;
+            Ok(rec)
+        })
     }
 
     pub fn list_external_threads(&self, limit: usize) -> Result<Vec<ExternalThreadRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
-             FROM external_threads
-             ORDER BY updated_at DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], row_to_external_thread)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source, external_id, thread_id, run_id, agent_id, title, metadata_json, created_at, updated_at
+                 FROM external_threads
+                 ORDER BY updated_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], row_to_external_thread)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
-
 }
 
 fn row_to_external_thread(row: &Row<'_>) -> rusqlite::Result<ExternalThreadRecord> {

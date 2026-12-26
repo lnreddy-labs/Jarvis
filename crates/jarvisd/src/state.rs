@@ -1,29 +1,31 @@
 use crate::browser::BrowserManager;
 use crate::bus::EventBus;
 pub use crate::continuity::ContinuityPort;
+#[cfg(test)]
 use crate::continuity::DefaultContinuityEngine;
 use crate::db::Database;
 use crate::harness::{AgentHarness, HarnessAuthStatus, HarnessCustomToolSpec};
 use crate::mcp_store::McpStore;
-use crate::policy::{DefaultPolicyEngine, PolicyEngine};
+#[cfg(test)]
+use crate::policy::DefaultPolicyEngine;
+use crate::policy::PolicyEngine;
 use crate::providers::ProviderRegistry;
-use crate::scheduler::SchedulerManager;
 use crate::secrets::SecretStore;
 use crate::wiki::KnowledgeBase;
 use crate::workforce::{self, EffectiveCapabilitySpec};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use jarvis_core::config::{
     AutonomyConfig, ContinuityConfig, CopilotSidecarConfig, GuardrailsConfig, McpServerConfig,
     MemoryConfig, NotificationsConfig, SchedulerConfig, VoiceConfig,
 };
 use jarvis_core::{
     AccountQuotaResponse, AgentDefinition, AgentSummary, AutomationRecord, BudgetBreachInfo,
-    CorrelationContext, HarnessStatusResponse, JarvisConfig,
+    CorrelationContext, HarnessStatusResponse, JarvisConfig, MissionStatus,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -157,6 +159,36 @@ pub trait ToolExecutor: Send + Sync {
         tool_name: &str,
         arguments: &Value,
     ) -> Result<Value>;
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3 -> Layer 5 SchedulerPort (breaks state <-> scheduler cycle)
+// ---------------------------------------------------------------------------
+
+pub trait SchedulerPort: Send + Sync {
+    fn reconcile(&self);
+    fn next_run_for_agent(&self, agent: &AgentDefinition) -> Option<DateTime<Utc>>;
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3 Mission & Swarm Coordination State (replaces Layer 4 OnceLock globals)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct MissionCoordinationState {
+    pub coordinator_wake_locks: tokio::sync::Mutex<HashSet<String>>,
+    pub worker_auto_retries: Mutex<HashMap<String, u8>>,
+    pub last_idempotency_prune: Mutex<Option<Instant>>,
+    pub active_watchdogs: Mutex<HashMap<String, watch::Sender<bool>>>,
+    pub last_briefed_status: Mutex<HashMap<String, MissionStatus>>,
+    pub active_brief_observers: Mutex<HashSet<String>>,
+    pub dedup_event_rate_limit: Mutex<HashMap<String, Instant>>,
+}
+
+impl MissionCoordinationState {
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,8 +480,9 @@ pub struct AgentRuntime {
     pub continuity: Arc<dyn ContinuityPort>,
     pub concurrency: Arc<RunConcurrencyLimiter>,
     pub budget_signals: Arc<BudgetSignalRegistry>,
+    pub mission_coord: Arc<MissionCoordinationState>,
     pub tool_executor: OnceLock<Arc<dyn ToolExecutor>>,
-    pub scheduler: Arc<SchedulerManager>,
+    pub scheduler: OnceLock<Arc<dyn SchedulerPort>>,
     pub browser: Arc<BrowserManager>,
     pub agents: RwLock<HashMap<String, AgentDefinition>>,
     pub active_cancels: Arc<RwLock<HashMap<String, ActiveRunCancel>>>,
@@ -471,6 +504,101 @@ pub struct AgentRuntime {
 }
 
 impl AgentRuntime {
+    /// Production constructor accepting injected Layer 2 ports (`PolicyEngine`, `ContinuityPort`)
+    /// wired from the composition root (`main.rs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_services(
+        cfg: JarvisConfig,
+        db: Arc<Database>,
+        bus: Arc<EventBus>,
+        providers: Arc<ProviderRegistry>,
+        harness: Arc<dyn AgentHarness>,
+        policy: Arc<dyn PolicyEngine>,
+        continuity: Arc<dyn ContinuityPort>,
+        live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
+        live_copilot_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
+        live_memory: Arc<RwLock<MemoryConfig>>,
+        mcp_store: Arc<McpStore>,
+        secrets: Arc<SecretStore>,
+        kb: Arc<KnowledgeBase>,
+        agents_list: Vec<AgentDefinition>,
+    ) -> Self {
+        let mut map = HashMap::new();
+        for a in agents_list {
+            map.insert(a.meta.id.clone(), a);
+        }
+        let default_working_directory = cfg
+            .daemon
+            .default_working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ".".to_string())
+            });
+        let browser_profile_dir = Path::new(&cfg.daemon.db_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("./data"))
+            .join("chromium-profile");
+
+        let concurrency = Arc::new(RunConcurrencyLimiter::new(
+            cfg.guardrails.max_concurrent_runs,
+            2,
+        ));
+        let budget_signals = Arc::new(BudgetSignalRegistry::new());
+        let mission_coord = Arc::new(MissionCoordinationState::new());
+
+        let live_notifications = Arc::new(RwLock::new(cfg.notifications.clone()));
+        let live_scheduler = RwLock::new(cfg.scheduler.clone());
+        let live_guardrails = RwLock::new(cfg.guardrails.clone());
+        let live_autonomy = RwLock::new(cfg.autonomy.clone());
+        let live_voice = RwLock::new(cfg.voice.clone());
+        let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
+        let live_default_working_directory = RwLock::new(default_working_directory.clone());
+
+        Self {
+            cfg,
+            config_path: PathBuf::from("jarvis.toml"),
+            mcp_store,
+            secrets,
+            kb,
+            db,
+            bus,
+            providers,
+            harness,
+            policy,
+            continuity,
+            concurrency,
+            budget_signals,
+            mission_coord,
+            tool_executor: OnceLock::new(),
+            scheduler: OnceLock::new(),
+            browser: Arc::new(BrowserManager::new(browser_profile_dir)),
+            agents: RwLock::new(map),
+            active_cancels: Arc::new(RwLock::new(HashMap::new())),
+            pending_harness_approvals: Arc::new(RwLock::new(HashMap::new())),
+            pending_harness_clarifications: Arc::new(RwLock::new(HashMap::new())),
+            default_working_directory,
+            live_notifications,
+            live_scheduler,
+            live_memory,
+            live_guardrails,
+            live_autonomy,
+            live_voice,
+            live_redact_secrets,
+            live_default_working_directory,
+            live_copilot,
+            live_copilot_auth,
+            live_copilot_quota: RwLock::new(None),
+            started_at: Instant::now(),
+        }
+    }
+
+    #[cfg(test)]
     #[allow(dead_code)]
     pub fn new(
         cfg: JarvisConfig,
@@ -499,6 +627,7 @@ impl AgentRuntime {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_copilot_cfg(
         cfg: JarvisConfig,
@@ -519,40 +648,10 @@ impl AgentRuntime {
             Arc::clone(&harness),
             Arc::clone(&secrets),
         ));
-        let mut map = HashMap::new();
-        for a in agents_list {
-            map.insert(a.meta.id.clone(), a);
-        }
-        let default_working_directory = cfg
-            .daemon
-            .default_working_directory
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| ".".to_string())
-            });
-        let browser_profile_dir = Path::new(&cfg.daemon.db_path)
-            .parent()
-            .unwrap_or_else(|| Path::new("./data"))
-            .join("chromium-profile");
-
         let policy: Arc<dyn PolicyEngine> = Arc::new(DefaultPolicyEngine::new(
             Arc::clone(&db),
             Arc::clone(&mcp_store),
         ));
-        let concurrency = Arc::new(RunConcurrencyLimiter::new(
-            cfg.guardrails.max_concurrent_runs,
-            2,
-        ));
-        let budget_signals = Arc::new(BudgetSignalRegistry::new());
-
-        let live_notifications = Arc::new(RwLock::new(cfg.notifications.clone()));
-        let live_scheduler = RwLock::new(cfg.scheduler.clone());
         let live_memory = Arc::new(RwLock::new(cfg.memory.clone()));
         let continuity: Arc<dyn ContinuityPort> = Arc::new(DefaultContinuityEngine::new(
             Arc::clone(&db),
@@ -561,47 +660,22 @@ impl AgentRuntime {
             Arc::clone(&providers),
             Arc::clone(&live_memory),
         ));
-        let live_guardrails = RwLock::new(cfg.guardrails.clone());
-        let live_autonomy = RwLock::new(cfg.autonomy.clone());
-        let live_voice = RwLock::new(cfg.voice.clone());
-        let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
-        let live_default_working_directory = RwLock::new(default_working_directory.clone());
-
-        Self {
+        Self::new_with_services(
             cfg,
-            config_path: PathBuf::from("jarvis.toml"),
-            mcp_store,
-            secrets,
-            kb,
             db,
             bus,
             providers,
             harness,
             policy,
             continuity,
-            concurrency,
-            budget_signals,
-            tool_executor: OnceLock::new(),
-            scheduler: Arc::new(SchedulerManager::new()),
-            browser: Arc::new(BrowserManager::new(browser_profile_dir)),
-            agents: RwLock::new(map),
-            active_cancels: Arc::new(RwLock::new(HashMap::new())),
-            pending_harness_approvals: Arc::new(RwLock::new(HashMap::new())),
-            pending_harness_clarifications: Arc::new(RwLock::new(HashMap::new())),
-            default_working_directory,
-            live_notifications,
-            live_scheduler,
-            live_memory,
-            live_guardrails,
-            live_autonomy,
-            live_voice,
-            live_redact_secrets,
-            live_default_working_directory,
             live_copilot,
             live_copilot_auth,
-            live_copilot_quota: RwLock::new(None),
-            started_at: Instant::now(),
-        }
+            live_memory,
+            mcp_store,
+            secrets,
+            kb,
+            agents_list,
+        )
     }
 
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
@@ -611,6 +685,22 @@ impl AgentRuntime {
 
     pub fn register_tool_executor(&self, executor: Arc<dyn ToolExecutor>) {
         let _ = self.tool_executor.set(executor);
+    }
+
+    pub fn register_scheduler(&self, scheduler: Arc<dyn SchedulerPort>) {
+        let _ = self.scheduler.set(scheduler);
+    }
+
+    pub fn reconcile_scheduler(&self) {
+        if let Some(sched) = self.scheduler.get() {
+            sched.reconcile();
+        }
+    }
+
+    pub fn next_run_for_agent(&self, agent: &AgentDefinition) -> Option<DateTime<Utc>> {
+        self.scheduler
+            .get()
+            .and_then(|sched| sched.next_run_for_agent(agent))
     }
 
     pub fn update_live_guardrails(&self, next: GuardrailsConfig) {
@@ -836,7 +926,7 @@ impl AgentRuntime {
 
     pub fn reload_agents(&self) -> Result<usize> {
         let count = workforce::reload_agents_map(Path::new(&self.cfg.daemon.agents_dir), &self.agents)?;
-        self.scheduler.reconcile();
+        self.reconcile_scheduler();
         Ok(count)
     }
 
@@ -852,7 +942,7 @@ impl AgentRuntime {
 
     pub fn build_automation_record(&self, agent: &AgentDefinition) -> AutomationRecord {
         let runs = self.db.list_runs(250).unwrap_or_default();
-        let next_run_at = self.scheduler.next_run_for_agent(agent);
+        let next_run_at = self.next_run_for_agent(agent);
         let active_missions = self
             .db
             .count_active_missions_by_agent()
@@ -877,7 +967,7 @@ impl AgentRuntime {
         let mut out: Vec<AutomationRecord> = agents
             .iter()
             .map(|a| {
-                let next_run = self.scheduler.next_run_for_agent(a);
+                let next_run = self.next_run_for_agent(a);
                 let active_count = active_missions.get(&a.meta.id).copied().unwrap_or(0);
                 workforce::build_automation_record(a, &runs, next_run, active_count)
             })

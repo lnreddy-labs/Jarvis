@@ -1,7 +1,7 @@
 use crate::db::threads::is_main_stream_thread_id;
 use crate::db::CreateThreadOptions;
 use crate::missions::MissionService;
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;

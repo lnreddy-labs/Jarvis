@@ -1,11 +1,10 @@
 use super::{
     emit_ui_refresh, normalize_agent_mode, normalize_permission_mode, opt_bool, opt_str,
     opt_string_vec, opt_usize, sanitize_agent_id, slugify_automation_id, spec, truncate_str,
-    AppToolContext,
 };
 use crate::harness::HarnessCustomToolSpec;
-use crate::runtime::AgentRuntime;
 use crate::scheduler::validate_triggers;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use crate::workforce::builder::{
     activate_specialist, canonicalize_specialist_id, check_anti_sprawl, draft_specialist,
     record_dry_run_outcome, SprawlCheckOutcome,
@@ -358,7 +357,7 @@ fn parse_triggers_arg(val: &Value) -> Result<Vec<TriggerSpec>> {
 
 pub(crate) fn tool_upsert_automation(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let explicit_id = opt_str(args, "id").map(sanitize_agent_id);
@@ -598,6 +597,8 @@ pub(crate) fn tool_upsert_automation(
                 .as_ref()
                 .and_then(|a| a.meta.last_dry_run_at.clone()),
             last_dry_run_passed: existing.as_ref().and_then(|a| a.meta.last_dry_run_passed),
+            personality: existing.as_ref().and_then(|a| a.meta.personality.clone()),
+            voice: existing.as_ref().and_then(|a| a.meta.voice.clone()),
         },
         instructions,
         source_path: path.clone(),
@@ -634,7 +635,7 @@ pub(crate) fn tool_upsert_automation(
 
 pub(crate) fn tool_toggle_automation(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let raw_id = opt_str(args, "id").ok_or_else(|| anyhow!("`id` is required"))?;
@@ -702,7 +703,7 @@ pub(crate) fn tool_archive_automation(rt: &Arc<AgentRuntime>, args: &Value) -> R
 
 pub(crate) async fn tool_trigger_agent(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let agent_id = opt_str(args, "agent_id").ok_or_else(|| anyhow!("`agent_id` is required"))?;
@@ -786,7 +787,7 @@ pub(crate) async fn tool_trigger_agent(
 
 pub(crate) fn tool_delete_automation(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let raw_id = opt_str(args, "id").ok_or_else(|| anyhow!("`id` is required"))?;
@@ -828,7 +829,7 @@ pub(crate) fn tool_workforce_list_templates() -> Result<Value> {
 
 pub(crate) fn tool_workforce_draft_specialist(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let name = opt_str(args, "name")
@@ -964,7 +965,7 @@ pub(crate) fn tool_workforce_draft_specialist(
 
 pub(crate) async fn tool_workforce_dry_run_specialist(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let raw_id = opt_str(args, "id")
@@ -1138,7 +1139,7 @@ pub(crate) async fn tool_workforce_dry_run_specialist(
 
 pub(crate) fn tool_workforce_activate_specialist(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let raw_id = opt_str(args, "id")

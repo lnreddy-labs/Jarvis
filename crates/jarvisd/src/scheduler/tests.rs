@@ -189,6 +189,8 @@ fn next_run_for_agent_handles_once_archived_and_draft() {
             draft,
             last_dry_run_at: None,
             last_dry_run_passed: None,
+            personality: None,
+            voice: None,
         },
         instructions: "Remind me".to_string(),
         source_path: PathBuf::from("AGENT.md"),
@@ -515,6 +517,28 @@ async fn scheduler_idempotency_claim_and_mission_tracking_deduplicate() {
     .await
     .expect("second mission deduped");
     assert_eq!(first.0, second.0, "same idempotency key must return same mission id");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scheduler_manager_implements_scheduler_port() {
+    let dir = std::env::temp_dir().join(format!("jarvis-sched-port-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("agents/cron-bot")).unwrap();
+    fs::write(
+        dir.join("agents/cron-bot/AGENT.md"),
+        "---\nid: cron-bot\nname: Cron Bot\nversion: 1.0.0\ndescription: Cron test\nenabled: true\ntriggers:\n  - type: cron\n    expression: \"0 9 * * *\"\n---\n\n# Cron Bot\n",
+    )
+    .unwrap();
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let cron_agent = agents.first().expect("loaded cron agent");
+
+    let port: Arc<dyn crate::state::SchedulerPort> = Arc::new(SchedulerManager::new());
+    port.reconcile();
+    assert!(
+        port.next_run_for_agent(cron_agent).is_some(),
+        "SchedulerPort::next_run_for_agent must compute upcoming cron run"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

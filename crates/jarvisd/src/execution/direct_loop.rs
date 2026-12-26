@@ -2,16 +2,15 @@ use crate::db::{
     derive_thread_title_from_prompt, is_generic_thread_title, sanitize_llm_thread_title,
     CreateThreadOptions,
 };
-use crate::execution::{parse_leading_agent_mention, parse_swarm_slash_command};
 use crate::harness::HarnessAttachment;
 use crate::providers::ChatMessage;
 use crate::state::{ActiveRunCancel, AgentRuntime, CancelReason};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local, Utc};
 use jarvis_core::{
-    AgentDefinition, BusEvent, CorrelationContext, CreateSwarmRequest, EventKind,
-    InboxEventRequest, InboxEventResponse, MessageRecord, RunAuditBundle, RunRecord, RunStatus,
-    ThreadRecord,
+    parse_leading_agent_mention, parse_swarm_slash_command, AgentDefinition, BusEvent,
+    CorrelationContext, CreateSwarmRequest, EventKind, InboxEventRequest, InboxEventResponse,
+    MessageRecord, RunAuditBundle, RunRecord, RunStatus, ThreadRecord,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -140,7 +139,7 @@ impl AgentRuntime {
         let _ = self.cancel_thread_runs(thread_id, Some("Thread deleted.".to_string()));
         let deleted = self.db.delete_thread(thread_id)?;
         if let Some(ref thread) = deleted {
-            crate::attachments::delete_thread_attachments(&self.cfg.daemon.db_path, thread_id);
+            crate::attachment_store::delete_thread_attachments(&self.cfg.daemon.db_path, thread_id);
             if let Some(ref sid) = thread.harness_session_id {
                 if let Err(err) = self.harness.delete_session(sid).await {
                     warn!(session_id = %sid, %err, "Failed to delete harness session for deleted thread");
@@ -320,7 +319,7 @@ impl AgentRuntime {
         });
 
         let (persisted_attachments, harness_attachments) =
-            crate::attachments::normalize_and_persist_incoming_attachments(
+            crate::attachment_store::normalize_and_persist_incoming_attachments(
                 &self.cfg.daemon.db_path,
                 &thread.id,
                 &attachments,
@@ -505,7 +504,7 @@ impl AgentRuntime {
             .or_else(|_| self.get_agent(&thread.agent_id))?;
 
         let (persisted_attachments, harness_attachments) =
-            crate::attachments::normalize_and_persist_incoming_attachments(
+            crate::attachment_store::normalize_and_persist_incoming_attachments(
                 &self.cfg.daemon.db_path,
                 thread_id,
                 &attachments,
@@ -626,7 +625,7 @@ impl AgentRuntime {
 
         // Handle `/swarm <goal>`: create Swarm linked to this thread & launch coordinator run
         if let Some(goal) = swarm_goal {
-            let detail = crate::swarm::create_swarm(
+            let detail = crate::missions::swarm::create_swarm(
                 self,
                 CreateSwarmRequest {
                     title: None,
@@ -638,7 +637,7 @@ impl AgentRuntime {
                 },
             )
             .await?;
-            let coord_prompt = crate::swarm::build_coordinator_prompt(self, &detail.swarm);
+            let coord_prompt = crate::missions::swarm::build_coordinator_prompt(self, &detail.swarm);
             return self.spawn_run(
                 agent,
                 thread,

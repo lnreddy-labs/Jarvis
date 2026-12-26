@@ -1,6 +1,19 @@
 pub use jarvis_core::{builtin_archetype, builtin_archetypes, ArchetypeId};
 use std::collections::BTreeSet;
 
+/// Baseline user-interaction, continuity recall, and browser observation tools
+/// included in `EffectiveCapabilitySpec.allowed_app_tools` for specialists and
+/// ephemeral workers unless excluded by `permissions.denied_tools`.
+pub const BASELINE_APP_TOOLS: &[&str] = &[
+    "jarvis_continuity_recall",
+    "jarvis_continuity_state",
+    "jarvis_ask_user_choices",
+    "jarvis_browser_open",
+    "jarvis_browser_screenshot",
+    "jarvis_show_image",
+    "jarvis_browser_request_handoff",
+];
+
 /// Control-plane read & memory tools available to persistent specialists by default.
 pub const READ_AND_MEMORY_APP_TOOLS: &[&str] = &[
     "jarvis_system_status",
@@ -29,7 +42,9 @@ pub const READ_AND_MEMORY_APP_TOOLS: &[&str] = &[
     "jarvis_mission_list",
     "jarvis_mission_get",
     "jarvis_mission_add_deliverable",
+    "jarvis_mission_record_deliverable",
     "jarvis_mission_link_task",
+    "jarvis_workforce_list_templates",
 ];
 
 /// Strict least-privilege app tool allowlist for ephemeral mission/swarm workers.
@@ -50,6 +65,7 @@ pub fn ephemeral_worker_allowed_app_tools(archetype: ArchetypeId) -> BTreeSet<St
         "jarvis_mission_list",
         "jarvis_mission_get",
         "jarvis_mission_add_deliverable",
+        "jarvis_mission_record_deliverable",
     ]
     .into_iter()
     .map(str::to_string)

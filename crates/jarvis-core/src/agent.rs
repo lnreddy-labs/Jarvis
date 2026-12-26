@@ -122,6 +122,79 @@ impl TriggerSpec {
     }
 }
 
+/// Structured personality configuration for an agent's persona and communication style.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonalityProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conciseness: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardrails: Vec<String>,
+}
+
+impl PersonalityProfile {
+    /// Returns `true` when no non-empty personality fields are populated.
+    pub fn is_empty(&self) -> bool {
+        clean_opt(self.tone.as_deref()).is_none()
+            && clean_opt(self.style.as_deref()).is_none()
+            && clean_opt(self.conciseness.as_deref()).is_none()
+            && clean_list(&self.traits).is_empty()
+            && clean_list(&self.guardrails).is_empty()
+    }
+}
+
+/// Structured voice configuration for spoken responses and live full-duplex realtime sessions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaking_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brevity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_voice: Option<String>,
+}
+
+impl VoiceProfile {
+    /// Returns `true` when no non-empty voice fields are populated.
+    pub fn is_empty(&self) -> bool {
+        clean_opt(self.persona.as_deref()).is_none()
+            && clean_opt(self.speaking_style.as_deref()).is_none()
+            && clean_opt(self.brevity.as_deref()).is_none()
+            && clean_opt(self.realtime_instructions.as_deref()).is_none()
+            && clean_opt(self.preferred_voice.as_deref()).is_none()
+    }
+}
+
+fn clean_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn clean_list(items: &[String]) -> Vec<&str> {
+    items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn ensure_sentence(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentFrontmatter {
     pub id: String,
@@ -192,6 +265,90 @@ pub struct AgentFrontmatter {
     /// Outcome of the most recent guided dry-run verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_dry_run_passed: Option<bool>,
+    /// Optional structured personality profile (tone, style, conciseness, traits, guardrails).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personality: Option<PersonalityProfile>,
+    /// Optional structured voice profile (persona, speaking style, brevity, realtime instructions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceProfile>,
+}
+
+impl AgentFrontmatter {
+    /// Compose live realtime voice instructions from this agent's structured
+    /// `personality` and `voice` frontmatter profiles.
+    ///
+    /// Returns `None` when neither profile defines any instruction-relevant fields
+    /// (e.g. legacy `AGENT.md` files without `personality`/`voice`, or a profile that
+    /// only specifies `preferred_voice`), allowing callers to apply a minimal fallback.
+    pub fn build_realtime_voice_instructions(&self) -> Option<String> {
+        let personality = self.personality.as_ref().filter(|p| !p.is_empty());
+        let voice = self.voice.as_ref().filter(|v| !v.is_empty());
+        if personality.is_none() && voice.is_none() {
+            return None;
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+
+        if let Some(persona) = voice.and_then(|v| clean_opt(v.persona.as_deref())) {
+            parts.push(ensure_sentence(persona));
+        } else if personality.is_some()
+            || voice.is_some_and(|v| {
+                clean_opt(v.speaking_style.as_deref()).is_some()
+                    || clean_opt(v.brevity.as_deref()).is_some()
+                    || clean_opt(v.realtime_instructions.as_deref()).is_some()
+            })
+        {
+            let name = clean_opt(Some(self.name.as_str())).unwrap_or("Jarvis");
+            parts.push(format!(
+                "You are {name}, operating over a live full-duplex voice link."
+            ));
+        }
+
+        if let Some(p) = personality {
+            if let Some(tone) = clean_opt(p.tone.as_deref()) {
+                parts.push(format!("Tone: {}", ensure_sentence(tone)));
+            }
+            if let Some(style) = clean_opt(p.style.as_deref()) {
+                parts.push(format!("Style: {}", ensure_sentence(style)));
+            }
+            if let Some(conciseness) = clean_opt(p.conciseness.as_deref()) {
+                parts.push(format!("Conciseness: {}", ensure_sentence(conciseness)));
+            }
+            let traits = clean_list(&p.traits);
+            if !traits.is_empty() {
+                parts.push(format!("Traits: {}.", traits.join(", ")));
+            }
+            let guardrails = clean_list(&p.guardrails);
+            if !guardrails.is_empty() {
+                parts.push(format!("Guardrails: {}.", guardrails.join("; ")));
+            }
+        }
+
+        if let Some(v) = voice {
+            if let Some(speaking_style) = clean_opt(v.speaking_style.as_deref()) {
+                parts.push(format!("Speaking style: {}", ensure_sentence(speaking_style)));
+            }
+            if let Some(brevity) = clean_opt(v.brevity.as_deref()) {
+                parts.push(format!("Brevity: {}", ensure_sentence(brevity)));
+            }
+            if let Some(realtime) = clean_opt(v.realtime_instructions.as_deref()) {
+                parts.push(ensure_sentence(realtime));
+            }
+        }
+
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
+    }
+
+    /// Return the trimmed preferred voice name if configured in `voice.preferred_voice`.
+    pub fn preferred_voice(&self) -> Option<&str> {
+        self.voice
+            .as_ref()
+            .and_then(|v| clean_opt(v.preferred_voice.as_deref()))
+    }
 }
 
 fn is_false(v: &bool) -> bool {
@@ -218,6 +375,26 @@ pub struct AgentDefinition {
 }
 
 impl AgentDefinition {
+    /// Structured personality profile from frontmatter, if configured.
+    pub fn personality(&self) -> Option<&PersonalityProfile> {
+        self.meta.personality.as_ref()
+    }
+
+    /// Structured voice profile from frontmatter, if configured.
+    pub fn voice(&self) -> Option<&VoiceProfile> {
+        self.meta.voice.as_ref()
+    }
+
+    /// Compose live realtime voice instructions from frontmatter personality/voice profiles.
+    pub fn build_realtime_voice_instructions(&self) -> Option<String> {
+        self.meta.build_realtime_voice_instructions()
+    }
+
+    /// Return the trimmed preferred voice name if configured in frontmatter.
+    pub fn preferred_voice(&self) -> Option<&str> {
+        self.meta.preferred_voice()
+    }
+
     /// Resolve the effective `AutonomyTier` using the Phase 0 precedence chain:
     /// explicit `autonomy_tier` -> legacy `permission_mode` -> archetype default -> `Recommend`.
     pub fn resolved_autonomy_tier(&self) -> AutonomyTier {
@@ -476,7 +653,159 @@ mod tests {
             assert_eq!(reparsed.meta.enabled, def.meta.enabled);
             assert_eq!(reparsed.meta.mcp_servers, def.meta.mcp_servers);
             assert_eq!(reparsed.meta.tools, def.meta.tools);
+            assert_eq!(reparsed.meta.personality, def.meta.personality);
+            assert_eq!(reparsed.meta.voice, def.meta.voice);
             assert_eq!(reparsed.instructions, def.instructions);
+
+            if def.meta.id == "jarvis" {
+                assert!(
+                    def.personality().is_some(),
+                    "agents/jarvis/AGENT.md must define structured personality profile"
+                );
+                assert!(
+                    def.voice().is_some(),
+                    "agents/jarvis/AGENT.md must define structured voice profile"
+                );
+                let composed = def
+                    .build_realtime_voice_instructions()
+                    .expect("jarvis should compose realtime voice instructions");
+                assert!(composed.contains("Chief of Staff"));
+                assert!(composed.contains("mission_briefing"));
+                assert!(composed.contains("decide_approval"));
+            }
         }
+    }
+
+    #[test]
+    fn personality_and_voice_profiles_round_trip_and_stay_backwards_compatible() {
+        // Legacy AGENT.md without personality or voice parses cleanly and omits unset blocks
+        let legacy = "---\nid: legacy-helper\nname: Legacy Helper\ntriggers:\n- type: manual\n---\n\nDo work.\n";
+        let legacy_def =
+            AgentDefinition::from_markdown_str(legacy, PathBuf::from("AGENT.md")).unwrap();
+        assert!(legacy_def.personality().is_none());
+        assert!(legacy_def.voice().is_none());
+        assert!(legacy_def.preferred_voice().is_none());
+        assert!(legacy_def.build_realtime_voice_instructions().is_none());
+
+        let legacy_md = legacy_def.to_markdown_string().unwrap();
+        assert!(!legacy_md.contains("personality:"));
+        assert!(!legacy_md.contains("voice:"));
+
+        // Structured personality + voice frontmatter round-trips losslessly
+        let structured = "\
+---
+id: chief-of-staff
+name: Chief of Staff
+personality:
+  tone: calm and analytical
+  style: executive bullet points
+  conciseness: brief by default
+  traits:
+    - composed
+    - candid
+  guardrails:
+    - Never guess live state
+    - Never leak secrets
+voice:
+  persona: You are the user's composed Chief of Staff on a live voice call.
+  speaking_style: Speak naturally without reading raw JSON or hashes aloud.
+  brevity: 1 to 2 crisp sentences.
+  preferred_voice: coral
+  realtime_instructions: Always confirm before approving high-risk actions.
+---
+
+Coordinate priorities.
+";
+        let def =
+            AgentDefinition::from_markdown_str(structured, PathBuf::from("AGENT.md")).unwrap();
+        let p = def.personality().expect("personality parsed");
+        assert_eq!(p.tone.as_deref(), Some("calm and analytical"));
+        assert_eq!(p.style.as_deref(), Some("executive bullet points"));
+        assert_eq!(p.conciseness.as_deref(), Some("brief by default"));
+        assert_eq!(p.traits, vec!["composed", "candid"]);
+        assert_eq!(p.guardrails, vec!["Never guess live state", "Never leak secrets"]);
+
+        let v = def.voice().expect("voice parsed");
+        assert_eq!(
+            v.persona.as_deref(),
+            Some("You are the user's composed Chief of Staff on a live voice call.")
+        );
+        assert_eq!(v.preferred_voice.as_deref(), Some("coral"));
+        assert_eq!(def.preferred_voice(), Some("coral"));
+
+        let md = def.to_markdown_string().unwrap();
+        let reparsed =
+            AgentDefinition::from_markdown_str(&md, PathBuf::from("AGENT.md")).unwrap();
+        assert_eq!(reparsed.meta.personality, def.meta.personality);
+        assert_eq!(reparsed.meta.voice, def.meta.voice);
+        assert_eq!(reparsed.instructions, "Coordinate priorities.");
+    }
+
+    #[test]
+    fn build_realtime_voice_instructions_composes_fields_and_handles_partial_profiles() {
+        let full = "\
+---
+id: jarvis-custom
+name: Jarvis Custom
+personality:
+  tone: warm and direct
+  traits: [calm, precise]
+  guardrails: [Never fabricate tool output]
+voice:
+  persona: You are Jarvis Custom on an executive voice bridge.
+  speaking_style: Natural spoken English.
+  brevity: Two sentences max.
+  realtime_instructions: Call mission_briefing before summarizing missions.
+---
+
+Body.
+";
+        let full_def =
+            AgentDefinition::from_markdown_str(full, PathBuf::from("AGENT.md")).unwrap();
+        let composed = full_def
+            .build_realtime_voice_instructions()
+            .expect("composed instructions");
+        assert!(composed.contains("You are Jarvis Custom on an executive voice bridge."));
+        assert!(composed.contains("Tone: warm and direct."));
+        assert!(composed.contains("Traits: calm, precise."));
+        assert!(composed.contains("Guardrails: Never fabricate tool output."));
+        assert!(composed.contains("Speaking style: Natural spoken English."));
+        assert!(composed.contains("Brevity: Two sentences max."));
+        assert!(composed.contains("Call mission_briefing before summarizing missions."));
+
+        // Personality-only profile still synthesizes an identity line
+        let personality_only = "\
+---
+id: analyst
+name: Ops Analyst
+personality:
+  tone: crisp
+---
+
+Body.
+";
+        let po_def = AgentDefinition::from_markdown_str(personality_only, PathBuf::from("AGENT.md"))
+            .unwrap();
+        let po_composed = po_def
+            .build_realtime_voice_instructions()
+            .expect("personality-only instructions");
+        assert!(po_composed.contains("You are Ops Analyst"));
+        assert!(po_composed.contains("Tone: crisp."));
+
+        // Voice profile specifying ONLY preferred_voice returns None so caller uses full fallback instructions
+        let voice_name_only = "\
+---
+id: voice-only
+name: Voice Only
+voice:
+  preferred_voice: sage
+---
+
+Body.
+";
+        let vo_def =
+            AgentDefinition::from_markdown_str(voice_name_only, PathBuf::from("AGENT.md")).unwrap();
+        assert_eq!(vo_def.preferred_voice(), Some("sage"));
+        assert!(vo_def.build_realtime_voice_instructions().is_none());
     }
 }

@@ -40,16 +40,28 @@ use jarvis_core::{
     ThreadUsageRankItem, ThreadUsageResponse, UpdateMissionDeliverableRequest,
     UpdateStandingRuleRequest, UpdateTaskRequest, UpdateThreadRequest, UsageSummary,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, TryLockError};
 use uuid::Uuid;
 
 pub(crate) const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
+const READ_POOL_SIZE: usize = 4;
+
+fn is_in_memory_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("file::memory:") || lower.contains("mode=memory")
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateThreadOptions {
@@ -123,38 +135,135 @@ pub struct TaskQueryFilter {
 }
 
 pub struct Database {
-    pub(super) conn: Mutex<Connection>,
+    // Declared before `writer` so read-only connections close before the writer on drop,
+    // allowing SQLite to cleanly checkpoint and release WAL sidecar files.
+    readers: Vec<Mutex<Connection>>,
+    reader_cursor: AtomicUsize,
+    writer: Mutex<Connection>,
 }
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create database directory {}", parent.display())
-                })?;
+        let in_memory = is_in_memory_path(path);
+        if !in_memory {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create database directory {}", parent.display())
+                    })?;
+                }
             }
         }
 
-        let conn = Connection::open(path)
+        let writer = Connection::open(path)
             .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
 
-        conn.execute_batch(
+        writer.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
 
-        conn.execute_batch(MIGRATION_001)
+        writer
+            .execute_batch(MIGRATION_001)
             .context("failed to apply 001_initial.sql migration")?;
 
-        migrations::apply_additive_migrations(&conn)
+        migrations::apply_additive_migrations(&writer)
             .context("failed to apply additive schema migrations")?;
 
+        let mut readers = Vec::new();
+        if !in_memory {
+            let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            readers.reserve(READ_POOL_SIZE);
+            for idx in 0..READ_POOL_SIZE {
+                let reader = Connection::open_with_flags(path, read_flags).with_context(|| {
+                    format!(
+                        "failed to open SQLite WAL read-only pool connection #{idx} at {}",
+                        path.display()
+                    )
+                })?;
+                reader
+                    .execute_batch(
+                        "PRAGMA query_only = ON;
+                         PRAGMA busy_timeout = 5000;
+                         PRAGMA foreign_keys = ON;",
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to configure SQLite WAL read-only pool connection #{idx} at {}",
+                            path.display()
+                        )
+                    })?;
+                readers.push(Mutex::new(reader));
+            }
+        }
+
         Ok(Self {
-            conn: Mutex::new(conn),
+            readers,
+            reader_cursor: AtomicUsize::new(0),
+            writer: Mutex::new(writer),
         })
+    }
+
+    pub(crate) fn with_writer<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T>,
+    {
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database writer mutex poisoned"))?;
+        f(&mut guard)
+    }
+
+    pub(crate) fn with_reader<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        if self.readers.is_empty() {
+            let guard = self
+                .writer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database writer mutex poisoned"))?;
+            return f(&guard);
+        }
+
+        let len = self.readers.len();
+        let start = self.reader_cursor.fetch_add(1, AtomicOrdering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.readers[idx].try_lock() {
+                Ok(guard) => return f(&guard),
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(anyhow::anyhow!("database reader mutex #{idx} poisoned"));
+                }
+            }
+        }
+
+        let guard = self.readers[start]
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database reader mutex #{start} poisoned"))?;
+        f(&guard)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reader_pool_size(&self) -> usize {
+        self.readers.len()
+    }
+
+    /// Execute a heavy read-oriented database operation on Tokio's blocking thread pool
+    /// so SQLite FTS5 searches, graph queries, and aggregations do not block Tokio workers.
+    pub async fn read_blocking<F, T>(self: &Arc<Self>, f: F) -> Result<T>
+    where
+        F: FnOnce(&Database) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let db = Arc::clone(self);
+        tokio::task::spawn_blocking(move || f(&db))
+            .await
+            .map_err(|err| anyhow::anyhow!("database blocking read task failed: {err}"))?
     }
 }
 
@@ -179,5 +288,231 @@ pub(super) fn normalize_agent_mode(raw: Option<&str>) -> String {
         Some("plan") => "plan".to_string(),
         Some("autopilot") => "autopilot".to_string(),
         _ => "interactive".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use jarvis_core::{ContextZone, MemoryCategory, MemoryVisibility, UpsertContinuityMemory};
+    use rusqlite::params;
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+    use std::thread;
+
+    fn temp_pool_db_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("jarvis-pool-test-{label}-{}.db", Uuid::new_v4()))
+    }
+
+    fn cleanup_db_files(path: &Path) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn file_backed_db_creates_wal_read_pool_and_supports_concurrent_reads_during_active_write() {
+        let path = temp_pool_db_path("wal-concurrent");
+        let db = Arc::new(Database::open(&path).expect("open file-backed db"));
+
+        assert_eq!(db.reader_pool_size(), READ_POOL_SIZE);
+        assert!(db.reader_pool_size() >= 2);
+
+        let journal_mode: String = db
+            .with_writer(|conn| {
+                let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+                Ok(mode)
+            })
+            .expect("query journal_mode");
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+        let seeded = db
+            .create_thread("jarvis", "WAL Concurrency Seed")
+            .expect("seed thread");
+
+        // Hold an active uncommitted write transaction on the writer connection while
+        // multiple reader threads run concurrently through the WAL read-only pool.
+        let write_started = Arc::new(Barrier::new(2));
+        let allow_commit = Arc::new(Barrier::new(2));
+
+        let writer_db = Arc::clone(&db);
+        let b_start = Arc::clone(&write_started);
+        let b_commit = Arc::clone(&allow_commit);
+        let writer_handle = thread::spawn(move || {
+            writer_db
+                .with_writer(|conn| {
+                    let tx = conn.transaction()?;
+                    tx.execute(
+                        "INSERT INTO memories (id, scope, key, value, updated_at)
+                         VALUES (?1, 'global', 'in_flight_key', 'in_flight_val', ?2)",
+                        params![Uuid::new_v4().to_string(), Utc::now().to_rfc3339()],
+                    )?;
+                    b_start.wait();
+                    b_commit.wait();
+                    tx.commit()?;
+                    Ok(())
+                })
+                .expect("writer tx succeeds");
+        });
+
+        // Wait until the writer owns the writer mutex and has an open write transaction.
+        write_started.wait();
+
+        let reader_barrier = Arc::new(Barrier::new(READ_POOL_SIZE));
+        let mut reader_handles = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let r_db = Arc::clone(&db);
+            let r_bar = Arc::clone(&reader_barrier);
+            let expected_id = seeded.id.clone();
+            reader_handles.push(thread::spawn(move || {
+                r_bar.wait();
+                let threads = r_db.list_threads().expect("concurrent read threads");
+                assert!(threads.iter().any(|t| t.id == expected_id));
+                // Snapshot isolation: uncommitted write must not be visible yet.
+                let mem_count = r_db.count_memories().expect("concurrent count memories");
+                assert_eq!(mem_count, 0);
+            }));
+        }
+
+        for h in reader_handles {
+            h.join().expect("reader thread joined cleanly");
+        }
+
+        // Release the writer to commit and verify readers immediately see committed state.
+        allow_commit.wait();
+        writer_handle.join().expect("writer thread joined cleanly");
+
+        let committed_memories = db.list_all_memories(10).expect("read committed memories");
+        assert_eq!(committed_memories.len(), 1);
+        assert_eq!(committed_memories[0].key, "in_flight_key");
+        assert_eq!(committed_memories[0].value, "in_flight_val");
+
+        drop(db);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn read_only_pool_connections_reject_write_statements() {
+        let path = temp_pool_db_path("readonly-reject");
+        let db = Database::open(&path).expect("open file-backed db");
+        assert_eq!(db.reader_pool_size(), READ_POOL_SIZE);
+
+        for slot in 0..READ_POOL_SIZE {
+            let query_only: i64 = db
+                .with_reader(|conn| {
+                    let v: i64 = conn.query_row("PRAGMA query_only;", [], |r| r.get(0))?;
+                    Ok(v)
+                })
+                .expect("check PRAGMA query_only");
+            assert_eq!(query_only, 1, "slot #{slot} must have PRAGMA query_only = ON");
+
+            let insert_res = db.with_reader(|conn| {
+                conn.execute(
+                    "INSERT INTO memories (id, scope, key, value, updated_at)
+                     VALUES (?1, 'global', 'forbidden', 'nope', ?2)",
+                    params![Uuid::new_v4().to_string(), Utc::now().to_rfc3339()],
+                )?;
+                Ok(())
+            });
+            assert!(
+                insert_res.is_err(),
+                "slot #{slot} read-only connection must reject INSERT"
+            );
+
+            let ddl_res = db.with_reader(|conn| {
+                conn.execute_batch("CREATE TABLE should_not_exist (id INTEGER PRIMARY KEY);")?;
+                Ok(())
+            });
+            assert!(
+                ddl_res.is_err(),
+                "slot #{slot} read-only connection must reject CREATE TABLE"
+            );
+        }
+
+        assert_eq!(db.count_memories().expect("count memories"), 0);
+
+        drop(db);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn in_memory_db_falls_back_to_writer_connection() {
+        assert!(is_in_memory_path(Path::new(":memory:")));
+        assert!(is_in_memory_path(Path::new("file::memory:?cache=shared")));
+        assert!(is_in_memory_path(Path::new(
+            "file:jarvis_mem?mode=memory&cache=shared"
+        )));
+        assert!(!is_in_memory_path(Path::new("/tmp/jarvis.db")));
+
+        let db = Database::open(Path::new(":memory:")).expect("open :memory: db");
+        assert_eq!(db.reader_pool_size(), 0);
+
+        let thread = db
+            .create_thread("jarvis", "In-Memory Fallback Thread")
+            .expect("create thread in memory");
+        let fetched = db
+            .get_thread(&thread.id)
+            .expect("get thread via fallback reader")
+            .expect("thread exists");
+        assert_eq!(fetched.title, "In-Memory Fallback Thread");
+
+        db.upsert_memory_record("global", "mem_key", "mem_val")
+            .expect("upsert memory");
+        let listed = db.list_all_memories(10).expect("list memories via fallback");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "mem_key");
+    }
+
+    #[tokio::test]
+    async fn read_blocking_executes_off_thread_via_spawn_blocking() {
+        let path = temp_pool_db_path("read-blocking");
+        let db = Arc::new(Database::open(&path).expect("open file-backed db"));
+
+        let saved = db
+            .insert_continuity_memory(&UpsertContinuityMemory {
+                category: MemoryCategory::Semantic,
+                subtype: "architecture".to_string(),
+                zone: ContextZone::Global,
+                scope: "global".to_string(),
+                visibility: Some(MemoryVisibility::Workforce),
+                title: "SQLite WAL read pool".to_string(),
+                content: "Heavy FTS5 continuity searches execute off-thread via spawn_blocking."
+                    .to_string(),
+                tags: vec!["sqlite".to_string(), "wal".to_string()],
+                structured: None,
+                pinned: Some(false),
+                confidence: Some(0.9),
+                salience: Some(0.8),
+                due_at: None,
+                source_kind: Some("test".to_string()),
+                source_thread_id: None,
+                source_run_id: None,
+                source_mission_id: None,
+                wiki_path: None,
+                supersedes_id: None,
+            })
+            .expect("insert continuity memory");
+
+        let caller_thread = thread::current().id();
+        let (blocking_thread, hits) = db
+            .read_blocking(|db| {
+                let tid = thread::current().id();
+                let res = db.fts_search_continuity_memories("WAL read pool", &[], 10)?;
+                Ok((tid, res))
+            })
+            .await
+            .expect("read_blocking succeeds");
+
+        assert_ne!(
+            blocking_thread, caller_thread,
+            "read_blocking must execute on a Tokio spawn_blocking worker thread"
+        );
+        assert!(
+            hits.iter().any(|(m, _)| m.id == saved.id),
+            "FTS5 search via read_blocking must find inserted memory"
+        );
+
+        drop(db);
+        cleanup_db_files(&path);
     }
 }

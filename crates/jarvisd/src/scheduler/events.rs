@@ -1,4 +1,4 @@
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use crate::scheduler::{
     claim_scheduler_slot, ensure_scheduled_mission, event_idempotency_key,
 };
@@ -105,7 +105,7 @@ pub(crate) fn spawn_event_trigger(
     mut shutdown_rx: watch::Receiver<bool>,
     mut gen_rx: watch::Receiver<bool>,
 ) {
-    let mut bus_rx = runtime.bus.subscribe();
+    let mut bus_rx = runtime.bus.subscribe_durable();
     tokio::spawn(async move {
         info!(agent_id = %agent_id, topic = %topic, "Event bus subscription active");
         loop {

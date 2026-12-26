@@ -16,7 +16,7 @@ pub use events::event_topic_matches;
 pub use watch_folder::filename_matches_watch_patterns;
 
 use crate::missions::MissionService;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, SchedulerPort};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jarvis_core::{
     AgentDefinition, CreateMissionRequest, MissionMode, MissionSource, TriggerSpec,
@@ -221,6 +221,16 @@ impl SchedulerManager {
         }
 
         earliest
+    }
+}
+
+impl SchedulerPort for SchedulerManager {
+    fn reconcile(&self) {
+        SchedulerManager::reconcile(self);
+    }
+
+    fn next_run_for_agent(&self, agent: &AgentDefinition) -> Option<DateTime<Utc>> {
+        SchedulerManager::next_run_for_agent(self, agent)
     }
 }
 

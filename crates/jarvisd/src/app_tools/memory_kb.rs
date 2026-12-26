@@ -1,6 +1,6 @@
-use super::{emit_ui_refresh, opt_bool, opt_str, opt_usize, spec, truncate_str, AppToolContext};
+use super::{emit_ui_refresh, opt_bool, opt_str, opt_usize, spec, truncate_str};
 use crate::harness::HarnessCustomToolSpec;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Result};
 use jarvis_core::{ContextZone, MemoryCategory, MemoryVisibility, UpsertContinuityMemory};
@@ -171,7 +171,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
     ]
 }
 
-fn default_write_scope_for_ctx(rt: &AgentRuntime, ctx: &AppToolContext) -> String {
+fn default_write_scope_for_ctx(rt: &AgentRuntime, ctx: &AppToolCallContext) -> String {
     if ctx.agent_id == "jarvis" {
         return "global".to_string();
     }
@@ -230,7 +230,7 @@ fn infer_continuity_category_from_key(key: &str) -> (MemoryCategory, &'static st
 
 pub(crate) async fn tool_memory_save(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let key = opt_str(args, "key").ok_or_else(|| anyhow!("`key` is required"))?;
@@ -308,7 +308,7 @@ pub(crate) async fn tool_memory_save(
 
 pub(crate) fn tool_memory_delete(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let deleted = if let Some(id) = opt_str(args, "id") {
@@ -436,7 +436,7 @@ pub(crate) fn tool_kb_read(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value
 
 pub(crate) fn tool_kb_write(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let path = opt_str(args, "path").ok_or_else(|| anyhow!("`path` is required"))?;
@@ -516,7 +516,7 @@ pub(crate) fn tool_kb_write(
 
 pub(crate) fn tool_kb_ingest(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let title = opt_str(args, "title").ok_or_else(|| anyhow!("`title` is required"))?;
@@ -562,7 +562,7 @@ pub(crate) fn tool_kb_lint(rt: &Arc<AgentRuntime>) -> Result<Value> {
 
 pub(crate) fn tool_kb_delete(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let path = opt_str(args, "path").ok_or_else(|| anyhow!("`path` is required"))?;

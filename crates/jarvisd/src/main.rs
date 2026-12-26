@@ -1,6 +1,6 @@
 mod api;
 mod app_tools;
-mod attachments;
+mod attachment_store;
 mod browser;
 mod bus;
 mod continuity;
@@ -13,11 +13,9 @@ mod notifications;
 mod policy;
 mod providers;
 mod redact;
-mod runtime;
 mod scheduler;
 mod secrets;
 mod state;
-mod swarm;
 mod teams_webhook;
 mod voice;
 mod wiki;
@@ -73,7 +71,11 @@ fn main() -> Result<()> {
                 run_daemon(config, shutdown_rx).await
             })
         }
-        Commands::Service { config } => windows_service::run_as_windows_service(config),
+        Commands::Service { config } => {
+            windows_service::run_as_windows_service(move |shutdown_rx| {
+                run_daemon(config, shutdown_rx)
+            })
+        }
     }
 }
 
@@ -102,9 +104,17 @@ pub async fn run_daemon(
         dotenv_path,
         isolated_dotenv_secrets,
     ));
+
+    // Refuse non-loopback binds without a configured API token before starting background loops.
+    let api_token = secret_store.get(&cfg.security.api_token_env);
+    api::validate_bind_auth_config(&cfg.daemon.bind_addr, api_token.as_deref())?;
+
     if let Ok(backfilled) = db.backfill_generic_thread_titles() {
         if backfilled > 0 {
-            info!(backfilled, "Backfilled descriptive titles for existing generic threads");
+            info!(
+                backfilled,
+                "Backfilled descriptive titles for existing generic threads"
+            );
         }
     }
     let bus = Arc::new(bus::EventBus::with_redaction(
@@ -149,20 +159,46 @@ pub async fn run_daemon(
     }
 
     let live_copilot = Arc::new(std::sync::RwLock::new(cfg.providers.copilot.clone()));
+    let live_copilot_auth = Arc::new(std::sync::RwLock::new(None));
     let copilot_harness: Arc<dyn harness::AgentHarness> = Arc::new(
         harness::copilot::CopilotSdkHarness::new(
             Arc::clone(&live_copilot),
             Arc::clone(&secret_store),
         ),
     );
+    let providers = Arc::new(providers::ProviderRegistry::from_config(
+        &cfg.providers,
+        Arc::clone(&live_copilot),
+        Arc::clone(&live_copilot_auth),
+        Arc::clone(&copilot_harness),
+        Arc::clone(&secret_store),
+    ));
+    let policy: Arc<dyn policy::PolicyEngine> = Arc::new(policy::DefaultPolicyEngine::new(
+        Arc::clone(&db),
+        Arc::clone(&mcp_store),
+    ));
+    let live_memory = Arc::new(std::sync::RwLock::new(cfg.memory.clone()));
+    let continuity: Arc<dyn continuity::ContinuityPort> =
+        Arc::new(continuity::DefaultContinuityEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&bus),
+            Arc::clone(&kb),
+            Arc::clone(&providers),
+            Arc::clone(&live_memory),
+        ));
 
     let runtime = Arc::new(
-        runtime::AgentRuntime::new_with_copilot_cfg(
+        state::AgentRuntime::new_with_services(
             cfg.clone(),
             db,
             bus.clone(),
+            providers,
             copilot_harness,
+            policy,
+            continuity,
             live_copilot,
+            live_copilot_auth,
+            live_memory,
             mcp_store,
             Arc::clone(&secret_store),
             kb,
@@ -173,8 +209,12 @@ pub async fn run_daemon(
     runtime.register_tool_executor(Arc::new(app_tools::AppToolRegistry::new(Arc::clone(
         &runtime,
     ))));
+    let scheduler = Arc::new(scheduler::SchedulerManager::new());
+    runtime.register_scheduler(Arc::clone(&scheduler) as Arc<dyn state::SchedulerPort>);
 
-    if let Ok(report) = missions::MissionService::new(Arc::clone(&runtime)).recover_interrupted_on_boot() {
+    if let Ok(report) =
+        missions::MissionService::new(Arc::clone(&runtime)).recover_interrupted_on_boot()
+    {
         if !report.recovered_missions.is_empty()
             || report.recovered_runs > 0
             || report.expired_approvals > 0
@@ -194,17 +234,16 @@ pub async fn run_daemon(
         Arc::clone(&runtime.live_notifications),
         bus,
         secret_store,
+        Arc::clone(&runtime.policy),
         shutdown_rx.clone(),
     );
 
     api::relay::spawn_telegram_poller(Arc::clone(&runtime), shutdown_rx.clone());
 
-    runtime
-        .scheduler
-        .start(Arc::clone(&runtime), shutdown_rx.clone());
+    scheduler.start(Arc::clone(&runtime), shutdown_rx.clone());
 
-    swarm::recover_orphaned_swarms_on_startup(&runtime);
-    swarm::spawn_swarm_watchdog(Arc::clone(&runtime));
+    missions::swarm::recover_orphaned_swarms_on_startup(&runtime);
+    missions::swarm::spawn_swarm_watchdog(Arc::clone(&runtime), shutdown_rx.clone());
 
     let app = api::build_router(runtime);
     let listener = TcpListener::bind(&cfg.daemon.bind_addr)

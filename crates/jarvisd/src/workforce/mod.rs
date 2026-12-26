@@ -5,7 +5,7 @@ pub mod spec;
 
 #[allow(unused_imports)]
 pub use archetypes::{
-    builtin_archetype, builtin_archetypes, ephemeral_worker_allowed_app_tools,
+    builtin_archetype, builtin_archetypes, ephemeral_worker_allowed_app_tools, BASELINE_APP_TOOLS,
     READ_AND_MEMORY_APP_TOOLS,
 };
 #[allow(unused_imports)]
@@ -69,6 +69,8 @@ mod tests {
                 draft: false,
                 last_dry_run_at: None,
                 last_dry_run_passed: None,
+                personality: None,
+                voice: None,
             },
             instructions: "Test instructions".to_string(),
             source_path: PathBuf::from(format!("agents/{id}/AGENT.md")),
@@ -285,5 +287,63 @@ mod tests {
         assert!(dup_err.unwrap_err().to_string().contains("duplicate_specialist"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baseline_app_tools_resolved_in_layer1_and_respects_denied_tools() {
+        let mut specialist = make_agent("analyst-1", AutonomyTier::Recommend, FilesystemScope::ReadOnly);
+        specialist.meta.permissions.denied_tools = vec![
+            "jarvis_browser_*".to_string(),
+            "jarvis_show_image".to_string(),
+        ];
+
+        let spec = resolve_for_agent(
+            &specialist,
+            None,
+            None,
+            &[],
+            &[],
+            PathBuf::from("."),
+            &MissionBudget::standard(),
+            true,
+            false,
+        );
+
+        assert!(spec.allowed_app_tools.contains("jarvis_continuity_recall"));
+        assert!(spec.allowed_app_tools.contains("jarvis_continuity_state"));
+        assert!(spec.allowed_app_tools.contains("jarvis_ask_user_choices"));
+        assert!(spec.allowed_app_tools.contains("jarvis_mission_record_deliverable"));
+        // Denied tools must be stripped at Layer 1
+        assert!(!spec.allowed_app_tools.contains("jarvis_browser_open"));
+        assert!(!spec.allowed_app_tools.contains("jarvis_browser_screenshot"));
+        assert!(!spec.allowed_app_tools.contains("jarvis_browser_request_handoff"));
+        assert!(!spec.allowed_app_tools.contains("jarvis_show_image"));
+
+        // Ephemeral worker inherits all 7 baseline tools unless denied
+        let worker_spec = resolve_for_ephemeral_worker(
+            "m-base",
+            "w-base",
+            "researcher",
+            None,
+            Some(ArchetypeId::Researcher),
+            AutonomyTier::Observe,
+            None,
+            &[],
+            &[],
+            PathBuf::from("."),
+            false,
+            MissionBudget::quick(),
+            true,
+            false,
+        );
+        for tool in BASELINE_APP_TOOLS {
+            assert!(
+                worker_spec.allowed_app_tools.contains(*tool),
+                "ephemeral worker missing baseline tool {tool}"
+            );
+        }
+        assert!(worker_spec
+            .allowed_app_tools
+            .contains("jarvis_mission_record_deliverable"));
     }
 }

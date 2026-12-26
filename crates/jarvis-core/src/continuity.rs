@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -573,6 +574,171 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
+const ENTERPRISE_PATH_HINTS: &[&str] = &[
+    "corp",
+    "enterprise",
+    "company",
+    "work",
+    "client",
+    "clients",
+    "internal",
+    "prod",
+    "production",
+    "org",
+    "azure-devops",
+    "jira",
+    "confluence",
+];
+
+const PERSONAL_PATH_HINTS: &[&str] = &[
+    "personal",
+    "private",
+    "homelab",
+    "home-lab",
+    "journal",
+    "diary",
+    "family",
+    "hobby",
+    "hobbies",
+    "side-project",
+    "sideprojects",
+    "side-projects",
+];
+
+const GENERIC_DIR_NAMES: &[&str] = &[
+    "users",
+    "user",
+    "home",
+    "github",
+    "git",
+    "repos",
+    "repo",
+    "projects",
+    "project",
+    "work",
+    "workspace",
+    "workspaces",
+    "code",
+    "dev",
+    "src",
+    "tmp",
+    "temp",
+    "desktop",
+    "documents",
+    "downloads",
+];
+
+/// Normalize an arbitrary repository, project, or directory name into a lowercase slug.
+pub fn slugify_scope(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// Infer the active `ContextZone` from working directory, explicit scope hint, and configured default.
+pub fn infer_zone_from_context(
+    working_directory: Option<&str>,
+    scope: Option<&str>,
+    default_zone: &str,
+) -> ContextZone {
+    if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = sc.to_ascii_lowercase();
+        if lower == "enterprise"
+            || lower.starts_with("enterprise:")
+            || lower.starts_with("work:")
+            || lower.starts_with("corp:")
+            || lower.starts_with("company:")
+        {
+            return ContextZone::Enterprise;
+        }
+        if lower == "personal"
+            || lower.starts_with("personal:")
+            || lower.starts_with("private:")
+            || lower.starts_with("home:")
+        {
+            return ContextZone::Personal;
+        }
+    }
+
+    if let Some(wd) = working_directory.map(str::trim).filter(|s| !s.is_empty()) {
+        for seg in wd.split(['/', '\\']) {
+            let clean = seg.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if PERSONAL_PATH_HINTS.iter().any(|h| clean == *h) {
+                return ContextZone::Personal;
+            }
+            if ENTERPRISE_PATH_HINTS.iter().any(|h| clean == *h) {
+                return ContextZone::Enterprise;
+            }
+        }
+    }
+
+    ContextZone::from_str_loose(default_zone)
+}
+
+/// Extract a stable project/repo scope (`project:<slug>`) from working directory or metadata.
+pub fn infer_scope_from_context(working_directory: Option<&str>, metadata: &Value) -> String {
+    if let Some(s) = metadata
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return s.to_string();
+    }
+    for key in ["project", "repo", "repository"] {
+        if let Some(v) = metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let slug = slugify_scope(v);
+            if !slug.is_empty() {
+                return format!("project:{slug}");
+            }
+        }
+    }
+
+    let wd = working_directory
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            metadata
+                .get("working_directory")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(dir) = wd {
+        if let Some(last) = dir
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty() && !seg.ends_with(':'))
+            .last()
+        {
+            let slug = slugify_scope(last);
+            if !slug.is_empty() && !GENERIC_DIR_NAMES.iter().any(|g| *g == slug) {
+                return format!("project:{slug}");
+            }
+        }
+    }
+
+    "global".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +791,33 @@ mod tests {
         let set: UpdateContinuityMemoryRequest =
             serde_json::from_value(json!({ "due_at": "2026-06-01T12:00:00Z" })).unwrap();
         assert!(matches!(set.due_at, Some(Some(_))));
+    }
+
+    #[test]
+    fn infer_zone_and_scope_from_context_heuristics() {
+        assert_eq!(
+            infer_zone_from_context(Some("D:\\corp\\billing-service"), None, "global"),
+            ContextZone::Enterprise
+        );
+        assert_eq!(
+            infer_zone_from_context(Some("/Users/me/personal/journal"), None, "enterprise"),
+            ContextZone::Personal
+        );
+        assert_eq!(
+            infer_zone_from_context(None, Some("enterprise:ops"), "personal"),
+            ContextZone::Enterprise
+        );
+        assert_eq!(
+            infer_zone_from_context(None, None, "enterprise"),
+            ContextZone::Enterprise
+        );
+        assert_eq!(
+            infer_scope_from_context(Some("D:\\Github\\Jarvis"), &json!({})),
+            "project:jarvis"
+        );
+        assert_eq!(
+            infer_scope_from_context(None, &json!({ "repo": "acme/payments-api" })),
+            "project:acme-payments-api"
+        );
     }
 }

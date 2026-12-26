@@ -1,5 +1,5 @@
 use crate::browser::BrowserStatus;
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

@@ -7,6 +7,7 @@ use jarvis_core::{ContinuityConfig, MemoryCategory, MemoryVisibility};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct ExtractedMemoryCandidate {
@@ -43,7 +44,7 @@ pub struct ExtractionBatch {
 /// Hybrid extraction entry point: runs fast deterministic rules first, then optionally enriches
 /// with a Copilot-SDK-independent fast utility HTTP provider when enabled and within rate limits.
 pub async fn extract_with_optional_llm(
-    db: &Database,
+    db: &Arc<Database>,
     providers: Option<&ProviderRegistry>,
     signal: &NormalizedSignal,
     cfg: &ContinuityConfig,
@@ -64,7 +65,10 @@ pub async fn extract_with_optional_llm(
     // Enforce hourly LLM extraction rate limit
     if cfg.max_extractions_per_hour > 0 {
         let since = Utc::now() - Duration::hours(1);
-        if let Ok(recent) = db.count_recent_continuity_signals(since) {
+        if let Ok(recent) = db
+            .read_blocking(move |db| db.count_recent_continuity_signals(since))
+            .await
+        {
             if recent > cfg.max_extractions_per_hour as usize {
                 tracing::debug!(
                     recent,

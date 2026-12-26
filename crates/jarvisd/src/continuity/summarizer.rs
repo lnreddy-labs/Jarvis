@@ -10,6 +10,7 @@ use jarvis_core::{
     UpdateContinuityMemoryRequest,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Fast deterministic token estimator (`chars / 4`, rounded up, `0` when empty).
 pub fn estimate_tokens(text: &str) -> usize {
@@ -24,7 +25,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// Refresh materialized rolling continuity snapshots (`identity:core`, `work:active_state:<zone>`,
 /// and `project:<slug>`) in SQLite. Returns the number of snapshots written/refreshed.
 pub async fn refresh_snapshots(
-    db: &Database,
+    db: &Arc<Database>,
     providers: Option<&ProviderRegistry>,
     cfg: &ContinuityConfig,
 ) -> Result<usize> {
@@ -32,18 +33,23 @@ pub async fn refresh_snapshots(
     let mut refreshed = 0usize;
 
     // 1. `identity:core` (active Identity + pinned Procedural memories across zones)
-    let identity_mems = db.list_continuity_memories(&ContinuityQuery {
-        categories: vec![MemoryCategory::Identity],
-        statuses: vec![MemoryStatus::Active],
-        limit: 30,
-        ..Default::default()
-    })?;
-    let procedural_mems = db.list_continuity_memories(&ContinuityQuery {
-        categories: vec![MemoryCategory::Procedural],
-        statuses: vec![MemoryStatus::Active],
-        limit: 20,
-        ..Default::default()
-    })?;
+    let (identity_mems, procedural_mems) = db
+        .read_blocking(|db| {
+            let identity_mems = db.list_continuity_memories(&ContinuityQuery {
+                categories: vec![MemoryCategory::Identity],
+                statuses: vec![MemoryStatus::Active],
+                limit: 30,
+                ..Default::default()
+            })?;
+            let procedural_mems = db.list_continuity_memories(&ContinuityQuery {
+                categories: vec![MemoryCategory::Procedural],
+                statuses: vec![MemoryStatus::Active],
+                limit: 20,
+                ..Default::default()
+            })?;
+            Ok((identity_mems, procedural_mems))
+        })
+        .await?;
     let pinned_procedural: Vec<ContinuityMemory> = procedural_mems
         .into_iter()
         .filter(|m| m.pinned || m.salience >= 0.8)
@@ -86,21 +92,26 @@ pub async fn refresh_snapshots(
         ContextZone::Enterprise,
         ContextZone::Personal,
     ] {
-        let loops = db.list_active_open_loops(&[zone], 10)?;
-        let decisions = db.list_continuity_memories(&ContinuityQuery {
-            categories: vec![MemoryCategory::Episodic],
-            zones: vec![zone],
-            statuses: vec![MemoryStatus::Active],
-            limit: 10,
-            ..Default::default()
-        })?;
-        let facts = db.list_continuity_memories(&ContinuityQuery {
-            categories: vec![MemoryCategory::Semantic],
-            zones: vec![zone],
-            statuses: vec![MemoryStatus::Active],
-            limit: 10,
-            ..Default::default()
-        })?;
+        let (loops, decisions, facts) = db
+            .read_blocking(move |db| {
+                let loops = db.list_active_open_loops(&[zone], 10)?;
+                let decisions = db.list_continuity_memories(&ContinuityQuery {
+                    categories: vec![MemoryCategory::Episodic],
+                    zones: vec![zone],
+                    statuses: vec![MemoryStatus::Active],
+                    limit: 10,
+                    ..Default::default()
+                })?;
+                let facts = db.list_continuity_memories(&ContinuityQuery {
+                    categories: vec![MemoryCategory::Semantic],
+                    zones: vec![zone],
+                    statuses: vec![MemoryStatus::Active],
+                    limit: 10,
+                    ..Default::default()
+                })?;
+                Ok((loops, decisions, facts))
+            })
+            .await?;
 
         if loops.is_empty() && decisions.is_empty() && facts.is_empty() {
             continue;
@@ -149,11 +160,15 @@ pub async fn refresh_snapshots(
     }
 
     // 3. `project:<slug>` snapshots for active project scopes (up to 10 most recent)
-    let all_active = db.list_continuity_memories(&ContinuityQuery {
-        statuses: vec![MemoryStatus::Active],
-        limit: 200,
-        ..Default::default()
-    })?;
+    let all_active = db
+        .read_blocking(|db| {
+            db.list_continuity_memories(&ContinuityQuery {
+                statuses: vec![MemoryStatus::Active],
+                limit: 200,
+                ..Default::default()
+            })
+        })
+        .await?;
     let mut by_project: BTreeMap<String, Vec<ContinuityMemory>> = BTreeMap::new();
     for m in all_active {
         if m.scope.starts_with("project:") {

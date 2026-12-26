@@ -71,6 +71,7 @@ pub enum EventKind {
     ContinuitySignalIngested,
     ContinuityMemoryUpdated,
     ContinuitySnapshotRefreshed,
+    BrowserHandoffRequested,
     CustomTopic,
 }
 
@@ -149,6 +150,10 @@ mod tests {
             (
                 EventKind::ContinuitySnapshotRefreshed,
                 "continuity_snapshot_refreshed",
+            ),
+            (
+                EventKind::BrowserHandoffRequested,
+                "browser_handoff_requested",
             ),
         ] {
             assert_eq!(serde_json::to_value(&kind).unwrap(), json!(expected));

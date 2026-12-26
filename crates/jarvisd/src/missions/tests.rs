@@ -949,3 +949,27 @@ async fn promote_thread_and_swarm_worker_capability_narrowing() {
     let warns = evaluate_budget_warnings(&byok_budget, &byok_usage);
     assert_eq!(warns.len(), 2);
 }
+
+#[tokio::test]
+async fn spawn_swarm_watchdog_exits_cleanly_on_shutdown_signal() {
+    let (harness, _canceled) = TestHarness::instant("ok");
+    let (_dir, rt) = make_runtime("watchdog-shutdown", harness);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    mission_swarm::spawn_swarm_watchdog(Arc::clone(&rt), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(shutdown_tx.receiver_count(), 1);
+
+    let _ = shutdown_tx.send(true);
+    for _ in 0..40 {
+        if shutdown_tx.receiver_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        shutdown_tx.receiver_count(),
+        0,
+        "swarm watchdog task should exit cleanly once shutdown_rx becomes true"
+    );
+}

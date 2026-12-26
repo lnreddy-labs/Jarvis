@@ -1,11 +1,11 @@
 use super::{
     emit_ui_refresh, is_active_run_status, normalize_agent_mode, normalize_permission_mode,
-    opt_bool, opt_str, opt_string_vec, opt_usize, spec, truncate_str, AppToolContext,
+    opt_bool, opt_str, opt_string_vec, opt_usize, spec, truncate_str,
 };
 use crate::browser::ControlWaitOutcome;
 use crate::db::CreateThreadOptions;
 use crate::harness::HarnessCustomToolSpec;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use jarvis_core::{
@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::warn;
 
 pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
     vec![
@@ -382,7 +381,7 @@ pub(crate) fn observability_specs() -> Vec<HarnessCustomToolSpec> {
 
 pub(crate) fn tool_list_threads(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let active_only = opt_bool(args, "active_only").unwrap_or(false);
@@ -520,7 +519,7 @@ pub(crate) fn tool_get_thread_messages(rt: &Arc<AgentRuntime>, args: &Value) -> 
 
 pub(crate) async fn tool_manage_thread(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let action = opt_str(args, "action").ok_or_else(|| anyhow!("`action` is required"))?;
@@ -650,7 +649,7 @@ pub(crate) async fn tool_manage_thread(
 
 pub(crate) async fn tool_delete_thread(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let thread_id = opt_str(args, "thread_id").ok_or_else(|| anyhow!("`thread_id` is required"))?;
@@ -677,7 +676,7 @@ pub(crate) async fn tool_delete_thread(
 
 pub(crate) async fn tool_ask_user_choices(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let question = opt_str(args, "question")
@@ -726,6 +725,7 @@ pub(crate) async fn tool_ask_user_choices(
 
     let mission_id: Option<String> = opt_str(args, "mission_id")
         .map(str::to_string)
+        .or_else(|| ctx.mission_id.clone())
         .or_else(|| {
             rt.db
                 .get_run(&ctx.run_id)
@@ -798,6 +798,8 @@ pub(crate) async fn tool_ask_user_choices(
         obj.insert("recommended_index".to_string(), json!(recommended_index));
     }
 
+    // Durable EventBus publish; Layer 6 NotificationRouter enforces quiet hours, dedup,
+    // and dispatches UI/Teams/Slack/Telegram 1-tap choice alerts.
     let _ = rt.bus.publish(
         BusEvent::new(
             format!("clarification.requested.{}", ctx.agent_id),
@@ -815,51 +817,6 @@ pub(crate) async fn tool_ask_user_choices(
         .with_mission_id(saved.mission_id.clone()),
     );
 
-    // If Telegram relay is configured, also push a 1-tap inline choice notification asynchronously.
-    let mut telegram_dispatched = false;
-    let notif = rt.notifications_config();
-    let tg_chat_id = notif.telegram_chat_id.trim().to_string();
-    let tg_env = notif.telegram_bot_token_env.trim();
-    if notif.enabled && notif.relay_enabled && !tg_chat_id.is_empty() && !tg_env.is_empty() {
-        if let Some(bot_token) = rt.secrets.get_non_placeholder(tg_env) {
-            telegram_dispatched = true;
-            let action_url = crate::notifications::build_action_url(
-                &notif.ui_base_url,
-                saved
-                    .parent_thread_id
-                    .as_deref()
-                    .or(Some(saved.thread_id.as_str())),
-                Some("chat"),
-            );
-            let tg_agent = saved.agent_name.clone();
-            let tg_question = saved.question.clone();
-            let tg_context = saved.context.clone();
-            let tg_options = saved.options.clone();
-            let tg_cl_id = saved.id.clone();
-            tokio::spawn(async move {
-                if let Err(err) = crate::policy::relay::post_telegram_clarification_choices(
-                    &bot_token,
-                    &tg_chat_id,
-                    &tg_agent,
-                    &tg_question,
-                    tg_context.as_deref(),
-                    &tg_options,
-                    Some(recommended_index),
-                    &tg_cl_id,
-                    Some(&action_url),
-                )
-                .await
-                {
-                    warn!(
-                        clarification_id = %tg_cl_id,
-                        error = %err,
-                        "Failed to post Telegram 1-tap clarification choices"
-                    );
-                }
-            });
-        }
-    }
-
     Ok(json!({
         "clarification_id": saved.id,
         "status": "waiting_input",
@@ -869,7 +826,7 @@ pub(crate) async fn tool_ask_user_choices(
         "context": saved.context,
         "mission_id": saved.mission_id,
         "parent_thread_id": saved.parent_thread_id,
-        "telegram_dispatched": telegram_dispatched,
+        "notification_routed": true,
         "summary": format!(
             "Asked user `{}` ({} choices, recommended #{})",
             truncate_str(&saved.question, 80),
@@ -909,7 +866,7 @@ fn normalize_browser_url(raw: &str) -> String {
 
 pub(crate) async fn tool_browser_open(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let raw_url = opt_str(args, "url").map(str::to_string);
@@ -975,7 +932,7 @@ pub(crate) async fn tool_browser_open(
 
 pub(crate) async fn tool_browser_screenshot(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let requested_url = opt_str(args, "url").map(normalize_browser_url);
@@ -1067,8 +1024,8 @@ pub(crate) async fn tool_browser_screenshot(
         });
     let safe_caption = caption.replace(['[', ']', '\r', '\n'], " ");
     let filename = format!("browser-screenshot-{}.png", Utc::now().format("%Y%m%d-%H%M%S"));
-    let root = crate::attachments::attachments_root_for_db(&rt.cfg.daemon.db_path);
-    let record = crate::attachments::save_attachment_bytes(
+    let root = crate::attachment_store::attachments_root_for_db(&rt.cfg.daemon.db_path);
+    let record = crate::attachment_store::save_attachment_bytes(
         &root,
         &ctx.thread_id,
         &filename,
@@ -1127,7 +1084,7 @@ pub(crate) async fn tool_browser_screenshot(
 
 pub(crate) fn tool_show_image(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let raw_path = opt_str(args, "path")
@@ -1188,7 +1145,7 @@ pub(crate) fn tool_show_image(
 
     let bytes = std::fs::read(&canon)
         .map_err(|err| anyhow!("failed to read `{}`: {err}", canon.display()))?;
-    if bytes.len() > crate::attachments::MAX_ATTACHMENT_BYTES {
+    if bytes.len() > crate::attachment_store::MAX_ATTACHMENT_BYTES {
         return Err(anyhow!("image exceeds 20 MB maximum size"));
     }
 
@@ -1203,8 +1160,8 @@ pub(crate) fn tool_show_image(
         .unwrap_or_else(|| filename.clone())
         .replace(['[', ']', '\r', '\n'], " ");
 
-    let root = crate::attachments::attachments_root_for_db(&rt.cfg.daemon.db_path);
-    let record = crate::attachments::save_attachment_bytes(
+    let root = crate::attachment_store::attachments_root_for_db(&rt.cfg.daemon.db_path);
+    let record = crate::attachment_store::save_attachment_bytes(
         &root,
         &ctx.thread_id,
         &filename,
@@ -1238,7 +1195,7 @@ pub(crate) fn tool_show_image(
 
 pub(crate) async fn tool_browser_request_handoff(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let reason = opt_str(args, "reason")
@@ -1283,70 +1240,43 @@ pub(crate) async fn tool_browser_request_handoff(
         Some(ctx.agent_id.clone()),
     );
 
-    let status = rt.browser.status().await;
-    let _ = rt.bus.publish(BusEvent::new(
-        "browser.handoff_requested",
-        EventKind::CustomTopic,
-        Some(ctx.agent_id.clone()),
-        Some(ctx.thread_id.clone()),
-        Some(ctx.run_id.clone()),
-        ctx.correlation.clone(),
-        json!({
-            "reason": reason,
-            "url": handoff_url,
-            "agent_id": ctx.agent_id,
-            "thread_id": ctx.thread_id,
-            "run_id": ctx.run_id,
-            "control_owner": status.control_owner,
-            "headed": status.headed,
-            "status": status,
-        }),
-    ));
+    let agent_name = rt
+        .get_agent(&ctx.agent_id)
+        .map(|a| a.meta.name)
+        .unwrap_or_else(|_| {
+            if ctx.agent_id == "jarvis" {
+                "Jarvis".to_string()
+            } else {
+                ctx.agent_id.clone()
+            }
+        });
 
-    // Fire a concise non-blocking Telegram notification when Telegram relay is enabled.
-    let mut telegram_dispatched = false;
-    let notif = rt.notifications_config();
-    let tg_chat_id = notif.telegram_chat_id.trim().to_string();
-    let tg_env = notif.telegram_bot_token_env.trim();
-    if notif.enabled && notif.relay_enabled && !tg_chat_id.is_empty() && !tg_env.is_empty() {
-        if let Some(bot_token) = rt.secrets.get_non_placeholder(tg_env) {
-            telegram_dispatched = true;
-            let action_url = crate::notifications::build_action_url(
-                &notif.ui_base_url,
-                Some(ctx.thread_id.as_str()),
-                Some("browser"),
-            );
-            let agent_name = rt
-                .get_agent(&ctx.agent_id)
-                .map(|a| a.meta.name)
-                .unwrap_or_else(|_| {
-                    if ctx.agent_id == "jarvis" {
-                        "Jarvis".to_string()
-                    } else {
-                        ctx.agent_id.clone()
-                    }
-                });
-            let tg_reason = reason.clone();
-            let tg_url = handoff_url.clone();
-            tokio::spawn(async move {
-                if let Err(err) = crate::policy::relay::post_telegram_browser_handoff_alert(
-                    &bot_token,
-                    &tg_chat_id,
-                    &tg_reason,
-                    tg_url.as_deref(),
-                    Some(&agent_name),
-                    Some(&action_url),
-                )
-                .await
-                {
-                    warn!(
-                        error = %err,
-                        "Failed to post Telegram browser handoff alert"
-                    );
-                }
-            });
-        }
-    }
+    let status = rt.browser.status().await;
+    // Durable EventBus publish; Layer 6 NotificationRouter enforces quiet hours, dedup,
+    // and dispatches UI/Teams/Slack/Telegram handoff alerts. Topic remains
+    // `browser.handoff_requested` for UI `browserStore.ts` compatibility.
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            "browser.handoff_requested",
+            EventKind::BrowserHandoffRequested,
+            Some(ctx.agent_id.clone()),
+            Some(ctx.thread_id.clone()),
+            Some(ctx.run_id.clone()),
+            ctx.correlation.clone(),
+            json!({
+                "reason": reason,
+                "url": handoff_url,
+                "agent_id": ctx.agent_id,
+                "agent_name": agent_name,
+                "thread_id": ctx.thread_id,
+                "run_id": ctx.run_id,
+                "control_owner": status.control_owner,
+                "headed": status.headed,
+                "status": status,
+            }),
+        )
+        .with_mission_id(ctx.mission_id.clone()),
+    );
 
     let wait_outcome = rt
         .browser
@@ -1372,7 +1302,7 @@ pub(crate) async fn tool_browser_request_handoff(
         "status": handoff_status,
         "note": note,
         "active_url": active_url,
-        "telegram_dispatched": telegram_dispatched,
+        "notification_routed": true,
         "summary": if handoff_status == "handed_back" {
             format!("User handed browser control back after `{}`", truncate_str(&reason, 80))
         } else {
@@ -1747,7 +1677,7 @@ pub(crate) fn tool_review_traces(rt: &Arc<AgentRuntime>, args: &Value) -> Result
 
 pub(crate) async fn tool_manage_run(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let action = opt_str(args, "action").ok_or_else(|| anyhow!("`action` is required"))?;

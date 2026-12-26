@@ -1,6 +1,6 @@
 use super::normalize_opt_string;
 use crate::providers::ChatMessage;
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
 use crate::scheduler::validate_triggers;
 use crate::workforce::{self, SprawlCheckOutcome};
 use axum::extract::{Path, State};
@@ -967,6 +967,8 @@ pub(super) async fn create_automation(
             draft: false,
             last_dry_run_at: None,
             last_dry_run_passed: None,
+            personality: None,
+            voice: None,
         },
         instructions: req.instructions.trim().to_string(),
         source_path: path.clone(),
@@ -1141,6 +1143,8 @@ pub(super) async fn update_automation(
                 .as_ref()
                 .and_then(|a| a.meta.last_dry_run_at.clone()),
             last_dry_run_passed: existing.as_ref().and_then(|a| a.meta.last_dry_run_passed),
+            personality: existing.as_ref().and_then(|a| a.meta.personality.clone()),
+            voice: existing.as_ref().and_then(|a| a.meta.voice.clone()),
         },
         instructions: req.instructions.trim().to_string(),
         source_path: path.clone(),

@@ -1,7 +1,7 @@
-use super::{opt_bool, opt_str, spec, AppToolContext};
+use super::{opt_bool, opt_str, spec};
 use crate::db::{parse_task_timestamp, TaskQueryFilter};
 use crate::harness::HarnessCustomToolSpec;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use anyhow::{anyhow, Result};
 use jarvis_core::{
     BusEvent, CreateTaskItem, CreateTasksRequest, EventKind, UpdateTaskRequest,
@@ -117,7 +117,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
     ]
 }
 
-fn emit_task_updated(rt: &AgentRuntime, ctx: &AppToolContext, action: &str, payload: Value) {
+fn emit_task_updated(rt: &AgentRuntime, ctx: &AppToolCallContext, action: &str, payload: Value) {
     let _ = rt.bus.publish(BusEvent::new(
         format!("task.{action}"),
         EventKind::TaskUpdated,
@@ -131,7 +131,7 @@ fn emit_task_updated(rt: &AgentRuntime, ctx: &AppToolContext, action: &str, payl
 
 pub(crate) fn tool_create_tasks(
     rt: &AgentRuntime,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let req: CreateTasksRequest = serde_json::from_value(args.clone()).map_err(|err| {
@@ -209,7 +209,7 @@ pub(crate) fn tool_list_tasks(rt: &AgentRuntime, args: &Value) -> Result<Value> 
 
 pub(crate) fn tool_update_task(
     rt: &AgentRuntime,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let id_or_title =
@@ -240,7 +240,7 @@ pub(crate) fn tool_update_task(
 
 pub(crate) fn tool_delete_task(
     rt: &AgentRuntime,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let id_or_title =

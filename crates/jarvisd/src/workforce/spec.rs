@@ -1,4 +1,6 @@
-use crate::workforce::archetypes::{ephemeral_worker_allowed_app_tools, READ_AND_MEMORY_APP_TOOLS};
+use crate::workforce::archetypes::{
+    ephemeral_worker_allowed_app_tools, BASELINE_APP_TOOLS, READ_AND_MEMORY_APP_TOOLS,
+};
 use jarvis_core::{
     builtin_archetype, AgentDefinition, AgentPermissions, ArchetypeId, AutonomyTier, ContextZone,
     ExecutionMode, FilesystemScope, InjectionProfile, MemoryCategory, MemoryScopeConfig,
@@ -175,15 +177,21 @@ pub fn resolve_for_agent(
     if is_jarvis {
         allowed_app_tools.insert("*".to_string());
     } else {
+        for t in BASELINE_APP_TOOLS {
+            allowed_app_tools.insert((*t).to_string());
+        }
         for t in READ_AND_MEMORY_APP_TOOLS {
             allowed_app_tools.insert((*t).to_string());
         }
         for t in &agent.meta.tools {
             if t == "teams_post_message" {
                 allowed_app_tools.insert("jarvis_send_teams_notification".to_string());
+            } else if t == "jarvis_mission_add_deliverable" {
+                allowed_app_tools.insert("jarvis_mission_record_deliverable".to_string());
             }
             allowed_app_tools.insert(t.clone());
         }
+        strip_denied_tools(&mut allowed_app_tools, &agent.meta.permissions.denied_tools);
     }
 
     let enabled_set: BTreeSet<String> = globally_enabled_mcps.iter().cloned().collect();
@@ -289,6 +297,9 @@ pub fn resolve_for_ephemeral_worker(
     }
 
     let mut allowed_app_tools = ephemeral_worker_allowed_app_tools(base_archetype);
+    for t in BASELINE_APP_TOOLS {
+        allowed_app_tools.insert((*t).to_string());
+    }
     if let Some(sp) = specialist {
         for t in &sp.meta.tools {
             if !t.starts_with("jarvis_delete_")
@@ -297,10 +308,14 @@ pub fn resolve_for_ephemeral_worker(
                 && t != "jarvis_upsert_automation"
                 && t != "*"
             {
+                if t == "jarvis_mission_add_deliverable" {
+                    allowed_app_tools.insert("jarvis_mission_record_deliverable".to_string());
+                }
                 allowed_app_tools.insert(t.clone());
             }
         }
     }
+    strip_denied_tools(&mut allowed_app_tools, &permissions.denied_tools);
 
     // Intersect MCPs: base specialist MCPs (if any) ∩ parent_allowed_mcps (if any) ∩ globally_enabled_mcps
     let global_set: BTreeSet<String> = globally_enabled_mcps.iter().cloned().collect();
@@ -528,4 +543,44 @@ fn narrow_permissions(a: &AgentPermissions, b: &AgentPermissions) -> AgentPermis
         require_approval_tools: require_approval.into_iter().collect(),
         denied_tools: denied.into_iter().collect(),
     }
+}
+
+fn strip_denied_tools(allowed: &mut BTreeSet<String>, denied_patterns: &[String]) {
+    if denied_patterns.is_empty() {
+        return;
+    }
+    allowed.retain(|tool| {
+        !denied_patterns
+            .iter()
+            .any(|pattern| tool_glob_matches(pattern, tool))
+    });
+}
+
+fn tool_glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.trim().to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.trim().to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s_idx) = star_idx {
+            pi = s_idx + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }

@@ -1,8 +1,8 @@
-use super::{emit_ui_refresh, opt_bool, opt_str, opt_string_vec, opt_usize, spec, AppToolContext};
+use super::{emit_ui_refresh, opt_bool, opt_str, opt_string_vec, opt_usize, spec};
 use crate::db::missions::MissionListFilter;
 use crate::harness::HarnessCustomToolSpec;
 use crate::missions::MissionService;
-use crate::runtime::AgentRuntime;
+use crate::state::{AgentRuntime, AppToolCallContext};
 use anyhow::{anyhow, Result};
 use jarvis_core::{
     AutonomyTier, CancelMissionRequest, CompleteMissionRequest, CreateMissionDeliverableRequest,
@@ -223,7 +223,7 @@ fn resolve_budget_from_args(args: &Value) -> Result<Option<MissionBudget>> {
 
 pub(crate) async fn tool_mission_create(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let goal = opt_str(args, "goal")
@@ -367,7 +367,7 @@ pub(crate) fn tool_mission_list(rt: &Arc<AgentRuntime>, args: &Value) -> Result<
 
 pub(crate) async fn tool_mission_resume(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let mission_id = opt_str(args, "mission_id")
@@ -420,7 +420,7 @@ pub(crate) async fn tool_mission_resume(
 
 pub(crate) async fn tool_mission_cancel(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let mission_id = opt_str(args, "mission_id")
@@ -449,7 +449,7 @@ pub(crate) async fn tool_mission_cancel(
 
 pub(crate) async fn tool_mission_complete(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let mission_id = opt_str(args, "mission_id")
@@ -485,11 +485,12 @@ pub(crate) async fn tool_mission_complete(
 
 pub(crate) fn tool_mission_record_deliverable(
     rt: &Arc<AgentRuntime>,
-    ctx: &AppToolContext,
+    ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
     let mission_id = opt_str(args, "mission_id")
         .or_else(|| opt_str(args, "id"))
+        .or(ctx.mission_id.as_deref())
         .ok_or_else(|| anyhow!("`mission_id` is required"))?;
     let title = opt_str(args, "title")
         .ok_or_else(|| anyhow!("`title` is required"))?

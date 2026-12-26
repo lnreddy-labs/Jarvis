@@ -321,6 +321,8 @@ pub fn draft_specialist(
             draft: true,
             last_dry_run_at: None,
             last_dry_run_passed: None,
+            personality: existing_def.and_then(|a| a.meta.personality.clone()),
+            voice: existing_def.and_then(|a| a.meta.voice.clone()),
         },
         instructions: req.instructions.trim().to_string(),
         source_path: path.clone(),

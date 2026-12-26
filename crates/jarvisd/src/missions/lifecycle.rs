@@ -27,22 +27,10 @@ use jarvis_core::{
     RunRecord, RunStatus, ThreadRecord, UpdateTaskRequest,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
-
-static LAST_BRIEFED_STATUS: OnceLock<StdMutex<HashMap<String, MissionStatus>>> = OnceLock::new();
-static ACTIVE_BRIEF_OBSERVERS: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
-
-fn last_briefed_status() -> &'static StdMutex<HashMap<String, MissionStatus>> {
-    LAST_BRIEFED_STATUS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn active_brief_observers() -> &'static StdMutex<HashSet<String>> {
-    ACTIVE_BRIEF_OBSERVERS.get_or_init(|| StdMutex::new(HashSet::new()))
-}
 
 /// Spawns an execution run bound directly to `mission_id` and optional `mission_step_id`,
 /// registering `ActiveRunCancel.mission_id` so Stage 2 `MissionBudgetWatchdog` and
@@ -148,7 +136,7 @@ pub async fn create_mission(
 
     // 1. Idempotency check (SHA-256 payload conflict detection + replay)
     let idempotency_new: Option<(String, String)> =
-        match check_mission_idempotency(&rt.db, &req, idempotency_header)? {
+        match check_mission_idempotency(&rt.db, &rt.mission_coord, &req, idempotency_header)? {
             Some(MissionIdempotencyOutcome::Replay { mission }) => {
                 return Ok(CreateMissionResponse {
                     mission,
@@ -1647,7 +1635,7 @@ pub(crate) fn maybe_post_parent_thread_brief(
     reason: &str,
 ) -> bool {
     if mission.status == MissionStatus::Running {
-        if let Ok(mut map) = last_briefed_status().lock() {
+        if let Ok(mut map) = rt.mission_coord.last_briefed_status.lock() {
             map.remove(&mission.id);
         }
         return false;
@@ -1681,7 +1669,9 @@ pub(crate) fn maybe_post_parent_thread_brief(
     }
 
     {
-        let mut map = last_briefed_status()
+        let mut map = rt
+            .mission_coord
+            .last_briefed_status
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if map.get(&mission.id) == Some(&mission.status) {
@@ -1757,7 +1747,9 @@ pub(crate) fn maybe_post_parent_thread_brief(
 /// until the mission reaches a terminal state.
 fn spawn_parent_brief_observer(rt: Arc<AgentRuntime>, mission_id: String) {
     {
-        let mut observers = active_brief_observers()
+        let mut observers = rt
+            .mission_coord
+            .active_brief_observers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !observers.insert(mission_id.clone()) {
@@ -1816,7 +1808,7 @@ fn spawn_parent_brief_observer(rt: Arc<AgentRuntime>, mission_id: String) {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
-        if let Ok(mut observers) = active_brief_observers().lock() {
+        if let Ok(mut observers) = rt.mission_coord.active_brief_observers.lock() {
             observers.remove(&mission_id);
         }
     });

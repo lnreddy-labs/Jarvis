@@ -110,78 +110,81 @@ impl Database {
             updated_at: now,
         };
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO continuity_memories (
-                id, category, subtype, zone, scope, visibility, title, content,
-                tags_json, tags_text, structured_json, status, superseded_by_id,
-                pinned, confidence, salience, evidence_count, access_count,
-                observed_at, valid_from, valid_to, due_at, last_accessed_at,
-                source_kind, source_thread_id, source_run_id, source_mission_id,
-                wiki_path, created_at, updated_at
-             )
-             VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23,
-                ?24, ?25, ?26, ?27,
-                ?28, ?29, ?30
-             )",
-            params![
-                record.id,
-                record.category.as_str(),
-                record.subtype,
-                record.zone.as_str(),
-                record.scope,
-                record.visibility.as_str(),
-                record.title,
-                record.content,
-                tags_json,
-                tags_text,
-                structured_json,
-                record.status.as_str(),
-                record.superseded_by_id,
-                if record.pinned { 1i64 } else { 0i64 },
-                record.confidence as f64,
-                record.salience as f64,
-                record.evidence_count as i64,
-                record.access_count as i64,
-                now_str,
-                now_str,
-                Option::<String>::None,
-                record.due_at.map(|d| d.to_rfc3339()),
-                Option::<String>::None,
-                record.source_kind,
-                record.source_thread_id,
-                record.source_run_id,
-                record.source_mission_id,
-                record.wiki_path,
-                now_str,
-                now_str,
-            ],
-        )?;
-
-        if let Some(old_id) = clean_opt_str(req.supersedes_id.as_deref()) {
+        self.with_writer(|conn| {
             conn.execute(
-                "UPDATE continuity_memories
-                 SET status = 'superseded', superseded_by_id = ?1, valid_to = ?2, updated_at = ?2
-                 WHERE id = ?3",
-                params![record.id, now_str, old_id],
+                "INSERT INTO continuity_memories (
+                    id, category, subtype, zone, scope, visibility, title, content,
+                    tags_json, tags_text, structured_json, status, superseded_by_id,
+                    pinned, confidence, salience, evidence_count, access_count,
+                    observed_at, valid_from, valid_to, due_at, last_accessed_at,
+                    source_kind, source_thread_id, source_run_id, source_mission_id,
+                    wiki_path, created_at, updated_at
+                 )
+                 VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17, ?18,
+                    ?19, ?20, ?21, ?22, ?23,
+                    ?24, ?25, ?26, ?27,
+                    ?28, ?29, ?30
+                 )",
+                params![
+                    record.id,
+                    record.category.as_str(),
+                    record.subtype,
+                    record.zone.as_str(),
+                    record.scope,
+                    record.visibility.as_str(),
+                    record.title,
+                    record.content,
+                    tags_json,
+                    tags_text,
+                    structured_json,
+                    record.status.as_str(),
+                    record.superseded_by_id,
+                    if record.pinned { 1i64 } else { 0i64 },
+                    record.confidence as f64,
+                    record.salience as f64,
+                    record.evidence_count as i64,
+                    record.access_count as i64,
+                    now_str,
+                    now_str,
+                    Option::<String>::None,
+                    record.due_at.map(|d| d.to_rfc3339()),
+                    Option::<String>::None,
+                    record.source_kind,
+                    record.source_thread_id,
+                    record.source_run_id,
+                    record.source_mission_id,
+                    record.wiki_path,
+                    now_str,
+                    now_str,
+                ],
             )?;
-        }
 
-        Ok(record)
+            if let Some(old_id) = clean_opt_str(req.supersedes_id.as_deref()) {
+                conn.execute(
+                    "UPDATE continuity_memories
+                     SET status = 'superseded', superseded_by_id = ?1, valid_to = ?2, updated_at = ?2
+                     WHERE id = ?3",
+                    params![record.id, now_str, old_id],
+                )?;
+            }
+
+            Ok(record)
+        })
     }
 
     pub fn get_continuity_memory(&self, id: &str) -> Result<Option<ContinuityMemory>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!("SELECT {CONTINUITY_MEMORY_COLUMNS} FROM continuity_memories WHERE id = ?1");
-        let mut stmt = conn.prepare(&sql)?;
-        let res = stmt
-            .query_row(params![id], row_to_continuity_memory)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let sql =
+                format!("SELECT {CONTINUITY_MEMORY_COLUMNS} FROM continuity_memories WHERE id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let res = stmt
+                .query_row(params![id], row_to_continuity_memory)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn update_continuity_memory(
@@ -189,106 +192,107 @@ impl Database {
         id: &str,
         req: &UpdateContinuityMemoryRequest,
     ) -> Result<Option<ContinuityMemory>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let select_sql =
-            format!("SELECT {CONTINUITY_MEMORY_COLUMNS} FROM continuity_memories WHERE id = ?1");
-        let existing = conn
-            .prepare(&select_sql)?
-            .query_row(params![id], row_to_continuity_memory)
-            .optional()?;
-        let Some(mut rec) = existing else {
-            return Ok(None);
-        };
+        self.with_writer(|conn| {
+            let select_sql =
+                format!("SELECT {CONTINUITY_MEMORY_COLUMNS} FROM continuity_memories WHERE id = ?1");
+            let existing = conn
+                .prepare(&select_sql)?
+                .query_row(params![id], row_to_continuity_memory)
+                .optional()?;
+            let Some(mut rec) = existing else {
+                return Ok(None);
+            };
 
-        let now = Utc::now();
-        if let Some(ref title) = req.title {
-            let trimmed = title.trim();
-            if !trimmed.is_empty() {
-                rec.title = trimmed.to_string();
-            }
-        }
-        if let Some(ref content) = req.content {
-            rec.content = content.trim().to_string();
-        }
-        if let Some(category) = req.category {
-            rec.category = category;
-        }
-        if let Some(ref subtype) = req.subtype {
-            rec.subtype = subtype.trim().to_string();
-        }
-        if let Some(zone) = req.zone {
-            rec.zone = zone;
-        }
-        if let Some(ref scope) = req.scope {
-            let trimmed = scope.trim();
-            if !trimmed.is_empty() {
-                rec.scope = trimmed.to_string();
-            }
-        }
-        if let Some(visibility) = req.visibility {
-            rec.visibility = visibility;
-        }
-        if let Some(ref tags) = req.tags {
-            rec.tags = normalize_string_list(tags);
-        }
-        if let Some(status) = req.status {
-            rec.status = status;
-            match status {
-                MemoryStatus::Active | MemoryStatus::Contested => {
-                    rec.valid_to = None;
+            let now = Utc::now();
+            if let Some(ref title) = req.title {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    rec.title = trimmed.to_string();
                 }
-                MemoryStatus::Superseded | MemoryStatus::Resolved | MemoryStatus::Archived => {
-                    if rec.valid_to.is_none() {
-                        rec.valid_to = Some(now);
+            }
+            if let Some(ref content) = req.content {
+                rec.content = content.trim().to_string();
+            }
+            if let Some(category) = req.category {
+                rec.category = category;
+            }
+            if let Some(ref subtype) = req.subtype {
+                rec.subtype = subtype.trim().to_string();
+            }
+            if let Some(zone) = req.zone {
+                rec.zone = zone;
+            }
+            if let Some(ref scope) = req.scope {
+                let trimmed = scope.trim();
+                if !trimmed.is_empty() {
+                    rec.scope = trimmed.to_string();
+                }
+            }
+            if let Some(visibility) = req.visibility {
+                rec.visibility = visibility;
+            }
+            if let Some(ref tags) = req.tags {
+                rec.tags = normalize_string_list(tags);
+            }
+            if let Some(status) = req.status {
+                rec.status = status;
+                match status {
+                    MemoryStatus::Active | MemoryStatus::Contested => {
+                        rec.valid_to = None;
+                    }
+                    MemoryStatus::Superseded | MemoryStatus::Resolved | MemoryStatus::Archived => {
+                        if rec.valid_to.is_none() {
+                            rec.valid_to = Some(now);
+                        }
                     }
                 }
             }
-        }
-        if let Some(pinned) = req.pinned {
-            rec.pinned = pinned;
-        }
-        if let Some(salience) = req.salience {
-            rec.salience = salience.clamp(0.0, 1.0);
-        }
-        if let Some(due_at) = req.due_at {
-            rec.due_at = due_at;
-        }
-        if let Some(ref wiki_path) = req.wiki_path {
-            rec.wiki_path = clean_opt_str(Some(wiki_path.as_str()));
-        }
-        rec.updated_at = now;
+            if let Some(pinned) = req.pinned {
+                rec.pinned = pinned;
+            }
+            if let Some(salience) = req.salience {
+                rec.salience = salience.clamp(0.0, 1.0);
+            }
+            if let Some(due_at) = req.due_at {
+                rec.due_at = due_at;
+            }
+            if let Some(ref wiki_path) = req.wiki_path {
+                rec.wiki_path = clean_opt_str(Some(wiki_path.as_str()));
+            }
+            rec.updated_at = now;
 
-        let tags_json = serde_json::to_string(&rec.tags)?;
-        let tags_text = rec.tags.join(" ");
-        conn.execute(
-            "UPDATE continuity_memories
-             SET category = ?1, subtype = ?2, zone = ?3, scope = ?4, visibility = ?5,
-                 title = ?6, content = ?7, tags_json = ?8, tags_text = ?9, status = ?10,
-                 pinned = ?11, salience = ?12, valid_to = ?13, due_at = ?14,
-                 wiki_path = ?15, updated_at = ?16
-             WHERE id = ?17",
-            params![
-                rec.category.as_str(),
-                rec.subtype,
-                rec.zone.as_str(),
-                rec.scope,
-                rec.visibility.as_str(),
-                rec.title,
-                rec.content,
-                tags_json,
-                tags_text,
-                rec.status.as_str(),
-                if rec.pinned { 1i64 } else { 0i64 },
-                rec.salience as f64,
-                rec.valid_to.map(|d| d.to_rfc3339()),
-                rec.due_at.map(|d| d.to_rfc3339()),
-                rec.wiki_path,
-                rec.updated_at.to_rfc3339(),
-                rec.id,
-            ],
-        )?;
+            let tags_json = serde_json::to_string(&rec.tags)?;
+            let tags_text = rec.tags.join(" ");
+            conn.execute(
+                "UPDATE continuity_memories
+                 SET category = ?1, subtype = ?2, zone = ?3, scope = ?4, visibility = ?5,
+                     title = ?6, content = ?7, tags_json = ?8, tags_text = ?9, status = ?10,
+                     pinned = ?11, salience = ?12, valid_to = ?13, due_at = ?14,
+                     wiki_path = ?15, updated_at = ?16
+                 WHERE id = ?17",
+                params![
+                    rec.category.as_str(),
+                    rec.subtype,
+                    rec.zone.as_str(),
+                    rec.scope,
+                    rec.visibility.as_str(),
+                    rec.title,
+                    rec.content,
+                    tags_json,
+                    tags_text,
+                    rec.status.as_str(),
+                    if rec.pinned { 1i64 } else { 0i64 },
+                    rec.salience as f64,
+                    rec.valid_to.map(|d| d.to_rfc3339()),
+                    rec.due_at.map(|d| d.to_rfc3339()),
+                    rec.wiki_path,
+                    rec.updated_at.to_rfc3339(),
+                    rec.id,
+                ],
+            )?;
 
-        Ok(Some(rec))
+            Ok(Some(rec))
+        })
     }
 
     pub fn reinforce_continuity_memory(
@@ -298,75 +302,79 @@ impl Database {
         extra_tags: &[String],
         salience_delta: f32,
     ) -> Result<Option<ContinuityMemory>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let select_sql =
-            format!("SELECT {CONTINUITY_MEMORY_COLUMNS} FROM continuity_memories WHERE id = ?1");
-        let existing = conn
-            .prepare(&select_sql)?
-            .query_row(params![id], row_to_continuity_memory)
-            .optional()?;
-        let Some(mut rec) = existing else {
-            return Ok(None);
-        };
+        self.with_writer(|conn| {
+            let select_sql =
+                format!("SELECT {CONTINUITY_MEMORY_COLUMNS} FROM continuity_memories WHERE id = ?1");
+            let existing = conn
+                .prepare(&select_sql)?
+                .query_row(params![id], row_to_continuity_memory)
+                .optional()?;
+            let Some(mut rec) = existing else {
+                return Ok(None);
+            };
 
-        let now = Utc::now();
-        if let Some(content) = new_content.map(str::trim).filter(|s| !s.is_empty()) {
-            rec.content = content.to_string();
-        }
-        if !extra_tags.is_empty() {
-            let mut merged = rec.tags.clone();
-            merged.extend(extra_tags.iter().cloned());
-            rec.tags = normalize_string_list(&merged);
-        }
-        rec.evidence_count = rec.evidence_count.saturating_add(1);
-        rec.salience = (rec.salience + salience_delta).clamp(0.0, 1.0);
-        rec.observed_at = now;
-        rec.updated_at = now;
+            let now = Utc::now();
+            if let Some(content) = new_content.map(str::trim).filter(|s| !s.is_empty()) {
+                rec.content = content.to_string();
+            }
+            if !extra_tags.is_empty() {
+                let mut merged = rec.tags.clone();
+                merged.extend(extra_tags.iter().cloned());
+                rec.tags = normalize_string_list(&merged);
+            }
+            rec.evidence_count = rec.evidence_count.saturating_add(1);
+            rec.salience = (rec.salience + salience_delta).clamp(0.0, 1.0);
+            rec.observed_at = now;
+            rec.updated_at = now;
 
-        let tags_json = serde_json::to_string(&rec.tags)?;
-        let tags_text = rec.tags.join(" ");
-        conn.execute(
-            "UPDATE continuity_memories
-             SET content = ?1, tags_json = ?2, tags_text = ?3, evidence_count = ?4,
-                 salience = ?5, observed_at = ?6, updated_at = ?7
-             WHERE id = ?8",
-            params![
-                rec.content,
-                tags_json,
-                tags_text,
-                rec.evidence_count as i64,
-                rec.salience as f64,
-                now.to_rfc3339(),
-                now.to_rfc3339(),
-                rec.id,
-            ],
-        )?;
+            let tags_json = serde_json::to_string(&rec.tags)?;
+            let tags_text = rec.tags.join(" ");
+            conn.execute(
+                "UPDATE continuity_memories
+                 SET content = ?1, tags_json = ?2, tags_text = ?3, evidence_count = ?4,
+                     salience = ?5, observed_at = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    rec.content,
+                    tags_json,
+                    tags_text,
+                    rec.evidence_count as i64,
+                    rec.salience as f64,
+                    now.to_rfc3339(),
+                    now.to_rfc3339(),
+                    rec.id,
+                ],
+            )?;
 
-        Ok(Some(rec))
+            Ok(Some(rec))
+        })
     }
 
     pub fn supersede_continuity_memory(&self, old_id: &str, new_id: &str) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let affected = conn.execute(
-            "UPDATE continuity_memories
-             SET status = 'superseded', superseded_by_id = ?1, valid_to = ?2, updated_at = ?2
-             WHERE id = ?3",
-            params![new_id, now_str, old_id],
-        )?;
-        Ok(affected > 0)
+        self.with_writer(|conn| {
+            let affected = conn.execute(
+                "UPDATE continuity_memories
+                 SET status = 'superseded', superseded_by_id = ?1, valid_to = ?2, updated_at = ?2
+                 WHERE id = ?3",
+                params![new_id, now_str, old_id],
+            )?;
+            Ok(affected > 0)
+        })
     }
 
     pub fn delete_continuity_memory(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "DELETE FROM continuity_edges
-             WHERE (from_kind = 'memory' AND from_id = ?1)
-                OR (to_kind = 'memory' AND to_id = ?1)",
-            params![id],
-        )?;
-        let affected = conn.execute("DELETE FROM continuity_memories WHERE id = ?1", params![id])?;
-        Ok(affected > 0)
+        self.with_writer(|conn| {
+            conn.execute(
+                "DELETE FROM continuity_edges
+                 WHERE (from_kind = 'memory' AND from_id = ?1)
+                    OR (to_kind = 'memory' AND to_id = ?1)",
+                params![id],
+            )?;
+            let affected =
+                conn.execute("DELETE FROM continuity_memories WHERE id = ?1", params![id])?;
+            Ok(affected > 0)
+        })
     }
 
     pub fn touch_continuity_memories(&self, ids: &[String]) -> Result<usize> {
@@ -374,7 +382,6 @@ impl Database {
             return Ok(0);
         }
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
         let placeholders = vec!["?"; ids.len()].join(", ");
         let sql = format!(
             "UPDATE continuity_memories
@@ -386,8 +393,10 @@ impl Database {
         for id in ids {
             values.push(SqlValue::Text(id.clone()));
         }
-        let affected = conn.execute(&sql, params_from_iter(values.iter()))?;
-        Ok(affected)
+        self.with_writer(|conn| {
+            let affected = conn.execute(&sql, params_from_iter(values.iter()))?;
+            Ok(affected)
+        })
     }
 
     pub fn list_continuity_memories(
@@ -468,14 +477,15 @@ impl Database {
              LIMIT ?"
         );
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values.iter()), row_to_continuity_memory)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), row_to_continuity_memory)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn fts_search_continuity_memories(
@@ -486,57 +496,57 @@ impl Database {
     ) -> Result<Vec<(ContinuityMemory, f32)>> {
         let limit_clamped = limit.clamp(1, 200) as i64;
         let fts_query = sanitize_fts5_query(query_text);
-        let conn = self.conn.lock().expect("db mutex poisoned");
-
-        if !fts_query.is_empty() {
-            let mut sql = format!(
-                "SELECT {CONTINUITY_MEMORY_COLUMNS_ALIASED},
-                        bm25(continuity_memories_fts, 4.0, 2.0, 2.5, 1.0) AS rank
-                 FROM continuity_memories_fts
-                 JOIN continuity_memories m ON m.rowid = continuity_memories_fts.rowid
-                 WHERE continuity_memories_fts MATCH ?
-                   AND m.status = 'active'"
-            );
-            let mut values: Vec<SqlValue> = vec![SqlValue::Text(fts_query)];
-            if !zones.is_empty() {
-                let ph = vec!["?"; zones.len()].join(", ");
-                sql.push_str(&format!(" AND m.zone IN ({ph})"));
-                for z in zones {
-                    values.push(SqlValue::Text(z.as_str().to_string()));
+        self.with_reader(|conn| {
+            if !fts_query.is_empty() {
+                let mut sql = format!(
+                    "SELECT {CONTINUITY_MEMORY_COLUMNS_ALIASED},
+                            bm25(continuity_memories_fts, 4.0, 2.0, 2.5, 1.0) AS rank
+                     FROM continuity_memories_fts
+                     JOIN continuity_memories m ON m.rowid = continuity_memories_fts.rowid
+                     WHERE continuity_memories_fts MATCH ?
+                       AND m.status = 'active'"
+                );
+                let mut values: Vec<SqlValue> = vec![SqlValue::Text(fts_query)];
+                if !zones.is_empty() {
+                    let ph = vec!["?"; zones.len()].join(", ");
+                    sql.push_str(&format!(" AND m.zone IN ({ph})"));
+                    for z in zones {
+                        values.push(SqlValue::Text(z.as_str().to_string()));
+                    }
                 }
-            }
-            sql.push_str(" ORDER BY rank ASC, m.pinned DESC, m.salience DESC LIMIT ?");
-            values.push(SqlValue::Integer(limit_clamped));
+                sql.push_str(" ORDER BY rank ASC, m.pinned DESC, m.salience DESC LIMIT ?");
+                values.push(SqlValue::Integer(limit_clamped));
 
-            if let Ok(mut stmt) = conn.prepare(&sql) {
-                if let Ok(rows) = stmt.query_map(params_from_iter(values.iter()), |row| {
-                    let mem = row_to_continuity_memory(row)?;
-                    let bm25_rank: f64 = row.get(29)?;
-                    // SQLite FTS5 bm25() returns negative scores (more negative = stronger match).
-                    let raw = (-bm25_rank).max(0.0);
-                    let normalized = (raw / (raw + 5.0)) as f32;
-                    Ok((mem, normalized))
-                }) {
-                    let mut out = Vec::new();
-                    let mut ok = true;
-                    for r in rows {
-                        match r {
-                            Ok(pair) => out.push(pair),
-                            Err(_) => {
-                                ok = false;
-                                break;
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map(params_from_iter(values.iter()), |row| {
+                        let mem = row_to_continuity_memory(row)?;
+                        let bm25_rank: f64 = row.get(29)?;
+                        // SQLite FTS5 bm25() returns negative scores (more negative = stronger match).
+                        let raw = (-bm25_rank).max(0.0);
+                        let normalized = (raw / (raw + 5.0)) as f32;
+                        Ok((mem, normalized))
+                    }) {
+                        let mut out = Vec::new();
+                        let mut ok = true;
+                        for r in rows {
+                            match r {
+                                Ok(pair) => out.push(pair),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if ok && !out.is_empty() {
-                        return Ok(out);
+                        if ok && !out.is_empty() {
+                            return Ok(out);
+                        }
                     }
                 }
             }
-        }
 
-        // Graceful LIKE fallback (used when sanitized FTS query is empty, FTS5 is unavailable, or no FTS hits)
-        like_search_continuity_memories_conn(&conn, query_text, zones, limit_clamped)
+            // Graceful LIKE fallback (used when sanitized FTS query is empty, FTS5 is unavailable, or no FTS hits)
+            like_search_continuity_memories_conn(conn, query_text, zones, limit_clamped)
+        })
     }
 
     pub fn find_similar_active_memory(
@@ -559,45 +569,46 @@ impl Database {
             }
         };
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!(
-            "SELECT {CONTINUITY_MEMORY_COLUMNS}
-             FROM continuity_memories
-             WHERE category = ?1 AND zone = ?2 AND scope = ?3 AND status = 'active'
-             ORDER BY updated_at DESC
-             LIMIT 200"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            params![category.as_str(), zone.as_str(), scope_clean],
-            row_to_continuity_memory,
-        )?;
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {CONTINUITY_MEMORY_COLUMNS}
+                 FROM continuity_memories
+                 WHERE category = ?1 AND zone = ?2 AND scope = ?3 AND status = 'active'
+                 ORDER BY updated_at DESC
+                 LIMIT 200"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![category.as_str(), zone.as_str(), scope_clean],
+                row_to_continuity_memory,
+            )?;
 
-        let target_tokens = normalized_word_set(&target_title);
-        let mut best: Option<(f32, ContinuityMemory)> = None;
+            let target_tokens = normalized_word_set(&target_title);
+            let mut best: Option<(f32, ContinuityMemory)> = None;
 
-        for r in rows {
-            let mem = r?;
-            let cand_lower = mem.title.trim().to_ascii_lowercase();
-            if cand_lower == target_title {
-                return Ok(Some(mem));
-            }
-            if !target_tokens.is_empty() {
-                let cand_tokens = normalized_word_set(&cand_lower);
-                let sim = jaccard_similarity(&target_tokens, &cand_tokens);
-                if sim >= 0.75 {
-                    let replace = best
-                        .as_ref()
-                        .map(|(best_sim, _)| sim > *best_sim)
-                        .unwrap_or(true);
-                    if replace {
-                        best = Some((sim, mem));
+            for r in rows {
+                let mem = r?;
+                let cand_lower = mem.title.trim().to_ascii_lowercase();
+                if cand_lower == target_title {
+                    return Ok(Some(mem));
+                }
+                if !target_tokens.is_empty() {
+                    let cand_tokens = normalized_word_set(&cand_lower);
+                    let sim = jaccard_similarity(&target_tokens, &cand_tokens);
+                    if sim >= 0.75 {
+                        let replace = best
+                            .as_ref()
+                            .map(|(best_sim, _)| sim > *best_sim)
+                            .unwrap_or(true);
+                        if replace {
+                            best = Some((sim, mem));
+                        }
                     }
                 }
             }
-        }
 
-        Ok(best.map(|(_, m)| m))
+            Ok(best.map(|(_, m)| m))
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -647,39 +658,77 @@ impl Database {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let select_sql =
-            format!("SELECT {CONTINUITY_ENTITY_COLUMNS} FROM continuity_entities WHERE slug = ?1");
-        let existing = conn
-            .prepare(&select_sql)?
-            .query_row(params![norm_slug], row_to_continuity_entity)
-            .optional()?;
+        self.with_writer(|conn| {
+            let select_sql = format!(
+                "SELECT {CONTINUITY_ENTITY_COLUMNS} FROM continuity_entities WHERE slug = ?1"
+            );
+            let existing = conn
+                .prepare(&select_sql)?
+                .query_row(params![norm_slug], row_to_continuity_entity)
+                .optional()?;
 
-        if let Some(mut ent) = existing {
-            let mut merged_aliases = ent.aliases.clone();
-            merged_aliases.extend(aliases.iter().cloned());
-            ent.aliases = normalize_string_list(&merged_aliases);
-            if !name.trim().is_empty() {
-                ent.name = clean_name;
-            }
-            if !kind.trim().is_empty() {
-                ent.kind = clean_kind;
-            }
-            if !clean_summary.is_empty() {
-                ent.summary = clean_summary;
-            }
-            ent.zone = zone;
-            ent.scope = clean_scope;
-            ent.last_seen_at = now;
-            ent.updated_at = now;
+            if let Some(mut ent) = existing {
+                let mut merged_aliases = ent.aliases.clone();
+                merged_aliases.extend(aliases.iter().cloned());
+                ent.aliases = normalize_string_list(&merged_aliases);
+                if !name.trim().is_empty() {
+                    ent.name = clean_name;
+                }
+                if !kind.trim().is_empty() {
+                    ent.kind = clean_kind;
+                }
+                if !clean_summary.is_empty() {
+                    ent.summary = clean_summary;
+                }
+                ent.zone = zone;
+                ent.scope = clean_scope;
+                ent.last_seen_at = now;
+                ent.updated_at = now;
 
-            let aliases_json = serde_json::to_string(&ent.aliases)?;
+                let aliases_json = serde_json::to_string(&ent.aliases)?;
+                conn.execute(
+                    "UPDATE continuity_entities
+                     SET kind = ?1, name = ?2, aliases_json = ?3, zone = ?4, scope = ?5,
+                         summary = ?6, last_seen_at = ?7, updated_at = ?8
+                     WHERE id = ?9",
+                    params![
+                        ent.kind,
+                        ent.name,
+                        aliases_json,
+                        ent.zone.as_str(),
+                        ent.scope,
+                        ent.summary,
+                        now_str,
+                        now_str,
+                        ent.id,
+                    ],
+                )?;
+                return Ok(ent);
+            }
+
+            let clean_aliases = normalize_string_list(aliases);
+            let aliases_json = serde_json::to_string(&clean_aliases)?;
+            let ent = ContinuityEntity {
+                id: Uuid::new_v4().to_string(),
+                slug: norm_slug,
+                kind: clean_kind,
+                name: clean_name,
+                aliases: clean_aliases,
+                zone,
+                scope: clean_scope,
+                summary: clean_summary,
+                last_seen_at: now,
+                updated_at: now,
+            };
+
             conn.execute(
-                "UPDATE continuity_entities
-                 SET kind = ?1, name = ?2, aliases_json = ?3, zone = ?4, scope = ?5,
-                     summary = ?6, last_seen_at = ?7, updated_at = ?8
-                 WHERE id = ?9",
+                "INSERT INTO continuity_entities (
+                    id, slug, kind, name, aliases_json, zone, scope, summary, last_seen_at, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
+                    ent.id,
+                    ent.slug,
                     ent.kind,
                     ent.name,
                     aliases_json,
@@ -688,47 +737,11 @@ impl Database {
                     ent.summary,
                     now_str,
                     now_str,
-                    ent.id,
                 ],
             )?;
-            return Ok(ent);
-        }
 
-        let clean_aliases = normalize_string_list(aliases);
-        let aliases_json = serde_json::to_string(&clean_aliases)?;
-        let ent = ContinuityEntity {
-            id: Uuid::new_v4().to_string(),
-            slug: norm_slug,
-            kind: clean_kind,
-            name: clean_name,
-            aliases: clean_aliases,
-            zone,
-            scope: clean_scope,
-            summary: clean_summary,
-            last_seen_at: now,
-            updated_at: now,
-        };
-
-        conn.execute(
-            "INSERT INTO continuity_entities (
-                id, slug, kind, name, aliases_json, zone, scope, summary, last_seen_at, updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                ent.id,
-                ent.slug,
-                ent.kind,
-                ent.name,
-                aliases_json,
-                ent.zone.as_str(),
-                ent.scope,
-                ent.summary,
-                now_str,
-                now_str,
-            ],
-        )?;
-
-        Ok(ent)
+            Ok(ent)
+        })
     }
 
     pub fn list_continuity_entities(
@@ -737,35 +750,37 @@ impl Database {
         limit: usize,
     ) -> Result<Vec<ContinuityEntity>> {
         let limit_i64 = limit.clamp(1, 500) as i64;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut out = Vec::new();
-        if let Some(z) = zone {
-            let sql = format!(
-                "SELECT {CONTINUITY_ENTITY_COLUMNS}
-                 FROM continuity_entities
-                 WHERE zone = ?1
-                 ORDER BY last_seen_at DESC
-                 LIMIT ?2"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![z.as_str(), limit_i64], row_to_continuity_entity)?;
-            for r in rows {
-                out.push(r?);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(z) = zone {
+                let sql = format!(
+                    "SELECT {CONTINUITY_ENTITY_COLUMNS}
+                     FROM continuity_entities
+                     WHERE zone = ?1
+                     ORDER BY last_seen_at DESC
+                     LIMIT ?2"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(params![z.as_str(), limit_i64], row_to_continuity_entity)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let sql = format!(
+                    "SELECT {CONTINUITY_ENTITY_COLUMNS}
+                     FROM continuity_entities
+                     ORDER BY last_seen_at DESC
+                     LIMIT ?1"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![limit_i64], row_to_continuity_entity)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
-            let sql = format!(
-                "SELECT {CONTINUITY_ENTITY_COLUMNS}
-                 FROM continuity_entities
-                 ORDER BY last_seen_at DESC
-                 LIMIT ?1"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![limit_i64], row_to_continuity_entity)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn find_entities_matching_text(
@@ -779,8 +794,7 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let candidates = {
-            let conn = self.conn.lock().expect("db mutex poisoned");
+        let candidates = self.with_reader(|conn| {
             let mut sql = format!("SELECT {CONTINUITY_ENTITY_COLUMNS} FROM continuity_entities");
             let mut values: Vec<SqlValue> = Vec::new();
             if !zones.is_empty() {
@@ -797,8 +811,8 @@ impl Database {
             for r in rows {
                 out.push(r?);
             }
-            out
-        };
+            Ok(out)
+        })?;
 
         let mut matched: Vec<(usize, ContinuityEntity)> = Vec::new();
         for ent in candidates {
@@ -846,42 +860,43 @@ impl Database {
         let new_id = Uuid::new_v4().to_string();
         let clamped_weight = weight.clamp(0.0, 10.0);
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO continuity_edges (
-                id, from_kind, from_id, relation, to_kind, to_id, weight, created_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(from_kind, from_id, relation, to_kind, to_id) DO UPDATE
-             SET weight = MAX(continuity_edges.weight, excluded.weight)",
-            params![
-                new_id,
-                from_kind.trim(),
-                from_id.trim(),
-                relation.trim(),
-                to_kind.trim(),
-                to_id.trim(),
-                clamped_weight as f64,
-                now_str,
-            ],
-        )?;
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO continuity_edges (
+                    id, from_kind, from_id, relation, to_kind, to_id, weight, created_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(from_kind, from_id, relation, to_kind, to_id) DO UPDATE
+                 SET weight = MAX(continuity_edges.weight, excluded.weight)",
+                params![
+                    new_id,
+                    from_kind.trim(),
+                    from_id.trim(),
+                    relation.trim(),
+                    to_kind.trim(),
+                    to_id.trim(),
+                    clamped_weight as f64,
+                    now_str,
+                ],
+            )?;
 
-        let select_sql = format!(
-            "SELECT {CONTINUITY_EDGE_COLUMNS}
-             FROM continuity_edges
-             WHERE from_kind = ?1 AND from_id = ?2 AND relation = ?3 AND to_kind = ?4 AND to_id = ?5"
-        );
-        let edge = conn.prepare(&select_sql)?.query_row(
-            params![
-                from_kind.trim(),
-                from_id.trim(),
-                relation.trim(),
-                to_kind.trim(),
-                to_id.trim(),
-            ],
-            row_to_continuity_edge,
-        )?;
-        Ok(edge)
+            let select_sql = format!(
+                "SELECT {CONTINUITY_EDGE_COLUMNS}
+                 FROM continuity_edges
+                 WHERE from_kind = ?1 AND from_id = ?2 AND relation = ?3 AND to_kind = ?4 AND to_id = ?5"
+            );
+            let edge = conn.prepare(&select_sql)?.query_row(
+                params![
+                    from_kind.trim(),
+                    from_id.trim(),
+                    relation.trim(),
+                    to_kind.trim(),
+                    to_id.trim(),
+                ],
+                row_to_continuity_edge,
+            )?;
+            Ok(edge)
+        })
     }
 
     pub fn find_memory_ids_linked_to_entities(
@@ -912,19 +927,20 @@ impl Database {
             values.push(SqlValue::Text(eid.clone()));
         }
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for r in rows {
-            let (mem_id, ent_id) = r?;
-            let entry = links.entry(mem_id).or_default();
-            if !entry.contains(&ent_id) {
-                entry.push(ent_id);
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (mem_id, ent_id) = r?;
+                let entry = links.entry(mem_id).or_default();
+                if !entry.contains(&ent_id) {
+                    entry.push(ent_id);
+                }
             }
-        }
-        Ok(links)
+            Ok(links)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -956,31 +972,33 @@ impl Database {
         let now_str = now.to_rfc3339();
         let cursor_str = source_cursor_ts.map(|d| d.to_rfc3339());
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO continuity_snapshots (
-                snapshot_key, zone, scope, content_md, token_estimate,
-                source_cursor_ts, stale, updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
-             ON CONFLICT(snapshot_key) DO UPDATE SET
-                zone = excluded.zone,
-                scope = excluded.scope,
-                content_md = excluded.content_md,
-                token_estimate = excluded.token_estimate,
-                source_cursor_ts = excluded.source_cursor_ts,
-                stale = 0,
-                updated_at = excluded.updated_at",
-            params![
-                key,
-                zone.as_str(),
-                clean_scope,
-                content_md,
-                token_estimate as i64,
-                cursor_str,
-                now_str,
-            ],
-        )?;
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO continuity_snapshots (
+                    snapshot_key, zone, scope, content_md, token_estimate,
+                    source_cursor_ts, stale, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+                 ON CONFLICT(snapshot_key) DO UPDATE SET
+                    zone = excluded.zone,
+                    scope = excluded.scope,
+                    content_md = excluded.content_md,
+                    token_estimate = excluded.token_estimate,
+                    source_cursor_ts = excluded.source_cursor_ts,
+                    stale = 0,
+                    updated_at = excluded.updated_at",
+                params![
+                    key,
+                    zone.as_str(),
+                    clean_scope,
+                    content_md,
+                    token_estimate as i64,
+                    cursor_str,
+                    now_str,
+                ],
+            )?;
+            Ok(())
+        })?;
 
         Ok(ContinuitySnapshot {
             snapshot_key: key.to_string(),
@@ -995,50 +1013,52 @@ impl Database {
     }
 
     pub fn get_continuity_snapshot(&self, snapshot_key: &str) -> Result<Option<ContinuitySnapshot>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!(
-            "SELECT {CONTINUITY_SNAPSHOT_COLUMNS}
-             FROM continuity_snapshots
-             WHERE snapshot_key = ?1"
-        );
-        let res = conn
-            .prepare(&sql)?
-            .query_row(params![snapshot_key], row_to_continuity_snapshot)
-            .optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {CONTINUITY_SNAPSHOT_COLUMNS}
+                 FROM continuity_snapshots
+                 WHERE snapshot_key = ?1"
+            );
+            let res = conn
+                .prepare(&sql)?
+                .query_row(params![snapshot_key], row_to_continuity_snapshot)
+                .optional()?;
+            Ok(res)
+        })
     }
 
     pub fn list_continuity_snapshots(
         &self,
         zone: Option<ContextZone>,
     ) -> Result<Vec<ContinuitySnapshot>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut out = Vec::new();
-        if let Some(z) = zone {
-            let sql = format!(
-                "SELECT {CONTINUITY_SNAPSHOT_COLUMNS}
-                 FROM continuity_snapshots
-                 WHERE zone = ?1
-                 ORDER BY updated_at DESC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![z.as_str()], row_to_continuity_snapshot)?;
-            for r in rows {
-                out.push(r?);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(z) = zone {
+                let sql = format!(
+                    "SELECT {CONTINUITY_SNAPSHOT_COLUMNS}
+                     FROM continuity_snapshots
+                     WHERE zone = ?1
+                     ORDER BY updated_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![z.as_str()], row_to_continuity_snapshot)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let sql = format!(
+                    "SELECT {CONTINUITY_SNAPSHOT_COLUMNS}
+                     FROM continuity_snapshots
+                     ORDER BY updated_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map([], row_to_continuity_snapshot)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
-            let sql = format!(
-                "SELECT {CONTINUITY_SNAPSHOT_COLUMNS}
-                 FROM continuity_snapshots
-                 ORDER BY updated_at DESC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], row_to_continuity_snapshot)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn mark_snapshots_stale(
@@ -1062,9 +1082,10 @@ impl Database {
             format!("WHERE {}", clauses.join(" AND "))
         };
         let sql = format!("UPDATE continuity_snapshots SET stale = 1 {where_sql}");
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let affected = conn.execute(&sql, params_from_iter(values.iter()))?;
-        Ok(affected)
+        self.with_writer(|conn| {
+            let affected = conn.execute(&sql, params_from_iter(values.iter()))?;
+            Ok(affected)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1090,15 +1111,17 @@ impl Database {
         let rid = clean_opt_str(run_id);
         let aid = clean_opt_str(agent_id);
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO continuity_signals (
-                id, event_id, source_kind, thread_id, run_id, agent_id,
-                status, extracted_count, error, created_at, processed_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'processing', 0, NULL, ?7, NULL)",
-            params![id, eid, source_kind.trim(), tid, rid, aid, now_str],
-        )?;
+        let inserted = self.with_writer(|conn| {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO continuity_signals (
+                    id, event_id, source_kind, thread_id, run_id, agent_id,
+                    status, extracted_count, error, created_at, processed_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'processing', 0, NULL, ?7, NULL)",
+                params![id, eid, source_kind.trim(), tid, rid, aid, now_str],
+            )?;
+            Ok(inserted)
+        })?;
 
         if inserted == 0 {
             return Ok(None);
@@ -1121,53 +1144,58 @@ impl Database {
 
     pub fn complete_continuity_signal(&self, id: &str, extracted_count: u32) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let affected = conn.execute(
-            "UPDATE continuity_signals
-             SET status = 'completed', extracted_count = ?1, error = NULL, processed_at = ?2
-             WHERE id = ?3",
-            params![extracted_count as i64, now_str, id],
-        )?;
-        Ok(affected > 0)
+        self.with_writer(|conn| {
+            let affected = conn.execute(
+                "UPDATE continuity_signals
+                 SET status = 'completed', extracted_count = ?1, error = NULL, processed_at = ?2
+                 WHERE id = ?3",
+                params![extracted_count as i64, now_str, id],
+            )?;
+            Ok(affected > 0)
+        })
     }
 
     pub fn fail_continuity_signal(&self, id: &str, error: &str) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let affected = conn.execute(
-            "UPDATE continuity_signals
-             SET status = 'failed', error = ?1, processed_at = ?2
-             WHERE id = ?3",
-            params![error, now_str, id],
-        )?;
-        Ok(affected > 0)
+        self.with_writer(|conn| {
+            let affected = conn.execute(
+                "UPDATE continuity_signals
+                 SET status = 'failed', error = ?1, processed_at = ?2
+                 WHERE id = ?3",
+                params![error, now_str, id],
+            )?;
+            Ok(affected > 0)
+        })
     }
 
     pub fn count_recent_continuity_signals(&self, since: DateTime<Utc>) -> Result<usize> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM continuity_signals WHERE created_at >= ?1",
-            params![since.to_rfc3339()],
-            |row| row.get(0),
-        )?;
-        Ok(count.max(0) as usize)
+        self.with_reader(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM continuity_signals WHERE created_at >= ?1",
+                params![since.to_rfc3339()],
+                |row| row.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
     }
 
     pub fn list_recent_continuity_signals(&self, limit: usize) -> Result<Vec<ContinuitySignalRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!(
-            "SELECT {CONTINUITY_SIGNAL_COLUMNS}
-             FROM continuity_signals
-             ORDER BY created_at DESC
-             LIMIT ?1"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![limit.clamp(1, 200) as i64], row_to_continuity_signal)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {CONTINUITY_SIGNAL_COLUMNS}
+                 FROM continuity_signals
+                 ORDER BY created_at DESC
+                 LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(params![limit.clamp(1, 200) as i64], row_to_continuity_signal)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1194,26 +1222,28 @@ impl Database {
         let mem_ids_json = serde_json::to_string(memory_ids)?;
         let snap_keys_json = serde_json::to_string(snapshot_keys)?;
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO continuity_injections (
-                id, run_id, thread_id, agent_id, profile,
-                memory_ids_json, snapshot_keys_json, token_estimate, latency_ms, created_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                id,
-                rid,
-                tid,
-                agent_id.trim(),
-                profile.as_str(),
-                mem_ids_json,
-                snap_keys_json,
-                token_estimate as i64,
-                latency_ms as i64,
-                now_str,
-            ],
-        )?;
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO continuity_injections (
+                    id, run_id, thread_id, agent_id, profile,
+                    memory_ids_json, snapshot_keys_json, token_estimate, latency_ms, created_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    id,
+                    rid,
+                    tid,
+                    agent_id.trim(),
+                    profile.as_str(),
+                    mem_ids_json,
+                    snap_keys_json,
+                    token_estimate as i64,
+                    latency_ms as i64,
+                    now_str,
+                ],
+            )?;
+            Ok(())
+        })?;
 
         Ok(ContinuityInjectionRecord {
             id,
@@ -1233,36 +1263,38 @@ impl Database {
         &self,
         run_id: &str,
     ) -> Result<Vec<ContinuityInjectionRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!(
-            "SELECT {CONTINUITY_INJECTION_COLUMNS}
-             FROM continuity_injections
-             WHERE run_id = ?1
-             ORDER BY created_at DESC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![run_id], row_to_continuity_injection)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {CONTINUITY_INJECTION_COLUMNS}
+                 FROM continuity_injections
+                 WHERE run_id = ?1
+                 ORDER BY created_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![run_id], row_to_continuity_injection)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn last_injection_time_for_thread(&self, thread_id: &str) -> Result<Option<DateTime<Utc>>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let ts: Option<String> = conn
-            .query_row(
-                "SELECT created_at
-                 FROM continuity_injections
-                 WHERE thread_id = ?1
-                 ORDER BY created_at DESC
-                 LIMIT 1",
-                params![thread_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(ts.as_deref().map(parse_dt))
+        self.with_reader(|conn| {
+            let ts: Option<String> = conn
+                .query_row(
+                    "SELECT created_at
+                     FROM continuity_injections
+                     WHERE thread_id = ?1
+                     ORDER BY created_at DESC
+                     LIMIT 1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(ts.as_deref().map(parse_dt))
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1273,70 +1305,73 @@ impl Database {
         &self,
         zone: Option<ContextZone>,
     ) -> Result<HashMap<String, usize>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut counts = HashMap::new();
-        if let Some(z) = zone {
-            let mut stmt = conn.prepare(
-                "SELECT category, COUNT(*)
-                 FROM continuity_memories
-                 WHERE status = 'active' AND zone = ?1
-                 GROUP BY category",
-            )?;
-            let rows = stmt.query_map(params![z.as_str()], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for r in rows {
-                let (cat, cnt) = r?;
-                counts.insert(cat, cnt.max(0) as usize);
+        self.with_reader(|conn| {
+            let mut counts = HashMap::new();
+            if let Some(z) = zone {
+                let mut stmt = conn.prepare(
+                    "SELECT category, COUNT(*)
+                     FROM continuity_memories
+                     WHERE status = 'active' AND zone = ?1
+                     GROUP BY category",
+                )?;
+                let rows = stmt.query_map(params![z.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    let (cat, cnt) = r?;
+                    counts.insert(cat, cnt.max(0) as usize);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT category, COUNT(*)
+                     FROM continuity_memories
+                     WHERE status = 'active'
+                     GROUP BY category",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    let (cat, cnt) = r?;
+                    counts.insert(cat, cnt.max(0) as usize);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT category, COUNT(*)
-                 FROM continuity_memories
-                 WHERE status = 'active'
-                 GROUP BY category",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for r in rows {
-                let (cat, cnt) = r?;
-                counts.insert(cat, cnt.max(0) as usize);
-            }
-        }
-        Ok(counts)
+            Ok(counts)
+        })
     }
 
     pub fn count_continuity_entities(&self, zone: Option<ContextZone>) -> Result<usize> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let count: i64 = if let Some(z) = zone {
-            conn.query_row(
-                "SELECT COUNT(*) FROM continuity_entities WHERE zone = ?1",
-                params![z.as_str()],
-                |row| row.get(0),
-            )?
-        } else {
-            conn.query_row("SELECT COUNT(*) FROM continuity_entities", [], |row| {
-                row.get(0)
-            })?
-        };
-        Ok(count.max(0) as usize)
+        self.with_reader(|conn| {
+            let count: i64 = if let Some(z) = zone {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM continuity_entities WHERE zone = ?1",
+                    params![z.as_str()],
+                    |row| row.get(0),
+                )?
+            } else {
+                conn.query_row("SELECT COUNT(*) FROM continuity_entities", [], |row| {
+                    row.get(0)
+                })?
+            };
+            Ok(count.max(0) as usize)
+        })
     }
 
     pub fn count_continuity_snapshots(&self, zone: Option<ContextZone>) -> Result<usize> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let count: i64 = if let Some(z) = zone {
-            conn.query_row(
-                "SELECT COUNT(*) FROM continuity_snapshots WHERE zone = ?1",
-                params![z.as_str()],
-                |row| row.get(0),
-            )?
-        } else {
-            conn.query_row("SELECT COUNT(*) FROM continuity_snapshots", [], |row| {
-                row.get(0)
-            })?
-        };
-        Ok(count.max(0) as usize)
+        self.with_reader(|conn| {
+            let count: i64 = if let Some(z) = zone {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM continuity_snapshots WHERE zone = ?1",
+                    params![z.as_str()],
+                    |row| row.get(0),
+                )?
+            } else {
+                conn.query_row("SELECT COUNT(*) FROM continuity_snapshots", [], |row| {
+                    row.get(0)
+                })?
+            };
+            Ok(count.max(0) as usize)
+        })
     }
 
     pub fn list_active_open_loops(
@@ -1362,14 +1397,15 @@ impl Database {
         );
         values.push(SqlValue::Integer(limit.clamp(1, 200) as i64));
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values.iter()), row_to_continuity_memory)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), row_to_continuity_memory)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn apply_continuity_decay_batch(
@@ -1384,30 +1420,31 @@ impl Database {
         let decay_cutoff = (now - ChronoDuration::hours(24)).to_rfc3339();
         let stale_cutoff = (now - ChronoDuration::days(stale_loop_days.max(1) as i64)).to_rfc3339();
 
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let decayed = conn.execute(
-            "UPDATE continuity_memories
-             SET salience = MAX(?1, salience * ?2)
-             WHERE status = 'active'
-               AND pinned = 0
-               AND category != 'identity'
-               AND salience > ?1
-               AND updated_at <= ?3
-               AND (last_accessed_at IS NULL OR last_accessed_at <= ?3)",
-            params![floor, factor, decay_cutoff],
-        )?;
+        self.with_writer(|conn| {
+            let decayed = conn.execute(
+                "UPDATE continuity_memories
+                 SET salience = MAX(?1, salience * ?2)
+                 WHERE status = 'active'
+                   AND pinned = 0
+                   AND category != 'identity'
+                   AND salience > ?1
+                   AND updated_at <= ?3
+                   AND (last_accessed_at IS NULL OR last_accessed_at <= ?3)",
+                params![floor, factor, decay_cutoff],
+            )?;
 
-        let stale_bumped = conn.execute(
-            "UPDATE continuity_memories
-             SET salience = MIN(1.0, salience + 0.1)
-             WHERE status = 'active'
-               AND category = 'goal'
-               AND salience < 0.95
-               AND updated_at <= ?1",
-            params![stale_cutoff],
-        )?;
+            let stale_bumped = conn.execute(
+                "UPDATE continuity_memories
+                 SET salience = MIN(1.0, salience + 0.1)
+                 WHERE status = 'active'
+                   AND category = 'goal'
+                   AND salience < 0.95
+                   AND updated_at <= ?1",
+                params![stale_cutoff],
+            )?;
 
-        Ok((decayed, stale_bumped))
+            Ok((decayed, stale_bumped))
+        })
     }
 
     pub fn list_high_salience_memories_for_wiki_sync(
@@ -1415,25 +1452,26 @@ impl Database {
         min_salience: f32,
         limit: usize,
     ) -> Result<Vec<ContinuityMemory>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let sql = format!(
-            "SELECT {CONTINUITY_MEMORY_COLUMNS}
-             FROM continuity_memories
-             WHERE status = 'active'
-               AND (pinned = 1 OR salience >= ?1)
-             ORDER BY pinned DESC, salience DESC, updated_at DESC
-             LIMIT ?2"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            params![min_salience.clamp(0.0, 1.0) as f64, limit.clamp(1, 200) as i64],
-            row_to_continuity_memory,
-        )?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {CONTINUITY_MEMORY_COLUMNS}
+                 FROM continuity_memories
+                 WHERE status = 'active'
+                   AND (pinned = 1 OR salience >= ?1)
+                 ORDER BY pinned DESC, salience DESC, updated_at DESC
+                 LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![min_salience.clamp(0.0, 1.0) as f64, limit.clamp(1, 200) as i64],
+                row_to_continuity_memory,
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 }
 

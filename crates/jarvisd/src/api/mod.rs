@@ -1,4 +1,5 @@
 mod activity;
+mod attachments;
 mod browser;
 mod continuity;
 mod health;
@@ -6,6 +7,7 @@ mod inbox;
 mod memory;
 mod missions;
 pub mod relay;
+pub mod relay_transport;
 mod settings;
 mod threads;
 mod workforce;
@@ -15,7 +17,8 @@ mod ws;
 #[cfg(test)]
 mod tests;
 
-use crate::runtime::AgentRuntime;
+use crate::state::AgentRuntime;
+use anyhow::{anyhow, Result};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -23,8 +26,139 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+
+/// Returns `true` if `bind_addr` resolves syntactically to a loopback interface
+/// (`127.0.0.0/8`, `::1`, or `localhost`). Fails closed (`false`) for wildcards
+/// (`0.0.0.0`, `::`), LAN IPs, hostnames, or malformed addresses.
+pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((ipv6, trailing)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !trailing.is_empty() && !trailing.starts_with(':') {
+            return false;
+        }
+        ipv6
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        h
+    } else {
+        trimmed
+    };
+
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Startup bind-address guard (S-01): refuses binding `jarvisd` to any non-loopback
+/// interface (e.g. `0.0.0.0:4789`, `[::]:4789`, LAN IP) unless a non-empty API token
+/// (`JARVIS_API_TOKEN` / `security.api_token_env`) is configured.
+pub fn validate_bind_auth_config(bind_addr: &str, api_token: Option<&str>) -> Result<()> {
+    if is_loopback_bind_addr(bind_addr) {
+        return Ok(());
+    }
+    let has_token = api_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    if has_token {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "refusing to bind jarvisd to non-loopback address `{bind_addr}` without a non-empty API token configured (set JARVIS_API_TOKEN or security.api_token_env)"
+    ))
+}
+
+/// Constant-time byte-slice equality check without early-exit short-circuiting.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len_diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = 0;
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0 && std::hint::black_box(len_diff) == 0
+}
+
+fn is_websocket_route(path: &str) -> bool {
+    path == "/ws" || path.starts_with("/ws/")
+}
+
+/// Safe default CORS origin predicate when `security.allowed_origins` is empty:
+/// permits only loopback (`localhost`, `127.0.0.0/8`, `[::1]`) over `http`/`https`
+/// and Tauri desktop origins (`tauri://localhost`, `http(s)://tauri.localhost`).
+fn is_default_safe_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("tauri://localhost")
+        || trimmed.eq_ignore_ascii_case("https://tauri.localhost")
+        || trimmed.eq_ignore_ascii_case("http://tauri.localhost")
+    {
+        return true;
+    }
+
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((ipv6, trailing)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !trailing.is_empty() {
+            let Some(port_str) = trailing.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        return ipv6
+            .parse::<Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    }
+
+    let host = if let Some((h, port_str)) = rest.rsplit_once(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        rest
+    };
+
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
 
 pub(crate) fn default_true_bool() -> bool {
     true
@@ -87,12 +221,22 @@ async fn api_auth_middleware(
     let expected_token = rt
         .secrets
         .get(&rt.cfg.security.api_token_env)
-        .filter(|s| !s.trim().is_empty());
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     if let Some(expected) = expected_token {
-        let provided = extract_bearer_or_header(req.headers(), "x-jarvis-token")
-            .or_else(|| extract_query_token(req.uri().query()));
-        if provided.as_deref() != Some(expected.as_str()) {
+        let provided = extract_bearer_or_header(req.headers(), "x-jarvis-token").or_else(|| {
+            if is_websocket_route(path) {
+                extract_query_token(req.uri().query())
+            } else {
+                None
+            }
+        });
+        let authorized = provided
+            .as_deref()
+            .map(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
+        if !authorized {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "unauthorized: valid Jarvis API token required" })),
@@ -114,7 +258,12 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .collect();
     let cors = if parsed_origins.is_empty() {
         CorsLayer::new()
-            .allow_origin(Any)
+            .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _parts| {
+                origin
+                    .to_str()
+                    .map(is_default_safe_origin)
+                    .unwrap_or(false)
+            }))
             .allow_methods(Any)
             .allow_headers(Any)
     } else {
@@ -456,7 +605,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/ws/browser/:id", get(browser::ws_browser_handler))
         // Live EventBus WebSocket
         .route("/ws", get(ws::ws_handler))
-        .merge(crate::attachments::router())
+        .merge(attachments::router())
         .merge(crate::voice::router())
         .layer(middleware::from_fn_with_state(
             Arc::clone(&runtime),
@@ -464,4 +613,247 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         ))
         .layer(cors)
         .with_state(runtime)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::copilot::CopilotSdkHarness;
+    use crate::mcp_store::McpStore;
+    use crate::secrets::SecretStore;
+    use crate::wiki::KnowledgeBase;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request};
+    use jarvis_core::JarvisConfig;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::RwLock as StdRwLock;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    fn build_security_test_router(api_token: Option<&str>) -> (Router, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jarvis-api-sec-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.providers.copilot.mock_mode = true;
+        cfg.security.allowed_origins.clear();
+
+        let db = Arc::new(Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+        let mut env_map = HashMap::new();
+        if let Some(tok) = api_token {
+            env_map.insert(cfg.security.api_token_env.clone(), tok.to_string());
+        }
+        let secrets = Arc::new(SecretStore::new_with_key(
+            Arc::clone(&db),
+            [0x55u8; 32],
+            true,
+            dir.join(".env"),
+            env_map,
+        ));
+        let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+        let mcp_store = Arc::new(
+            McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+                .unwrap()
+                .with_secrets(Arc::clone(&secrets)),
+        );
+        let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+        let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+        let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+            Arc::clone(&live_copilot),
+            Arc::clone(&secrets),
+        ));
+        let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
+            cfg,
+            db,
+            bus,
+            harness,
+            live_copilot,
+            mcp_store,
+            secrets,
+            kb,
+            Vec::new(),
+        ));
+        (build_router(rt), dir)
+    }
+
+    #[test]
+    fn bind_auth_guard_refuses_non_loopback_without_token() {
+        // Loopback addresses are allowed without a token
+        assert!(validate_bind_auth_config("127.0.0.1:4789", None).is_ok());
+        assert!(validate_bind_auth_config("127.0.1.1:4789", Some("")).is_ok());
+        assert!(validate_bind_auth_config("[::1]:4789", None).is_ok());
+        assert!(validate_bind_auth_config("localhost:4789", None).is_ok());
+
+        // Non-loopback addresses MUST be refused when token is missing or blank
+        for addr in [
+            "0.0.0.0:4789",
+            "[::]:4789",
+            "192.168.1.42:4789",
+            "10.0.0.5:4789",
+            "jarvis.internal:4789",
+            "",
+        ] {
+            assert!(
+                validate_bind_auth_config(addr, None).is_err(),
+                "expected refusal for `{addr}` with None token"
+            );
+            assert!(
+                validate_bind_auth_config(addr, Some("")).is_err(),
+                "expected refusal for `{addr}` with empty token"
+            );
+            assert!(
+                validate_bind_auth_config(addr, Some("   ")).is_err(),
+                "expected refusal for `{addr}` with whitespace token"
+            );
+        }
+
+        // Non-loopback addresses succeed when a non-empty token is configured
+        assert!(validate_bind_auth_config("0.0.0.0:4789", Some("secret-token")).is_ok());
+        assert!(validate_bind_auth_config("[::]:4789", Some("secret-token")).is_ok());
+        assert!(validate_bind_auth_config("192.168.1.42:4789", Some("secret-token")).is_ok());
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"jarvis-secret-123", b"jarvis-secret-123"));
+        assert!(!constant_time_eq(b"jarvis-secret-123", b"jarvis-secret-124"));
+        assert!(!constant_time_eq(b"jarvis-secret-123", b"Xarvis-secret-123"));
+        assert!(!constant_time_eq(b"jarvis-secret-123", b"jarvis-secret-12"));
+        assert!(!constant_time_eq(b"jarvis-secret-123", b"jarvis-secret-1234"));
+        assert!(!constant_time_eq(b"", b"a"));
+    }
+
+    #[tokio::test]
+    async fn query_token_restricted_to_websocket_routes_only() {
+        let (app, dir) = build_security_test_router(Some("s01-super-secret"));
+
+        // 1. REST route with ?token= MUST be rejected with 401
+        let rest_query = Request::builder()
+            .method(Method::GET)
+            .uri("/api/threads?token=s01-super-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(rest_query).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. REST route with spoofed Upgrade: websocket header + ?token= MUST still be rejected
+        let rest_spoofed = Request::builder()
+            .method(Method::GET)
+            .uri("/api/threads?token=s01-super-secret")
+            .header(header::UPGRADE, "websocket")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(rest_spoofed).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. REST route with Authorization: Bearer header succeeds
+        let rest_bearer = Request::builder()
+            .method(Method::GET)
+            .uri("/api/threads")
+            .header(header::AUTHORIZATION, "Bearer s01-super-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(rest_bearer).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. WebSocket routes reject wrong ?token= with 401, and accept valid ?token= past auth
+        let ws_bad = Request::builder()
+            .method(Method::GET)
+            .uri("/ws?token=wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(ws_bad).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let ws_ok = Request::builder()
+            .method(Method::GET)
+            .uri("/ws?token=s01-super-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(ws_ok).await.unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws?token= with valid token must pass auth middleware"
+        );
+
+        let ws_browser_ok = Request::builder()
+            .method(Method::GET)
+            .uri("/ws/browser/tab-1?token=s01-super-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(ws_browser_ok).await.unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/browser/:id?token= with valid token must pass auth middleware"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_cors_allows_loopback_and_tauri_and_blocks_external_origins() {
+        let (app, dir) = build_security_test_router(None);
+
+        for allowed in [
+            "http://localhost:5173",
+            "http://127.0.0.1:4789",
+            "http://[::1]:1420",
+            "tauri://localhost",
+            "https://tauri.localhost",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .header(header::ORIGIN, allowed)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let acao = resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                acao,
+                Some(allowed),
+                "expected default CORS to echo safe origin `{allowed}`"
+            );
+        }
+
+        for blocked in [
+            "https://evil.example.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://192.168.1.50:5173",
+            "null",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .header(header::ORIGIN, blocked)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let acao = resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                acao, None,
+                "expected default CORS to block untrusted origin `{blocked}`, got {acao:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

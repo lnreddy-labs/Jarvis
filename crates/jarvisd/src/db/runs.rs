@@ -42,35 +42,36 @@ impl Database {
             started_at: now,
             finished_at: None,
         };
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let inherited_mission_id: Option<String> = conn
-            .query_row(
-                "SELECT mission_id FROM threads WHERE id = ?1",
-                params![thread_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
         let mut record = record;
-        record.mission_id = inherited_mission_id;
-        conn.execute(
-            "INSERT INTO runs (id, agent_id, thread_id, mission_id, mission_step_id, correlation_id, trigger_source, dry_run, hop_count, status, steps_taken, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
-            params![
-                record.id,
-                record.agent_id,
-                record.thread_id,
-                record.mission_id,
-                record.mission_step_id,
-                record.correlation_id,
-                record.trigger_source,
-                if record.dry_run { 1i64 } else { 0i64 },
-                record.hop_count as i64,
-                record.status.as_str(),
-                record.started_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            let inherited_mission_id: Option<String> = conn
+                .query_row(
+                    "SELECT mission_id FROM threads WHERE id = ?1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            record.mission_id = inherited_mission_id;
+            conn.execute(
+                "INSERT INTO runs (id, agent_id, thread_id, mission_id, mission_step_id, correlation_id, trigger_source, dry_run, hop_count, status, steps_taken, started_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
+                params![
+                    record.id,
+                    record.agent_id,
+                    record.thread_id,
+                    record.mission_id,
+                    record.mission_step_id,
+                    record.correlation_id,
+                    record.trigger_source,
+                    if record.dry_run { 1i64 } else { 0i64 },
+                    record.hop_count as i64,
+                    record.status.as_str(),
+                    record.started_at.to_rfc3339(),
+                ],
+            )?;
+            Ok(record)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -104,63 +105,66 @@ impl Database {
             started_at: now,
             finished_at: None,
         };
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO runs (id, agent_id, thread_id, mission_id, mission_step_id, correlation_id, trigger_source, dry_run, hop_count, status, steps_taken, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
-            params![
-                record.id,
-                record.agent_id,
-                record.thread_id,
-                record.mission_id,
-                record.mission_step_id,
-                record.correlation_id,
-                record.trigger_source,
-                if record.dry_run { 1i64 } else { 0i64 },
-                record.hop_count as i64,
-                record.status.as_str(),
-                record.started_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(record)
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO runs (id, agent_id, thread_id, mission_id, mission_step_id, correlation_id, trigger_source, dry_run, hop_count, status, steps_taken, started_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
+                params![
+                    record.id,
+                    record.agent_id,
+                    record.thread_id,
+                    record.mission_id,
+                    record.mission_step_id,
+                    record.correlation_id,
+                    record.trigger_source,
+                    if record.dry_run { 1i64 } else { 0i64 },
+                    record.hop_count as i64,
+                    record.status.as_str(),
+                    record.started_at.to_rfc3339(),
+                ],
+            )?;
+            Ok(record)
+        })
     }
 
     pub fn list_runs_for_mission(&self, mission_id: &str) -> Result<Vec<RunRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
-             FROM runs
-             WHERE mission_id = ?1
-             ORDER BY started_at DESC",
-        )?;
-        let rows = stmt.query_map(params![mission_id], row_to_run)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        drop(stmt);
-        attach_run_usage(&conn, &mut out)?;
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
+                 FROM runs
+                 WHERE mission_id = ?1
+                 ORDER BY started_at DESC",
+            )?;
+            let rows = stmt.query_map(params![mission_id], row_to_run)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            drop(stmt);
+            attach_run_usage(conn, &mut out)?;
+            Ok(out)
+        })
     }
 
     pub fn latest_run_at_by_agent(&self) -> Result<HashMap<String, DateTime<Utc>>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT agent_id, MAX(started_at) FROM runs GROUP BY agent_id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let aid: String = row.get(0)?;
-            let ts: Option<String> = row.get(1)?;
-            Ok((aid, ts.as_deref().map(parse_dt)))
-        })?;
-        let mut map = HashMap::new();
-        for r in rows {
-            let (aid, dt) = r?;
-            if let Some(ts) = dt {
-                map.insert(aid, ts);
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT agent_id, MAX(started_at) FROM runs GROUP BY agent_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let aid: String = row.get(0)?;
+                let ts: Option<String> = row.get(1)?;
+                Ok((aid, ts.as_deref().map(parse_dt)))
+            })?;
+            let mut map = HashMap::new();
+            for r in rows {
+                let (aid, dt) = r?;
+                if let Some(ts) = dt {
+                    map.insert(aid, ts);
+                }
             }
-        }
-        Ok(map)
+            Ok(map)
+        })
     }
 
     pub fn update_run(
@@ -176,104 +180,106 @@ impl Database {
             }
             _ => None,
         };
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE runs
-             SET status = ?1, steps_taken = ?2, error = ?3, finished_at = COALESCE(?4, finished_at)
-             WHERE id = ?5",
-            params![
-                status.as_str(),
-                steps_taken as i64,
-                error,
-                finished_at,
-                run_id,
-            ],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE runs
+                 SET status = ?1, steps_taken = ?2, error = ?3, finished_at = COALESCE(?4, finished_at)
+                 WHERE id = ?5",
+                params![
+                    status.as_str(),
+                    steps_taken as i64,
+                    error,
+                    finished_at,
+                    run_id,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
-             FROM runs
-             WHERE thread_id NOT IN (SELECT id FROM threads WHERE status = 'deleted')
-             ORDER BY started_at DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], row_to_run)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        drop(stmt);
-        attach_run_usage(&conn, &mut out)?;
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
+                 FROM runs
+                 WHERE thread_id NOT IN (SELECT id FROM threads WHERE status = 'deleted')
+                 ORDER BY started_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], row_to_run)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            drop(stmt);
+            attach_run_usage(conn, &mut out)?;
+            Ok(out)
+        })
     }
-
 
     pub fn upsert_subagent_run(&self, record: &SubagentRunRecord) -> Result<()> {
         let tool_calls_json = serde_json::to_string(&record.tool_calls)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "INSERT INTO subagent_runs (
-                id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
-                name, display_name, agent_type, execution_mode, model,
-                description, prompt, status, tool_calls_json, output_text, reasoning_text,
-                error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
-             )
-             VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23
-             )
-             ON CONFLICT(id) DO UPDATE SET
-                parent_subagent_id = COALESCE(excluded.parent_subagent_id, subagent_runs.parent_subagent_id),
-                tool_call_id = COALESCE(excluded.tool_call_id, subagent_runs.tool_call_id),
-                name = excluded.name,
-                display_name = excluded.display_name,
-                agent_type = COALESCE(excluded.agent_type, subagent_runs.agent_type),
-                execution_mode = COALESCE(excluded.execution_mode, subagent_runs.execution_mode),
-                model = COALESCE(excluded.model, subagent_runs.model),
-                description = COALESCE(excluded.description, subagent_runs.description),
-                prompt = COALESCE(excluded.prompt, subagent_runs.prompt),
-                status = excluded.status,
-                tool_calls_json = excluded.tool_calls_json,
-                output_text = COALESCE(excluded.output_text, subagent_runs.output_text),
-                reasoning_text = COALESCE(excluded.reasoning_text, subagent_runs.reasoning_text),
-                error = COALESCE(excluded.error, subagent_runs.error),
-                total_tool_calls = excluded.total_tool_calls,
-                total_tokens = COALESCE(excluded.total_tokens, subagent_runs.total_tokens),
-                duration_ms = COALESCE(excluded.duration_ms, subagent_runs.duration_ms),
-                finished_at = COALESCE(excluded.finished_at, subagent_runs.finished_at)",
-            params![
-                record.id,
-                record.subagent_id,
-                record.run_id,
-                record.thread_id,
-                record.parent_subagent_id,
-                record.tool_call_id,
-                record.name,
-                record.display_name,
-                record.agent_type,
-                record.execution_mode,
-                record.model,
-                record.description,
-                record.prompt,
-                record.status,
-                tool_calls_json,
-                record.output_text,
-                record.reasoning_text,
-                record.error,
-                record.total_tool_calls as i64,
-                record.total_tokens.map(|v| v as i64),
-                record.duration_ms.map(|v| v as i64),
-                record.started_at.to_rfc3339(),
-                record.finished_at.map(|dt| dt.to_rfc3339()),
-            ],
-        )?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO subagent_runs (
+                    id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                    name, display_name, agent_type, execution_mode, model,
+                    description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                    error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                 )
+                 VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20, ?21, ?22, ?23
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
+                    parent_subagent_id = COALESCE(excluded.parent_subagent_id, subagent_runs.parent_subagent_id),
+                    tool_call_id = COALESCE(excluded.tool_call_id, subagent_runs.tool_call_id),
+                    name = excluded.name,
+                    display_name = excluded.display_name,
+                    agent_type = COALESCE(excluded.agent_type, subagent_runs.agent_type),
+                    execution_mode = COALESCE(excluded.execution_mode, subagent_runs.execution_mode),
+                    model = COALESCE(excluded.model, subagent_runs.model),
+                    description = COALESCE(excluded.description, subagent_runs.description),
+                    prompt = COALESCE(excluded.prompt, subagent_runs.prompt),
+                    status = excluded.status,
+                    tool_calls_json = excluded.tool_calls_json,
+                    output_text = COALESCE(excluded.output_text, subagent_runs.output_text),
+                    reasoning_text = COALESCE(excluded.reasoning_text, subagent_runs.reasoning_text),
+                    error = COALESCE(excluded.error, subagent_runs.error),
+                    total_tool_calls = excluded.total_tool_calls,
+                    total_tokens = COALESCE(excluded.total_tokens, subagent_runs.total_tokens),
+                    duration_ms = COALESCE(excluded.duration_ms, subagent_runs.duration_ms),
+                    finished_at = COALESCE(excluded.finished_at, subagent_runs.finished_at)",
+                params![
+                    record.id,
+                    record.subagent_id,
+                    record.run_id,
+                    record.thread_id,
+                    record.parent_subagent_id,
+                    record.tool_call_id,
+                    record.name,
+                    record.display_name,
+                    record.agent_type,
+                    record.execution_mode,
+                    record.model,
+                    record.description,
+                    record.prompt,
+                    record.status,
+                    tool_calls_json,
+                    record.output_text,
+                    record.reasoning_text,
+                    record.error,
+                    record.total_tool_calls as i64,
+                    record.total_tokens.map(|v| v as i64),
+                    record.duration_ms.map(|v| v as i64),
+                    record.started_at.to_rfc3339(),
+                    record.finished_at.map(|dt| dt.to_rfc3339()),
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_subagent_runs(
@@ -281,63 +287,65 @@ impl Database {
         thread_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SubagentRunRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
         let capped = limit.clamp(1, 500) as i64;
-        let mut out = Vec::new();
-        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = conn.prepare(
-                "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
-                        name, display_name, agent_type, execution_mode, model,
-                        description, prompt, status, tool_calls_json, output_text, reasoning_text,
-                        error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
-                 FROM subagent_runs
-                 WHERE thread_id = ?1
-                 ORDER BY started_at DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![tid, capped], row_to_subagent_run)?;
-            for r in rows {
-                out.push(r?);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut stmt = conn.prepare(
+                    "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                            name, display_name, agent_type, execution_mode, model,
+                            description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                            error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                     FROM subagent_runs
+                     WHERE thread_id = ?1
+                     ORDER BY started_at DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![tid, capped], row_to_subagent_run)?;
+                for r in rows {
+                    out.push(r?);
+                }
+                drop(stmt);
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                            name, display_name, agent_type, execution_mode, model,
+                            description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                            error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                     FROM subagent_runs
+                     ORDER BY started_at DESC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![capped], row_to_subagent_run)?;
+                for r in rows {
+                    out.push(r?);
+                }
+                drop(stmt);
             }
-            drop(stmt);
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
-                        name, display_name, agent_type, execution_mode, model,
-                        description, prompt, status, tool_calls_json, output_text, reasoning_text,
-                        error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
-                 FROM subagent_runs
-                 ORDER BY started_at DESC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![capped], row_to_subagent_run)?;
-            for r in rows {
-                out.push(r?);
-            }
-            drop(stmt);
-        }
-        attach_subagent_usage(&conn, &mut out)?;
-        Ok(out)
+            attach_subagent_usage(conn, &mut out)?;
+            Ok(out)
+        })
     }
 
     pub fn get_subagent_run(&self, id: &str) -> Result<Option<SubagentRunRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut rec = conn
-            .query_row(
-                "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
-                        name, display_name, agent_type, execution_mode, model,
-                        description, prompt, status, tool_calls_json, output_text, reasoning_text,
-                        error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
-                 FROM subagent_runs
-                 WHERE id = ?1",
-                params![id],
-                row_to_subagent_run,
-            )
-            .optional()?;
-        if let Some(ref mut item) = rec {
-            attach_subagent_usage(&conn, std::slice::from_mut(item))?;
-        }
-        Ok(rec)
+        self.with_reader(|conn| {
+            let mut rec = conn
+                .query_row(
+                    "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                            name, display_name, agent_type, execution_mode, model,
+                            description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                            error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                     FROM subagent_runs
+                     WHERE id = ?1",
+                    params![id],
+                    row_to_subagent_run,
+                )
+                .optional()?;
+            if let Some(ref mut item) = rec {
+                attach_subagent_usage(conn, std::slice::from_mut(item))?;
+            }
+            Ok(rec)
+        })
     }
 
     pub fn finalize_running_subagents_for_run(
@@ -348,85 +356,88 @@ impl Database {
     ) -> Result<Vec<SubagentRunRecord>> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
-                    name, display_name, agent_type, execution_mode, model,
-                    description, prompt, status, tool_calls_json, output_text, reasoning_text,
-                    error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
-             FROM subagent_runs
-             WHERE run_id = ?1 AND status = 'running'",
-        )?;
-        let rows = stmt.query_map(params![run_id], row_to_subagent_run)?;
-        let mut updated = Vec::new();
-        for r in rows {
-            let mut rec = r?;
-            rec.status = final_status.to_string();
-            if let Some(err) = error {
-                if rec.error.is_none() {
-                    rec.error = Some(err.to_string());
-                }
-            }
-            rec.finished_at = Some(now);
-            if rec.duration_ms.is_none() {
-                let elapsed = (now - rec.started_at).num_milliseconds().max(0) as u64;
-                rec.duration_ms = Some(elapsed);
-            }
-            for tc in &mut rec.tool_calls {
-                if tc.status == "running" {
-                    tc.status = if final_status == "completed" {
-                        "completed".to_string()
-                    } else {
-                        "failed".to_string()
-                    };
-                    tc.finished_at = Some(now);
-                }
-            }
-            let tc_json = serde_json::to_string(&rec.tool_calls)?;
-            conn.execute(
-                "UPDATE subagent_runs
-                 SET status = ?2, error = ?3, tool_calls_json = ?4, duration_ms = ?5, finished_at = ?6
-                 WHERE id = ?1",
-                params![
-                    rec.id,
-                    rec.status,
-                    rec.error,
-                    tc_json,
-                    rec.duration_ms.map(|v| v as i64),
-                    now_str,
-                ],
+        self.with_writer(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                        name, display_name, agent_type, execution_mode, model,
+                        description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                        error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                 FROM subagent_runs
+                 WHERE run_id = ?1 AND status = 'running'",
             )?;
-            updated.push(rec);
-        }
-        Ok(updated)
+            let rows = stmt.query_map(params![run_id], row_to_subagent_run)?;
+            let mut updated = Vec::new();
+            for r in rows {
+                let mut rec = r?;
+                rec.status = final_status.to_string();
+                if let Some(err) = error {
+                    if rec.error.is_none() {
+                        rec.error = Some(err.to_string());
+                    }
+                }
+                rec.finished_at = Some(now);
+                if rec.duration_ms.is_none() {
+                    let elapsed = (now - rec.started_at).num_milliseconds().max(0) as u64;
+                    rec.duration_ms = Some(elapsed);
+                }
+                for tc in &mut rec.tool_calls {
+                    if tc.status == "running" {
+                        tc.status = if final_status == "completed" {
+                            "completed".to_string()
+                        } else {
+                            "failed".to_string()
+                        };
+                        tc.finished_at = Some(now);
+                    }
+                }
+                let tc_json = serde_json::to_string(&rec.tool_calls)?;
+                conn.execute(
+                    "UPDATE subagent_runs
+                     SET status = ?2, error = ?3, tool_calls_json = ?4, duration_ms = ?5, finished_at = ?6
+                     WHERE id = ?1",
+                    params![
+                        rec.id,
+                        rec.status,
+                        rec.error,
+                        tc_json,
+                        rec.duration_ms.map(|v| v as i64),
+                        now_str,
+                    ],
+                )?;
+                updated.push(rec);
+            }
+            Ok(updated)
+        })
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
-             FROM runs
-             WHERE id = ?1",
-        )?;
-        let mut res = stmt.query_row(params![run_id], row_to_run).optional()?;
-        drop(stmt);
-        if let Some(ref mut run) = res {
-            attach_run_usage(&conn, std::slice::from_mut(run))?;
-        }
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
+                 FROM runs
+                 WHERE id = ?1",
+            )?;
+            let mut res = stmt.query_row(params![run_id], row_to_run).optional()?;
+            drop(stmt);
+            if let Some(ref mut run) = res {
+                attach_run_usage(conn, std::slice::from_mut(run))?;
+            }
+            Ok(res)
+        })
     }
 
     pub fn has_active_or_blocked_run_for_agent(&self, agent_id: &str) -> Result<Option<RunRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
-             FROM runs
-             WHERE agent_id = ?1 AND status IN ('running', 'waiting_approval', 'waiting_input', 'waiting_auth')
-             ORDER BY started_at DESC
-             LIMIT 1",
-        )?;
-        let res = stmt.query_row(params![agent_id], row_to_run).optional()?;
-        Ok(res)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
+                 FROM runs
+                 WHERE agent_id = ?1 AND status IN ('running', 'waiting_approval', 'waiting_input', 'waiting_auth')
+                 ORDER BY started_at DESC
+                 LIMIT 1",
+            )?;
+            let res = stmt.query_row(params![agent_id], row_to_run).optional()?;
+            Ok(res)
+        })
     }
 
     pub fn has_run_for_agent_since(
@@ -434,15 +445,16 @@ impl Database {
         agent_id: &str,
         since: DateTime<Utc>,
     ) -> Result<bool> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(1)
-             FROM runs
-             WHERE agent_id = ?1 AND started_at >= ?2",
-            params![agent_id, since.to_rfc3339()],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
+        self.with_reader(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(1)
+                 FROM runs
+                 WHERE agent_id = ?1 AND started_at >= ?2",
+                params![agent_id, since.to_rfc3339()],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
     }
 
     /// Startup crash recovery: mark orphaned `running` runs and subagents as failed/interrupted
@@ -450,49 +462,49 @@ impl Database {
     #[allow(dead_code)]
     pub fn recover_orphaned_runs(&self) -> Result<usize> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().expect("db mutex poisoned");
         let reason = "Daemon restarted while run was in progress";
-        let recovered = conn.execute(
-            "UPDATE runs
-             SET status = 'failed',
-                 error = COALESCE(error, ?1),
-                 finished_at = COALESCE(finished_at, ?2)
-             WHERE status = 'running'",
-            params![reason, now],
-        )?;
-        let _ = conn.execute(
-            "UPDATE subagent_runs
-             SET status = 'failed',
-                 error = COALESCE(error, ?1),
-                 finished_at = COALESCE(finished_at, ?2)
-             WHERE status = 'running'",
-            params![reason, now],
-        );
-        Ok(recovered)
+        self.with_writer(|conn| {
+            let recovered = conn.execute(
+                "UPDATE runs
+                 SET status = 'failed',
+                     error = COALESCE(error, ?1),
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE status = 'running'",
+                params![reason, now],
+            )?;
+            let _ = conn.execute(
+                "UPDATE subagent_runs
+                 SET status = 'failed',
+                     error = COALESCE(error, ?1),
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE status = 'running'",
+                params![reason, now],
+            );
+            Ok(recovered)
+        })
     }
-
 
     pub fn list_subagent_runs_for_run(&self, run_id: &str) -> Result<Vec<SubagentRunRecord>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
-                    name, display_name, agent_type, execution_mode, model,
-                    description, prompt, status, tool_calls_json, output_text, reasoning_text,
-                    error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
-             FROM subagent_runs
-             WHERE run_id = ?1
-             ORDER BY started_at ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], row_to_subagent_run)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        drop(stmt);
-        attach_subagent_usage(&conn, &mut out)?;
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, subagent_id, run_id, thread_id, parent_subagent_id, tool_call_id,
+                        name, display_name, agent_type, execution_mode, model,
+                        description, prompt, status, tool_calls_json, output_text, reasoning_text,
+                        error, total_tool_calls, total_tokens, duration_ms, started_at, finished_at
+                 FROM subagent_runs
+                 WHERE run_id = ?1
+                 ORDER BY started_at ASC",
+            )?;
+            let rows = stmt.query_map(params![run_id], row_to_subagent_run)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            drop(stmt);
+            attach_subagent_usage(conn, &mut out)?;
+            Ok(out)
+        })
     }
-
 }
 
 fn row_to_run(row: &Row<'_>) -> rusqlite::Result<RunRecord> {
