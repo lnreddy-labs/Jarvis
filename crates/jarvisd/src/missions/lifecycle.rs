@@ -15,6 +15,7 @@ use crate::missions::idempotency::{
     check_mission_idempotency, format_conflict_error, record_mission_idempotency,
     MissionIdempotencyOutcome,
 };
+use crate::harness::HarnessAttachment;
 use crate::missions::swarm as mission_swarm;
 use crate::state::{ActiveRunCancel, AgentRuntime, CancelReason};
 use anyhow::{anyhow, Result};
@@ -43,6 +44,35 @@ pub(crate) fn spawn_mission_run(
     mission_id: &str,
     mission_step_id: Option<&str>,
     prompt: String,
+    dry_run: bool,
+    trigger_source: String,
+    correlation: CorrelationContext,
+    append_user_message: bool,
+) -> Result<RunRecord> {
+    spawn_mission_run_with_attachments(
+        rt,
+        agent,
+        thread,
+        mission_id,
+        mission_step_id,
+        prompt,
+        Vec::new(),
+        dry_run,
+        trigger_source,
+        correlation,
+        append_user_message,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_mission_run_with_attachments(
+    rt: &Arc<AgentRuntime>,
+    agent: AgentDefinition,
+    thread: ThreadRecord,
+    mission_id: &str,
+    mission_step_id: Option<&str>,
+    prompt: String,
+    attachments: Vec<HarnessAttachment>,
     dry_run: bool,
     trigger_source: String,
     correlation: CorrelationContext,
@@ -105,7 +135,7 @@ pub(crate) fn spawn_mission_run(
                 thread,
                 run_for_task,
                 prompt,
-                Vec::new(),
+                attachments,
                 dry_run,
                 trigger_source,
                 correlation,
@@ -240,7 +270,7 @@ pub async fn create_mission(
 
     // For swarm mode, create the backing `swarms` row before `create_mission` so `create_mission`
     // atomically links BOTH `missions.swarm_id` and `swarms.mission_id`!
-    let swarm_id = if req.mode == MissionMode::Swarm {
+    let created_swarm_init = if req.mode == MissionMode::Swarm {
         let swarm = rt.db.create_swarm(
             &title,
             &goal,
@@ -251,19 +281,11 @@ pub async fn create_mission(
             .db
             .post_swarm_message(&swarm.id, "user", &[], &goal, "brief")?;
         let _ = rt.db.set_swarm_coordinator_seen_seq(&swarm.id, init_msg.seq);
-        let _ = rt.bus.publish(BusEvent::new(
-            format!("swarm.{}.created", swarm.id),
-            EventKind::SwarmCreated,
-            None,
-            swarm.coordinator_thread_id.clone(),
-            None,
-            CorrelationContext::root(),
-            json!({ "swarm": swarm }),
-        ));
-        Some(swarm.id)
+        Some((swarm, init_msg))
     } else {
         None
     };
+    let swarm_id = created_swarm_init.as_ref().map(|(s, _)| s.id.clone());
 
     let correlation = CorrelationContext::root();
     let effective_key = idempotency_new.as_ref().map(|(k, _)| k.clone());
@@ -289,6 +311,34 @@ pub async fn create_mission(
         correlation_id: correlation.correlation_id.clone(),
         metadata: req.metadata,
     })?;
+
+    if let Some((mut swarm, init_msg)) = created_swarm_init {
+        swarm.mission_id = Some(mission.id.clone());
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("swarm.{}.created", swarm.id),
+                EventKind::SwarmCreated,
+                None,
+                swarm.coordinator_thread_id.clone(),
+                None,
+                correlation.clone(),
+                json!({ "swarm": swarm }),
+            )
+            .with_mission_id(Some(mission.id.clone())),
+        );
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("swarm.{}.message", swarm.id),
+                EventKind::SwarmMessagePosted,
+                None,
+                swarm.coordinator_thread_id.clone(),
+                None,
+                correlation.clone(),
+                json!({ "swarm_id": swarm.id, "message": init_msg }),
+            )
+            .with_mission_id(Some(mission.id.clone())),
+        );
+    }
 
     if let Some((ref key, ref request_hash)) = idempotency_new {
         let _ = record_mission_idempotency(
@@ -1109,44 +1159,29 @@ async fn launch_swarm_mission(
                 rt.db.get_thread(coord_tid),
             ) {
                 let prompt = mission_swarm::build_coordinator_prompt(rt, &swarm);
-                let step = rt.db.create_mission_step(NewMissionStepParams {
-                    mission_id: mission.id.clone(),
-                    step_index: 1,
-                    step_kind: MissionStepKind::Plan,
-                    title: format!("Coordinate swarm: {}", mission.title),
-                    agent_id: agent.meta.id.clone(),
-                    archetype: agent.meta.archetype,
-                    roster_name: Some("coordinator".to_string()),
-                    status: MissionStepStatus::Running,
-                    thread_id: Some(thread.id.clone()),
-                    run_id: None,
-                    swarm_worker_id: None,
-                    model: mission.model.clone(),
-                })?;
                 let corr = CorrelationContext {
                     correlation_id: mission.correlation_id.clone(),
                     hop_count: 0,
                     causation_event_id: None,
                 };
-                if let Ok(run) = spawn_mission_run(
+                if let Err(err) = launch_swarm_coordinator_turn(
                     rt,
+                    &mission.id,
+                    &swarm_id,
                     agent,
                     thread,
-                    &mission.id,
-                    Some(&step.id),
                     prompt,
+                    Vec::new(),
                     false,
                     "swarm_coordinator".to_string(),
                     corr,
                     true,
                 ) {
-                    let _ = rt.db.update_mission_step(
-                        &step.id,
-                        Some(MissionStepStatus::Running),
-                        Some(&run.id),
-                        0,
-                        None,
-                        None,
+                    warn!(
+                        mission_id = %mission.id,
+                        swarm_id = %swarm_id,
+                        %err,
+                        "Failed to launch swarm coordinator Plan step"
                     );
                 }
             }
@@ -1154,6 +1189,310 @@ async fn launch_swarm_mission(
     }
 
     Ok(())
+}
+
+/// Transitions a newly created `Queued` swarm mission to `Running` and starts its Stage 2
+/// `MissionBudgetWatchdog` and parent-brief observer without auto-spawning a coordinator turn.
+pub(crate) async fn activate_linked_swarm_mission(
+    rt: &Arc<AgentRuntime>,
+    mission_id: &str,
+) -> Result<MissionRecord> {
+    check_preflight_budget(rt, mission_id).await?;
+    let (prev, running) = rt.db.transition_mission_status(
+        mission_id,
+        MissionStatus::Running,
+        Some(None),
+        Some(None),
+        None,
+        None,
+    )?;
+    let _ = rt.db.append_mission_event(
+        &running.id,
+        "started",
+        "user",
+        Some(prev),
+        Some(MissionStatus::Running),
+        None,
+        None,
+        "Swarm mission started",
+        json!({}),
+    );
+    emit_mission_updated(rt, &running, Some(prev), "Swarm mission started");
+    spawn_mission_budget_watchdog(Arc::clone(rt), running.id.clone());
+    spawn_parent_brief_observer(Arc::clone(rt), running.id.clone());
+    Ok(running)
+}
+
+/// Creates a tracked `Plan` mission step, spawns the coordinator run bound to `mission_id`,
+/// and launches a completion watcher so the `Plan` step transitions to `Completed`/`Failed`
+/// (and fails the parent Mission if planning fails with 0 workers spawned).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_swarm_coordinator_turn(
+    rt: &Arc<AgentRuntime>,
+    mission_id: &str,
+    swarm_id: &str,
+    agent: AgentDefinition,
+    thread: ThreadRecord,
+    prompt: String,
+    attachments: Vec<HarnessAttachment>,
+    dry_run: bool,
+    trigger_source: String,
+    correlation: CorrelationContext,
+    append_user_message: bool,
+) -> Result<RunRecord> {
+    let mission = rt
+        .db
+        .get_mission(mission_id)?
+        .ok_or_else(|| anyhow!("mission `{mission_id}` not found"))?;
+    let existing_steps = rt.db.list_mission_steps(mission_id).unwrap_or_default();
+    let next_index = existing_steps
+        .iter()
+        .map(|s| s.step_index)
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    let step = rt.db.create_mission_step(NewMissionStepParams {
+        mission_id: mission.id.clone(),
+        step_index: next_index,
+        step_kind: MissionStepKind::Plan,
+        title: format!("Coordinate swarm: {}", mission.title),
+        agent_id: agent.meta.id.clone(),
+        archetype: agent.meta.archetype,
+        roster_name: Some("coordinator".to_string()),
+        status: MissionStepStatus::Running,
+        thread_id: Some(thread.id.clone()),
+        run_id: None,
+        swarm_worker_id: None,
+        model: mission.model.clone(),
+    })?;
+
+    match spawn_mission_run_with_attachments(
+        rt,
+        agent,
+        thread,
+        &mission.id,
+        Some(&step.id),
+        prompt,
+        attachments,
+        dry_run,
+        trigger_source,
+        correlation,
+        append_user_message,
+    ) {
+        Ok(run) => {
+            let updated_step = rt
+                .db
+                .update_mission_step(
+                    &step.id,
+                    Some(MissionStepStatus::Running),
+                    Some(&run.id),
+                    0,
+                    None,
+                    None,
+                )?
+                .unwrap_or(step);
+            emit_mission_step_updated(rt, &mission.id, &updated_step, &mission.correlation_id);
+            spawn_swarm_plan_step_watcher(
+                Arc::clone(rt),
+                mission.id.clone(),
+                swarm_id.to_string(),
+                updated_step.id,
+                run.id.clone(),
+                mission.correlation_id,
+            );
+            Ok(run)
+        }
+        Err(err) => {
+            let err_msg = format!("Failed to launch coordinator planning run: {err}");
+            if let Ok(Some(st)) = rt.db.update_mission_step(
+                &step.id,
+                Some(MissionStepStatus::Failed),
+                None,
+                0,
+                None,
+                Some(&err_msg),
+            ) {
+                emit_mission_step_updated(rt, &mission.id, &st, &mission.correlation_id);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn spawn_swarm_plan_step_watcher(
+    rt_watch: Arc<AgentRuntime>,
+    mission_id: String,
+    swarm_id: String,
+    step_id: String,
+    run_id: String,
+    corr_id: String,
+) {
+    tokio::spawn(async move {
+        let mut bus_rx = rt_watch.bus.subscribe();
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut last_step_status = MissionStepStatus::Running;
+
+        let final_run = loop {
+            if let Ok(Some(r)) = rt_watch.db.get_run(&run_id) {
+                match r.status {
+                    RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Canceled
+                    | RunStatus::Interrupted => break r,
+                    RunStatus::WaitingApproval
+                        if last_step_status != MissionStepStatus::WaitingApproval =>
+                    {
+                        last_step_status = MissionStepStatus::WaitingApproval;
+                        if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                            &step_id,
+                            Some(MissionStepStatus::WaitingApproval),
+                            None,
+                            0,
+                            Some("Waiting for approval"),
+                            None,
+                        ) {
+                            emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                        }
+                    }
+                    RunStatus::WaitingInput
+                        if last_step_status != MissionStepStatus::WaitingInput =>
+                    {
+                        last_step_status = MissionStepStatus::WaitingInput;
+                        if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                            &step_id,
+                            Some(MissionStepStatus::WaitingInput),
+                            None,
+                            0,
+                            Some("Waiting for user input"),
+                            None,
+                        ) {
+                            emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                        }
+                    }
+                    RunStatus::Running if last_step_status != MissionStepStatus::Running => {
+                        last_step_status = MissionStepStatus::Running;
+                        if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                            &step_id,
+                            Some(MissionStepStatus::Running),
+                            None,
+                            0,
+                            None,
+                            None,
+                        ) {
+                            emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                return;
+            }
+
+            tokio::select! {
+                ev = bus_rx.recv() => {
+                    if let Ok(event) = ev {
+                        if event.run_id.as_deref() == Some(run_id.as_str())
+                            && matches!(
+                                event.kind,
+                                EventKind::AgentRunCompleted
+                                    | EventKind::AgentRunFailed
+                                    | EventKind::AgentRunCanceled
+                                    | EventKind::ApprovalRequested
+                                    | EventKind::ApprovalDecided
+                                    | EventKind::ClarificationRequested
+                                    | EventKind::ClarificationAnswered
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                }
+                _ = interval.tick() => {}
+            }
+        };
+
+        let Some(current_mission) = rt_watch.db.get_mission(&mission_id).ok().flatten() else {
+            return;
+        };
+        let _ = rt_watch.db.recompute_mission_usage(&mission_id);
+
+        match final_run.status {
+            RunStatus::Completed => {
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(MissionStepStatus::Completed),
+                    None,
+                    0,
+                    Some("Coordinator planning turn completed."),
+                    None,
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+            }
+            RunStatus::Failed => {
+                let err_msg = final_run
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Coordinator planning run failed.".to_string());
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(MissionStepStatus::Failed),
+                    None,
+                    0,
+                    None,
+                    Some(&err_msg),
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+                let worker_count = rt_watch
+                    .db
+                    .list_swarm_workers(&swarm_id)
+                    .map(|w| w.len())
+                    .unwrap_or(0);
+                if worker_count == 0 && current_mission.status.is_active() {
+                    let _ = fail_mission(
+                        &rt_watch,
+                        &mission_id,
+                        FailMissionRequest {
+                            reason: Some(err_msg),
+                        },
+                    )
+                    .await;
+                }
+            }
+            RunStatus::Canceled => {
+                let target_step = if current_mission.status == MissionStatus::PausedBudget {
+                    MissionStepStatus::PausedBudget
+                } else {
+                    MissionStepStatus::Canceled
+                };
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(target_step),
+                    None,
+                    0,
+                    final_run.error.as_deref(),
+                    None,
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+            }
+            RunStatus::Interrupted => {
+                if let Ok(Some(st)) = rt_watch.db.update_mission_step(
+                    &step_id,
+                    Some(MissionStepStatus::Interrupted),
+                    None,
+                    0,
+                    Some("Interrupted"),
+                    None,
+                ) {
+                    emit_mission_step_updated(&rt_watch, &mission_id, &st, &corr_id);
+                }
+            }
+            _ => {}
+        }
+    });
 }
 
 pub async fn cancel_mission(
@@ -1285,7 +1624,15 @@ pub async fn fail_mission(
     }
 
     if let Some(ref sid) = updated.swarm_id {
-        let _ = mission_swarm::stop_swarm(rt, sid, Some(&reason), Some("failed")).await;
+        let already_failed = rt
+            .db
+            .get_swarm(sid)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.status == "failed");
+        if !already_failed {
+            let _ = mission_swarm::stop_swarm(rt, sid, Some(&reason), Some("failed")).await;
+        }
     }
 
     let _ = rt.db.append_mission_event(
@@ -1342,8 +1689,38 @@ pub async fn complete_mission(
         None,
     )?;
 
+    if let Ok(steps) = rt.db.list_mission_steps(mission_id) {
+        for step in steps {
+            if !matches!(
+                step.status,
+                MissionStepStatus::Completed
+                    | MissionStepStatus::Failed
+                    | MissionStepStatus::Canceled
+            ) {
+                if let Ok(Some(st)) = rt.db.update_mission_step(
+                    &step.id,
+                    Some(MissionStepStatus::Completed),
+                    None,
+                    0,
+                    Some(summary),
+                    None,
+                ) {
+                    emit_mission_step_updated(rt, mission_id, &st, &updated.correlation_id);
+                }
+            }
+        }
+    }
+
     if let Some(ref sid) = updated.swarm_id {
-        let _ = mission_swarm::update_swarm_status(rt, sid, "completed").await;
+        let already_completed = rt
+            .db
+            .get_swarm(sid)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.status == "completed");
+        if !already_completed {
+            let _ = mission_swarm::update_swarm_status(rt, sid, "completed").await;
+        }
     }
 
     let _ = rt.db.append_mission_event(
@@ -1382,7 +1759,20 @@ pub async fn delete_mission(rt: &Arc<AgentRuntime>, mission_id: &str, force: boo
     } else {
         stop_mission_budget_watchdog(rt, mission_id);
     }
-    rt.db.delete_mission(mission_id)
+    let deleted = rt.db.delete_mission(mission_id)?;
+    if deleted {
+        if let Some(ref sid) = existing.swarm_id {
+            if let Err(err) = Box::pin(mission_swarm::delete_swarm(rt, sid)).await {
+                warn!(
+                    mission_id = %mission_id,
+                    swarm_id = %sid,
+                    %err,
+                    "Failed to clean up backing swarm during mission deletion"
+                );
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 fn build_single_resume_prompt(

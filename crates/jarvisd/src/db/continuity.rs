@@ -1084,6 +1084,47 @@ impl Database {
         })
     }
 
+    pub fn delete_continuity_snapshot(&self, snapshot_key: &str) -> Result<usize> {
+        let key = snapshot_key.trim();
+        if key.is_empty() {
+            return Ok(0);
+        }
+        self.with_writer(|conn| {
+            let affected = conn.execute(
+                "DELETE FROM continuity_snapshots WHERE snapshot_key = ?1",
+                params![key],
+            )?;
+            Ok(affected)
+        })
+    }
+
+    pub fn delete_stale_project_snapshots(
+        &self,
+        active_project_keys: &[String],
+    ) -> Result<usize> {
+        self.with_writer(|conn| {
+            if active_project_keys.is_empty() {
+                let affected = conn.execute(
+                    "DELETE FROM continuity_snapshots WHERE snapshot_key LIKE 'project:%'",
+                    [],
+                )?;
+                return Ok(affected);
+            }
+            let ph = vec!["?"; active_project_keys.len()].join(", ");
+            let sql = format!(
+                "DELETE FROM continuity_snapshots
+                 WHERE snapshot_key LIKE 'project:%'
+                   AND snapshot_key NOT IN ({ph})"
+            );
+            let values: Vec<SqlValue> = active_project_keys
+                .iter()
+                .map(|k| SqlValue::Text(k.clone()))
+                .collect();
+            let affected = conn.execute(&sql, params_from_iter(values.iter()))?;
+            Ok(affected)
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Continuity Signals (Idempotent Ingestion Log)
     // -----------------------------------------------------------------------

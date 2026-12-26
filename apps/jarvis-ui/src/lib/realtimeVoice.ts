@@ -17,12 +17,75 @@
  *    - `toolCall.functionCalls` -> `invokeRealtimeVoiceTool` -> `toolResponse`
  */
 
+import { getDaemonBaseUrl, getDaemonConnection } from "./daemonConnection";
 import {
   createRealtimeVoiceSession,
   invokeRealtimeVoiceTool,
+  resolveVoiceApiBase,
   type RealtimeSessionRequest,
   type RealtimeSessionResponse,
 } from "./voice";
+
+/**
+ * Resolves a Gemini Live proxy WebSocket URL against the daemon origin and attaches
+ * the configured Jarvis API token as `?token=` (NEVER a raw Gemini `?key=` parameter).
+ */
+export function buildGeminiProxyWsUrl(
+  wsUrl: string,
+  options?: { baseUrl?: string; apiToken?: string | null }
+): string {
+  const trimmed = wsUrl.trim();
+  if (!trimmed) {
+    throw new Error("Missing Gemini Live WebSocket URL.");
+  }
+
+  let resolved: string;
+  if (/^wss?:\/\//i.test(trimmed)) {
+    resolved = trimmed;
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    resolved = trimmed.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+  } else {
+    const httpBase = (
+      options?.baseUrl?.trim() ||
+      getDaemonBaseUrl() ||
+      resolveVoiceApiBase()
+    ).replace(/\/+$/, "");
+    const wsBase = httpBase.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+    const cleanPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+    resolved = `${wsBase}${cleanPath}`;
+  }
+
+  const explicitToken = options?.apiToken;
+  let token: string;
+  if (explicitToken !== undefined) {
+    token = (explicitToken ?? "").trim();
+  } else {
+    token = getDaemonConnection().apiToken.trim();
+    if (!token) {
+      try {
+        token =
+          typeof window !== "undefined"
+            ? (window.localStorage?.getItem("jarvis_api_token")?.trim() ?? "")
+            : "";
+      } catch {
+        token = "";
+      }
+    }
+  }
+
+  if (!token) {
+    return resolved;
+  }
+
+  const hashIdx = resolved.indexOf("#");
+  const basePart = hashIdx >= 0 ? resolved.slice(0, hashIdx) : resolved;
+  const hashPart = hashIdx >= 0 ? resolved.slice(hashIdx) : "";
+  if (/[?&]token=/.test(basePart)) {
+    return resolved;
+  }
+  const sep = basePart.includes("?") ? "&" : "?";
+  return `${basePart}${sep}token=${encodeURIComponent(token)}${hashPart}`;
+}
 
 export type RealtimeVoiceState =
   | "connecting"
@@ -259,6 +322,7 @@ export class RealtimeVoiceClient {
   private activePlaybackNodes = new Set<AudioBufferSourceNode>();
   private nextPlaybackTime = 0;
   private consecutiveBargeInFrames = 0;
+  private geminiUserTranscriptBuf = "";
   private geminiAssistantTranscriptBuf = "";
 
   constructor(options: RealtimeVoiceClientOptions = {}) {
@@ -414,6 +478,7 @@ export class RealtimeVoiceClient {
     this.session = null;
     this.activeTools = 0;
     this.assistantTranscriptBuf = "";
+    this.geminiUserTranscriptBuf = "";
     this.geminiAssistantTranscriptBuf = "";
     this.emitZeroLevels();
     if (!wasDisconnected) {
@@ -736,10 +801,10 @@ export class RealtimeVoiceClient {
     if (!session.ws_url) {
       throw new Error("Missing Gemini Live WebSocket URL.");
     }
-    const authToken = session.api_key_ephemeral_token_or_ws_auth?.trim();
-    if (!authToken) {
-      throw new Error("Missing Gemini Live WebSocket auth token.");
-    }
+
+    const fullWsUrl = buildGeminiProxyWsUrl(session.ws_url, {
+      baseUrl: this.baseUrl,
+    });
 
     const stream = await this.acquireMicrophone();
     if (this.connectGen !== gen) {
@@ -749,9 +814,6 @@ export class RealtimeVoiceClient {
     this.localStream = stream;
     this.setupLocalWaveformMeter(stream);
     this.initGeminiPlaybackContext();
-
-    const separator = session.ws_url.includes("?") ? "&" : "?";
-    const fullWsUrl = `${session.ws_url}${separator}key=${encodeURIComponent(authToken)}`;
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -1078,11 +1140,29 @@ export class RealtimeVoiceClient {
       }
 
       const inputTx = serverContent.inputTranscription as Record<string, unknown> | undefined;
-      if (typeof inputTx?.text === "string" && inputTx.text.trim()) {
-        this.options.onTranscript?.("user", inputTx.text.trim(), Boolean(inputTx.finished));
+      if (inputTx) {
+        if (typeof inputTx.text === "string" && inputTx.text) {
+          this.geminiUserTranscriptBuf += inputTx.text;
+          const cleanUser = this.geminiUserTranscriptBuf.trim();
+          if (cleanUser) {
+            this.options.onTranscript?.("user", cleanUser, Boolean(inputTx.finished));
+          }
+          if (inputTx.finished) {
+            this.geminiUserTranscriptBuf = "";
+          }
+        } else if (inputTx.finished && this.geminiUserTranscriptBuf.trim()) {
+          this.options.onTranscript?.("user", this.geminiUserTranscriptBuf.trim(), true);
+          this.geminiUserTranscriptBuf = "";
+        }
       }
 
       const outputTx = serverContent.outputTranscription as Record<string, unknown> | undefined;
+      const modelTurn = serverContent.modelTurn as Record<string, unknown> | undefined;
+      if ((outputTx || modelTurn) && this.geminiUserTranscriptBuf.trim()) {
+        this.options.onTranscript?.("user", this.geminiUserTranscriptBuf.trim(), true);
+        this.geminiUserTranscriptBuf = "";
+      }
+
       if (typeof outputTx?.text === "string" && outputTx.text) {
         this.geminiAssistantTranscriptBuf += outputTx.text;
         this.options.onTranscript?.(
@@ -1095,7 +1175,6 @@ export class RealtimeVoiceClient {
         }
       }
 
-      const modelTurn = serverContent.modelTurn as Record<string, unknown> | undefined;
       const parts = Array.isArray(modelTurn?.parts) ? modelTurn.parts : [];
       for (const rawPart of parts) {
         if (!rawPart || typeof rawPart !== "object") continue;
@@ -1113,6 +1192,10 @@ export class RealtimeVoiceClient {
       }
 
       if (serverContent.turnComplete) {
+        if (this.geminiUserTranscriptBuf.trim()) {
+          this.options.onTranscript?.("user", this.geminiUserTranscriptBuf.trim(), true);
+          this.geminiUserTranscriptBuf = "";
+        }
         if (this.geminiAssistantTranscriptBuf.trim()) {
           this.options.onTranscript?.("assistant", this.geminiAssistantTranscriptBuf.trim(), true);
           this.geminiAssistantTranscriptBuf = "";

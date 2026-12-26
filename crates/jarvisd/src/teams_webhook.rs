@@ -242,13 +242,15 @@ async fn post_payload(webhook_url: &str, payload: &Value, use_legacy_card: bool)
                 chain.push(s.to_string());
                 source = s.source();
             }
-            anyhow!("failed to send Teams webhook request: {}", chain.join(": "))
+            let safe_chain = crate::redact::redact_str(&chain.join(": "));
+            anyhow!("failed to send Teams webhook request: {safe_chain}")
         })?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow!("Teams webhook returned {status}: {body}"));
+        let safe_body = crate::redact::redact_str(&body);
+        return Err(anyhow!("Teams webhook returned {status}: {safe_body}"));
     }
 
     Ok(json!({

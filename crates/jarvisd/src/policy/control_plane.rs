@@ -6,9 +6,56 @@ use jarvis_core::{ActionCategory, AutonomyTier, MissionBudget, MissionStatus, Ri
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+/// Canonicalizes known control-plane tool aliases to their authoritative policy gate name.
+pub fn canonicalize_control_plane_tool_name(tool_name: &str) -> &str {
+    match tool_name {
+        "jarvis_workforce_activate_specialist" => "jarvis_activate_specialist",
+        other => other,
+    }
+}
+
+/// Returns the target specialist ID when a specialist activation call omits an explicit
+/// `autonomy_tier_override` / `autonomy_tier`, allowing L4 callers (such as
+/// `execution/approvals.rs`) to look up the drafted `AgentDefinition` via `rt.get_agent(...)`
+/// and pass its resolved tier into `enrich_activate_specialist_args`.
+pub fn activate_specialist_lookup_id<'a>(tool_name: &str, args: &'a Value) -> Option<&'a str> {
+    if canonicalize_control_plane_tool_name(tool_name) != "jarvis_activate_specialist" {
+        return None;
+    }
+    let has_explicit_tier = opt_str(args, "autonomy_tier_override")
+        .or_else(|| opt_str(args, "autonomy_tier"))
+        .is_some();
+    if has_explicit_tier {
+        return None;
+    }
+    opt_str(args, "id").or_else(|| opt_str(args, "specialist_id"))
+}
+
+/// Returns `args` enriched with the drafted specialist's resolved `AutonomyTier` so
+/// `evaluate_control_plane_gate` enforces human approval when activating a drafted `Execute`
+/// specialist even if `autonomy_tier_override` was omitted.
+pub fn enrich_activate_specialist_args(
+    args: &Value,
+    resolved_id: &str,
+    resolved_tier: AutonomyTier,
+) -> Value {
+    let mut enriched = args.clone();
+    if resolved_tier == AutonomyTier::Execute {
+        if let Some(obj) = enriched.as_object_mut() {
+            obj.insert(
+                "autonomy_tier".to_string(),
+                Value::String("execute".to_string()),
+            );
+            obj.entry("id".to_string())
+                .or_insert_with(|| Value::String(resolved_id.to_string()));
+        }
+    }
+    enriched
+}
+
 /// Classification of a `jarvis_*` control-plane tool into `(ActionCategory, RiskLevel)`.
 pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, RiskLevel) {
-    match tool_name {
+    match canonicalize_control_plane_tool_name(tool_name) {
         // Pure read-only control-plane queries
         "jarvis_system_status"
         | "jarvis_list_threads"
@@ -65,6 +112,7 @@ pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, Risk
         "jarvis_manage_mcp"
         | "jarvis_manage_thread"
         | "jarvis_activate_specialist"
+        | "jarvis_upsert_automation"
         | "jarvis_mission_resume"
         | "jarvis_mission_create" => (ActionCategory::ControlPlaneMutate, RiskLevel::High),
 
@@ -343,12 +391,14 @@ pub(super) fn evaluate_control_plane_gate(
                 ))
             }
         }
-        "jarvis_activate_specialist" => {
+        "jarvis_activate_specialist" | "jarvis_workforce_activate_specialist" => {
             let tier_str = opt_str(args, "autonomy_tier_override")
                 .or_else(|| opt_str(args, "autonomy_tier"))
                 .unwrap_or("");
             if tier_str.eq_ignore_ascii_case("execute") {
-                let id = opt_str(args, "id").unwrap_or("<specialist>");
+                let id = opt_str(args, "id")
+                    .or_else(|| opt_str(args, "specialist_id"))
+                    .unwrap_or("<specialist>");
                 Some((
                     format!("Activate specialist `{id}` with autonomous `execute` tier"),
                     RiskLevel::High,
@@ -358,22 +408,175 @@ pub(super) fn evaluate_control_plane_gate(
                 None
             }
         }
+        "jarvis_upsert_automation" => {
+            let mut reasons = Vec::new();
+            if let Some(raw_pm) = opt_str(args, "permission_mode") {
+                if normalize_pm(raw_pm) == "allow-all" {
+                    reasons.push("permission mode `allow-all`".to_string());
+                }
+            }
+            if let Some(raw_tier) = opt_str(args, "autonomy_tier") {
+                if AutonomyTier::from_db(raw_tier) == AutonomyTier::Execute {
+                    reasons.push("elevated autonomy tier `execute`".to_string());
+                }
+            }
+            let is_draft = opt_bool(args, "draft").unwrap_or(false);
+            let is_archived = opt_bool(args, "archived").unwrap_or(false);
+            let enabled = opt_bool(args, "enabled").unwrap_or(true) && !is_archived && !is_draft;
+            if enabled {
+                if let Some(triggers_val) = args.get("triggers").filter(|v| !v.is_null()) {
+                    match triggers_val.as_array() {
+                        Some(arr) => {
+                            let mut bg_types: Vec<String> = Vec::new();
+                            let mut malformed = false;
+                            for item in arr {
+                                match item
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(t) if t.eq_ignore_ascii_case("manual") => {}
+                                    Some(t) => {
+                                        let norm = t.to_ascii_lowercase();
+                                        if !bg_types.contains(&norm) {
+                                            bg_types.push(norm);
+                                        }
+                                    }
+                                    None => {
+                                        malformed = true;
+                                    }
+                                }
+                            }
+                            if malformed {
+                                reasons.push("malformed triggers payload".to_string());
+                            } else if !bg_types.is_empty() {
+                                reasons.push(format!(
+                                    "enabled background trigger(s) [{}]",
+                                    bg_types.join(", ")
+                                ));
+                            }
+                        }
+                        None => {
+                            reasons.push("malformed triggers payload".to_string());
+                        }
+                    }
+                }
+            }
+            if !is_draft {
+                if let Some(mcps) = opt_string_vec(args, "mcp_servers") {
+                    if !mcps.is_empty() {
+                        reasons.push(format!("attach MCP server(s) [{}]", mcps.join(", ")));
+                    }
+                }
+            }
+            if reasons.is_empty() {
+                None
+            } else {
+                let label = opt_str(args, "id")
+                    .or_else(|| opt_str(args, "name"))
+                    .unwrap_or("<automation>");
+                Some((
+                    format!(
+                        "Upsert automation `{label}` with elevated settings: {}",
+                        reasons.join("; ")
+                    ),
+                    RiskLevel::High,
+                    ActionCategory::ControlPlaneMutate,
+                ))
+            }
+        }
         // Phase 2 Anti-Self-Escalation: block agents from silently creating a Mission with a
         // budget exceeding `guardrails.default_mission_budget` or elevating autonomy to `execute`.
         "jarvis_mission_create" => {
             let mut reasons = Vec::new();
             if ctx.budgets_enabled {
-                if let Some(budget_val) = args.get("budget") {
-                    if let Ok(req_budget) =
-                        serde_json::from_value::<MissionBudget>(budget_val.clone())
+                let explicit_budget_val = args.get("budget").filter(|v| !v.is_null());
+                let profile_val = args.get("budget_profile").filter(|v| !v.is_null());
+
+                if let Some(budget_val) = explicit_budget_val {
+                    match serde_json::from_value::<MissionBudget>(budget_val.clone()) {
+                        Ok(mut req_budget) => {
+                            let mut profile_valid = true;
+                            if let Some(p_val) = profile_val {
+                                match p_val
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(profile) => match MissionBudget::preset(profile) {
+                                        Some(preset) => {
+                                            req_budget = preset.merge_overrides(&req_budget);
+                                        }
+                                        None => {
+                                            profile_valid = false;
+                                            reasons.push(format!(
+                                                "malformed budget payload (unknown budget_profile `{profile}`)"
+                                            ));
+                                        }
+                                    },
+                                    None => {
+                                        profile_valid = false;
+                                        reasons.push("malformed budget payload".to_string());
+                                    }
+                                }
+                            } else if let Some(ref profile) = req_budget.profile {
+                                match MissionBudget::preset(profile) {
+                                    Some(preset) => {
+                                        req_budget = preset.merge_overrides(&req_budget);
+                                    }
+                                    None => {
+                                        profile_valid = false;
+                                        reasons.push(format!(
+                                            "malformed budget payload (unknown budget profile `{profile}`)"
+                                        ));
+                                    }
+                                }
+                            }
+                            if profile_valid {
+                                let exceeded = budget_exceeds_baseline(
+                                    &req_budget,
+                                    &ctx.default_mission_budget,
+                                );
+                                if !exceeded.is_empty() {
+                                    reasons.push(format!(
+                                        "requested budget exceeds default limits ({})",
+                                        exceeded.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            reasons.push("malformed budget payload".to_string());
+                        }
+                    }
+                } else if let Some(p_val) = profile_val {
+                    match p_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
-                        let exceeded =
-                            budget_exceeds_baseline(&req_budget, &ctx.default_mission_budget);
-                        if !exceeded.is_empty() {
-                            reasons.push(format!(
-                                "requested budget exceeds default limits ({})",
-                                exceeded.join(", ")
-                            ));
+                        Some(profile) => match MissionBudget::preset(profile) {
+                            Some(preset) => {
+                                let exceeded = budget_exceeds_baseline(
+                                    &preset,
+                                    &ctx.default_mission_budget,
+                                );
+                                if !exceeded.is_empty() {
+                                    reasons.push(format!(
+                                        "requested budget profile `{profile}` exceeds default limits ({})",
+                                        exceeded.join(", ")
+                                    ));
+                                }
+                            }
+                            None => {
+                                reasons.push(format!(
+                                    "malformed budget payload (unknown budget_profile `{profile}`)"
+                                ));
+                            }
+                        },
+                        None => {
+                            reasons.push("malformed budget payload".to_string());
                         }
                     }
                 }

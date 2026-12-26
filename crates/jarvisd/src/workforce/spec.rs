@@ -84,6 +84,7 @@ pub struct EffectiveCapabilitySpec {
 }
 
 impl EffectiveCapabilitySpec {
+    #[cfg(test)]
     pub fn is_orchestrator(&self) -> bool {
         matches!(self.origin, WorkerOrigin::Orchestrator)
     }

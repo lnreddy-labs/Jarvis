@@ -13,23 +13,146 @@ use jarvis_core::{
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
-type StreamMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<HarnessEvent>>>>;
+type RequestStreamMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<HarnessEvent>>>>;
+type SessionStreamMap =
+    Arc<Mutex<HashMap<String, (String, mpsc::UnboundedSender<HarnessEvent>)>>>;
+type TurnWatchdogMap = Arc<Mutex<HashMap<String, TurnWatchdogState>>>;
+
+#[derive(Clone)]
+pub(crate) struct TurnWatchdogState {
+    pub(crate) last_activity_ms: Arc<AtomicU64>,
+    pub(crate) open_human_gates: Arc<AtomicUsize>,
+}
+
+impl TurnWatchdogState {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            open_human_gates: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn touch(&self) {
+        self.last_activity_ms
+            .store(now_epoch_ms(), Ordering::Release);
+    }
+
+    pub(crate) fn open_gate(&self) {
+        self.touch();
+        self.open_human_gates.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn close_gate(&self) {
+        self.touch();
+        let mut cur = self.open_human_gates.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match self.open_human_gates.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn remove_session_stream_if_rpc(
+    session_streams: &SessionStreamMap,
+    session_id: &str,
+    rpc_id: &str,
+) {
+    let mut guard = session_streams.lock().await;
+    if guard
+        .get(session_id)
+        .is_some_and(|(owner_rpc_id, _)| owner_rpc_id == rpc_id)
+    {
+        guard.remove(session_id);
+    }
+}
+
+async fn cleanup_turn_watchdog_state(
+    turn_watchdogs: &TurnWatchdogMap,
+    open_gate_requests: &TurnWatchdogMap,
+    rpc_id: &str,
+) {
+    let removed = turn_watchdogs.lock().await.remove(rpc_id);
+    if let Some(wd) = removed {
+        let mut gates = open_gate_requests.lock().await;
+        gates.retain(|_, v| !Arc::ptr_eq(&v.open_human_gates, &wd.open_human_gates));
+    }
+}
+
+pub(crate) enum IdleWatchdogOutcome<T> {
+    Completed(T),
+    ChannelClosed,
+    TimedOut,
+}
+
+/// Races a turn RPC response channel against an approval/clarification-aware idle watchdog.
+/// While `watchdog.open_human_gates > 0`, `last_activity_ms` is refreshed so human waits never
+/// trigger an idle timeout.
+pub(crate) async fn wait_for_rpc_with_idle_watchdog<T>(
+    mut rx: oneshot::Receiver<T>,
+    watchdog: &TurnWatchdogState,
+    idle_timeout: Duration,
+    check_interval: Duration,
+) -> IdleWatchdogOutcome<T> {
+    let idle_ms = idle_timeout.as_millis().max(1) as u64;
+    let tick_dur = check_interval.max(Duration::from_millis(10));
+    let mut ticker = tokio::time::interval(tick_dur);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            res = &mut rx => {
+                return match res {
+                    Ok(val) => IdleWatchdogOutcome::Completed(val),
+                    Err(_) => IdleWatchdogOutcome::ChannelClosed,
+                };
+            }
+            _ = ticker.tick() => {
+                let now = now_epoch_ms();
+                if watchdog.open_human_gates.load(Ordering::Acquire) > 0 {
+                    watchdog.last_activity_ms.store(now, Ordering::Release);
+                    continue;
+                }
+                let last = watchdog.last_activity_ms.load(Ordering::Acquire);
+                if now.saturating_sub(last) >= idle_ms {
+                    return IdleWatchdogOutcome::TimedOut;
+                }
+            }
+        }
+    }
+}
 
 struct HarnessWorker {
     _child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingMap,
-    request_streams: StreamMap,
-    session_streams: StreamMap,
+    request_streams: RequestStreamMap,
+    session_streams: SessionStreamMap,
+    turn_watchdogs: TurnWatchdogMap,
+    open_gate_requests: TurnWatchdogMap,
     alive: Arc<AtomicBool>,
     stderr_tail: Arc<StdMutex<VecDeque<String>>>,
 }
@@ -40,11 +163,17 @@ impl HarnessWorker {
     }
 
     fn stderr_summary(&self) -> String {
-        self.stderr_tail
+        let raw = self
+            .stderr_tail
             .lock()
             .ok()
             .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join(" | "))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if raw.is_empty() {
+            raw
+        } else {
+            crate::redact::redact_str(&raw)
+        }
     }
 }
 
@@ -55,8 +184,10 @@ struct CancelSessionTurnGuard {
     armed: bool,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingMap,
-    request_streams: StreamMap,
-    session_streams: StreamMap,
+    request_streams: RequestStreamMap,
+    session_streams: SessionStreamMap,
+    turn_watchdogs: TurnWatchdogMap,
+    open_gate_requests: TurnWatchdogMap,
     alive: Arc<AtomicBool>,
 }
 
@@ -68,21 +199,30 @@ impl CancelSessionTurnGuard {
 
 impl Drop for CancelSessionTurnGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
         let rpc_id = self.rpc_id.clone();
         let session_id = self.session_id.clone();
-        let armed = self.armed;
         let stdin = Arc::clone(&self.stdin);
         let pending = Arc::clone(&self.pending);
         let request_streams = Arc::clone(&self.request_streams);
         let session_streams = Arc::clone(&self.session_streams);
+        let turn_watchdogs = Arc::clone(&self.turn_watchdogs);
+        let open_gate_requests = Arc::clone(&self.open_gate_requests);
         let alive = Arc::clone(&self.alive);
 
-        tokio::spawn(async move {
+        handle.spawn(async move {
             pending.lock().await.remove(&rpc_id);
             request_streams.lock().await.remove(&rpc_id);
-            session_streams.lock().await.remove(&session_id);
+            remove_session_stream_if_rpc(&session_streams, &session_id, &rpc_id).await;
+            cleanup_turn_watchdog_state(&turn_watchdogs, &open_gate_requests, &rpc_id).await;
 
-            if !armed || !alive.load(Ordering::Acquire) {
+            if !alive.load(Ordering::Acquire) {
                 return;
             }
 
@@ -271,13 +411,15 @@ impl CopilotSdkHarness {
             .ok_or_else(|| anyhow!("failed to open Copilot harness stderr"))?;
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let request_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-        let session_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let request_streams: RequestStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let session_streams: SessionStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let turn_watchdogs: TurnWatchdogMap = Arc::new(Mutex::new(HashMap::new()));
+        let open_gate_requests: TurnWatchdogMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let stderr_tail: Arc<StdMutex<VecDeque<String>>> =
             Arc::new(StdMutex::new(VecDeque::with_capacity(32)));
 
-        // Capture sidecar stderr for diagnostics
+        // Capture sidecar stderr for diagnostics (redacted before logging or buffering)
         {
             let stderr_tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
@@ -287,16 +429,17 @@ impl CopilotSdkHarness {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    let redacted = crate::redact::redact_str(trimmed);
                     tracing::debug!(
                         target: "copilot_harness",
-                        stderr = %trimmed,
+                        stderr = %redacted,
                         "Copilot harness stderr"
                     );
                     if let Ok(mut buf) = stderr_tail.lock() {
                         if buf.len() >= 30 {
                             buf.pop_front();
                         }
-                        buf.push_back(trimmed.to_string());
+                        buf.push_back(redacted);
                     }
                 }
             });
@@ -307,6 +450,8 @@ impl CopilotSdkHarness {
             let pending = Arc::clone(&pending);
             let request_streams = Arc::clone(&request_streams);
             let session_streams = Arc::clone(&session_streams);
+            let turn_watchdogs = Arc::clone(&turn_watchdogs);
+            let open_gate_requests = Arc::clone(&open_gate_requests);
             let alive = Arc::clone(&alive);
             let stderr_tail = Arc::clone(&stderr_tail);
 
@@ -320,9 +465,10 @@ impl CopilotSdkHarness {
                     let frame: Value = match serde_json::from_str(trimmed) {
                         Ok(v) => v,
                         Err(err) => {
+                            let redacted = crate::redact::redact_str(trimmed);
                             tracing::warn!(
                                 error = %err,
-                                line = %trimmed,
+                                line = %redacted,
                                 "Ignoring non-JSON line from Copilot harness stdout"
                             );
                             continue;
@@ -343,23 +489,45 @@ impl CopilotSdkHarness {
                             let req_id = params.get("request_id").and_then(|v| v.as_str());
                             let sess_id = params.get("session_id").and_then(|v| v.as_str());
 
-                            let sender = if let Some(rid) = req_id {
-                                request_streams.lock().await.get(rid).cloned()
-                            } else {
-                                None
-                            };
-                            let sender = match sender {
-                                Some(s) => Some(s),
-                                None => {
-                                    if let Some(sid) = sess_id {
-                                        session_streams.lock().await.get(sid).cloned()
-                                    } else {
-                                        None
+                            let mut resolved: Option<(String, mpsc::UnboundedSender<HarnessEvent>)> =
+                                if let Some(rid) = req_id {
+                                    request_streams
+                                        .lock()
+                                        .await
+                                        .get(rid)
+                                        .cloned()
+                                        .map(|tx| (rid.to_string(), tx))
+                                } else {
+                                    None
+                                };
+                            if resolved.is_none() {
+                                if let Some(sid) = sess_id {
+                                    resolved = session_streams.lock().await.get(sid).cloned();
+                                }
+                            }
+
+                            if let Some((owner_rpc_id, tx)) = resolved {
+                                if let Some(wd) =
+                                    turn_watchdogs.lock().await.get(&owner_rpc_id).cloned()
+                                {
+                                    wd.touch();
+                                    let gate_id: Option<&str> = match &event {
+                                        HarnessEvent::PermissionRequest { approval_id, .. } => {
+                                            Some(approval_id.as_str())
+                                        }
+                                        HarnessEvent::UserInputRequest {
+                                            clarification_id, ..
+                                        } => Some(clarification_id.as_str()),
+                                        _ => None,
+                                    };
+                                    if let Some(gid) = gate_id {
+                                        let mut gates = open_gate_requests.lock().await;
+                                        if !gates.contains_key(gid) {
+                                            wd.open_gate();
+                                            gates.insert(gid.to_string(), wd);
+                                        }
                                     }
                                 }
-                            };
-
-                            if let Some(tx) = sender {
                                 let _ = tx.send(event);
                             }
                         }
@@ -372,10 +540,19 @@ impl CopilotSdkHarness {
                     .lock()
                     .ok()
                     .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join(" | "))
+                    .map(|raw| {
+                        if raw.is_empty() {
+                            raw
+                        } else {
+                            crate::redact::redact_str(&raw)
+                        }
+                    })
                     .unwrap_or_default();
 
                 request_streams.lock().await.clear();
                 session_streams.lock().await.clear();
+                turn_watchdogs.lock().await.clear();
+                open_gate_requests.lock().await.clear();
 
                 let mut pending_guard = pending.lock().await;
                 for (_, tx) in pending_guard.drain() {
@@ -395,6 +572,8 @@ impl CopilotSdkHarness {
             pending,
             request_streams,
             session_streams,
+            turn_watchdogs,
+            open_gate_requests,
             alive,
             stderr_tail,
         });
@@ -466,7 +645,8 @@ impl CopilotSdkHarness {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| err.to_string());
-            return Err(anyhow!("Copilot harness `{method}` error: {msg}"));
+            let redacted = crate::redact::redact_str(&msg);
+            return Err(anyhow!("Copilot harness `{method}` error: {redacted}"));
         }
 
         frame
@@ -898,6 +1078,7 @@ impl AgentHarness for CopilotSdkHarness {
         let worker = self.get_or_spawn_worker().await?;
         let rpc_id = Uuid::new_v4().to_string();
         let timeout_ms = req.timeout_ms.unwrap_or(300_000);
+        let idle_timeout_ms = req.idle_timeout_ms.unwrap_or(timeout_ms);
 
         let mut params = json!({
             "session_id": req.session_id,
@@ -909,6 +1090,9 @@ impl AgentHarness for CopilotSdkHarness {
             "agent_mode": req.agent_mode,
             "timeout_ms": timeout_ms,
         });
+        if let Some(idle_ms) = req.idle_timeout_ms {
+            params["idle_timeout_ms"] = json!(idle_ms);
+        }
 
         if !req.attachments.is_empty() {
             params["attachments"] = serde_json::to_value(&req.attachments)?;
@@ -919,6 +1103,13 @@ impl AgentHarness for CopilotSdkHarness {
             .filter(|s| !s.trim().is_empty())
         {
             params["system_instruction"] = json!(sys);
+        }
+        if let Some(tc) = req
+            .turn_context
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            params["turn_context"] = json!(tc);
         }
         if let Some(wd) = req
             .working_directory
@@ -966,6 +1157,7 @@ impl AgentHarness for CopilotSdkHarness {
         let mut line = serde_json::to_string(&request)?;
         line.push('\n');
 
+        let watchdog = TurnWatchdogState::new();
         let (tx, rx) = oneshot::channel();
         worker.pending.lock().await.insert(rpc_id.clone(), tx);
         worker
@@ -977,7 +1169,12 @@ impl AgentHarness for CopilotSdkHarness {
             .session_streams
             .lock()
             .await
-            .insert(req.session_id.clone(), event_tx);
+            .insert(req.session_id.clone(), (rpc_id.clone(), event_tx));
+        worker
+            .turn_watchdogs
+            .lock()
+            .await
+            .insert(rpc_id.clone(), watchdog.clone());
 
         let mut cancel_guard = CancelSessionTurnGuard {
             rpc_id: rpc_id.clone(),
@@ -987,6 +1184,8 @@ impl AgentHarness for CopilotSdkHarness {
             pending: Arc::clone(&worker.pending),
             request_streams: Arc::clone(&worker.request_streams),
             session_streams: Arc::clone(&worker.session_streams),
+            turn_watchdogs: Arc::clone(&worker.turn_watchdogs),
+            open_gate_requests: Arc::clone(&worker.open_gate_requests),
             alive: Arc::clone(&worker.alive),
         };
 
@@ -994,6 +1193,16 @@ impl AgentHarness for CopilotSdkHarness {
             let mut stdin_guard = worker.stdin.lock().await;
             if let Err(err) = stdin_guard.write_all(line.as_bytes()).await {
                 cancel_guard.disarm();
+                worker.pending.lock().await.remove(&rpc_id);
+                worker.request_streams.lock().await.remove(&rpc_id);
+                remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
+                    .await;
+                cleanup_turn_watchdog_state(
+                    &worker.turn_watchdogs,
+                    &worker.open_gate_requests,
+                    &rpc_id,
+                )
+                .await;
                 worker.alive.store(false, Ordering::Release);
                 let tail = worker.stderr_summary();
                 return Err(anyhow!(
@@ -1007,29 +1216,71 @@ impl AgentHarness for CopilotSdkHarness {
             }
             if let Err(err) = stdin_guard.flush().await {
                 cancel_guard.disarm();
+                worker.pending.lock().await.remove(&rpc_id);
+                worker.request_streams.lock().await.remove(&rpc_id);
+                remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
+                    .await;
+                cleanup_turn_watchdog_state(
+                    &worker.turn_watchdogs,
+                    &worker.open_gate_requests,
+                    &rpc_id,
+                )
+                .await;
                 worker.alive.store(false, Ordering::Release);
                 return Err(anyhow!("failed flushing Copilot harness stdin: {err}"));
             }
         }
 
-        let rust_timeout = Duration::from_millis(timeout_ms.saturating_add(30_000));
-        let parsed = match tokio::time::timeout(rust_timeout, rx).await {
-            Ok(Ok(Ok(frame))) => {
+        // Rust-side approval-aware idle timeout gives the sidecar first shot (+30s cushion)
+        // to abort cleanly while pausing completely whenever a human approval/clarification is open.
+        let rust_idle_timeout = Duration::from_millis(idle_timeout_ms.saturating_add(30_000));
+        let check_interval =
+            Duration::from_millis((rust_idle_timeout.as_millis() as u64 / 4).clamp(10, 1_000));
+        let parsed = match wait_for_rpc_with_idle_watchdog(
+            rx,
+            &watchdog,
+            rust_idle_timeout,
+            check_interval,
+        )
+        .await
+        {
+            IdleWatchdogOutcome::Completed(Ok(frame)) => {
                 cancel_guard.disarm();
                 worker.request_streams.lock().await.remove(&rpc_id);
-                worker.session_streams.lock().await.remove(&req.session_id);
+                remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
+                    .await;
+                cleanup_turn_watchdog_state(
+                    &worker.turn_watchdogs,
+                    &worker.open_gate_requests,
+                    &rpc_id,
+                )
+                .await;
                 frame
             }
-            Ok(Ok(Err(err))) => {
+            IdleWatchdogOutcome::Completed(Err(err)) => {
                 cancel_guard.disarm();
                 worker.request_streams.lock().await.remove(&rpc_id);
-                worker.session_streams.lock().await.remove(&req.session_id);
+                remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
+                    .await;
+                cleanup_turn_watchdog_state(
+                    &worker.turn_watchdogs,
+                    &worker.open_gate_requests,
+                    &rpc_id,
+                )
+                .await;
                 return Err(err);
             }
-            Ok(Err(_)) => {
+            IdleWatchdogOutcome::ChannelClosed => {
                 cancel_guard.disarm();
                 worker.request_streams.lock().await.remove(&rpc_id);
-                worker.session_streams.lock().await.remove(&req.session_id);
+                remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
+                    .await;
+                cleanup_turn_watchdog_state(
+                    &worker.turn_watchdogs,
+                    &worker.open_gate_requests,
+                    &rpc_id,
+                )
+                .await;
                 let tail = worker.stderr_summary();
                 return Err(anyhow!(
                     "Copilot harness closed before completing session turn{}",
@@ -1040,13 +1291,20 @@ impl AgentHarness for CopilotSdkHarness {
                     }
                 ));
             }
-            Err(_) => {
+            IdleWatchdogOutcome::TimedOut => {
                 // Leave cancel_guard armed so Drop sends session.cancel
                 worker.request_streams.lock().await.remove(&rpc_id);
-                worker.session_streams.lock().await.remove(&req.session_id);
+                remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
+                    .await;
+                cleanup_turn_watchdog_state(
+                    &worker.turn_watchdogs,
+                    &worker.open_gate_requests,
+                    &rpc_id,
+                )
+                .await;
                 return Err(anyhow!(
-                    "Copilot harness session timed out after {}s waiting for `{model}`",
-                    rust_timeout.as_secs()
+                    "Copilot harness session timed out after {}s of inactivity waiting for `{model}`",
+                    rust_idle_timeout.as_secs()
                 ));
             }
         };
@@ -1057,7 +1315,8 @@ impl AgentHarness for CopilotSdkHarness {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| err.to_string());
-            return Err(anyhow!("Copilot harness error: {msg}"));
+            let redacted = crate::redact::redact_str(&msg);
+            return Err(anyhow!("Copilot harness error: {redacted}"));
         }
 
         let result = parsed
@@ -1117,14 +1376,18 @@ impl AgentHarness for CopilotSdkHarness {
         if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
             params["note"] = json!(n);
         }
-        let _ = self
+        let rpc_res = self
             .call_rpc(
                 &worker,
                 "permission.respond",
                 params,
                 Duration::from_secs(15),
             )
-            .await?;
+            .await;
+        if let Some(wd) = worker.open_gate_requests.lock().await.remove(approval_id) {
+            wd.close_gate();
+        }
+        rpc_res?;
         Ok(())
     }
 
@@ -1175,14 +1438,23 @@ impl AgentHarness for CopilotSdkHarness {
             "was_freeform": was_freeform,
             "dismissed": dismissed,
         });
-        let _ = self
+        let rpc_res = self
             .call_rpc(
                 &worker,
                 "user_input.respond",
                 params,
                 Duration::from_secs(15),
             )
-            .await?;
+            .await;
+        if let Some(wd) = worker
+            .open_gate_requests
+            .lock()
+            .await
+            .remove(clarification_id)
+        {
+            wd.close_gate();
+        }
+        rpc_res?;
         Ok(())
     }
 
@@ -1580,5 +1852,155 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn session_streams_cleanup_and_cancel_guard_never_evict_newer_rpc_id() {
+        let session_streams: SessionStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+
+        // Older RPC registers, then newer RPC replaces session_streams entry
+        session_streams
+            .lock()
+            .await
+            .insert("sess-1".to_string(), ("rpc-old".to_string(), tx1));
+        session_streams
+            .lock()
+            .await
+            .insert("sess-1".to_string(), ("rpc-new".to_string(), tx2));
+
+        // Cleanup for rpc-old MUST NOT evict rpc-new
+        remove_session_stream_if_rpc(&session_streams, "sess-1", "rpc-old").await;
+        {
+            let guard = session_streams.lock().await;
+            let (owner, tx) = guard.get("sess-1").expect("rpc-new stream must remain");
+            assert_eq!(owner, "rpc-new");
+            let _ = tx.send(HarnessEvent::Delta {
+                delta: "still-routed".to_string(),
+                subagent_id: None,
+            });
+        }
+        let ev = rx2.recv().await.expect("delta delivered to rpc-new");
+        assert!(matches!(ev, HarnessEvent::Delta { delta, .. } if delta == "still-routed"));
+
+        // Armed CancelSessionTurnGuard drop for rpc-old MUST NOT evict rpc-new either
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn dummy child");
+        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin")));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let request_streams: RequestStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let turn_watchdogs: TurnWatchdogMap = Arc::new(Mutex::new(HashMap::new()));
+        let open_gate_requests: TurnWatchdogMap = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(false));
+
+        {
+            let _guard = CancelSessionTurnGuard {
+                rpc_id: "rpc-old".to_string(),
+                session_id: "sess-1".to_string(),
+                armed: true,
+                stdin: Arc::clone(&stdin),
+                pending: Arc::clone(&pending),
+                request_streams: Arc::clone(&request_streams),
+                session_streams: Arc::clone(&session_streams),
+                turn_watchdogs: Arc::clone(&turn_watchdogs),
+                open_gate_requests: Arc::clone(&open_gate_requests),
+                alive: Arc::clone(&alive),
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            session_streams
+                .lock()
+                .await
+                .get("sess-1")
+                .map(|(id, _)| id.as_str()),
+            Some("rpc-new"),
+            "armed CancelSessionTurnGuard for rpc-old must not remove rpc-new"
+        );
+
+        // Disarmed guard returns immediately even outside a Tokio runtime (no panic!)
+        let disarmed_res = std::thread::spawn(move || {
+            let mut g = CancelSessionTurnGuard {
+                rpc_id: "rpc-new".to_string(),
+                session_id: "sess-1".to_string(),
+                armed: true,
+                stdin,
+                pending,
+                request_streams,
+                session_streams: Arc::clone(&session_streams),
+                turn_watchdogs,
+                open_gate_requests,
+                alive,
+            };
+            g.disarm();
+            drop(g);
+        })
+        .join();
+        assert!(disarmed_res.is_ok(), "dropping CancelSessionTurnGuard outside Tokio runtime must not panic");
+        let _ = child.kill().await;
+    }
+
+    #[tokio::test]
+    async fn idle_watchdog_pauses_during_open_human_gates_and_times_out_on_stall() {
+        // 1. Open human gate survives past idle_timeout and completes cleanly once resolved
+        let wd = TurnWatchdogState::new();
+        wd.open_gate();
+        let (tx, rx) = oneshot::channel::<&'static str>();
+        let wd_clone = wd.clone();
+        let waiter = tokio::spawn(async move {
+            wait_for_rpc_with_idle_watchdog(
+                rx,
+                &wd_clone,
+                Duration::from_millis(120),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        // Hold gate open for 260ms (> 2x idle timeout)
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(
+            !waiter.is_finished(),
+            "watchdog MUST NOT time out while a human gate is open"
+        );
+        wd.close_gate();
+        let _ = tx.send("approved-and-done");
+        let outcome = waiter.await.expect("join");
+        assert!(matches!(outcome, IdleWatchdogOutcome::Completed("approved-and-done")));
+
+        // 2. Non-approval stall times out cleanly
+        let stalled_wd = TurnWatchdogState::new();
+        let (_tx2, rx2) = oneshot::channel::<&'static str>();
+        let stalled = wait_for_rpc_with_idle_watchdog(
+            rx2,
+            &stalled_wd,
+            Duration::from_millis(100),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(
+            matches!(stalled, IdleWatchdogOutcome::TimedOut),
+            "idle stall with 0 open human gates must time out"
+        );
+    }
+
+    #[test]
+    fn sidecar_stderr_tail_and_errors_are_scrubbed_by_redact_str() {
+        crate::redact::set_runtime_secrets(vec!["super-secret-runtime-val-9999".to_string()]);
+        let raw_line = "sidecar crashed auth=Bearer sk-proj-abcdef1234567890abcdef token=ghp_1234567890abcdefghijklmnopqrstuv1234 custom=super-secret-runtime-val-9999";
+        let scrubbed = crate::redact::redact_str(raw_line);
+        assert!(!scrubbed.contains("sk-proj-abcdef1234567890abcdef"));
+        assert!(!scrubbed.contains("ghp_1234567890abcdefghijklmnopqrstuv1234"));
+        assert!(!scrubbed.contains("super-secret-runtime-val-9999"));
+        assert!(scrubbed.contains("sidecar crashed"));
+        crate::redact::set_runtime_secrets(Vec::new());
     }
 }

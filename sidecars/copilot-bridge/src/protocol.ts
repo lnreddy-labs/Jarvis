@@ -114,6 +114,7 @@ export interface SessionSendParams {
   prompt?: string;
   attachments?: unknown[];
   system_instruction?: string;
+  turn_context?: string | null;
   working_directory?: string;
   additional_directories?: string[];
   permission_mode?: string;
@@ -124,6 +125,7 @@ export interface SessionSendParams {
   selected_agent?: string | null;
   provider?: IncomingByokProvider | null;
   timeout_ms?: number;
+  idle_timeout_ms?: number;
 }
 
 export interface SessionConfigureParams {
@@ -203,6 +205,7 @@ export interface TurnContext {
   sessionId: string;
   threadId?: string;
   runId?: string;
+  lastActivityAt: number;
 }
 
 export interface ManagedSessionState {
@@ -219,6 +222,7 @@ export interface ManagedSession {
   model: string;
   workingDirectory: string | undefined;
   additionalDirectoriesHash: string;
+  systemInstructionHash: string;
   mcpHash: string;
   toolsHash: string;
   customAgentsHash: string;
@@ -254,6 +258,7 @@ export interface PendingMaps {
 
 export const activeRequests = new Map<string, ActiveRequestHandle>();
 export const activeSessions = new Map<string, ManagedSession>();
+export const sessionInitPromises = new Map<string, Promise<ManagedSession>>();
 export const pendingPermissions = new Map<string, PendingPermissionEntry>();
 export const pendingUserInputs = new Map<string, PendingUserInputEntry>();
 export const pendingToolInvocations = new Map<string, PendingToolInvocationEntry>();
@@ -333,6 +338,27 @@ export function normalizeAgentMode(mode?: string): SessionAgentMode {
     default:
       return "interactive";
   }
+}
+
+export function hasPendingHumanGateForRequest(
+  requestId: string,
+  maps: Pick<PendingMaps, "pendingPermissions" | "pendingUserInputs"> = {
+    pendingPermissions,
+    pendingUserInputs,
+  }
+): boolean {
+  if (!requestId) return false;
+  for (const entry of maps.pendingPermissions.values()) {
+    if (entry.requestId === requestId) {
+      return true;
+    }
+  }
+  for (const entry of maps.pendingUserInputs.values()) {
+    if (entry.requestId === requestId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function cancelPendingForTarget(

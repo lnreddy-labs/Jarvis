@@ -117,15 +117,17 @@ impl EventPublisher for EventBus {
             event.payload = crate::redact::redact_json(&event.payload);
         }
 
-        self.db.insert_event(&event)?;
+        let seq = self.db.insert_event_with_hook(&mut event, |committed| {
+            let _ = self.durable_tx.send(committed.clone());
+        })?;
         info!(
             event_id = %event.id,
+            seq,
             topic = %event.topic,
             correlation_id = %event.correlation.correlation_id,
             hop = event.correlation.hop_count,
             "Published bus event"
         );
-        let _ = self.durable_tx.send(event);
         Ok(())
     }
 }
@@ -133,6 +135,7 @@ impl EventPublisher for EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration as ChronoDuration, Utc};
     use jarvis_core::{CorrelationContext, EventKind};
     use serde_json::json;
     use std::fs;
@@ -177,6 +180,7 @@ mod tests {
         let evt = durable_rx.try_recv().expect("durable event must not be evicted");
         assert_eq!(evt.kind, EventKind::ApprovalRequested);
         assert_eq!(evt.topic, "approval.requested");
+        assert_eq!(evt.seq, Some(1));
 
         // Ephemeral subscriber reports lag cleanly as expected for a ring overflow
         assert!(matches!(
@@ -219,8 +223,193 @@ mod tests {
             json!({ "chunk": "hi" }),
         ));
 
-        assert_eq!(durable_rx.try_recv().unwrap().topic, "mission.updated");
+        let durable_ev = durable_rx.try_recv().unwrap();
+        assert_eq!(durable_ev.topic, "mission.updated");
+        assert_eq!(durable_ev.seq, Some(1));
         assert_eq!(ephemeral_rx.try_recv().unwrap().topic, "message.delta");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_publish_broadcast_order_matches_sqlite_seq_strictly() {
+        let dir = std::env::temp_dir().join(format!("jarvis-bus-concurrent-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 4));
+
+        let mut rx = bus.subscribe_durable();
+
+        let mut handles = Vec::new();
+        for task_id in 0..8usize {
+            let b = Arc::clone(&bus);
+            handles.push(tokio::spawn(async move {
+                for i in 0..100usize {
+                    b.publish(BusEvent::new(
+                        format!("concurrent.t{task_id}.e{i}"),
+                        EventKind::CustomTopic,
+                        None,
+                        None,
+                        None,
+                        CorrelationContext::root(),
+                        json!({ "task": task_id, "idx": i }),
+                    ))
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let mut received = Vec::with_capacity(800);
+        for expected_seq in 1..=800i64 {
+            let ev = rx.try_recv().expect("must receive all 800 durable events without lag");
+            assert_eq!(
+                ev.seq,
+                Some(expected_seq),
+                "broadcast delivery order must match strictly increasing SQLite seq"
+            );
+            received.push((expected_seq, ev.id));
+        }
+
+        let persisted = db.list_events_after_seq(0, 1000).unwrap();
+        assert_eq!(persisted.len(), 800);
+        assert_eq!(db.latest_event_seq().unwrap(), 800);
+        for (idx, ev) in persisted.iter().enumerate() {
+            let expected_seq = (idx as i64) + 1;
+            assert_eq!(ev.seq, Some(expected_seq));
+            assert_eq!(ev.id, received[idx].1);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_overflow_forward_cursor_catches_up_all_2100_events_with_zero_drops_or_dups() {
+        let dir = std::env::temp_dir().join(format!("jarvis-bus-overflow-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = EventBus::new(Arc::clone(&db), 4);
+
+        // Subscribe BEFORE reading initial cursor so no gap can occur.
+        let mut rx = bus.subscribe_durable();
+        let mut last_seq = db.latest_event_seq().unwrap();
+        assert_eq!(last_seq, 0);
+
+        const TOTAL: i64 = 2100; // Exceeds DURABLE_CHANNEL_CAPACITY (2048)
+        for i in 1..=TOTAL {
+            bus.publish(BusEvent::new(
+                format!("overflow.ev.{i}"),
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "n": i }),
+            ))
+            .unwrap();
+        }
+
+        // Broadcast receiver must report Lagged because 2100 > 2048.
+        let mut seen_seqs = Vec::with_capacity(TOTAL as usize);
+        match rx.try_recv() {
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                assert!(skipped > 0);
+                loop {
+                    let batch = db.list_events_after_seq(last_seq, 256).unwrap();
+                    let count = batch.len();
+                    if count == 0 {
+                        break;
+                    }
+                    for ev in batch {
+                        let seq = ev.seq.expect("persisted durable event must have seq");
+                        assert!(seq > last_seq, "duplicate or out-of-order seq {seq} <= {last_seq}");
+                        seen_seqs.push(seq);
+                        last_seq = seq;
+                    }
+                    if count < 256 {
+                        break;
+                    }
+                }
+            }
+            other => panic!("expected Lagged after 2100 durable events, got {other:?}"),
+        }
+
+        // Drain any remaining buffered items from rx: all must deduplicate cleanly via seq <= last_seq.
+        while let Ok(ev) = rx.try_recv() {
+            if let Some(seq) = ev.seq {
+                if seq > last_seq {
+                    seen_seqs.push(seq);
+                    last_seq = seq;
+                }
+            }
+        }
+
+        let expected: Vec<i64> = (1..=TOTAL).collect();
+        assert_eq!(seen_seqs, expected);
+        assert_eq!(last_seq, TOTAL);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_and_backdated_timestamps_order_strictly_by_seq() {
+        let dir = std::env::temp_dir().join(format!("jarvis-bus-clockskew-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = EventBus::new(Arc::clone(&db), 4);
+
+        let t0 = Utc::now();
+        let timestamps = [
+            t0,
+            t0,                                  // identical timestamp
+            t0 - ChronoDuration::seconds(300),   // backdated (NTP jump backward)
+            t0 + ChronoDuration::seconds(60),    // forward
+            t0 - ChronoDuration::seconds(600),   // even further backdated
+        ];
+
+        for (idx, ts) in timestamps.iter().enumerate() {
+            let mut ev = BusEvent::new(
+                format!("clock.ev.{idx}"),
+                EventKind::CustomTopic,
+                None,
+                None,
+                Some("run-clock".to_string()),
+                CorrelationContext::root(),
+                json!({ "order": idx }),
+            );
+            ev.created_at = *ts;
+            bus.publish(ev).unwrap();
+        }
+
+        let after_seq = db.list_events_after_seq(0, 10).unwrap();
+        let after_order: Vec<(Option<i64>, String)> = after_seq
+            .iter()
+            .map(|e| (e.seq, e.topic.clone()))
+            .collect();
+        assert_eq!(
+            after_order,
+            vec![
+                (Some(1), "clock.ev.0".to_string()),
+                (Some(2), "clock.ev.1".to_string()),
+                (Some(3), "clock.ev.2".to_string()),
+                (Some(4), "clock.ev.3".to_string()),
+                (Some(5), "clock.ev.4".to_string()),
+            ]
+        );
+
+        let for_run = db.list_events_for_run("run-clock", 10).unwrap();
+        let run_topics: Vec<&str> = for_run.iter().map(|e| e.topic.as_str()).collect();
+        assert_eq!(
+            run_topics,
+            vec!["clock.ev.0", "clock.ev.1", "clock.ev.2", "clock.ev.3", "clock.ev.4"]
+        );
+
+        // list_events returns newest seq first (5..=1) despite backdated timestamps
+        let desc = db.list_events(10).unwrap();
+        let desc_seqs: Vec<Option<i64>> = desc.iter().map(|e| e.seq).collect();
+        assert_eq!(desc_seqs, vec![Some(5), Some(4), Some(3), Some(2), Some(1)]);
 
         let _ = fs::remove_dir_all(&dir);
     }

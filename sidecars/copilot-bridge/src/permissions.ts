@@ -37,6 +37,7 @@ export interface PermissionTurnContext {
   sessionId: string;
   threadId?: string;
   runId?: string;
+  lastActivityAt?: number;
 }
 
 export interface PermissionSessionState {
@@ -378,6 +379,9 @@ export function createPermissionRequestHandler(options: {
     const turn = state.currentTurn;
     const approvalId = generateApprovalId();
     const requestId = turn?.requestId ?? "";
+    if (turn) {
+      turn.lastActivityAt = Date.now();
+    }
 
     return await new Promise<PermissionRequestResult>((resolve) => {
       pendingPermissions.set(approvalId, {
@@ -387,6 +391,9 @@ export function createPermissionRequestHandler(options: {
         request,
         promptRequest: invocation?.promptRequest,
         resolve: (result) => {
+          if (state.currentTurn && state.currentTurn.requestId === requestId) {
+            state.currentTurn.lastActivityAt = Date.now();
+          }
           if (
             toolCallId &&
             promptKind === "path" &&

@@ -1,10 +1,11 @@
 use super::briefing::{build_mission_voice_briefing, clip_spoken_label};
 use super::types::{
     resolve_realtime_gemini_secret, resolve_realtime_openai_secret, sanitize_error_text,
-    RealtimeSessionRequest, RealtimeSessionResponse, RealtimeVoiceToolCallRequest,
-    RealtimeVoiceToolCallResponse, ALLOWED_REALTIME_VOICE_TOOLS, DEFAULT_GEMINI_LIVE_MODEL,
-    DEFAULT_GEMINI_LIVE_VOICE, DEFAULT_OPENAI_REALTIME_MODEL, DEFAULT_OPENAI_REALTIME_VOICE,
-    REALTIME_SESSION_TIMEOUT_SECS, SUPPORTED_GEMINI_LIVE_VOICES, SUPPORTED_OPENAI_REALTIME_VOICES,
+    RealtimeSessionRequest, RealtimeSessionResponse, RealtimeTranscriptRequest,
+    RealtimeTranscriptResponse, RealtimeVoiceToolCallRequest, RealtimeVoiceToolCallResponse,
+    ALLOWED_REALTIME_VOICE_TOOLS, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE,
+    DEFAULT_OPENAI_REALTIME_MODEL, DEFAULT_OPENAI_REALTIME_VOICE, REALTIME_SESSION_TIMEOUT_SECS,
+    SUPPORTED_GEMINI_LIVE_VOICES, SUPPORTED_OPENAI_REALTIME_VOICES,
 };
 use crate::db::missions::MissionListFilter;
 use crate::missions::MissionService;
@@ -12,23 +13,36 @@ use crate::policy::PolicyEvalContext;
 use crate::state::AgentRuntime;
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Context, Result};
+use axum::extract::ws::{CloseFrame as AxumCloseFrame, Message as AxumMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
+use futures_util::{SinkExt, StreamExt};
 use jarvis_core::config::VoiceConfig;
 use jarvis_core::{
     AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, AutonomyTier,
-    CancelMissionRequest, ContextRequest, ContextZone, CreateMissionRequest, InjectionProfile,
-    MemoryCategory, MemoryVisibility, MissionBudget, MissionMode, MissionSource, MissionStatus,
+    BusEvent, CancelMissionRequest, ContextRequest, ContextZone, ContinuitySignal,
+    CorrelationContext, CreateMissionRequest, EventKind, InjectionProfile, MemoryCategory,
+    MemoryVisibility, MissionBudget, MissionMode, MissionSource, MissionStatus,
     ResumeMissionRequest, TriggerSpec,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
+
+/// Authenticated local daemon WebSocket proxy path for Gemini Live (`SEC-01`).
+pub const GEMINI_LIVE_WS_PROXY_PATH: &str = "/ws/voice/realtime/gemini";
+
+const MAX_RECENT_THREAD_TURNS: usize = 6;
+const MAX_TURN_SNIPPET_CHARS: usize = 280;
+const MAX_THREAD_CONTEXT_CHARS: usize = 1600;
+const MAX_TRANSCRIPT_TEXT_CHARS: usize = 16_000;
+const MIN_CONTINUITY_TRANSCRIPT_CHARS: usize = 20;
 
 /// Minimal fallback instructions used ONLY when no `jarvis` agent definition is loaded
 /// or its frontmatter does not declare a structured `personality` / `voice` profile.
@@ -372,70 +386,180 @@ fn realtime_unavailable_response(
         .into_response()
 }
 
-pub(super) async fn build_realtime_voice_instructions(rt: &AgentRuntime) -> String {
-    let jarvis_agent = rt.get_agent("jarvis").ok();
-    let base_instructions = resolve_base_realtime_voice_instructions(jarvis_agent.as_ref());
+fn truncate_chars_with_ellipsis(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = raw.chars().take(keep).collect();
+    format!("{prefix}...")
+}
 
-    let continuity_cfg = rt.continuity_config();
-    if !continuity_cfg.enabled {
-        return base_instructions;
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_recent_thread_turns(
+    rt: &AgentRuntime,
+    thread_id: &str,
+) -> (Option<String>, Option<String>) {
+    let Ok(messages) = rt.db.list_messages(thread_id, 64) else {
+        return (None, None);
+    };
+    let turns: Vec<_> = messages
+        .into_iter()
+        .filter(|m| (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty())
+        .collect();
+    if turns.is_empty() {
+        return (None, None);
     }
 
-    let workdir = rt.current_default_working_directory();
-    let scope = jarvis_core::infer_scope_from_context(Some(&workdir), &json!({}));
-    let zone = jarvis_core::infer_zone_from_context(
-        Some(&workdir),
-        Some(&scope),
-        &continuity_cfg.default_zone,
+    let start = turns.len().saturating_sub(MAX_RECENT_THREAD_TURNS);
+    let slice = &turns[start..];
+
+    let mut latest_user_hint: Option<String> = None;
+    let mut formatted_lines: Vec<String> = Vec::with_capacity(slice.len());
+    for msg in slice {
+        let redacted = crate::redact::redact_str(&msg.content);
+        let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            continue;
+        }
+        let clipped = truncate_chars_with_ellipsis(&compact, MAX_TURN_SNIPPET_CHARS);
+        if msg.role == "user" {
+            latest_user_hint = Some(clipped.clone());
+        }
+        let speaker = if msg.role == "user" {
+            "User"
+        } else {
+            "Assistant"
+        };
+        formatted_lines.push(format!("- {speaker}: {clipped}"));
+    }
+
+    if formatted_lines.is_empty() {
+        return (None, None);
+    }
+
+    // Enforce bounded character budget while retaining the most recent turns.
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    for line in formatted_lines.into_iter().rev() {
+        let line_len = line.chars().count() + 1;
+        if !kept_rev.is_empty() && total_chars + line_len > MAX_THREAD_CONTEXT_CHARS {
+            break;
+        }
+        total_chars += line_len;
+        kept_rev.push(line);
+    }
+    kept_rev.reverse();
+
+    let snippet = format!(
+        "Recent conversation context (most recent turns):\n{}",
+        kept_rev.join("\n")
     );
-    let mut allowed_scopes = vec!["global".to_string(), "workspace".to_string()];
-    if !scope.is_empty() && !allowed_scopes.contains(&scope) {
-        allowed_scopes.push(scope);
-    }
+    (Some(snippet), latest_user_hint)
+}
 
-    let req = ContextRequest {
-        agent_id: "jarvis".to_string(),
-        thread_id: None,
-        run_id: None,
-        mission_id: None,
-        user_prompt: "Live executive voice call starting. Surface current focus, open loops, and upcoming deadlines.".to_string(),
-        working_directory: Some(workdir),
-        zone,
-        allowed_zones: vec![
-            ContextZone::Global,
-            ContextZone::Enterprise,
-            ContextZone::Personal,
-        ],
-        allowed_scopes,
-        allowed_categories: vec![
-            MemoryCategory::Identity,
-            MemoryCategory::Goal,
-            MemoryCategory::Episodic,
-            MemoryCategory::Semantic,
-            MemoryCategory::Procedural,
-        ],
-        allowed_visibilities: vec![
-            MemoryVisibility::Orchestrator,
-            MemoryVisibility::Workforce,
-        ],
-        profile: InjectionProfile::SpokenExecutive,
-        budget_tokens: Some(continuity_cfg.voice_budget_tokens),
-        since_ts: None,
-        dry_run: false,
+pub(super) async fn build_realtime_voice_instructions(
+    rt: &AgentRuntime,
+    thread_id: Option<&str>,
+) -> String {
+    let jarvis_agent = rt.get_agent("jarvis").ok();
+    let mut sections = vec![resolve_base_realtime_voice_instructions(jarvis_agent.as_ref())];
+
+    let clean_thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let thread = clean_thread_id.and_then(|tid| rt.db.get_thread(tid).ok().flatten());
+    let (recent_turns_snippet, latest_user_hint) = match clean_thread_id {
+        Some(tid) => format_recent_thread_turns(rt, tid),
+        None => (None, None),
     };
 
-    match rt.continuity.prepare_injection(&req).await {
-        Ok(rendered) if !rendered.prompt_block.trim().is_empty() => format!(
-            "{}\n\n{}",
-            base_instructions,
-            rendered.prompt_block.trim()
-        ),
-        Ok(_) => base_instructions,
-        Err(err) => {
-            warn!(%err, "Failed to prepare SpokenExecutive continuity context for voice session");
-            base_instructions
+    let continuity_cfg = rt.continuity_config();
+    if continuity_cfg.enabled {
+        let workdir = thread
+            .as_ref()
+            .and_then(|t| t.working_directory.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| rt.current_default_working_directory());
+        let scope = jarvis_core::infer_scope_from_context(Some(&workdir), &json!({}));
+        let zone = jarvis_core::infer_zone_from_context(
+            Some(&workdir),
+            Some(&scope),
+            &continuity_cfg.default_zone,
+        );
+        // Strictly respect zone isolation: never mix Personal into Enterprise (or vice versa).
+        let allowed_zones = match zone {
+            ContextZone::Global => vec![ContextZone::Global],
+            other => vec![ContextZone::Global, other],
+        };
+        let mut allowed_scopes = vec!["global".to_string(), "workspace".to_string()];
+        if !scope.is_empty() && !allowed_scopes.contains(&scope) {
+            allowed_scopes.push(scope);
+        }
+
+        let user_prompt = match latest_user_hint {
+            Some(hint) => format!(
+                "Live executive voice call continuing thread. Latest user topic: {hint}"
+            ),
+            None => "Live executive voice call starting. Surface current focus, open loops, and upcoming deadlines.".to_string(),
+        };
+
+        let req = ContextRequest {
+            agent_id: "jarvis".to_string(),
+            thread_id: clean_thread_id.map(str::to_string),
+            run_id: None,
+            mission_id: thread.as_ref().and_then(|t| t.mission_id.clone()),
+            user_prompt,
+            working_directory: Some(workdir),
+            zone,
+            allowed_zones,
+            allowed_scopes,
+            allowed_categories: vec![
+                MemoryCategory::Identity,
+                MemoryCategory::Goal,
+                MemoryCategory::Episodic,
+                MemoryCategory::Semantic,
+                MemoryCategory::Procedural,
+            ],
+            allowed_visibilities: vec![
+                MemoryVisibility::Orchestrator,
+                MemoryVisibility::Workforce,
+            ],
+            profile: InjectionProfile::SpokenExecutive,
+            budget_tokens: Some(continuity_cfg.voice_budget_tokens),
+            since_ts: None,
+            dry_run: false,
+        };
+
+        match rt.continuity.prepare_injection(&req).await {
+            Ok(rendered) if !rendered.prompt_block.trim().is_empty() => {
+                sections.push(rendered.prompt_block.trim().to_string());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(%err, "Failed to prepare SpokenExecutive continuity context for voice session");
+            }
         }
     }
+
+    if let Some(snippet) = recent_turns_snippet {
+        sections.push(snippet);
+    }
+
+    sections.join("\n\n")
 }
 
 async fn mint_openai_realtime_session(
@@ -528,14 +652,13 @@ async fn mint_openai_realtime_session(
     })
 }
 
+/// Builds a Gemini Live session pointing at the authenticated local daemon WebSocket proxy
+/// (`/ws/voice/realtime/gemini`). NEVER exposes the raw long-lived Gemini API key to browsers.
 fn build_gemini_live_session(
-    voice_cfg: &VoiceConfig,
-    api_key: &str,
     model: &str,
     voice: &str,
     instructions: String,
 ) -> RealtimeSessionResponse {
-    let ws_url = build_gemini_live_ws_url(&voice_cfg.gemini_base_url);
     let tools = build_realtime_voice_tools_gemini();
     RealtimeSessionResponse {
         provider: "gemini".to_string(),
@@ -545,11 +668,168 @@ fn build_gemini_live_session(
         client_secret: None,
         expires_at: None,
         endpoint_url: None,
-        ws_url: Some(ws_url),
-        api_key_ephemeral_token_or_ws_auth: Some(api_key.trim().to_string()),
+        ws_url: Some(GEMINI_LIVE_WS_PROXY_PATH.to_string()),
+        api_key_ephemeral_token_or_ws_auth: None,
         instructions,
         tools,
     }
+}
+
+fn build_gemini_upstream_ws_url(base_url: &str, api_key: &str) -> String {
+    let base = build_gemini_live_ws_url(base_url);
+    let trimmed_key = api_key.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(&base) {
+        parsed.query_pairs_mut().append_pair("key", trimmed_key);
+        return parsed.to_string();
+    }
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}key={trimmed_key}")
+}
+
+fn axum_close_to_tg(
+    frame: Option<AxumCloseFrame<'static>>,
+) -> Option<tokio_tungstenite::tungstenite::protocol::CloseFrame<'static>> {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame as TgCloseFrame;
+    frame.map(|f| TgCloseFrame {
+        code: CloseCode::from(f.code),
+        reason: f.reason,
+    })
+}
+
+fn tg_close_to_axum(
+    frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame<'static>>,
+) -> Option<AxumCloseFrame<'static>> {
+    frame.map(|f| AxumCloseFrame {
+        code: u16::from(f.code),
+        reason: f.reason,
+    })
+}
+
+async fn proxy_gemini_live_ws(mut client_socket: WebSocket, upstream_url: String) {
+    use tokio_tungstenite::tungstenite::Message as TgMsg;
+
+    let upstream_ws = match tokio_tungstenite::connect_async(&upstream_url).await {
+        Ok((ws, _)) => ws,
+        Err(err) => {
+            let safe = sanitize_error_text(&err.to_string());
+            warn!(error = %safe, "Failed to open upstream Gemini Live WebSocket");
+            let _ = client_socket
+                .send(AxumMsg::Close(Some(AxumCloseFrame {
+                    code: 1011,
+                    reason: Cow::Owned(truncate_utf8_bytes(&safe, 120)),
+                })))
+                .await;
+            let _ = client_socket.close().await;
+            return;
+        }
+    };
+
+    let (mut client_sink, mut client_stream) = client_socket.split();
+    let (mut upstream_sink, mut upstream_stream) = upstream_ws.split();
+
+    loop {
+        tokio::select! {
+            client_frame = client_stream.next() => {
+                match client_frame {
+                    Some(Ok(AxumMsg::Text(text))) => {
+                        if upstream_sink.send(TgMsg::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumMsg::Binary(bytes))) => {
+                        if upstream_sink.send(TgMsg::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumMsg::Ping(payload))) => {
+                        if upstream_sink.send(TgMsg::Ping(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumMsg::Pong(payload))) => {
+                        if upstream_sink.send(TgMsg::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumMsg::Close(frame))) => {
+                        let _ = upstream_sink.send(TgMsg::Close(axum_close_to_tg(frame))).await;
+                        break;
+                    }
+                    Some(Err(_)) | None => {
+                        let _ = upstream_sink.send(TgMsg::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            upstream_frame = upstream_stream.next() => {
+                match upstream_frame {
+                    Some(Ok(TgMsg::Text(text))) => {
+                        if client_sink.send(AxumMsg::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(TgMsg::Binary(bytes))) => {
+                        if client_sink.send(AxumMsg::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(TgMsg::Ping(payload))) => {
+                        if client_sink.send(AxumMsg::Ping(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(TgMsg::Pong(payload))) => {
+                        if client_sink.send(AxumMsg::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(TgMsg::Close(frame))) => {
+                        let _ = client_sink.send(AxumMsg::Close(tg_close_to_axum(frame))).await;
+                        break;
+                    }
+                    Some(Ok(TgMsg::Frame(_))) => {}
+                    Some(Err(err)) => {
+                        let safe = sanitize_error_text(&err.to_string());
+                        warn!(error = %safe, "Upstream Gemini Live WebSocket read error");
+                        let _ = client_sink
+                            .send(AxumMsg::Close(Some(AxumCloseFrame {
+                                code: 1011,
+                                reason: Cow::Owned(truncate_utf8_bytes(&safe, 120)),
+                            })))
+                            .await;
+                        break;
+                    }
+                    None => {
+                        let _ = client_sink.send(AxumMsg::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = upstream_sink.close().await;
+    let _ = client_sink.close().await;
+}
+
+/// Authenticated WebSocket proxy for Gemini Live (`GET /ws/voice/realtime/gemini`).
+/// Injects the stored Gemini API key server-side when connecting upstream so the key
+/// never enters browser responses, browser memory, or client WebSocket URLs.
+pub(super) async fn ws_gemini_live_proxy(
+    ws: WebSocketUpgrade,
+    State(rt): State<Arc<AgentRuntime>>,
+) -> impl IntoResponse {
+    let voice_cfg = rt.voice_config();
+    let Some((_, api_key)) = resolve_realtime_gemini_secret(&rt, &voice_cfg) else {
+        return realtime_unavailable_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Gemini Live Voice is not configured (checked VOICE_GEMINI_API_KEY and GEMINI_API_KEY).",
+        );
+    };
+    let upstream_url = build_gemini_upstream_ws_url(&voice_cfg.gemini_base_url, &api_key);
+    ws.on_upgrade(move |socket| proxy_gemini_live_ws(socket, upstream_url))
+        .into_response()
 }
 
 pub(super) async fn create_realtime_session(
@@ -624,7 +904,7 @@ pub(super) async fn create_realtime_session(
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 
-    let instructions = build_realtime_voice_instructions(&rt).await;
+    let instructions = build_realtime_voice_instructions(&rt, req.thread_id.as_deref()).await;
     let jarvis_preferred_voice = rt
         .get_agent("jarvis")
         .ok()
@@ -651,11 +931,10 @@ pub(super) async fn create_realtime_session(
                 }
             }
         }
-        ("gemini", api_key) => {
+        ("gemini", _api_key) => {
             let model = sanitize_realtime_model(req.model.as_deref(), DEFAULT_GEMINI_LIVE_MODEL);
             let voice = sanitize_gemini_live_voice(requested_voice);
-            let session =
-                build_gemini_live_session(&voice_cfg, &api_key, &model, &voice, instructions);
+            let session = build_gemini_live_session(&model, &voice, instructions);
             (StatusCode::OK, headers, Json(session)).into_response()
         }
         _ => realtime_unavailable_response(
@@ -663,6 +942,178 @@ pub(super) async fn create_realtime_session(
             "No live realtime voice provider is configured.",
         ),
     }
+}
+
+/// Persists a finalized Realtime Voice turn (`POST /api/voice/realtime/transcript`),
+/// publishes a durable `EventKind::MessagePosted` event for live UI synchronization,
+/// and triggers asynchronous Continuity ingestion.
+pub(super) async fn persist_realtime_transcript(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<RealtimeTranscriptRequest>,
+) -> impl IntoResponse {
+    let thread_id = req.thread_id.trim();
+    if thread_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "`thread_id` is required" })),
+        )
+            .into_response();
+    }
+
+    let role = req.role.trim().to_ascii_lowercase();
+    if role != "user" && role != "assistant" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "`role` must be \"user\" or \"assistant\""
+            })),
+        )
+            .into_response();
+    }
+
+    let raw_text = req.text.trim();
+    if raw_text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "`text` must be non-empty" })),
+        )
+            .into_response();
+    }
+
+    let thread = match rt.db.get_thread(thread_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": format!("thread `{thread_id}` not found") })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": sanitize_error_text(&err.to_string()) })),
+            )
+                .into_response();
+        }
+    };
+
+    let redacted_full = crate::redact::redact_str(raw_text);
+    let persisted_text: String = redacted_full
+        .trim()
+        .chars()
+        .take(MAX_TRANSCRIPT_TEXT_CHARS)
+        .collect();
+    if persisted_text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "`text` must be non-empty" })),
+        )
+            .into_response();
+    }
+
+    let msg_agent_id = if role == "assistant" {
+        Some(thread.agent_id.clone())
+    } else {
+        None
+    };
+
+    let msg = match rt.db.append_message_with_agent(
+        thread_id,
+        &role,
+        &persisted_text,
+        msg_agent_id,
+        None,
+        None,
+        None,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": sanitize_error_text(&err.to_string()) })),
+            )
+                .into_response();
+        }
+    };
+
+    let provider = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let bus_event = BusEvent::new(
+        format!("thread.{thread_id}.message"),
+        EventKind::MessagePosted,
+        Some(thread.agent_id.clone()),
+        Some(thread_id.to_string()),
+        None,
+        CorrelationContext::root(),
+        json!({
+            "role": role,
+            "message": msg,
+            "source": "voice_realtime",
+            "provider": provider,
+        }),
+    );
+    let signal_event_id = bus_event.id.clone();
+    let occurred_at = bus_event.created_at;
+    let _ = rt.bus.publish(bus_event);
+
+    let continuity_cfg = rt.continuity_config();
+    if continuity_cfg.enabled && persisted_text.chars().count() >= MIN_CONTINUITY_TRANSCRIPT_CHARS {
+        let workdir = thread
+            .working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| rt.current_default_working_directory());
+        let scope = jarvis_core::infer_scope_from_context(Some(&workdir), &json!({}));
+        let zone = jarvis_core::infer_zone_from_context(
+            Some(&workdir),
+            Some(&scope),
+            &continuity_cfg.default_zone,
+        );
+        let speaker = if role == "user" { "User" } else { "Assistant" };
+        let signal = ContinuitySignal {
+            event_id: signal_event_id,
+            source_kind: "voice_realtime_transcript".to_string(),
+            agent_id: Some(thread.agent_id.clone()),
+            thread_id: Some(thread_id.to_string()),
+            run_id: None,
+            mission_id: thread.mission_id.clone(),
+            zone,
+            scope,
+            title: Some(thread.title.clone()),
+            text: format!("{speaker}: {persisted_text}"),
+            metadata: json!({
+                "role": role,
+                "provider": provider,
+                "message_id": msg.id,
+                "working_directory": workdir,
+            }),
+            occurred_at,
+        };
+        let rt_bg = Arc::clone(&rt);
+        tokio::spawn(async move {
+            if let Err(err) = rt_bg.continuity.ingest_signal(signal).await {
+                warn!(%err, "Continuity ingestion failed for realtime voice transcript");
+            }
+        });
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(RealtimeTranscriptResponse {
+            ok: true,
+            message: msg,
+        }),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------

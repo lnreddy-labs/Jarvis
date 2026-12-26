@@ -1097,6 +1097,8 @@ impl Database {
                  )
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(key) DO UPDATE SET
+                    scope = excluded.scope,
+                    resource_type = excluded.resource_type,
                     resource_id = excluded.resource_id,
                     request_hash = COALESCE(excluded.request_hash, idempotency_records.request_hash),
                     response_json = COALESCE(excluded.response_json, idempotency_records.response_json),

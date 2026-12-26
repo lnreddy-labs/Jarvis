@@ -411,11 +411,23 @@ impl PolicyEngine for DefaultPolicyEngine {
 
         let has_strict_daemon_guards = !subject.permissions.require_approval_tools.is_empty()
             || !subject.permissions.denied_tools.is_empty()
-            || subject.permissions.filesystem == FilesystemScope::ReadOnly
-            || (!subject.is_orchestrator()
-                && subject.permissions.execution == ExecutionMode::SandboxOnly);
+            || subject.permissions.network != NetworkScope::Open
+            || subject.permissions.filesystem != FilesystemScope::FullAccess
+            || subject.permissions.execution == ExecutionMode::SandboxOnly;
 
         if has_strict_daemon_guards {
+            return "manual";
+        }
+
+        // Fail closed to `"manual"` if standing rules cannot be queried from SQLite.
+        // (`StandingRuleRecord` currently models Allow grants only; if Deny standing rules
+        // are introduced in the future, any active Deny rule for this agent/global must also
+        // force `"manual"` here.)
+        if self
+            .db
+            .list_standing_rules(Some(&subject.agent_id), true)
+            .is_err()
+        {
             return "manual";
         }
 

@@ -574,9 +574,33 @@ impl ContinuityPort for DefaultContinuityEngine {
                 })?;
                 recent_decisions.truncate(8);
 
-                let identity_summary = db
-                    .get_continuity_snapshot("identity:core")?
-                    .map(|s| s.content_md);
+                let identity_zones: &[ContextZone] = match zone {
+                    Some(ContextZone::Enterprise) => {
+                        &[ContextZone::Enterprise, ContextZone::Global]
+                    }
+                    Some(ContextZone::Personal) => &[ContextZone::Personal, ContextZone::Global],
+                    Some(ContextZone::Global) => &[ContextZone::Global],
+                    None => &[
+                        ContextZone::Global,
+                        ContextZone::Enterprise,
+                        ContextZone::Personal,
+                    ],
+                };
+                let mut identity_parts: Vec<String> = Vec::new();
+                for z in identity_zones {
+                    let key = format!("identity:core:{}", z.as_str());
+                    if let Some(snap) = db.get_continuity_snapshot(&key)? {
+                        let trimmed = snap.content_md.trim();
+                        if !trimmed.is_empty() {
+                            identity_parts.push(trimmed.to_string());
+                        }
+                    }
+                }
+                let identity_summary = if identity_parts.is_empty() {
+                    None
+                } else {
+                    Some(identity_parts.join("\n\n"))
+                };
 
                 let work_key = format!(
                     "work:active_state:{}",

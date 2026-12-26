@@ -108,17 +108,6 @@ impl Database {
         self.get_swarm(swarm_id)
     }
 
-    pub fn set_swarm_coordinator_thread(&self, swarm_id: &str, thread_id: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        self.with_writer(|conn| {
-            conn.execute(
-                "UPDATE swarms SET coordinator_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
-                params![thread_id, now, swarm_id],
-            )?;
-            Ok(())
-        })
-    }
-
     pub fn get_swarm_coordinator_seen_seq(&self, swarm_id: &str) -> Result<i64> {
         self.with_reader(|conn| {
             let seq: Option<i64> = conn
@@ -331,6 +320,32 @@ impl Database {
                 .optional()?;
             Ok(res)
         })
+    }
+
+    pub fn find_swarm_worker_by_thread_id(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(SwarmRecord, SwarmWorkerRecord)>> {
+        let worker = self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
+                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
+                 FROM swarm_workers
+                 WHERE thread_id = ?1
+                 LIMIT 1",
+            )?;
+            let res = stmt
+                .query_row(params![thread_id], row_to_swarm_worker)
+                .optional()?;
+            Ok(res)
+        })?;
+        let Some(worker) = worker else {
+            return Ok(None);
+        };
+        let Some(swarm) = self.get_swarm(&worker.swarm_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((swarm, worker)))
     }
 
     pub fn list_swarm_workers(&self, swarm_id: &str) -> Result<Vec<SwarmWorkerRecord>> {

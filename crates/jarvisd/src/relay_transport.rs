@@ -158,12 +158,18 @@ pub async fn post_slack_notification(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| anyhow!("failed to send Slack webhook request: {}", err.without_url()))?;
+        .map_err(|err| {
+            anyhow!(
+                "failed to send Slack webhook request: {}",
+                crate::redact::redact_str(&err.without_url().to_string())
+            )
+        })?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow!("Slack webhook returned {status}: {body}"));
+        let safe_body = crate::redact::redact_str(&body);
+        return Err(anyhow!("Slack webhook returned {status}: {safe_body}"));
     }
 
     Ok(json!({
@@ -356,12 +362,18 @@ pub async fn post_telegram_notification(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| anyhow!("failed to send Telegram message: {}", err.without_url()))?;
+        .map_err(|err| {
+            anyhow!(
+                "failed to send Telegram message: {}",
+                crate::redact::redact_str(&err.without_url().to_string())
+            )
+        })?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow!("Telegram API returned {status}: {body}"));
+        let safe_body = crate::redact::redact_str(&body);
+        return Err(anyhow!("Telegram API returned {status}: {safe_body}"));
     }
 
     Ok(json!({
@@ -577,12 +589,18 @@ pub async fn post_telegram_clarification_choices(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| anyhow!("failed to send Telegram choice message: {}", err.without_url()))?;
+        .map_err(|err| {
+            anyhow!(
+                "failed to send Telegram choice message: {}",
+                crate::redact::redact_str(&err.without_url().to_string())
+            )
+        })?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow!("Telegram API returned {status}: {body}"));
+        let safe_body = crate::redact::redact_str(&body);
+        return Err(anyhow!("Telegram API returned {status}: {safe_body}"));
     }
 
     Ok(json!({
@@ -619,14 +637,15 @@ pub async fn answer_telegram_callback_query(
         .map_err(|err| {
             anyhow!(
                 "failed to answer Telegram callback_query: {}",
-                err.without_url()
+                crate::redact::redact_str(&err.without_url().to_string())
             )
         })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        let safe_body = crate::redact::redact_str(&body);
         return Err(anyhow!(
-            "Telegram answerCallbackQuery returned {status}: {body}"
+            "Telegram answerCallbackQuery returned {status}: {safe_body}"
         ));
     }
     Ok(())
@@ -706,11 +725,19 @@ pub async fn delete_telegram_webhook(client: &reqwest::Client, bot_token: &str) 
         .json(&json!({ "drop_pending_updates": false }))
         .send()
         .await
-        .map_err(|err| anyhow!("failed to call Telegram deleteWebhook: {}", err.without_url()))?;
+        .map_err(|err| {
+            anyhow!(
+                "failed to call Telegram deleteWebhook: {}",
+                crate::redact::redact_str(&err.without_url().to_string())
+            )
+        })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Telegram deleteWebhook returned {status}: {body}"));
+        let safe_body = crate::redact::redact_str(&body);
+        return Err(anyhow!(
+            "Telegram deleteWebhook returned {status}: {safe_body}"
+        ));
     }
     Ok(())
 }
@@ -742,21 +769,31 @@ pub async fn get_telegram_updates(
         .json(&body)
         .send()
         .await
-        .map_err(|err| anyhow!("failed to poll Telegram getUpdates: {}", err.without_url()))?;
+        .map_err(|err| {
+            anyhow!(
+                "failed to poll Telegram getUpdates: {}",
+                crate::redact::redact_str(&err.without_url().to_string())
+            )
+        })?;
     let status = resp.status();
     let raw = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow!("Telegram getUpdates returned {status}: {raw}"));
+        let safe_raw = crate::redact::redact_str(&raw);
+        return Err(anyhow!("Telegram getUpdates returned {status}: {safe_raw}"));
     }
-    let parsed: TelegramGetUpdatesResponse = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse Telegram getUpdates response: {raw}"))?;
+    let parsed: TelegramGetUpdatesResponse = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "failed to parse Telegram getUpdates response: {}",
+            crate::redact::redact_str(&raw)
+        )
+    })?;
     if !parsed.ok {
-        return Err(anyhow!(
-            "Telegram getUpdates error: {}",
-            parsed
+        let desc = crate::redact::redact_str(
+            &parsed
                 .description
-                .unwrap_or_else(|| "unknown error".to_string())
-        ));
+                .unwrap_or_else(|| "unknown error".to_string()),
+        );
+        return Err(anyhow!("Telegram getUpdates error: {desc}"));
     }
     Ok(parsed.result)
 }
@@ -903,13 +940,16 @@ pub async fn send_telegram_chat_action(
         .map_err(|err| {
             anyhow!(
                 "failed to call Telegram sendChatAction: {}",
-                err.without_url()
+                crate::redact::redact_str(&err.without_url().to_string())
             )
         })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Telegram sendChatAction returned {status}: {body}"));
+        let safe_body = crate::redact::redact_str(&body);
+        return Err(anyhow!(
+            "Telegram sendChatAction returned {status}: {safe_body}"
+        ));
     }
     Ok(())
 }
@@ -998,7 +1038,12 @@ pub async fn send_telegram_reply_with_buttons(
             .json(&html_payload)
             .send()
             .await
-            .map_err(|err| anyhow!("failed to send Telegram reply: {}", err.without_url()))?;
+            .map_err(|err| {
+                anyhow!(
+                    "failed to send Telegram reply: {}",
+                    crate::redact::redact_str(&err.without_url().to_string())
+                )
+            })?;
 
         if resp.status().is_success() {
             continue;
@@ -1006,6 +1051,7 @@ pub async fn send_telegram_reply_with_buttons(
 
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        let safe_body = crate::redact::redact_str(&body);
 
         // Fall back to plain text (without `parse_mode`) when Telegram rejects HTML entities/tags
         if status.as_u16() == 400 {
@@ -1021,7 +1067,7 @@ pub async fn send_telegram_reply_with_buttons(
                 .map_err(|err| {
                     anyhow!(
                         "failed to send Telegram plain-text fallback reply: {}",
-                        err.without_url()
+                        crate::redact::redact_str(&err.without_url().to_string())
                     )
                 })?;
             if retry.status().is_success() {
@@ -1029,12 +1075,15 @@ pub async fn send_telegram_reply_with_buttons(
             }
             let retry_status = retry.status();
             let retry_body = retry.text().await.unwrap_or_default();
+            let safe_retry_body = crate::redact::redact_str(&retry_body);
             return Err(anyhow!(
-                "Telegram sendMessage failed (HTML {status}: {body}; plain {retry_status}: {retry_body})"
+                "Telegram sendMessage failed (HTML {status}: {safe_body}; plain {retry_status}: {safe_retry_body})"
             ));
         }
 
-        return Err(anyhow!("Telegram sendMessage returned {status}: {body}"));
+        return Err(anyhow!(
+            "Telegram sendMessage returned {status}: {safe_body}"
+        ));
     }
 
     Ok(())

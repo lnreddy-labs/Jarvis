@@ -78,6 +78,8 @@ pub enum EventKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BusEvent {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
     pub topic: String,
     pub kind: EventKind,
     pub agent_id: Option<String>,
@@ -102,6 +104,7 @@ impl BusEvent {
     ) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
+            seq: None,
             topic: topic.into(),
             kind,
             agent_id,
@@ -172,9 +175,14 @@ mod tests {
         );
         let plain_val = serde_json::to_value(&plain).unwrap();
         assert!(plain_val.get("mission_id").is_none());
+        assert!(plain_val.get("seq").is_none());
 
-        let with_m = plain.with_mission_id(Some("m-1".into()));
+        let mut with_m = plain.with_mission_id(Some("m-1".into()));
+        with_m.seq = Some(42);
         let with_m_val = serde_json::to_value(&with_m).unwrap();
         assert_eq!(with_m_val["mission_id"], json!("m-1"));
+        assert_eq!(with_m_val["seq"], json!(42));
+        let roundtrip: BusEvent = serde_json::from_value(with_m_val).unwrap();
+        assert_eq!(roundtrip.seq, Some(42));
     }
 }

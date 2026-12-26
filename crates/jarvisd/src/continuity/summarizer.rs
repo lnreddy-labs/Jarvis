@@ -21,8 +21,24 @@ pub fn estimate_tokens(text: &str) -> usize {
     }
 }
 
-/// Refresh materialized rolling continuity snapshots (`identity:core`, `work:active_state:<zone>`,
-/// and `project:<slug>`) in SQLite. Returns the number of snapshots written/refreshed.
+const ALL_ZONES: [ContextZone; 3] = [
+    ContextZone::Global,
+    ContextZone::Enterprise,
+    ContextZone::Personal,
+];
+
+fn zone_rank(zone: ContextZone) -> u8 {
+    match zone {
+        ContextZone::Global => 0,
+        ContextZone::Enterprise => 1,
+        ContextZone::Personal => 2,
+    }
+}
+
+/// Refresh materialized rolling continuity snapshots (`identity:core:<zone>`,
+/// `work:active_state:<zone>`, and `project:<zone>:<slug>`) in SQLite.
+/// Deletes legacy unpartitioned or stale empty snapshots.
+/// Returns the number of snapshots written/refreshed or cleaned up.
 pub async fn refresh_snapshots(
     db: &Arc<Database>,
     llm: Option<&dyn ContinuityLlmPort>,
@@ -31,36 +47,57 @@ pub async fn refresh_snapshots(
     let now = Utc::now();
     let mut refreshed = 0usize;
 
-    // 1. `identity:core` (active Identity + pinned Procedural memories across zones)
-    let (identity_mems, procedural_mems) = db
-        .read_blocking(|db| {
-            let identity_mems = db.list_continuity_memories(&ContinuityQuery {
-                categories: vec![MemoryCategory::Identity],
-                statuses: vec![MemoryStatus::Active],
-                limit: 30,
-                ..Default::default()
-            })?;
-            let procedural_mems = db.list_continuity_memories(&ContinuityQuery {
-                categories: vec![MemoryCategory::Procedural],
-                statuses: vec![MemoryStatus::Active],
-                limit: 20,
-                ..Default::default()
-            })?;
-            Ok((identity_mems, procedural_mems))
-        })
-        .await?;
-    let pinned_procedural: Vec<ContinuityMemory> = procedural_mems
-        .into_iter()
-        .filter(|m| m.pinned || m.salience >= 0.8)
-        .take(10)
-        .collect();
+    // Remove legacy cross-zone `identity:core` row if present so Personal memories
+    // can never leak into Enterprise sessions through a shared Global snapshot.
+    if db.delete_continuity_snapshot("identity:core")? > 0 {
+        refreshed += 1;
+    }
 
-    if !identity_mems.is_empty() || !pinned_procedural.is_empty() {
+    // 1. `identity:core:<zone>` (active Identity + pinned/high-salience Procedural memories
+    //    strictly partitioned by zone)
+    for zone in ALL_ZONES {
+        let key = format!("identity:core:{}", zone.as_str());
+        let (identity_mems, procedural_mems) = db
+            .read_blocking(move |db| {
+                let identity_mems = db.list_continuity_memories(&ContinuityQuery {
+                    categories: vec![MemoryCategory::Identity],
+                    zones: vec![zone],
+                    statuses: vec![MemoryStatus::Active],
+                    limit: 30,
+                    ..Default::default()
+                })?;
+                let procedural_mems = db.list_continuity_memories(&ContinuityQuery {
+                    categories: vec![MemoryCategory::Procedural],
+                    zones: vec![zone],
+                    statuses: vec![MemoryStatus::Active],
+                    limit: 20,
+                    ..Default::default()
+                })?;
+                Ok((identity_mems, procedural_mems))
+            })
+            .await?;
+        let pinned_procedural: Vec<ContinuityMemory> = procedural_mems
+            .into_iter()
+            .filter(|m| m.pinned || m.salience >= 0.8)
+            .take(10)
+            .collect();
+
+        if identity_mems.is_empty() && pinned_procedural.is_empty() {
+            if db.delete_continuity_snapshot(&key)? > 0 {
+                refreshed += 1;
+            }
+            continue;
+        }
+
         let mut draft = String::new();
         if !identity_mems.is_empty() {
             draft.push_str("**Identity & Preferences**\n");
             for m in identity_mems.iter().take(12) {
-                draft.push_str(&format!("- {}: {}\n", m.title, compact_one_line(&m.content, 160)));
+                draft.push_str(&format!(
+                    "- {}: {}\n",
+                    m.title,
+                    compact_one_line(&m.content, 160)
+                ));
             }
         }
         if !pinned_procedural.is_empty() {
@@ -69,28 +106,22 @@ pub async fn refresh_snapshots(
             }
             draft.push_str("**Standing Rules & Conventions**\n");
             for m in pinned_procedural.iter().take(8) {
-                draft.push_str(&format!("- {}: {}\n", m.title, compact_one_line(&m.content, 160)));
+                draft.push_str(&format!(
+                    "- {}: {}\n",
+                    m.title,
+                    compact_one_line(&m.content, 160)
+                ));
             }
         }
-        let polished = maybe_polish_snapshot(&draft, "identity:core", llm, cfg).await;
-        if upsert_if_needed(
-            db,
-            "identity:core",
-            ContextZone::Global,
-            "global",
-            &polished,
-            Some(now),
-        )? {
+        let polished = maybe_polish_snapshot(&draft, &key, llm, cfg).await;
+        if upsert_if_needed(db, &key, zone, "global", &polished, Some(now))? {
             refreshed += 1;
         }
     }
 
     // 2. `work:active_state:<zone>` for each zone with active items
-    for zone in [
-        ContextZone::Global,
-        ContextZone::Enterprise,
-        ContextZone::Personal,
-    ] {
+    for zone in ALL_ZONES {
+        let key = format!("work:active_state:{}", zone.as_str());
         let (loops, decisions, facts) = db
             .read_blocking(move |db| {
                 let loops = db.list_active_open_loops(&[zone], 10)?;
@@ -113,6 +144,9 @@ pub async fn refresh_snapshots(
             .await?;
 
         if loops.is_empty() && decisions.is_empty() && facts.is_empty() {
+            if db.delete_continuity_snapshot(&key)? > 0 {
+                refreshed += 1;
+            }
             continue;
         }
 
@@ -138,7 +172,11 @@ pub async fn refresh_snapshots(
             }
             draft.push_str("**Recent Decisions**\n");
             for m in decisions.iter().take(5) {
-                draft.push_str(&format!("- {}: {}\n", m.title, compact_one_line(&m.content, 140)));
+                draft.push_str(&format!(
+                    "- {}: {}\n",
+                    m.title,
+                    compact_one_line(&m.content, 140)
+                ));
             }
         }
         if !facts.is_empty() {
@@ -147,57 +185,74 @@ pub async fn refresh_snapshots(
             }
             draft.push_str("**Key Context**\n");
             for m in facts.iter().take(5) {
-                draft.push_str(&format!("- {}: {}\n", m.title, compact_one_line(&m.content, 140)));
+                draft.push_str(&format!(
+                    "- {}: {}\n",
+                    m.title,
+                    compact_one_line(&m.content, 140)
+                ));
             }
         }
 
-        let key = format!("work:active_state:{}", zone.as_str());
         let polished = maybe_polish_snapshot(&draft, &key, llm, cfg).await;
         if upsert_if_needed(db, &key, zone, "global", &polished, Some(now))? {
             refreshed += 1;
         }
     }
 
-    // 3. `project:<slug>` snapshots for active project scopes (up to 10 most recent)
-    let all_active = db
-        .read_blocking(|db| {
-            db.list_continuity_memories(&ContinuityQuery {
-                statuses: vec![MemoryStatus::Active],
-                limit: 200,
-                ..Default::default()
+    // 3. `project:<zone>:<slug>` snapshots strictly partitioned by `(zone, scope)`
+    let mut active_project_keys: Vec<String> = Vec::new();
+    for zone in ALL_ZONES {
+        let zone_active = db
+            .read_blocking(move |db| {
+                db.list_continuity_memories(&ContinuityQuery {
+                    zones: vec![zone],
+                    statuses: vec![MemoryStatus::Active],
+                    limit: 200,
+                    ..Default::default()
+                })
             })
-        })
-        .await?;
-    let mut by_project: BTreeMap<String, Vec<ContinuityMemory>> = BTreeMap::new();
-    for m in all_active {
-        if m.scope.starts_with("project:") {
-            by_project.entry(m.scope.clone()).or_default().push(m);
+            .await?;
+
+        let mut by_slug: BTreeMap<String, (String, Vec<ContinuityMemory>)> = BTreeMap::new();
+        for m in zone_active {
+            let Some(raw_slug) = m.scope.strip_prefix("project:") else {
+                continue;
+            };
+            let slug = slugify_scope(raw_slug);
+            if slug.is_empty() {
+                continue;
+            }
+            let entry = by_slug
+                .entry(slug)
+                .or_insert_with(|| (m.scope.clone(), Vec::new()));
+            entry.1.push(m);
+        }
+
+        for (slug, (scope, mems)) in by_slug.into_iter().take(10) {
+            if mems.is_empty() {
+                continue;
+            }
+            let mut draft = format!("**Project `{slug}` Continuity**\n");
+            for m in mems.iter().take(10) {
+                draft.push_str(&format!(
+                    "- [{}] {}: {}\n",
+                    m.category.as_str(),
+                    m.title,
+                    compact_one_line(&m.content, 150)
+                ));
+            }
+            let key = format!("project:{}:{}", zone.as_str(), slug);
+            let polished = maybe_polish_snapshot(&draft, &key, llm, cfg).await;
+            if upsert_if_needed(db, &key, zone, &scope, &polished, Some(now))? {
+                refreshed += 1;
+            }
+            active_project_keys.push(key);
         }
     }
 
-    for (scope, mems) in by_project.into_iter().take(10) {
-        let slug = scope
-            .strip_prefix("project:")
-            .map(slugify_scope)
-            .unwrap_or_default();
-        if slug.is_empty() || mems.is_empty() {
-            continue;
-        }
-        let primary_zone = mems[0].zone;
-        let mut draft = format!("**Project `{slug}` Continuity**\n");
-        for m in mems.iter().take(10) {
-            draft.push_str(&format!(
-                "- [{}] {}: {}\n",
-                m.category.as_str(),
-                m.title,
-                compact_one_line(&m.content, 150)
-            ));
-        }
-        let key = format!("project:{slug}");
-        let polished = maybe_polish_snapshot(&draft, &key, llm, cfg).await;
-        if upsert_if_needed(db, &key, primary_zone, &scope, &polished, Some(now))? {
-            refreshed += 1;
-        }
+    let deleted_projects = db.delete_stale_project_snapshots(&active_project_keys)?;
+    if deleted_projects > 0 {
+        refreshed += deleted_projects;
     }
 
     Ok(refreshed)
@@ -310,7 +365,11 @@ fn upsert_if_needed(
         return Ok(false);
     }
     if let Ok(Some(existing)) = db.get_continuity_snapshot(key) {
-        if !existing.stale && existing.content_md.trim() == trimmed {
+        if !existing.stale
+            && existing.zone == zone
+            && existing.scope == scope
+            && existing.content_md.trim() == trimmed
+        {
             return Ok(false);
         }
     }
@@ -367,16 +426,30 @@ fn render_master_continuity_brief(
         "---\ntitle: Continuity Brief\nsummary: Living synthesis of confirmed decisions, active open loops, preferences, and project continuity.\ntags: [continuity, synthesis, memory]\nupdated: {today}\n---\n\n# Continuity Brief\n\n_Auto-projected from the Jarvis Continuity Engine. See [[overview]] for Knowledge Base conventions._\n\n"
     );
 
-    if let Some(id_snap) = snapshots.iter().find(|s| s.snapshot_key == "identity:core") {
+    let mut id_snaps: Vec<&jarvis_core::ContinuitySnapshot> = snapshots
+        .iter()
+        .filter(|s| {
+            s.snapshot_key
+                .strip_prefix("identity:core:")
+                .map(|z| z == s.zone.as_str())
+                .unwrap_or(false)
+        })
+        .collect();
+    id_snaps.sort_by_key(|s| (zone_rank(s.zone), s.snapshot_key.as_str()));
+    if !id_snaps.is_empty() {
         out.push_str("## Identity & Standing Preferences\n\n");
-        out.push_str(id_snap.content_md.trim());
-        out.push_str("\n\n");
+        for snap in id_snaps {
+            out.push_str(&format!("### Zone: `{}`\n\n", snap.zone.as_str()));
+            out.push_str(snap.content_md.trim());
+            out.push_str("\n\n");
+        }
     }
 
-    let work_snaps: Vec<&jarvis_core::ContinuitySnapshot> = snapshots
+    let mut work_snaps: Vec<&jarvis_core::ContinuitySnapshot> = snapshots
         .iter()
         .filter(|s| s.snapshot_key.starts_with("work:active_state:"))
         .collect();
+    work_snaps.sort_by_key(|s| (zone_rank(s.zone), s.snapshot_key.as_str()));
     if !work_snaps.is_empty() {
         out.push_str("## Active Work State\n\n");
         for snap in work_snaps {

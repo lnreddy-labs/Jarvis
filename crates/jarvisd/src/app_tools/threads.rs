@@ -517,6 +517,40 @@ pub(crate) fn tool_get_thread_messages(rt: &Arc<AgentRuntime>, args: &Value) -> 
     }))
 }
 
+fn effective_harness_permission_mode_for_thread(
+    rt: &AgentRuntime,
+    thread: &jarvis_core::ThreadRecord,
+    dry_run: bool,
+) -> &'static str {
+    let Ok(agent) = rt.get_agent(&thread.agent_id) else {
+        // Fail closed when the owning agent definition cannot be resolved.
+        return "manual";
+    };
+    let mission_tier = thread
+        .mission_id
+        .as_deref()
+        .and_then(|mid| rt.db.get_mission(mid).ok().flatten())
+        .filter(|m| {
+            !matches!(
+                m.status,
+                jarvis_core::MissionStatus::Completed
+                    | jarvis_core::MissionStatus::Failed
+                    | jarvis_core::MissionStatus::Canceled
+            )
+        })
+        .map(|m| m.autonomy_tier);
+    let workdir = thread
+        .working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| rt.current_default_working_directory());
+    let (spec, _) =
+        rt.resolve_capability_spec_for_thread(&agent, thread, mission_tier, &workdir, dry_run);
+    rt.policy.effective_harness_permission_mode(&spec)
+}
+
 pub(crate) async fn tool_manage_thread(
     rt: &Arc<AgentRuntime>,
     ctx: &AppToolCallContext,
@@ -576,13 +610,21 @@ pub(crate) async fn tool_manage_thread(
                 .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
             if mode_changed {
                 if let Some(sid) = updated.harness_session_id.as_deref() {
+                    let dry_run = if updated.id == ctx.thread_id {
+                        rt.db
+                            .get_run(&ctx.run_id)
+                            .ok()
+                            .flatten()
+                            .map(|r| r.dry_run)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let effective_pm =
+                        effective_harness_permission_mode_for_thread(rt, &updated, dry_run);
                     let _ = rt
                         .harness
-                        .configure_session(
-                            sid,
-                            Some(&updated.permission_mode),
-                            Some(&updated.agent_mode),
-                        )
+                        .configure_session(sid, Some(effective_pm), Some(&updated.agent_mode))
                         .await;
                 }
             }

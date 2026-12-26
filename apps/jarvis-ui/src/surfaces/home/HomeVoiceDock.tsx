@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { VoiceModeOverlay } from "../../components/VoiceModeOverlay";
 import {
   fetchMissionVoiceBriefing,
@@ -21,6 +21,21 @@ import {
   useMissionsStore,
 } from "../../state/missionsStore";
 import { navigationActions } from "../../state/navigationStore";
+import type { ThreadRecord } from "../../types/jarvis";
+
+export function resolveHomeVoiceThreadId(state: {
+  mainStreamThreadId: string | null;
+  selectedThreadId: string | null;
+  threads?: ReadonlyArray<ThreadRecord>;
+}): string | null {
+  if (state.mainStreamThreadId) {
+    return state.mainStreamThreadId;
+  }
+  const mainFromList = state.threads?.find((t) =>
+    isMainStreamThread(t, state.mainStreamThreadId)
+  )?.id;
+  return mainFromList ?? state.selectedThreadId ?? null;
+}
 
 interface HomeVoiceDockProps {
   active: boolean;
@@ -28,23 +43,74 @@ interface HomeVoiceDockProps {
 }
 
 export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose }) => {
-  const { selectedThreadId, messages, streamingByThread, sendingThreadId } = useChatStore();
+  const {
+    threads,
+    mainStreamThreadId,
+    selectedThreadId,
+    messages,
+    streamingByThread,
+    sendingThreadId,
+  } = useChatStore();
   const { approvals, runs } = useActivityStore();
   const { missions } = useMissionsStore();
   const [briefingBusy, setBriefingBusy] = useState(false);
   const [voiceMode, setVoiceMode] = useState<VoiceInteractionMode>(() =>
     getVoiceInteractionModePreference()
   );
+  const syncedThreadIdRef = useRef<string | null>(null);
 
   const handleModeChange = (next: VoiceInteractionMode) => {
     setVoiceInteractionModePreference(next);
     setVoiceMode(next);
   };
 
+  const activeThreadId = useMemo(
+    () =>
+      resolveHomeVoiceThreadId({
+        mainStreamThreadId,
+        selectedThreadId,
+        threads,
+      }),
+    [mainStreamThreadId, selectedThreadId, threads]
+  );
+
+  // Align chatStore's selected thread & loaded messages with activeThreadId whenever
+  // HomeVoiceDock is active (without navigating away from Home) so messages, TTS flush,
+  // and live MessagePosted events never suffer thread split-brain.
+  useEffect(() => {
+    if (!active) {
+      syncedThreadIdRef.current = null;
+      return;
+    }
+    if (activeThreadId) {
+      if (selectedThreadId !== activeThreadId) {
+        syncedThreadIdRef.current = activeThreadId;
+        chatActions.selectThread(activeThreadId, false);
+      } else if (syncedThreadIdRef.current !== activeThreadId) {
+        syncedThreadIdRef.current = activeThreadId;
+        void chatActions.refreshMessages(activeThreadId, false);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    void chatActions.ensureMainStreamThread(false).then((ensured) => {
+      if (!cancelled && ensured?.id) {
+        syncedThreadIdRef.current = ensured.id;
+        chatActions.selectThread(ensured.id, false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, activeThreadId, selectedThreadId]);
+
   const activeRun = useMemo(
     () =>
-      runs.find((r) => r.thread_id === selectedThreadId && isActiveRunStatus(r.status)) ?? null,
-    [runs, selectedThreadId]
+      activeThreadId
+        ? runs.find((r) => r.thread_id === activeThreadId && isActiveRunStatus(r.status)) ?? null
+        : null,
+    [runs, activeThreadId]
   );
 
   const pendingApproval = useMemo(
@@ -60,19 +126,28 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
     [missions]
   );
 
+  const threadMessages = useMemo(
+    () => (activeThreadId && selectedThreadId === activeThreadId ? messages : []),
+    [activeThreadId, selectedThreadId, messages]
+  );
+
   const lastAssistant = useMemo(() => {
-    const found = [...messages].reverse().find((m) => m.role === "assistant" && m.content.trim());
+    const found = [...threadMessages]
+      .reverse()
+      .find((m) => m.role === "assistant" && m.content.trim());
     return found ? { id: found.id, content: found.content } : null;
-  }, [messages]);
+  }, [threadMessages]);
 
   const lastUserPrompt = useMemo(() => {
-    const found = [...messages].reverse().find((m) => m.role === "user" && m.content.trim());
+    const found = [...threadMessages]
+      .reverse()
+      .find((m) => m.role === "user" && m.content.trim());
     return found ? found.content.trim() : null;
-  }, [messages]);
+  }, [threadMessages]);
 
-  const streamingText = selectedThreadId ? streamingByThread[selectedThreadId] ?? null : null;
+  const streamingText = activeThreadId ? streamingByThread[activeThreadId] ?? null : null;
   const isBusy = Boolean(
-    activeRun || (sendingThreadId && sendingThreadId === selectedThreadId)
+    activeRun || (sendingThreadId && activeThreadId && sendingThreadId === activeThreadId)
   );
 
   const handleQuickBriefing = async () => {
@@ -134,13 +209,13 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
               {briefingBusy ? "Briefing..." : "Mission Status"}
             </button>
           )}
-          {selectedThreadId && (
+          {activeThreadId && (
             <button
               type="button"
               className="btn-ghost btn-xs"
               onClick={() => {
                 onClose();
-                chatActions.selectThread(selectedThreadId, true);
+                chatActions.selectThread(activeThreadId, true);
               }}
             >
               Continue in Chat →
@@ -155,20 +230,20 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
 
       <VoiceModeOverlay
         active={active}
+        threadId={activeThreadId ?? undefined}
         onClose={onClose}
         mode={voiceMode}
         onModeChange={handleModeChange}
         hideModeToggle
         onSendMessage={async (text) => {
-          const state = chatStore.getState();
-          let tid =
-            state.mainStreamThreadId ??
-            state.threads.find((t) => isMainStreamThread(t, state.mainStreamThreadId))?.id ??
-            selectedThreadId;
+          let tid = resolveHomeVoiceThreadId(chatStore.getState());
           if (!tid) {
             const ensured = await chatActions.ensureMainStreamThread(false);
             tid = ensured?.id ?? (await chatActions.newChat("jarvis")).id;
             navigationActions.openSurface("home");
+          }
+          if (chatStore.getState().selectedThreadId !== tid) {
+            chatActions.selectThread(tid, false);
           }
           await chatActions.sendMessage(tid, text, false);
         }}
@@ -181,7 +256,7 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
             goal,
             mode: "single",
             source: "chat",
-            coordinator_thread_id: selectedThreadId ?? undefined,
+            coordinator_thread_id: activeThreadId ?? undefined,
             auto_start: true,
           });
         }}
@@ -198,7 +273,7 @@ export const HomeVoiceDock: React.FC<HomeVoiceDockProps> = ({ active, onClose })
         }}
         onCancelRun={async () => {
           if (activeRun) {
-            await chatActions.cancelRun(activeRun.id, selectedThreadId ?? undefined);
+            await chatActions.cancelRun(activeRun.id, activeThreadId ?? undefined);
           }
         }}
       />

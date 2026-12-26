@@ -899,9 +899,10 @@ async fn stop_swarm_retry_worker_explicit_revival_and_startup_orphan_recovery() 
     .await
     .unwrap();
 
-    // Worker thread should inherit coordinator's allow-all permission mode
+    // Mission-backed swarm workers enforce least-privilege narrowing (default Analyst -> manual)
+    assert!(detail.swarm.mission_id.is_some());
     let w1_thread = db.get_thread(&w1.thread_id).unwrap().unwrap();
-    assert_eq!(w1_thread.permission_mode, "allow-all");
+    assert_eq!(w1_thread.permission_mode, "manual");
 
     // Simulate w1 working and w2 blocked with a pending approval
     let run1 = db
@@ -1022,4 +1023,399 @@ async fn stop_swarm_retry_worker_explicit_revival_and_startup_orphan_recovery() 
         .contains("@frontend"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p0_12_swarm_terminal_propagation_delete_cleanup_and_standalone_mission_backing() {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::missions::MissionService;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{
+        CreateMissionRequest, HarnessCapabilities, HarnessToolSummary, JarvisConfig, MissionMode,
+        MissionSource, MissionStatus, MissionStepKind, MissionStepStatus,
+    };
+    use tokio::sync::mpsc;
+
+    struct ConfigurableHarness {
+        fail_turn: bool,
+    }
+
+    #[async_trait]
+    impl AgentHarness for ConfigurableHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            if self.fail_turn {
+                return Err(anyhow::anyhow!("coordinator planner crashed"));
+            }
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "Planned slices.".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_rt = |tag: &str, fail_turn: bool| {
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-swarm-p0-12-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+        let jarvis_dir = dir.join("agents").join("jarvis");
+        std::fs::create_dir_all(&jarvis_dir).unwrap();
+        std::fs::write(
+            jarvis_dir.join("AGENT.md"),
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+        let harness: Arc<dyn AgentHarness> = Arc::new(ConfigurableHarness { fail_turn });
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db.clone(),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            agents,
+        ));
+        (dir, db, rt)
+    };
+
+    // (a) + (d) Standalone create_swarm creates a linked Mission with active watchdog;
+    // update_swarm_status("completed") transitions parent Mission to Completed & unregisters watchdog.
+    let (dir_a, db_a, rt_a) = make_rt("complete", false);
+    let standalone = create_swarm(
+        &rt_a,
+        CreateSwarmRequest {
+            title: Some("Standalone Swarm".to_string()),
+            goal: "Verify linked mission and completion propagation".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir_a.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mid_a = standalone
+        .swarm
+        .mission_id
+        .clone()
+        .expect("standalone create_swarm must create and link a Mission");
+    let mission_a = db_a.get_mission(&mid_a).unwrap().expect("mission exists");
+    assert_eq!(mission_a.mode, MissionMode::Swarm);
+    assert_eq!(mission_a.status, MissionStatus::Running);
+    assert_eq!(mission_a.swarm_id.as_deref(), Some(standalone.swarm.id.as_str()));
+    assert!(
+        rt_a.mission_coord
+            .active_watchdogs
+            .lock()
+            .unwrap()
+            .contains_key(&mid_a),
+        "budget watchdog should be registered for active swarm mission"
+    );
+
+    let completed_swarm = update_swarm_status(&rt_a, &standalone.swarm.id, "completed")
+        .await
+        .unwrap()
+        .expect("swarm present");
+    assert_eq!(completed_swarm.status, "completed");
+
+    let mission_a_after = db_a.get_mission(&mid_a).unwrap().expect("mission exists");
+    assert_eq!(mission_a_after.status, MissionStatus::Completed);
+    assert!(
+        !rt_a
+            .mission_coord
+            .active_watchdogs
+            .lock()
+            .unwrap()
+            .contains_key(&mid_a),
+        "budget watchdog must be unregistered when swarm completes"
+    );
+    let _ = std::fs::remove_dir_all(&dir_a);
+
+    // (b) update_swarm_status("failed") transitions parent Mission to Failed & unregisters watchdog.
+    let (dir_b, db_b, rt_b) = make_rt("fail", false);
+    let detail_b = create_swarm(
+        &rt_b,
+        CreateSwarmRequest {
+            title: Some("Failure Propagation Swarm".to_string()),
+            goal: "Verify failed swarm transitions parent mission".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir_b.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mid_b = detail_b.swarm.mission_id.clone().expect("linked mission");
+    let _ = update_swarm_status(&rt_b, &detail_b.swarm.id, "failed")
+        .await
+        .unwrap();
+    let mission_b_after = db_b.get_mission(&mid_b).unwrap().expect("mission exists");
+    assert_eq!(mission_b_after.status, MissionStatus::Failed);
+    assert!(
+        !rt_b
+            .mission_coord
+            .active_watchdogs
+            .lock()
+            .unwrap()
+            .contains_key(&mid_b)
+    );
+    let _ = std::fs::remove_dir_all(&dir_b);
+
+    // (c) delete_mission cleans up its backing swarm (and worker threads),
+    // and delete_swarm on an active mission cancels the parent mission first.
+    let (dir_c, db_c, rt_c) = make_rt("delete", false);
+    let svc_c = MissionService::new(Arc::clone(&rt_c));
+    let created_c = svc_c
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Delete Cleanup Mission".to_string()),
+                goal: "Verify delete_mission deletes backing swarm".to_string(),
+                mode: MissionMode::Swarm,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: Some(dir_c.to_string_lossy().to_string()),
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: false,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sid_c = created_c
+        .mission
+        .swarm_id
+        .clone()
+        .expect("swarm created for swarm mission");
+    let worker_c = add_worker(
+        &rt_c,
+        &sid_c,
+        AddSwarmWorkerRequest {
+            roster_name: "cleanup-worker".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Worker".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(db_c.get_swarm(&sid_c).unwrap().is_some());
+    assert!(db_c.get_thread(&worker_c.thread_id).unwrap().is_some());
+
+    let deleted_ok = svc_c
+        .delete_mission(&created_c.mission.id, true)
+        .await
+        .unwrap();
+    assert!(deleted_ok);
+    assert!(db_c.get_mission(&created_c.mission.id).unwrap().is_none());
+    assert!(
+        db_c.get_swarm(&sid_c).unwrap().is_none(),
+        "delete_mission must delete its backing swarm"
+    );
+    assert!(
+        db_c.get_thread(&worker_c.thread_id).unwrap().is_none(),
+        "delete_mission must clean up backing swarm worker threads"
+    );
+
+    // Reverse direction: delete_swarm on an active mission cancels parent mission first
+    let detail_del = create_swarm(
+        &rt_c,
+        CreateSwarmRequest {
+            title: Some("Reverse Delete Swarm".to_string()),
+            goal: "Verify delete_swarm cancels active parent mission".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir_c.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mid_del = detail_del.swarm.mission_id.clone().expect("linked mission");
+    let _ = delete_swarm(&rt_c, &detail_del.swarm.id).await.unwrap();
+    let mission_del_after = db_c.get_mission(&mid_del).unwrap().expect("mission exists");
+    assert_eq!(mission_del_after.status, MissionStatus::Canceled);
+    assert!(
+        !rt_c
+            .mission_coord
+            .active_watchdogs
+            .lock()
+            .unwrap()
+            .contains_key(&mid_del)
+    );
+    let _ = std::fs::remove_dir_all(&dir_c);
+
+    // (e) Plan step completion watcher: completes Plan step on success; fails Plan step AND Mission
+    // when coordinator planning fails with 0 workers spawned.
+    let (dir_p1, db_p1, rt_p1) = make_rt("plan-ok", false);
+    let svc_p1 = MissionService::new(Arc::clone(&rt_p1));
+    let m_ok = svc_p1
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Plan Step Success".to_string()),
+                goal: "Plan swarm slices".to_string(),
+                mode: MissionMode::Swarm,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: Some(dir_p1.to_string_lossy().to_string()),
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: true,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let steps_ok = db_p1.list_mission_steps(&m_ok.mission.id).unwrap();
+    let plan_step_ok = steps_ok
+        .iter()
+        .find(|s| s.step_kind == MissionStepKind::Plan)
+        .expect("Plan step created");
+    assert_eq!(plan_step_ok.status, MissionStepStatus::Completed);
+    let _ = std::fs::remove_dir_all(&dir_p1);
+
+    let (dir_p2, db_p2, rt_p2) = make_rt("plan-fail", true);
+    let svc_p2 = MissionService::new(Arc::clone(&rt_p2));
+    let m_fail = svc_p2
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Plan Step Fail".to_string()),
+                goal: "Fail during planning with zero workers".to_string(),
+                mode: MissionMode::Swarm,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: Some(dir_p2.to_string_lossy().to_string()),
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: true,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let steps_fail = db_p2.list_mission_steps(&m_fail.mission.id).unwrap();
+    let plan_step_fail = steps_fail
+        .iter()
+        .find(|s| s.step_kind == MissionStepKind::Plan)
+        .expect("Plan step created");
+    assert_eq!(plan_step_fail.status, MissionStepStatus::Failed);
+    let m_fail_after = db_p2.get_mission(&m_fail.mission.id).unwrap().unwrap();
+    assert_eq!(
+        m_fail_after.status,
+        MissionStatus::Failed,
+        "mission must fail when Plan step fails with 0 workers spawned"
+    );
+    let _ = std::fs::remove_dir_all(&dir_p2);
 }

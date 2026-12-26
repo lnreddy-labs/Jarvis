@@ -327,7 +327,6 @@ impl RunPermitGuard {
     }
 
     /// Re-acquire a compute slot before resuming harness execution after a human gate resolves.
-    #[cfg(test)]
     pub async fn resume(&mut self, lane: ConcurrencyLane) {
         if self.held_slot.is_some() {
             return;
@@ -343,6 +342,45 @@ impl Drop for RunPermitGuard {
     fn drop(&mut self) {
         if let Some(slot) = self.held_slot.take() {
             self.limiter.release(slot);
+        }
+    }
+}
+
+/// RAII per-thread execution serialization guard.
+/// Releases the per-thread mutex on drop and prunes the map entry when no other waiter holds a reference.
+pub struct ThreadRunGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    thread_id: String,
+    mutex: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for ThreadRunGuard {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.guard.take());
+        if map
+            .get(&self.thread_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.mutex) && Arc::strong_count(existing) == 2)
+        {
+            map.remove(&self.thread_id);
+        }
+    }
+}
+
+pub(crate) type RunPermitEntry = (Arc<tokio::sync::Mutex<RunPermitGuard>>, ConcurrencyLane);
+pub(crate) type RunPermitMap = Arc<Mutex<HashMap<String, RunPermitEntry>>>;
+
+/// RAII guard that unregisters a live run's `(RunPermitGuard, ConcurrencyLane)` handle on exit.
+pub(crate) struct RunPermitRegistryGuard {
+    map: RunPermitMap,
+    run_id: String,
+}
+
+impl Drop for RunPermitRegistryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.run_id);
         }
     }
 }
@@ -368,7 +406,6 @@ pub enum BudgetSignal {
     RunPausedForHuman {
         run_id: String,
     },
-    #[allow(dead_code)]
     RunResumedFromHuman {
         run_id: String,
     },
@@ -376,7 +413,8 @@ pub enum BudgetSignal {
 
 #[derive(Default)]
 pub struct BudgetSignalRegistry {
-    senders: RwLock<HashMap<String, mpsc::UnboundedSender<BudgetSignal>>>,
+    next_gen: std::sync::atomic::AtomicU64,
+    senders: RwLock<HashMap<String, (u64, mpsc::UnboundedSender<BudgetSignal>)>>,
 }
 
 impl BudgetSignalRegistry {
@@ -384,12 +422,16 @@ impl BudgetSignalRegistry {
         Self::default()
     }
 
-    pub fn register(&self, mission_id: &str) -> mpsc::UnboundedReceiver<BudgetSignal> {
+    pub fn register(&self, mission_id: &str) -> (u64, mpsc::UnboundedReceiver<BudgetSignal>) {
+        let generation = self
+            .next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
         let (tx, rx) = mpsc::unbounded_channel();
         if let Ok(mut guard) = self.senders.write() {
-            guard.insert(mission_id.to_string(), tx);
+            guard.insert(mission_id.to_string(), (generation, tx));
         }
-        rx
+        (generation, rx)
     }
 
     pub fn unregister(&self, mission_id: &str) {
@@ -398,9 +440,22 @@ impl BudgetSignalRegistry {
         }
     }
 
+    /// Removes the registered channel for `mission_id` ONLY when its generation still matches
+    /// `expected_gen`, preventing a superseded watchdog exiting later from wiping out its replacement.
+    pub fn unregister_if_gen(&self, mission_id: &str, expected_gen: u64) {
+        if let Ok(mut guard) = self.senders.write() {
+            if guard
+                .get(mission_id)
+                .is_some_and(|(gen, _)| *gen == expected_gen)
+            {
+                guard.remove(mission_id);
+            }
+        }
+    }
+
     pub fn emit(&self, mission_id: &str, signal: BudgetSignal) -> bool {
         if let Ok(guard) = self.senders.read() {
-            if let Some(tx) = guard.get(mission_id) {
+            if let Some((_, tx)) = guard.get(mission_id) {
                 return tx.send(signal).is_ok();
             }
         }
@@ -432,6 +487,8 @@ pub struct AgentRuntime {
     pub browser: Arc<BrowserManager>,
     pub agents: RwLock<HashMap<String, AgentDefinition>>,
     pub active_cancels: Arc<RwLock<HashMap<String, ActiveRunCancel>>>,
+    pub thread_run_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub run_permits: RunPermitMap,
     pub pending_harness_approvals: Arc<RwLock<HashMap<String, PendingHarnessApproval>>>,
     pub pending_harness_clarifications: Arc<RwLock<HashMap<String, PendingHarnessClarification>>>,
     pub default_working_directory: String,
@@ -526,6 +583,8 @@ impl AgentRuntime {
             browser: Arc::new(BrowserManager::new(browser_profile_dir)),
             agents: RwLock::new(map),
             active_cancels: Arc::new(RwLock::new(HashMap::new())),
+            thread_run_locks: Arc::new(Mutex::new(HashMap::new())),
+            run_permits: Arc::new(Mutex::new(HashMap::new())),
             pending_harness_approvals: Arc::new(RwLock::new(HashMap::new())),
             pending_harness_clarifications: Arc::new(RwLock::new(HashMap::new())),
             default_working_directory,
@@ -944,6 +1003,66 @@ impl AgentRuntime {
         }
         canceled
     }
+
+    /// Acquires the exclusive per-thread execution lock for `thread_id`, ensuring overlapping runs
+    /// on the same thread/session execute strictly sequentially and never hold a global concurrency
+    /// permit while waiting behind an earlier turn on the same thread.
+    pub async fn acquire_thread_run_lock(&self, thread_id: &str) -> ThreadRunGuard {
+        let mutex = {
+            let mut map = self
+                .thread_run_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(thread_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let guard = Arc::clone(&mutex).lock_owned().await;
+        ThreadRunGuard {
+            guard: Some(guard),
+            locks: Arc::clone(&self.thread_run_locks),
+            thread_id: thread_id.to_string(),
+            mutex,
+        }
+    }
+
+    pub(crate) fn register_run_permit(
+        &self,
+        run_id: &str,
+        permit: Arc<tokio::sync::Mutex<RunPermitGuard>>,
+        lane: ConcurrencyLane,
+    ) -> RunPermitRegistryGuard {
+        if let Ok(mut guard) = self.run_permits.lock() {
+            guard.insert(run_id.to_string(), (permit, lane));
+        }
+        RunPermitRegistryGuard {
+            map: Arc::clone(&self.run_permits),
+            run_id: run_id.to_string(),
+        }
+    }
+
+    pub(crate) async fn park_run_permit(&self, run_id: &str) {
+        let maybe_permit = self
+            .run_permits
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(run_id).map(|(p, _)| Arc::clone(p)));
+        if let Some(permit_lock) = maybe_permit {
+            permit_lock.lock().await.park();
+        }
+    }
+
+    pub(crate) async fn resume_run_permit(&self, run_id: &str) {
+        let maybe_entry = self
+            .run_permits
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(run_id).map(|(p, lane)| (Arc::clone(p), *lane)));
+        if let Some((permit_lock, lane)) = maybe_entry {
+            permit_lock.lock().await.resume(lane).await;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,7 +1203,7 @@ mod tests {
     #[tokio::test]
     async fn budget_signal_registry_delivers_and_unregisters() {
         let reg = BudgetSignalRegistry::new();
-        let mut rx = reg.register("m-42");
+        let (gen1, mut rx1) = reg.register("m-42");
 
         reg.emit(
             "m-42",
@@ -1093,13 +1212,30 @@ mod tests {
                 tool_name: "shell".to_string(),
             },
         );
-        let sig = timeout(Duration::from_millis(100), rx.recv())
+        let sig = timeout(Duration::from_millis(100), rx1.recv())
             .await
             .expect("signal received")
             .expect("some signal");
         assert!(matches!(sig, BudgetSignal::ToolCallStarted { .. }));
 
-        reg.unregister("m-42");
-        assert!(rx.recv().await.is_none());
+        // Superseding registration with gen2 must survive stale gen1 unregister_if_gen
+        let (gen2, mut rx2) = reg.register("m-42");
+        assert_ne!(gen1, gen2);
+        reg.unregister_if_gen("m-42", gen1);
+        assert!(reg.emit(
+            "m-42",
+            BudgetSignal::ToolCallStarted {
+                run_id: "r-2".to_string(),
+                tool_name: "read".to_string(),
+            },
+        ));
+        let sig2 = timeout(Duration::from_millis(100), rx2.recv())
+            .await
+            .expect("gen2 signal received")
+            .expect("some signal");
+        assert!(matches!(sig2, BudgetSignal::ToolCallStarted { .. }));
+
+        reg.unregister_if_gen("m-42", gen2);
+        assert!(rx2.recv().await.is_none());
     }
 }

@@ -1399,7 +1399,7 @@ use jarvis_core::agent::load_agents_from_dir;
             })
             .expect("query schema_migrations");
 
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 3);
         assert_eq!(recorded[0].0, 1);
         assert_eq!(recorded[0].1, "001_initial_schema");
         assert!(
@@ -1413,6 +1413,13 @@ use jarvis_core::agent::load_agents_from_dir;
             DateTime::parse_from_rfc3339(&recorded[1].2).is_ok(),
             "v2 applied_at should be valid RFC3339: {}",
             recorded[1].2
+        );
+        assert_eq!(recorded[2].0, 3);
+        assert_eq!(recorded[2].1, "003_events_monotonic_seq");
+        assert!(
+            DateTime::parse_from_rfc3339(&recorded[2].2).is_ok(),
+            "v3 applied_at should be valid RFC3339: {}",
+            recorded[2].2
         );
 
         drop(db);
@@ -1444,7 +1451,7 @@ use jarvis_core::agent::load_agents_from_dir;
         };
 
         let first = read_migrations(&db);
-        assert_eq!(first.len(), 2);
+        assert_eq!(first.len(), 3);
         drop(db);
 
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -1497,6 +1504,7 @@ use jarvis_core::agent::load_agents_from_dir;
             vec![
                 (1, "001_initial_schema".to_string()),
                 (2, "002_additive_baseline".to_string()),
+                (3, "003_events_monotonic_seq".to_string()),
             ]
         );
         let threads = upgraded.list_threads().expect("list preserved threads");
@@ -1518,12 +1526,26 @@ use jarvis_core::agent::load_agents_from_dir;
             let conn = Connection::open(&v1_legacy_path).expect("open raw v1 sqlite db");
             conn.execute_batch(include_str!("migrations/001_initial.sql"))
                 .expect("apply raw 001_initial.sql");
+            let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT INTO threads (id, agent_id, title, status, created_at, updated_at)
                  VALUES (?1, 'jarvis', 'Minimal V1 Thread', 'active', ?2, ?2)",
-                rusqlite::params!["legacy-v1-thread", Utc::now().to_rfc3339()],
+                rusqlite::params!["legacy-v1-thread", now],
             )
             .expect("insert v1 thread");
+            // Seed legacy v1 events (no `seq` column yet) to verify v3 backfill
+            conn.execute(
+                "INSERT INTO events (id, topic, kind, correlation_id, hop_count, payload_json, created_at)
+                 VALUES ('legacy-ev-1', 'legacy.first', 'custom_topic', 'corr-1', 0, '{}', ?1)",
+                rusqlite::params![now],
+            )
+            .expect("insert first legacy event");
+            conn.execute(
+                "INSERT INTO events (id, topic, kind, correlation_id, hop_count, payload_json, created_at)
+                 VALUES ('legacy-ev-2', 'legacy.second', 'custom_topic', 'corr-2', 0, '{}', ?1)",
+                rusqlite::params![now],
+            )
+            .expect("insert second legacy event");
         }
 
         let upgraded_v1 = Database::open(&v1_legacy_path).expect("open legacy v1 db");
@@ -1539,7 +1561,33 @@ use jarvis_core::agent::load_agents_from_dir;
                 Ok(out)
             })
             .expect("query schema_migrations on upgraded v1 db");
-        assert_eq!(v1_versions, vec![1, 2]);
+        assert_eq!(v1_versions, vec![1, 2, 3]);
+
+        // Verify v3 migration backfilled `events.seq` monotonically from `rowid` and next insert continues cleanly
+        let backfilled = upgraded_v1
+            .list_events_after_seq(0, 10)
+            .expect("list backfilled events");
+        let backfilled_summary: Vec<(&str, Option<i64>)> = backfilled
+            .iter()
+            .map(|e| (e.id.as_str(), e.seq))
+            .collect();
+        assert_eq!(
+            backfilled_summary,
+            vec![("legacy-ev-1", Some(1)), ("legacy-ev-2", Some(2))]
+        );
+        assert_eq!(upgraded_v1.latest_event_seq().expect("latest seq"), 2);
+        let next_seq = upgraded_v1
+            .insert_event(&BusEvent::new(
+                "post.upgrade",
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                serde_json::json!({}),
+            ))
+            .expect("insert post-upgrade event");
+        assert_eq!(next_seq, 3);
 
         let preserved = upgraded_v1
             .get_thread("legacy-v1-thread")

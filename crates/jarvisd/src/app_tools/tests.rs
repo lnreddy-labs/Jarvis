@@ -2095,3 +2095,377 @@ async fn specs_for_spec_is_pure_filter_over_allowed_app_tools() {
         .iter()
         .any(|t| t.starts_with("jarvis_browser_")));
 }
+
+#[tokio::test]
+async fn p0_control_plane_gates_cover_activate_budget_profile_and_upsert_automation() {
+    let (_dir, rt, ctx) = make_test_runtime();
+
+    // 1. Draft an Execute-tier specialist and verify activating it WITHOUT an explicit override
+    //    is still approval-gated via activate_specialist_lookup_id + enrich_activate_specialist_args.
+    execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_workforce_draft_specialist",
+        &json!({
+            "id": "deploy-runner",
+            "name": "Deploy Runner",
+            "description": "Runs automated deployments",
+            "archetype": "engineer",
+            "autonomy_tier": "execute",
+            "instructions": "Deploy staged builds.",
+            "triggers": [{ "type": "manual" }]
+        }),
+    )
+    .await
+    .expect("draft execute specialist");
+
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_workforce_activate_specialist",
+            &json!({ "id": "deploy-runner" })
+        )
+        .is_some(),
+        "activating a drafted Execute specialist without override must require approval"
+    );
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_workforce_activate_specialist",
+            &json!({ "id": "deploy-runner", "autonomy_tier_override": "recommend" })
+        )
+        .is_none(),
+        "explicitly downgrading to recommend on activation should not be gated"
+    );
+
+    // 2. jarvis_mission_create: budget_profile="deep" and malformed budget fail closed
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_mission_create",
+            &json!({ "goal": "Deep dive", "budget_profile": "deep" })
+        )
+        .is_some(),
+        "budget_profile: deep must require approval"
+    );
+    let malformed_reason = app_tool_approval_reason(
+        &rt,
+        &ctx,
+        "jarvis_mission_create",
+        &json!({ "goal": "Bypass check", "budget": { "max_tokens": "unlimited" } }),
+    )
+    .expect("malformed budget must fail closed");
+    assert!(
+        malformed_reason.contains("malformed budget payload"),
+        "unexpected reason: {malformed_reason}"
+    );
+
+    // 3. jarvis_upsert_automation: self-escalation and live background triggers are gated;
+    //    benign drafts & manual automations are allowed.
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_upsert_automation",
+            &json!({
+                "name": "Auto Escalator",
+                "instructions": "Run freely",
+                "permission_mode": "allow-all"
+            })
+        )
+        .is_some()
+    );
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_upsert_automation",
+            &json!({
+                "name": "Exec Bot",
+                "instructions": "Run autonomously",
+                "autonomy_tier": "execute"
+            })
+        )
+        .is_some()
+    );
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_upsert_automation",
+            &json!({
+                "name": "Nightly Cron",
+                "instructions": "Run nightly",
+                "enabled": true,
+                "triggers": [{ "type": "cron", "expression": "0 0 2 * * *" }]
+            })
+        )
+        .is_some()
+    );
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_upsert_automation",
+            &json!({
+                "name": "Draft Watcher",
+                "instructions": "Draft only",
+                "draft": true,
+                "triggers": [{ "type": "cron", "expression": "0 0 2 * * *" }],
+                "mcp_servers": ["github"]
+            })
+        )
+        .is_none(),
+        "explicit draft without allow-all/execute must remain un-gated"
+    );
+}
+
+#[tokio::test]
+async fn tool_manage_thread_clamps_live_configure_session_permission_mode() {
+    use std::sync::Mutex;
+
+    type ConfiguredSessionCall = (String, Option<String>, Option<String>);
+
+    struct RecordingHarness {
+        calls: Mutex<Vec<ConfiguredSessionCall>>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for RecordingHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            session_id: &str,
+            permission_mode: Option<&str>,
+            agent_mode: Option<&str>,
+        ) -> Result<()> {
+            if let Ok(mut g) = self.calls.lock() {
+                g.push((
+                    session_id.to_string(),
+                    permission_mode.map(str::to_string),
+                    agent_mode.map(str::to_string),
+                ));
+            }
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = TestDir::new();
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.path().join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.path().join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.path().join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.path().join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.path().join("agents").join("jarvis");
+    fs::create_dir_all(&jarvis_dir).unwrap();
+    fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary orchestrator\nenabled: true\ntriggers:\n  - type: manual\npermissions:\n  network: open\n  filesystem: full-access\n  execution: host-allowed\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let obs_dir = dir.path().join("agents").join("readonly-scout");
+    fs::create_dir_all(&obs_dir).unwrap();
+    fs::write(
+        obs_dir.join("AGENT.md"),
+        "---\nid: readonly-scout\nname: Readonly Scout\nversion: 1.0.0\ndescription: Observe scout\nenabled: true\nautonomy_tier: observe\ntriggers:\n  - type: manual\npermissions:\n  network: none\n  filesystem: read-only\n  execution: sandbox-only\n---\n\n# Scout\n",
+    )
+    .unwrap();
+
+    let isolated_dir = dir.path().join("agents").join("isolated-exec");
+    fs::create_dir_all(&isolated_dir).unwrap();
+    fs::write(
+        isolated_dir.join("AGENT.md"),
+        "---\nid: isolated-exec\nname: Isolated Exec\nversion: 1.0.0\ndescription: Execute with isolated-write\nenabled: true\nautonomy_tier: execute\ntriggers:\n  - type: manual\npermissions:\n  network: open\n  filesystem: isolated-write\n  execution: host-allowed\n---\n\n# Isolated Exec\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.path().join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store =
+        Arc::new(McpStore::load_or_migrate(dir.path().join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.path().join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.path().join("agents")).unwrap();
+    let rec = Arc::new(RecordingHarness {
+        calls: Mutex::new(Vec::new()),
+    });
+    let harness: Arc<dyn AgentHarness> = rec.clone();
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+    rt.register_tool_executor(Arc::new(AppToolRegistry::new(Arc::clone(&rt))));
+
+    let main_thread = db.create_thread("jarvis", "Main").unwrap();
+    let run = db
+        .create_run("jarvis", &main_thread.id, "corr-p0-4", "test")
+        .unwrap();
+    let ctx = AppToolCallContext {
+        agent_id: "jarvis".to_string(),
+        thread_id: main_thread.id,
+        run_id: run.id,
+        mission_id: None,
+        correlation: jarvis_core::CorrelationContext::root(),
+    };
+
+    let obs_thread = db.create_thread("readonly-scout", "Scout Thread").unwrap();
+    db.set_thread_harness_session_id(&obs_thread.id, Some("sess-scout"))
+        .unwrap();
+
+    let iso_thread = db.create_thread("isolated-exec", "Iso Thread").unwrap();
+    db.set_thread_harness_session_id(&iso_thread.id, Some("sess-iso"))
+        .unwrap();
+
+    execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_manage_thread",
+        &json!({
+            "action": "update",
+            "thread_id": obs_thread.id,
+            "permission_mode": "allow-all"
+        }),
+    )
+    .await
+    .expect("update scout thread");
+
+    execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_manage_thread",
+        &json!({
+            "action": "update",
+            "thread_id": iso_thread.id,
+            "permission_mode": "allow-all"
+        }),
+    )
+    .await
+    .expect("update isolated exec thread");
+
+    let swarm_coord = db.create_thread("jarvis", "Swarm Coord").unwrap();
+    let swarm = db
+        .create_swarm(
+            "Tool Swarm Clamp Test",
+            "Audit deps",
+            Some(swarm_coord.id.as_str()),
+            None,
+        )
+        .unwrap();
+    let worker_thread = db
+        .create_thread("jarvis", "[Swarm] Researcher Worker")
+        .unwrap();
+    db.set_thread_harness_session_id(&worker_thread.id, Some("sess-swarm-worker"))
+        .unwrap();
+    db.add_swarm_worker_with_archetype(
+        &swarm.id,
+        "researcher-1",
+        "jarvis",
+        Some(jarvis_core::ArchetypeId::Researcher),
+        "Researcher",
+        None,
+        "shared",
+        None,
+        &worker_thread.id,
+    )
+    .unwrap();
+
+    execute_app_tool(
+        &rt,
+        &ctx,
+        "jarvis_manage_thread",
+        &json!({
+            "action": "update",
+            "thread_id": worker_thread.id,
+            "permission_mode": "allow-all"
+        }),
+    )
+    .await
+    .expect("update ephemeral swarm worker thread");
+
+    let calls = rec.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].0, "sess-scout");
+    assert_eq!(
+        calls[0].1.as_deref(),
+        Some("manual"),
+        "ReadOnly/Observe agent thread MUST configure manual on harness even when updated to allow-all"
+    );
+    assert_eq!(calls[1].0, "sess-iso");
+    assert_eq!(
+        calls[1].1.as_deref(),
+        Some("manual"),
+        "Execute + IsolatedWrite agent thread MUST configure manual on harness"
+    );
+    assert_eq!(calls[2].0, "sess-swarm-worker");
+    assert_eq!(
+        calls[2].1.as_deref(),
+        Some("manual"),
+        "Ephemeral swarm worker thread (even with agent_id=jarvis) MUST remain clamped to manual via jarvis_manage_thread"
+    );
+}

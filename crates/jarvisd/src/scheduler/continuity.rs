@@ -1,5 +1,4 @@
 use crate::state::AgentRuntime;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jarvis_core::{BusEvent, ContextZone, ContinuitySignal, EventKind, MissionRecord, MissionStatus};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
@@ -14,56 +13,81 @@ const MAX_CONCURRENT_INGESTS: usize = 4;
 const MIN_EXCHANGE_CHARS: usize = 20;
 const MAX_SIGNAL_TEXT_CHARS: usize = 8_000;
 const RECENT_EVENT_ID_CAP: usize = 512;
+const LAG_CATCHUP_BATCH_SIZE: usize = 256;
 
-/// Tracks the continuity collector's durable event cursor and bounded recent-ID set so
-/// SQLite outbox catch-up on broadcast lag replays missed domain events without duplicating
-/// recently seen events.
+/// Tracks the continuity collector's monotonic `events.seq` cursor (with a bounded recent-ID
+/// fallback for unsequenced events) so SQLite outbox catch-up on broadcast lag replays every
+/// missed domain event in strict ascending `seq` order without drops or duplicates.
 struct ContinuityEventCursor {
-    last_seen_at: DateTime<Utc>,
+    last_seq: i64,
     recent_ids: VecDeque<String>,
     recent_id_set: HashSet<String>,
 }
 
 impl ContinuityEventCursor {
-    fn new(now: DateTime<Utc>) -> Self {
+    fn new(initial_seq: i64) -> Self {
         Self {
-            last_seen_at: now,
+            last_seq: initial_seq,
             recent_ids: VecDeque::with_capacity(RECENT_EVENT_ID_CAP),
             recent_id_set: HashSet::with_capacity(RECENT_EVENT_ID_CAP),
         }
     }
 
-    fn catchup_cutoff(&self) -> DateTime<Utc> {
-        self.last_seen_at - ChronoDuration::seconds(1)
+    fn last_seq(&self) -> i64 {
+        self.last_seq
     }
 
-    fn record_and_forward(
-        &mut self,
-        rt: &AgentRuntime,
-        signal_tx: &mpsc::Sender<BusEvent>,
-        event: BusEvent,
-    ) {
-        if !is_relevant_continuity_event(&event.kind) {
-            return;
+    fn advance_seq(&mut self, seq: Option<i64>) {
+        if let Some(s) = seq {
+            if s > self.last_seq {
+                self.last_seq = s;
+            }
         }
-        if !rt.continuity_config().enabled {
-            return;
+    }
+
+    fn record_unsequenced_id(&mut self, id: &str) -> bool {
+        if !self.recent_id_set.insert(id.to_string()) {
+            return false;
         }
-        if !self.recent_id_set.insert(event.id.clone()) {
-            return;
-        }
-        self.recent_ids.push_back(event.id.clone());
-        if self.recent_ids.len() > RECENT_EVENT_ID_CAP {
+        self.recent_ids.push_back(id.to_string());
+        while self.recent_ids.len() > RECENT_EVENT_ID_CAP {
             if let Some(evicted) = self.recent_ids.pop_front() {
                 self.recent_id_set.remove(&evicted);
             }
         }
-        if event.created_at > self.last_seen_at {
-            self.last_seen_at = event.created_at;
+        true
+    }
+
+    /// Processes a single event, awaiting `signal_tx.send(event)` under backpressure so `last_seq`
+    /// is NEVER advanced past a dropped or unforwarded event. Returns `false` if shutdown fired or
+    /// the downstream channel closed.
+    async fn forward_event(
+        &mut self,
+        rt: &AgentRuntime,
+        signal_tx: &mpsc::Sender<BusEvent>,
+        bus_shutdown: &mut watch::Receiver<bool>,
+        event: BusEvent,
+    ) -> bool {
+        if event.seq.is_some_and(|s| s <= self.last_seq) {
+            return true;
         }
-        if let Err(err) = signal_tx.try_send(event) {
-            debug!(%err, "Continuity signal queue full; dropping event to avoid backpressure");
+        let ev_seq = event.seq;
+        if !is_relevant_continuity_event(&event.kind) || !rt.continuity_config().enabled {
+            self.advance_seq(ev_seq);
+            return true;
         }
+        if ev_seq.is_none() && !self.record_unsequenced_id(&event.id) {
+            return true;
+        }
+        let sent = tokio::select! {
+            res = signal_tx.send(event) => res.is_ok(),
+            _ = bus_shutdown.changed() => false,
+        };
+        if !sent {
+            return false;
+        }
+        self.advance_seq(ev_seq);
+        true
     }
 }
 
@@ -75,15 +99,17 @@ pub(crate) fn spawn_continuity_loop(
     let (signal_tx, mut signal_rx) = mpsc::channel::<BusEvent>(SIGNAL_QUEUE_CAPACITY);
     let ingest_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INGESTS));
 
-    // 1. Non-blocking durable EventBus subscriber that filters domain events and forwards into a
-    //    bounded queue, reconciling from the SQLite event outbox if the broadcast channel lags.
+    // 1. Durable EventBus subscriber that filters domain events and forwards into a bounded queue,
+    //    reconciling forward by monotonic `seq` from SQLite if the broadcast channel lags.
     {
         let rt_bus = Arc::clone(&runtime);
+        // Subscribe BEFORE reading `latest_event_seq` so no event committed in between can be missed.
         let mut bus_rx = runtime.bus.subscribe_durable();
+        let initial_seq = runtime.db.latest_event_seq().unwrap_or(0);
         let mut bus_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            info!("Continuity event-driven collector active");
-            let mut cursor = ContinuityEventCursor::new(Utc::now());
+            info!(initial_seq, "Continuity event-driven collector active");
+            let mut cursor = ContinuityEventCursor::new(initial_seq);
             loop {
                 if *bus_shutdown.borrow() {
                     break;
@@ -92,25 +118,63 @@ pub(crate) fn spawn_continuity_loop(
                     recv = bus_rx.recv() => {
                         match recv {
                             Ok(event) => {
-                                cursor.record_and_forward(&rt_bus, &signal_tx, event);
+                                if !cursor
+                                    .forward_event(&rt_bus, &signal_tx, &mut bus_shutdown, event)
+                                    .await
+                                {
+                                    break;
+                                }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(skipped, "Continuity durable EventBus subscriber lagged; reconciling from SQLite outbox");
-                                if rt_bus.continuity_config().enabled {
-                                    let fetch_limit = (skipped as usize).clamp(32, 256);
-                                    let cutoff = cursor.catchup_cutoff();
-                                    match rt_bus.db.list_events(fetch_limit) {
-                                        Ok(missed) => {
-                                            for event in missed.into_iter().rev() {
-                                                if event.created_at >= cutoff {
-                                                    cursor.record_and_forward(&rt_bus, &signal_tx, event);
+                                warn!(
+                                    skipped,
+                                    last_seq = cursor.last_seq(),
+                                    "Continuity durable EventBus subscriber lagged; reconciling forward from SQLite outbox"
+                                );
+                                let mut stop = false;
+                                loop {
+                                    if *bus_shutdown.borrow() {
+                                        stop = true;
+                                        break;
+                                    }
+                                    match rt_bus
+                                        .db
+                                        .list_events_after_seq(cursor.last_seq(), LAG_CATCHUP_BATCH_SIZE)
+                                    {
+                                        Ok(batch) => {
+                                            let count = batch.len();
+                                            if count == 0 {
+                                                break;
+                                            }
+                                            let prev_seq = cursor.last_seq();
+                                            for event in batch {
+                                                if !cursor
+                                                    .forward_event(&rt_bus, &signal_tx, &mut bus_shutdown, event)
+                                                    .await
+                                                {
+                                                    stop = true;
+                                                    break;
                                                 }
+                                            }
+                                            if stop
+                                                || count < LAG_CATCHUP_BATCH_SIZE
+                                                || cursor.last_seq() <= prev_seq
+                                            {
+                                                break;
                                             }
                                         }
                                         Err(err) => {
-                                            warn!(%err, "Continuity SQLite outbox catch-up query failed");
+                                            warn!(
+                                                %err,
+                                                last_seq = cursor.last_seq(),
+                                                "Continuity SQLite outbox catch-up query failed"
+                                            );
+                                            break;
                                         }
                                     }
+                                }
+                                if stop {
+                                    break;
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -727,5 +791,174 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{
+        CorrelationContext, HarnessCapabilities, HarnessToolSummary, JarvisConfig,
+    };
+    use std::fs;
+    use uuid::Uuid;
+
+    struct NoopHarness;
+
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> anyhow::Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> anyhow::Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: String::new(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn continuity_cursor_never_advances_seq_past_unforwarded_event_when_queue_full() {
+        let dir = std::env::temp_dir().join(format!("jarvis-cont-cursor-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("agents")).unwrap();
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.memory.continuity.enabled = true;
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db,
+            bus,
+            Arc::new(NoopHarness),
+            mcp_store,
+            kb,
+            Vec::new(),
+        ));
+
+        let (signal_tx, mut signal_rx) = mpsc::channel::<BusEvent>(1);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut cursor = ContinuityEventCursor::new(0);
+
+        let mut ev1 = BusEvent::new(
+            "task.1.updated",
+            EventKind::TaskUpdated,
+            None,
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({ "title": "first" }),
+        );
+        ev1.seq = Some(1);
+        assert!(cursor.forward_event(&rt, &signal_tx, &mut shutdown_rx, ev1).await);
+        assert_eq!(cursor.last_seq(), 1);
+
+        // Queue is now full (capacity 1). Forwarding ev2 while shutdown fires must NOT advance last_seq!
+        let mut ev2 = BusEvent::new(
+            "task.2.updated",
+            EventKind::TaskUpdated,
+            None,
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({ "title": "second" }),
+        );
+        ev2.seq = Some(2);
+        let shutdown_trigger = shutdown_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = shutdown_trigger.send(true);
+        });
+        assert!(!cursor.forward_event(&rt, &signal_tx, &mut shutdown_rx, ev2.clone()).await);
+        assert_eq!(
+            cursor.last_seq(),
+            1,
+            "last_seq must not advance when signal_tx could not accept the event"
+        );
+
+        // Once queue is drained and shutdown is clear, ev2 forwards and advances last_seq to 2
+        let drained = signal_rx.recv().await.expect("ev1 queued");
+        assert_eq!(drained.seq, Some(1));
+        let (_shutdown_tx2, mut shutdown_rx2) = watch::channel(false);
+        assert!(cursor.forward_event(&rt, &signal_tx, &mut shutdown_rx2, ev2).await);
+        assert_eq!(cursor.last_seq(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

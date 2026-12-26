@@ -17,6 +17,7 @@ import {
   isSpeechSynthesisSupported,
   parseApprovalVoiceCommand,
   parseMissionVoiceCommand,
+  persistRealtimeTranscript,
   RealtimeSessionError,
   sanitizeMarkdownForSpeech,
   setVoiceAnnounceMissionsEnabled,
@@ -89,6 +90,8 @@ function formatVoiceDisplayName(voice: SpeechSynthesisVoice): string {
 export interface VoiceModeOverlayProps {
   /** Whether Live Voice Mode is currently open and active. */
   active: boolean;
+  /** Target conversation thread ID for realtime voice context injection & transcript persistence. */
+  threadId?: string | null;
   /** Called when the user exits Live Voice Mode. */
   onClose: () => void;
   /** Called to submit a spoken prompt to Jarvis. */
@@ -124,6 +127,7 @@ export interface VoiceModeOverlayProps {
 
 export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   active,
+  threadId,
   onClose,
   onSendMessage,
   onInsertDraft,
@@ -194,6 +198,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
 
   // Refs for fresh state inside async audio callbacks
   const activeRef = useRef(active);
+  const threadIdRef = useRef<string | null>(threadId ?? null);
   const effectiveModeRef = useRef<VoiceInteractionMode>(effectiveMode);
   const neuralVoiceRef = useRef(neuralVoice);
   const autoSendRef = useRef(autoSend);
@@ -226,6 +231,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
   const waitingApprovalReplyRef = useRef(false);
 
   activeRef.current = active;
+  threadIdRef.current = threadId ?? null;
   effectiveModeRef.current = effectiveMode;
   neuralVoiceRef.current = neuralVoice;
   autoSendRef.current = autoSend;
@@ -423,8 +429,17 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
       },
       onTranscript: (role, text, isFinal) => {
         if (rtClientRef.current !== client) return;
-        if (text.trim()) {
-          setRtTranscript({ role, text: text.trim(), final: isFinal });
+        const clean = text.trim();
+        if (clean) {
+          setRtTranscript({ role, text: clean, final: isFinal });
+          const tid = threadIdRef.current;
+          if (isFinal && tid) {
+            void persistRealtimeTranscript(tid, role, clean, {
+              provider: client.getSession()?.provider,
+            }).catch(() => {
+              // Best-effort persistence: never crash or disrupt live audio.
+            });
+          }
         }
       },
       onToolActivity: (toolName, toolStatus, summary) => {
@@ -456,6 +471,7 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
       const session = await client.connect({
         provider: "auto",
         voice: neuralVoiceRef.current,
+        thread_id: threadIdRef.current ?? undefined,
       });
       if (rtClientRef.current !== client) {
         client.disconnect();

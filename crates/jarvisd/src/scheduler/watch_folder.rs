@@ -1,6 +1,7 @@
 use crate::state::AgentRuntime;
 use crate::scheduler::{
-    claim_scheduler_slot, ensure_scheduled_mission, watch_folder_idempotency_key,
+    claim_scheduler_slot, is_mission_guardrail_rejection, launch_scheduled_mission,
+    watch_folder_idempotency_key,
 };
 use jarvis_core::{BusEvent, CorrelationContext, EventKind};
 use serde_json::json;
@@ -147,6 +148,63 @@ fn read_utf8_preview(path: &Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Dispatches a watch-folder file trigger once via `MissionService` (single tracked run),
+/// falling back to `trigger_agent_with_fresh_thread` ONLY on non-guardrail mission creation error.
+pub(crate) async fn dispatch_watch_folder_trigger(
+    rt: &Arc<AgentRuntime>,
+    agent_id: &str,
+    slot_key: &str,
+    prompt: String,
+    attachment: serde_json::Value,
+) {
+    let extra = json!({ "attachment": attachment });
+    match launch_scheduled_mission(
+        rt,
+        agent_id,
+        "watch_folder",
+        slot_key,
+        prompt.clone(),
+        None,
+        Some(extra),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(err) => {
+            if is_mission_guardrail_rejection(&err) {
+                warn!(
+                    agent_id = %agent_id,
+                    idempotency_key = %slot_key,
+                    %err,
+                    "Watch-folder mission rejected by guardrail; skipping fallback trigger"
+                );
+                return;
+            }
+            warn!(
+                agent_id = %agent_id,
+                idempotency_key = %slot_key,
+                %err,
+                "Failed to create tracked Mission for watch-folder run; falling back to direct trigger"
+            );
+            if let Err(err) = rt
+                .trigger_agent_with_fresh_thread(
+                    agent_id,
+                    Some(prompt),
+                    None,
+                    Some(true),
+                    "watch_folder",
+                    CorrelationContext::root(),
+                    false,
+                    vec![attachment],
+                )
+                .await
+            {
+                warn!(agent_id = %agent_id, %err, "Watch-folder agent run skipped or failed");
+            }
+        }
+    }
+}
+
 pub(crate) fn spawn_watch_folder_trigger(
     agent_id: String,
     raw_path: String,
@@ -268,34 +326,9 @@ pub(crate) fn spawn_watch_folder_trigger(
 
                         let rt = runtime.clone();
                         let id = agent_id.clone();
-                        let goal = format!("Process watched file `{filename}` for `{id}`.");
                         tokio::spawn(async move {
-                            let tracked = ensure_scheduled_mission(
-                                &rt,
-                                &id,
-                                "watch_folder",
-                                &slot_key,
-                                goal,
-                                None,
-                            )
-                            .await;
-                            let thread_id = tracked.and_then(|(_, tid)| tid);
-                            let fresh = if thread_id.is_some() { Some(false) } else { Some(true) };
-                            if let Err(err) = rt
-                                .trigger_agent_with_fresh_thread(
-                                    &id,
-                                    Some(prompt),
-                                    thread_id,
-                                    fresh,
-                                    "watch_folder",
-                                    CorrelationContext::root(),
-                                    false,
-                                    vec![attachment],
-                                )
-                                .await
-                            {
-                                warn!(agent_id = %id, %err, "Watch-folder agent run skipped or failed");
-                            }
+                            dispatch_watch_folder_trigger(&rt, &id, &slot_key, prompt, attachment)
+                                .await;
                         });
                     }
                 }

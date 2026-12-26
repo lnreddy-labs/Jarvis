@@ -1076,3 +1076,393 @@ async fn continuity_engine_operates_with_in_memory_mock_ports() {
     let _ = fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = fs::remove_file(format!("{}-shm", db_path.display()));
 }
+
+#[tokio::test]
+async fn identity_snapshots_are_zone_partitioned_and_never_leak_personal_into_enterprise() {
+    use crate::continuity::summarizer::refresh_snapshots;
+
+    let h = TestHarness::new("identity-zone-iso");
+    let cfg = jarvis_core::ContinuityConfig {
+        llm_extraction_enabled: false,
+        ..Default::default()
+    };
+
+    // Seed a legacy cross-zone `identity:core` row to verify resolver ignores it and refresh deletes it.
+    h.db.upsert_continuity_snapshot(
+        "identity:core",
+        ContextZone::Global,
+        "global",
+        "LEGACY_MIXED_SECRET_PERSONAL_DIARY",
+        10,
+        None,
+    )
+    .expect("seed legacy identity:core");
+
+    // Insert Personal Identity + Personal pinned Procedural memories
+    h.engine
+        .remember(base_upsert(
+            MemoryCategory::Identity,
+            ContextZone::Personal,
+            "global",
+            MemoryVisibility::Orchestrator,
+            "Personal medical preference",
+            "PERSONAL_IDENTITY_SECRET: prefers Dr. Patel for family checkups.",
+        ))
+        .await
+        .expect("personal identity");
+
+    let mut personal_proc = base_upsert(
+        MemoryCategory::Procedural,
+        ContextZone::Personal,
+        "global",
+        MemoryVisibility::Orchestrator,
+        "Personal tax filing rule",
+        "PERSONAL_PINNED_RULE: always archive home receipts under Tax2026.",
+    );
+    personal_proc.pinned = Some(true);
+    h.engine
+        .remember(personal_proc)
+        .await
+        .expect("personal procedural");
+
+    // Insert Enterprise Identity + Global Identity memories to verify legitimate snapshots still load
+    h.engine
+        .remember(base_upsert(
+            MemoryCategory::Identity,
+            ContextZone::Enterprise,
+            "global",
+            MemoryVisibility::Workforce,
+            "Enterprise code review style",
+            "ENTERPRISE_IDENTITY_MARKER: prefer concise RFC bullets.",
+        ))
+        .await
+        .expect("enterprise identity");
+
+    h.engine
+        .remember(base_upsert(
+            MemoryCategory::Identity,
+            ContextZone::Global,
+            "global",
+            MemoryVisibility::Workforce,
+            "Global timezone",
+            "GLOBAL_IDENTITY_MARKER: default display timezone is UTC.",
+        ))
+        .await
+        .expect("global identity");
+
+    // Even before refresh_snapshots, resolver must ignore the legacy mixed `identity:core` row
+    let mut pre_req = base_ctx_req(
+        "review enterprise preferences",
+        ContextZone::Enterprise,
+        InjectionProfile::OrchestratorFull,
+    );
+    pre_req.allowed_zones = vec![ContextZone::Enterprise, ContextZone::Global];
+    let pre_resolved = h
+        .engine
+        .resolve_context(&pre_req)
+        .await
+        .expect("pre-refresh resolve");
+    assert!(
+        pre_resolved
+            .snapshots
+            .iter()
+            .all(|s| !s.content_md.contains("LEGACY_MIXED_SECRET_PERSONAL_DIARY")),
+        "legacy unpartitioned identity:core must never be loaded"
+    );
+
+    refresh_snapshots(&h.db, None, &cfg)
+        .await
+        .expect("refresh snapshots");
+
+    // Legacy row must be deleted, and per-zone snapshots created
+    assert!(
+        h.db.get_continuity_snapshot("identity:core")
+            .expect("get legacy")
+            .is_none(),
+        "legacy identity:core snapshot should be deleted"
+    );
+    assert!(h
+        .db
+        .get_continuity_snapshot("identity:core:personal")
+        .expect("get personal")
+        .is_some());
+    assert!(h
+        .db
+        .get_continuity_snapshot("identity:core:enterprise")
+        .expect("get enterprise")
+        .is_some());
+    assert!(h
+        .db
+        .get_continuity_snapshot("identity:core:global")
+        .expect("get global")
+        .is_some());
+
+    // Resolve + render for Enterprise session
+    let mut ent_req = base_ctx_req(
+        "Check my standing preferences and rules",
+        ContextZone::Enterprise,
+        InjectionProfile::OrchestratorFull,
+    );
+    ent_req.allowed_zones = vec![ContextZone::Enterprise, ContextZone::Global];
+    ent_req.dry_run = true;
+
+    let resolved = h
+        .engine
+        .resolve_context(&ent_req)
+        .await
+        .expect("resolve enterprise");
+    let rendered = h
+        .engine
+        .render_injection(&resolved, InjectionProfile::OrchestratorFull, 2000);
+
+    for snap in &resolved.snapshots {
+        assert_ne!(snap.zone, ContextZone::Personal);
+        assert_ne!(snap.snapshot_key, "identity:core:personal");
+        assert!(!snap.content_md.contains("PERSONAL_IDENTITY_SECRET"));
+        assert!(!snap.content_md.contains("PERSONAL_PINNED_RULE"));
+    }
+    assert!(!rendered.prompt_block.contains("PERSONAL_IDENTITY_SECRET"));
+    assert!(!rendered.prompt_block.contains("PERSONAL_PINNED_RULE"));
+    assert!(rendered.prompt_block.contains("ENTERPRISE_IDENTITY_MARKER"));
+    assert!(rendered.prompt_block.contains("GLOBAL_IDENTITY_MARKER"));
+
+    // SpecialistScoped profile must also exclude partitioned `identity:core:*` snapshots
+    let mut spec_req = base_ctx_req(
+        "Check specialist rules",
+        ContextZone::Enterprise,
+        InjectionProfile::SpecialistScoped,
+    );
+    spec_req.allowed_zones = vec![ContextZone::Enterprise, ContextZone::Global];
+    let spec_resolved = h
+        .engine
+        .resolve_context(&spec_req)
+        .await
+        .expect("resolve specialist");
+    assert!(
+        spec_resolved
+            .snapshots
+            .iter()
+            .all(|s| !s.snapshot_key.starts_with("identity:core")),
+        "SpecialistScoped must exclude identity:core:* snapshots"
+    );
+
+    // Continuity brief for Enterprise must include Enterprise + Global identity and NEVER Personal
+    let ent_brief = h
+        .engine
+        .get_continuity_brief(Some(ContextZone::Enterprise), None)
+        .await
+        .expect("enterprise continuity brief");
+    let ent_id_summary = ent_brief
+        .identity_summary
+        .expect("enterprise identity summary present");
+    assert!(ent_id_summary.contains("ENTERPRISE_IDENTITY_MARKER"));
+    assert!(ent_id_summary.contains("GLOBAL_IDENTITY_MARKER"));
+    assert!(!ent_id_summary.contains("PERSONAL_IDENTITY_SECRET"));
+    assert!(!ent_id_summary.contains("PERSONAL_PINNED_RULE"));
+
+    // Continuity brief for Personal must include Personal + Global identity and NEVER Enterprise
+    let pers_brief = h
+        .engine
+        .get_continuity_brief(Some(ContextZone::Personal), None)
+        .await
+        .expect("personal continuity brief");
+    let pers_id_summary = pers_brief
+        .identity_summary
+        .expect("personal identity summary present");
+    assert!(pers_id_summary.contains("PERSONAL_IDENTITY_SECRET"));
+    assert!(pers_id_summary.contains("PERSONAL_PINNED_RULE"));
+    assert!(pers_id_summary.contains("GLOBAL_IDENTITY_MARKER"));
+    assert!(!pers_id_summary.contains("ENTERPRISE_IDENTITY_MARKER"));
+}
+
+#[tokio::test]
+async fn project_snapshots_are_partitioned_by_zone_for_shared_slug() {
+    use crate::continuity::summarizer::refresh_snapshots;
+
+    let h = TestHarness::new("project-zone-iso");
+    let cfg = jarvis_core::ContinuityConfig {
+        llm_extraction_enabled: false,
+        ..Default::default()
+    };
+
+    h.engine
+        .remember(base_upsert(
+            MemoryCategory::Semantic,
+            ContextZone::Enterprise,
+            "project:shared-slug",
+            MemoryVisibility::Workforce,
+            "Enterprise deployment topology",
+            "ENTERPRISE_PROJECT_SECRET: deploys to prod-us-east k8s cluster.",
+        ))
+        .await
+        .expect("remember enterprise project");
+
+    h.engine
+        .remember(base_upsert(
+            MemoryCategory::Semantic,
+            ContextZone::Personal,
+            "project:shared-slug",
+            MemoryVisibility::Workforce,
+            "Personal weekend side-project note",
+            "PERSONAL_PROJECT_SECRET: hobby Raspberry Pi sensor notes.",
+        ))
+        .await
+        .expect("remember personal project");
+
+    refresh_snapshots(&h.db, None, &cfg)
+        .await
+        .expect("refresh snapshots");
+
+    let ent_snap = h
+        .db
+        .get_continuity_snapshot("project:enterprise:shared-slug")
+        .expect("get ent snap")
+        .expect("enterprise project snapshot exists");
+    assert_eq!(ent_snap.zone, ContextZone::Enterprise);
+    assert!(ent_snap.content_md.contains("ENTERPRISE_PROJECT_SECRET"));
+    assert!(!ent_snap.content_md.contains("PERSONAL_PROJECT_SECRET"));
+
+    let pers_snap = h
+        .db
+        .get_continuity_snapshot("project:personal:shared-slug")
+        .expect("get pers snap")
+        .expect("personal project snapshot exists");
+    assert_eq!(pers_snap.zone, ContextZone::Personal);
+    assert!(pers_snap.content_md.contains("PERSONAL_PROJECT_SECRET"));
+    assert!(!pers_snap.content_md.contains("ENTERPRISE_PROJECT_SECRET"));
+
+    // Enterprise resolution sees ONLY the Enterprise project snapshot
+    let mut ent_req = base_ctx_req(
+        "shared-slug deployment notes",
+        ContextZone::Enterprise,
+        InjectionProfile::OrchestratorFull,
+    );
+    ent_req.allowed_zones = vec![ContextZone::Enterprise, ContextZone::Global];
+    ent_req.dry_run = true;
+
+    let ent_resolved = h
+        .engine
+        .resolve_context(&ent_req)
+        .await
+        .expect("resolve enterprise project");
+    let ent_rendered =
+        h.engine
+            .render_injection(&ent_resolved, InjectionProfile::OrchestratorFull, 2000);
+
+    assert!(ent_resolved
+        .snapshots
+        .iter()
+        .any(|s| s.snapshot_key == "project:enterprise:shared-slug"));
+    assert!(ent_resolved
+        .snapshots
+        .iter()
+        .all(|s| s.snapshot_key != "project:personal:shared-slug"
+            && !s.content_md.contains("PERSONAL_PROJECT_SECRET")));
+    assert!(ent_rendered
+        .prompt_block
+        .contains("ENTERPRISE_PROJECT_SECRET"));
+    assert!(!ent_rendered
+        .prompt_block
+        .contains("PERSONAL_PROJECT_SECRET"));
+}
+
+#[tokio::test]
+async fn refresh_snapshots_deletes_stale_snapshots_when_backing_memories_are_forgotten() {
+    use crate::continuity::summarizer::refresh_snapshots;
+
+    let h = TestHarness::new("stale-snapshot-delete");
+    let cfg = jarvis_core::ContinuityConfig {
+        llm_extraction_enabled: false,
+        ..Default::default()
+    };
+
+    let id_mem = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Identity,
+            ContextZone::Enterprise,
+            "global",
+            MemoryVisibility::Workforce,
+            "Temporary identity preference",
+            "FORGOTTEN_IDENTITY_TOKEN: ephemeral preference.",
+        ))
+        .await
+        .expect("remember identity");
+
+    let proj_mem = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Semantic,
+            ContextZone::Enterprise,
+            "project:ephemeral-app",
+            MemoryVisibility::Workforce,
+            "Temporary project fact",
+            "FORGOTTEN_PROJECT_TOKEN: ephemeral microservice architecture.",
+        ))
+        .await
+        .expect("remember project");
+
+    refresh_snapshots(&h.db, None, &cfg)
+        .await
+        .expect("initial refresh");
+
+    assert!(h
+        .db
+        .get_continuity_snapshot("identity:core:enterprise")
+        .expect("get id")
+        .is_some());
+    assert!(h
+        .db
+        .get_continuity_snapshot("work:active_state:enterprise")
+        .expect("get work")
+        .is_some());
+    assert!(h
+        .db
+        .get_continuity_snapshot("project:enterprise:ephemeral-app")
+        .expect("get proj")
+        .is_some());
+
+    // Forget / delete all backing memories
+    assert!(h.engine.forget(&id_mem.id).await.expect("forget id"));
+    assert!(h.engine.forget(&proj_mem.id).await.expect("forget proj"));
+
+    refresh_snapshots(&h.db, None, &cfg)
+        .await
+        .expect("cleanup refresh");
+
+    assert!(
+        h.db.get_continuity_snapshot("identity:core:enterprise")
+            .expect("get id after")
+            .is_none(),
+        "empty identity:core:enterprise snapshot must be deleted"
+    );
+    assert!(
+        h.db.get_continuity_snapshot("work:active_state:enterprise")
+            .expect("get work after")
+            .is_none(),
+        "empty work:active_state:enterprise snapshot must be deleted"
+    );
+    assert!(
+        h.db.get_continuity_snapshot("project:enterprise:ephemeral-app")
+            .expect("get proj after")
+            .is_none(),
+        "empty project snapshot must be deleted"
+    );
+
+    let resolved = h
+        .engine
+        .resolve_context(&base_ctx_req(
+            "ephemeral preference microservice",
+            ContextZone::Enterprise,
+            InjectionProfile::OrchestratorFull,
+        ))
+        .await
+        .expect("resolve after forget");
+    let rendered =
+        h.engine
+            .render_injection(&resolved, InjectionProfile::OrchestratorFull, 2000);
+
+    assert!(resolved.snapshots.is_empty());
+    assert!(!rendered.prompt_block.contains("FORGOTTEN_IDENTITY_TOKEN"));
+    assert!(!rendered.prompt_block.contains("FORGOTTEN_PROJECT_TOKEN"));
+}

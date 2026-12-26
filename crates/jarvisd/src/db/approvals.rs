@@ -478,6 +478,32 @@ impl Database {
         })
     }
 
+    /// Expires all pending approvals and dismisses all pending clarifications for `run_id`
+    /// when the run finishes in a failed or canceled terminal state, preventing stale DB gates
+    /// from resurrecting dead runs via durable restart wakeup.
+    pub fn expire_pending_gates_for_run(
+        &self,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<(usize, usize)> {
+        let now = Utc::now().to_rfc3339();
+        self.with_writer(|conn| {
+            let expired_approvals = conn.execute(
+                "UPDATE approvals
+                 SET status = 'expired', decision_note = ?1, decided_at = ?2
+                 WHERE run_id = ?3 AND status = 'pending'",
+                params![reason, now, run_id],
+            )?;
+            let dismissed_clarifications = conn.execute(
+                "UPDATE clarifications
+                 SET status = 'dismissed', answered_at = ?1
+                 WHERE run_id = ?2 AND status = 'pending'",
+                params![now, run_id],
+            )?;
+            Ok((expired_approvals, dismissed_clarifications))
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Phase 3B: Single-use Approval Relay Tokens
     // -----------------------------------------------------------------------

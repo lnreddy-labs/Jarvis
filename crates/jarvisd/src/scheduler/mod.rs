@@ -410,9 +410,72 @@ pub(crate) fn claim_scheduler_slot(
     true
 }
 
-/// Best-effort creation/deduplication of a tracked `Mission` for a scheduled/event-triggered run.
-/// Returns the mission's coordinator `thread_id` (if newly created or matched) so the triggered
-/// run executes on the tracked Mission thread.
+/// Returns `true` when `create_mission` failed due to a policy/budget/idempotency guardrail,
+/// in which case callers must NOT fall back to a direct unguarded `trigger_agent_with_fresh_thread`.
+pub(crate) fn is_mission_guardrail_rejection(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("idempotency_key_conflict") || msg.contains("budget")
+}
+
+/// Creates (or deduplicates) a tracked `Mission` for a scheduled/event-triggered run and
+/// automatically launches its single execution turn (`auto_start: true`).
+/// Callers must NOT invoke `trigger_agent_with_fresh_thread` after this succeeds — the mission
+/// lifecycle already owns the single agent run, step tracking, and budget watchdog.
+pub(crate) async fn launch_scheduled_mission(
+    rt: &Arc<AgentRuntime>,
+    agent_id: &str,
+    trigger_kind: &str,
+    idempotency_key: &str,
+    goal: String,
+    existing_thread_id: Option<String>,
+    extra_metadata: Option<serde_json::Value>,
+) -> anyhow::Result<jarvis_core::CreateMissionResponse> {
+    let agent_name = rt
+        .get_agent(agent_id)
+        .map(|a| a.meta.name)
+        .unwrap_or_else(|_| agent_id.to_string());
+    let title = format!("{agent_name} ({trigger_kind})");
+    let mut metadata = json!({
+        "trigger_kind": trigger_kind,
+        "idempotency_key": idempotency_key,
+    });
+    if let (Some(dst), Some(serde_json::Value::Object(src))) =
+        (metadata.as_object_mut(), extra_metadata)
+    {
+        for (k, v) in src {
+            dst.insert(k, v);
+        }
+    }
+    let svc = MissionService::new(Arc::clone(rt));
+    svc.create_mission(
+        CreateMissionRequest {
+            title: Some(title),
+            goal,
+            mode: MissionMode::Single,
+            source: Some(MissionSource::Automation),
+            source_ref: Some(format!("{trigger_kind}:{agent_id}")),
+            idempotency_key: Some(idempotency_key.to_string()),
+            owner_agent_id: Some(agent_id.to_string()),
+            coordinator_thread_id: existing_thread_id,
+            working_directory: None,
+            model: None,
+            autonomy_tier: None,
+            priority: Some("normal".to_string()),
+            budget: None,
+            workers: Vec::new(),
+            task_ids: Vec::new(),
+            auto_start: true,
+            metadata,
+        },
+        Some(idempotency_key),
+    )
+    .await
+}
+
+/// Best-effort creation/deduplication and single-run launch of a tracked `Mission` for a
+/// scheduled/event-triggered run. Returns `Some((mission_id, coordinator_thread_id))` when the
+/// mission was created/deduplicated and its single run was already launched by `MissionService`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn ensure_scheduled_mission(
     rt: &Arc<AgentRuntime>,
     agent_id: &str,
@@ -421,39 +484,16 @@ pub(crate) async fn ensure_scheduled_mission(
     goal: String,
     existing_thread_id: Option<String>,
 ) -> Option<(String, Option<String>)> {
-    let agent_name = rt
-        .get_agent(agent_id)
-        .map(|a| a.meta.name)
-        .unwrap_or_else(|_| agent_id.to_string());
-    let title = format!("{agent_name} ({trigger_kind})");
-    let svc = MissionService::new(Arc::clone(rt));
-    match svc
-        .create_mission(
-            CreateMissionRequest {
-                title: Some(title),
-                goal,
-                mode: MissionMode::Single,
-                source: Some(MissionSource::Automation),
-                source_ref: Some(format!("{trigger_kind}:{agent_id}")),
-                idempotency_key: Some(idempotency_key.to_string()),
-                owner_agent_id: Some(agent_id.to_string()),
-                coordinator_thread_id: existing_thread_id,
-                working_directory: None,
-                model: None,
-                autonomy_tier: None,
-                priority: Some("normal".to_string()),
-                budget: None,
-                workers: Vec::new(),
-                task_ids: Vec::new(),
-                auto_start: true,
-                metadata: json!({
-                    "trigger_kind": trigger_kind,
-                    "idempotency_key": idempotency_key,
-                }),
-            },
-            Some(idempotency_key),
-        )
-        .await
+    match launch_scheduled_mission(
+        rt,
+        agent_id,
+        trigger_kind,
+        idempotency_key,
+        goal,
+        existing_thread_id,
+        None,
+    )
+    .await
     {
         Ok(resp) => Some((resp.mission.id, resp.mission.coordinator_thread_id)),
         Err(err) => {
@@ -462,7 +502,7 @@ pub(crate) async fn ensure_scheduled_mission(
                 trigger = trigger_kind,
                 idempotency_key = %idempotency_key,
                 %err,
-                "Failed to create tracked Mission for scheduled run; falling back to direct trigger"
+                "Failed to create tracked Mission for scheduled run"
             );
             None
         }

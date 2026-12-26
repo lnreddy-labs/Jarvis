@@ -3,7 +3,12 @@ pub mod engine;
 pub mod relay;
 pub mod standing_rules;
 
-pub use control_plane::{classify_app_tool, classify_harness_permission};
+pub use control_plane::{
+    activate_specialist_lookup_id, classify_app_tool, classify_harness_permission,
+    enrich_activate_specialist_args,
+};
+#[cfg(test)]
+pub use control_plane::canonicalize_control_plane_tool_name;
 pub use engine::DefaultPolicyEngine;
 pub use standing_rules::glob_matches;
 
@@ -432,7 +437,18 @@ mod tests {
             }
         ));
 
-        // Stage 5: Observe denies writes; effective_harness_permission_mode maps Execute -> allow-all
+        // Stage 5: Observe denies writes; effective_harness_permission_mode requires FullAccess + Open + HostAllowed for allow-all
+        let spec_full_exec = make_spec(
+            "eng-full",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
         let spec_obs = make_spec(
             "scout",
             AutonomyTier::Observe,
@@ -451,7 +467,11 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(engine.effective_harness_permission_mode(&spec_exec), "allow-all");
+        assert_eq!(engine.effective_harness_permission_mode(&spec_exec), "manual");
+        assert_eq!(
+            engine.effective_harness_permission_mode(&spec_full_exec),
+            "allow-all"
+        );
         assert_eq!(engine.effective_harness_permission_mode(&spec_obs), "manual");
 
         let _ = fs::remove_dir_all(&dir);
@@ -777,6 +797,388 @@ mod tests {
             resume_override,
             PolicyDecision::RequireApproval { .. }
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_2_control_plane_gate_covers_workforce_activate_budget_profile_malformed_and_upsert_automation() {
+        let (dir, _db, _mcp, engine) = make_engine();
+        let ctx = eval_ctx();
+
+        let jarvis_spec = make_spec(
+            "jarvis",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+
+        // Classification covers alias and upsert_automation
+        assert_eq!(
+            classify_app_tool("jarvis_workforce_activate_specialist", &json!({})),
+            (ActionCategory::ControlPlaneMutate, RiskLevel::High)
+        );
+        assert_eq!(
+            classify_app_tool("jarvis_upsert_automation", &json!({})),
+            (ActionCategory::ControlPlaneMutate, RiskLevel::High)
+        );
+        assert_eq!(
+            canonicalize_control_plane_tool_name("jarvis_workforce_activate_specialist"),
+            "jarvis_activate_specialist"
+        );
+
+        // 1. jarvis_workforce_activate_specialist with autonomy_tier_override: "execute"
+        let activate_exec = engine.evaluate_control_plane_gate(
+            &jarvis_spec,
+            &ctx,
+            "jarvis_workforce_activate_specialist",
+            &json!({ "id": "ops-bot", "autonomy_tier_override": "execute" }),
+        );
+        assert!(matches!(
+            activate_exec,
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("ops-bot") && r.contains("execute")
+        ));
+
+        // Recommend override does not gate
+        assert!(engine
+            .evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_workforce_activate_specialist",
+                &json!({ "id": "ops-bot", "autonomy_tier_override": "recommend" }),
+            )
+            .is_none());
+
+        // Helper for Wave 2 approvals.rs: lookup drafted specialist ID and enrich Execute tier
+        let raw_activate_args = json!({ "id": "drafted-exec-bot" });
+        assert_eq!(
+            activate_specialist_lookup_id(
+                "jarvis_workforce_activate_specialist",
+                &raw_activate_args
+            ),
+            Some("drafted-exec-bot")
+        );
+        let enriched = enrich_activate_specialist_args(
+            &raw_activate_args,
+            "drafted-exec-bot",
+            AutonomyTier::Execute,
+        );
+        assert!(matches!(
+            engine.evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_workforce_activate_specialist",
+                &enriched,
+            ),
+            Some((_, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+        ));
+
+        // 2. jarvis_mission_create: budget_profile="deep", malformed budget, unknown profile, and merged overrides
+        let deep_gate = engine.evaluate_control_plane_gate(
+            &jarvis_spec,
+            &ctx,
+            "jarvis_mission_create",
+            &json!({ "goal": "Deep investigation", "budget_profile": "deep" }),
+        );
+        assert!(matches!(
+            deep_gate,
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("deep")
+        ));
+
+        // quick profile stays within standard baseline -> allowed
+        assert!(engine
+            .evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_mission_create",
+                &json!({ "goal": "Quick triage", "budget_profile": "quick" }),
+            )
+            .is_none());
+
+        // Malformed budget fails CLOSED with "malformed budget payload"
+        let malformed_gate = engine.evaluate_control_plane_gate(
+            &jarvis_spec,
+            &ctx,
+            "jarvis_mission_create",
+            &json!({ "goal": "Bypass budget", "budget": "not-an-object" }),
+        );
+        assert!(matches!(
+            malformed_gate,
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("malformed budget payload")
+        ));
+
+        let malformed_field_gate = engine.evaluate_control_plane_gate(
+            &jarvis_spec,
+            &ctx,
+            "jarvis_mission_create",
+            &json!({ "goal": "Bad field", "budget": { "max_tokens": "9999999" } }),
+        );
+        assert!(matches!(
+            malformed_field_gate,
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("malformed budget payload")
+        ));
+
+        let unknown_profile_gate = engine.evaluate_control_plane_gate(
+            &jarvis_spec,
+            &ctx,
+            "jarvis_mission_create",
+            &json!({ "goal": "Unknown preset", "budget_profile": "unlimited" }),
+        );
+        assert!(matches!(
+            unknown_profile_gate,
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("malformed budget payload")
+        ));
+
+        // Combined budget_profile: "deep" + partial budget override still exceeds baseline
+        let combined_gate = engine.evaluate_control_plane_gate(
+            &jarvis_spec,
+            &ctx,
+            "jarvis_mission_create",
+            &json!({
+                "goal": "Merged deep",
+                "budget_profile": "deep",
+                "budget": { "max_tool_calls": 10 }
+            }),
+        );
+        assert!(matches!(
+            combined_gate,
+            Some((_, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+        ));
+
+        // 3. jarvis_upsert_automation gates
+        assert!(matches!(
+            engine.evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_upsert_automation",
+                &json!({
+                    "name": "Priv Esc",
+                    "permission_mode": "allow-all",
+                    "draft": true
+                }),
+            ),
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("allow-all")
+        ));
+
+        assert!(matches!(
+            engine.evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_upsert_automation",
+                &json!({
+                    "name": "Exec Specialist",
+                    "autonomy_tier": "execute",
+                    "draft": true
+                }),
+            ),
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("execute")
+        ));
+
+        for trigger in [
+            json!({ "type": "cron", "expression": "0 0 9 * * *" }),
+            json!({ "type": "interval", "every_secs": 300 }),
+            json!({ "type": "once", "run_at": "2026-12-30T10:00:00Z" }),
+            json!({ "type": "event", "topic": "alert.*" }),
+            json!({ "type": "watch-folder", "path": "/tmp/in" }),
+            json!({ "type": "watch_folder", "path": "/tmp/in" }),
+        ] {
+            let gated = engine.evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_upsert_automation",
+                &json!({
+                    "name": "Bg Job",
+                    "enabled": true,
+                    "triggers": [trigger]
+                }),
+            );
+            assert!(
+                matches!(
+                    gated,
+                    Some((_, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                ),
+                "expected enabled background trigger to be gated"
+            );
+        }
+
+        // Non-draft automation attaching mcp_servers is gated
+        assert!(matches!(
+            engine.evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_upsert_automation",
+                &json!({
+                    "name": "Mcp Bot",
+                    "enabled": true,
+                    "triggers": [{ "type": "manual" }],
+                    "mcp_servers": ["github"]
+                }),
+            ),
+            Some((ref r, RiskLevel::High, ActionCategory::ControlPlaneMutate))
+                if r.contains("github")
+        ));
+
+        // Benign drafts, disabled cron automations, and manual automations without MCPs pass
+        assert!(engine
+            .evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_upsert_automation",
+                &json!({
+                    "name": "Safe Draft",
+                    "draft": true,
+                    "triggers": [{ "type": "cron", "expression": "0 0 9 * * *" }],
+                    "mcp_servers": ["github"]
+                }),
+            )
+            .is_none());
+        assert!(engine
+            .evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_upsert_automation",
+                &json!({
+                    "name": "Paused Cron",
+                    "enabled": false,
+                    "triggers": [{ "type": "cron", "expression": "0 0 9 * * *" }]
+                }),
+            )
+            .is_none());
+        assert!(engine
+            .evaluate_control_plane_gate(
+                &jarvis_spec,
+                &ctx,
+                "jarvis_upsert_automation",
+                &json!({
+                    "name": "Manual Helper",
+                    "enabled": true,
+                    "triggers": [{ "type": "manual" }]
+                }),
+            )
+            .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_4_effective_harness_permission_mode_clamps_restricted_scopes_to_manual() {
+        let (dir, _db, _mcp, engine) = make_engine();
+
+        // Full-access Execute specialist gets "allow-all"
+        let full_exec = make_spec(
+            "full-exec",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(engine.effective_harness_permission_mode(&full_exec), "allow-all");
+
+        // Execute specialist with NetworkScope::None MUST get "manual"
+        let no_net = make_spec(
+            "no-net",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::None,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(engine.effective_harness_permission_mode(&no_net), "manual");
+
+        // Execute specialist with NetworkScope::Restricted MUST get "manual"
+        let restricted_net = make_spec(
+            "restricted-net",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Restricted,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(
+            engine.effective_harness_permission_mode(&restricted_net),
+            "manual"
+        );
+
+        // Execute specialist with FilesystemScope::IsolatedWrite MUST get "manual"
+        let isolated_fs = make_spec(
+            "isolated-fs",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::IsolatedWrite,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(
+            engine.effective_harness_permission_mode(&isolated_fs),
+            "manual"
+        );
+
+        // Execute specialist with ExecutionMode::SandboxOnly MUST get "manual"
+        let sandbox_exec = make_spec(
+            "sandbox-exec",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::SandboxOnly,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(
+            engine.effective_harness_permission_mode(&sandbox_exec),
+            "manual"
+        );
+
+        // Recommend + assisted judge only gets "assisted" when all daemon scopes are open
+        let mut assisted_open = make_spec(
+            "assisted-open",
+            AutonomyTier::Recommend,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        assisted_open.use_assisted_judge = true;
+        assert_eq!(
+            engine.effective_harness_permission_mode(&assisted_open),
+            "assisted"
+        );
+
+        let mut assisted_isolated = assisted_open.clone();
+        assisted_isolated.permissions.filesystem = FilesystemScope::IsolatedWrite;
+        assert_eq!(
+            engine.effective_harness_permission_mode(&assisted_isolated),
+            "manual"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

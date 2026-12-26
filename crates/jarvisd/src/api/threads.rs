@@ -146,6 +146,39 @@ pub(super) async fn create_thread(
     }
 }
 
+fn effective_harness_permission_mode_for_thread(
+    rt: &AgentRuntime,
+    thread: &ThreadRecord,
+) -> &'static str {
+    let Ok(agent) = rt.get_agent(&thread.agent_id) else {
+        // Fail closed when the owning agent definition cannot be resolved.
+        return "manual";
+    };
+    let mission_tier = thread
+        .mission_id
+        .as_deref()
+        .and_then(|mid| rt.db.get_mission(mid).ok().flatten())
+        .filter(|m| {
+            !matches!(
+                m.status,
+                jarvis_core::MissionStatus::Completed
+                    | jarvis_core::MissionStatus::Failed
+                    | jarvis_core::MissionStatus::Canceled
+            )
+        })
+        .map(|m| m.autonomy_tier);
+    let workdir = thread
+        .working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| rt.current_default_working_directory());
+    let (spec, _) =
+        rt.resolve_capability_spec_for_thread(&agent, thread, mission_tier, &workdir, false);
+    rt.policy.effective_harness_permission_mode(&spec)
+}
+
 pub(super) async fn update_thread(
     State(rt): State<Arc<AgentRuntime>>,
     Path(thread_id): Path<String>,
@@ -156,11 +189,12 @@ pub(super) async fn update_thread(
         Ok(Some(thread)) => {
             if mode_changed {
                 if let Some(session_id) = thread.harness_session_id.as_deref() {
+                    let effective_pm = effective_harness_permission_mode_for_thread(&rt, &thread);
                     let _ = rt
                         .harness
                         .configure_session(
                             session_id,
-                            Some(&thread.permission_mode),
+                            Some(effective_pm),
                             Some(&thread.agent_mode),
                         )
                         .await;
@@ -308,5 +342,281 @@ pub(super) async fn promote_thread_to_mission(
             };
             (status, Json(json!({ "error": msg }))).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig};
+    use std::fs;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    type ConfiguredSessionCall = (String, Option<String>, Option<String>);
+
+    struct RecordingHarness {
+        configured: Mutex<Vec<ConfiguredSessionCall>>,
+    }
+
+    impl RecordingHarness {
+        fn new() -> Self {
+            Self {
+                configured: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<ConfiguredSessionCall> {
+            self.configured
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl AgentHarness for RecordingHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            session_id: &str,
+            permission_mode: Option<&str>,
+            agent_mode: Option<&str>,
+        ) -> Result<()> {
+            if let Ok(mut g) = self.configured.lock() {
+                g.push((
+                    session_id.to_string(),
+                    permission_mode.map(str::to_string),
+                    agent_mode.map(str::to_string),
+                ));
+            }
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn update_thread_clamps_harness_permission_mode_for_restricted_agents() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-api-threads-policy-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+        // 1. Read-only Observe sentinel
+        let sentinel_dir = dir.join("agents").join("readonly-sentinel");
+        fs::create_dir_all(&sentinel_dir).unwrap();
+        fs::write(
+            sentinel_dir.join("AGENT.md"),
+            "---\nid: readonly-sentinel\nname: Readonly Sentinel\nversion: 1.0.0\ndescription: Read only observer\nenabled: true\nautonomy_tier: observe\ntriggers:\n  - type: manual\npermissions:\n  network: none\n  filesystem: read-only\n  execution: sandbox-only\n---\n\n# Readonly Sentinel\n",
+        )
+        .unwrap();
+
+        // 2. Full-access Execute agent
+        let jarvis_dir = dir.join("agents").join("jarvis");
+        fs::create_dir_all(&jarvis_dir).unwrap();
+        fs::write(
+            jarvis_dir.join("AGENT.md"),
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary orchestrator\nenabled: true\ntriggers:\n  - type: manual\npermissions:\n  network: open\n  filesystem: full-access\n  execution: host-allowed\n---\n\n# Jarvis\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store =
+            Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+        let recording = Arc::new(RecordingHarness::new());
+        let harness: Arc<dyn AgentHarness> = recording.clone();
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db.clone(),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            agents,
+        ));
+
+        // Thread owned by ReadOnly/Observe sentinel with active harness session
+        let sentinel_thread = db
+            .create_thread("readonly-sentinel", "Sentinel Thread")
+            .unwrap();
+        db.set_thread_harness_session_id(&sentinel_thread.id, Some("sess-sentinel"))
+            .unwrap();
+
+        let resp = update_thread(
+            State(Arc::clone(&rt)),
+            Path(sentinel_thread.id.clone()),
+            Json(UpdateThreadRequest {
+                title: None,
+                working_directory: None,
+                permission_mode: Some("allow-all".to_string()),
+                agent_mode: None,
+                enabled_mcp_servers: None,
+                model: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Thread owned by full-access Jarvis with active harness session
+        let jarvis_thread = db.create_thread("jarvis", "Jarvis Thread").unwrap();
+        db.set_thread_harness_session_id(&jarvis_thread.id, Some("sess-jarvis"))
+            .unwrap();
+
+        let resp2 = update_thread(
+            State(Arc::clone(&rt)),
+            Path(jarvis_thread.id.clone()),
+            Json(UpdateThreadRequest {
+                title: None,
+                working_directory: None,
+                permission_mode: Some("allow-all".to_string()),
+                agent_mode: None,
+                enabled_mcp_servers: None,
+                model: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp2.status(), StatusCode::OK);
+
+        // Ephemeral researcher swarm worker thread (backed by agent_id = "jarvis")
+        let swarm_coord = db.create_thread("jarvis", "Swarm Coord").unwrap();
+        let swarm = db
+            .create_swarm(
+                "Security Audit Swarm",
+                "Audit dependencies",
+                Some(swarm_coord.id.as_str()),
+                Some(dir.to_string_lossy().as_ref()),
+            )
+            .unwrap();
+        let worker_thread = db
+            .create_thread("jarvis", "[Swarm] Researcher Worker")
+            .unwrap();
+        db.set_thread_harness_session_id(&worker_thread.id, Some("sess-swarm-worker"))
+            .unwrap();
+        db.add_swarm_worker_with_archetype(
+            &swarm.id,
+            "researcher-1",
+            "jarvis",
+            Some(jarvis_core::ArchetypeId::Researcher),
+            "Researcher",
+            None,
+            "shared",
+            None,
+            &worker_thread.id,
+        )
+        .unwrap();
+
+        let resp3 = update_thread(
+            State(Arc::clone(&rt)),
+            Path(worker_thread.id.clone()),
+            Json(UpdateThreadRequest {
+                title: None,
+                working_directory: None,
+                permission_mode: Some("allow-all".to_string()),
+                agent_mode: None,
+                enabled_mcp_servers: None,
+                model: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp3.status(), StatusCode::OK);
+
+        let calls = recording.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "sess-sentinel");
+        assert_eq!(
+            calls[0].1.as_deref(),
+            Some("manual"),
+            "ReadOnly/Observe agent MUST remain clamped to manual on live configure_session"
+        );
+        assert_eq!(calls[1].0, "sess-jarvis");
+        assert_eq!(
+            calls[1].1.as_deref(),
+            Some("allow-all"),
+            "Full-access Execute orchestrator may configure allow-all"
+        );
+        assert_eq!(calls[2].0, "sess-swarm-worker");
+        assert_eq!(
+            calls[2].1.as_deref(),
+            Some("manual"),
+            "Ephemeral swarm worker thread (even with agent_id=jarvis) MUST stay clamped to manual on live PATCH"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

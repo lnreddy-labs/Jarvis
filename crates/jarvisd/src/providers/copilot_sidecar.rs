@@ -465,6 +465,7 @@ impl ModelProvider for CopilotSidecarProvider {
                     } else {
                         Some(system_parts.join("\n\n"))
                     },
+                    turn_context: None,
                     working_directory: None,
                     additional_directories: Vec::new(),
                     permission_mode: "allow-all".to_string(),
@@ -474,6 +475,7 @@ impl ModelProvider for CopilotSidecarProvider {
                     custom_agents: Vec::new(),
                     selected_agent: None,
                     timeout_ms: Some(120_000),
+                    idle_timeout_ms: None,
                 },
                 event_tx,
             )

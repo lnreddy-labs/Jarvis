@@ -571,44 +571,48 @@ fn event_trigger_lag_catchup_reconciles_chronologically_and_deduplicates() {
     };
 
     let old_evt = make_event("evt-old", "inbox.jira.created", t0 - ChronoDuration::seconds(10));
-    let seen_evt = make_event("evt-seen", "inbox.jira.created", t0);
+    let mut seen_evt = make_event("evt-seen", "inbox.jira.created", t0);
     let unrelated_evt = make_event(
         "evt-unrelated",
         "agent.coder.completed",
         t0 + ChronoDuration::seconds(1),
     );
-    let missed_1 = make_event(
+    let mut missed_1 = make_event(
         "evt-missed-1",
         "inbox.jira.updated",
-        t0 + ChronoDuration::seconds(2),
+        t0 - ChronoDuration::seconds(50), // intentionally backdated to prove seq-based ordering
     );
-    let missed_2 = make_event(
+    let mut missed_2 = make_event(
         "evt-missed-2",
         "inbox.jira.commented",
         t0 + ChronoDuration::seconds(3),
     );
 
-    for evt in [&old_evt, &seen_evt, &unrelated_evt, &missed_1, &missed_2] {
-        db.insert_event(evt).unwrap();
-    }
+    let old_seq = db.insert_event(&old_evt).unwrap();
+    let seen_seq = db.insert_event(&seen_evt).unwrap();
+    seen_evt.seq = Some(seen_seq);
+    let _unrelated_seq = db.insert_event(&unrelated_evt).unwrap();
+    missed_1.seq = Some(db.insert_event(&missed_1).unwrap());
+    missed_2.seq = Some(db.insert_event(&missed_2).unwrap());
 
-    let mut cursor = EventTriggerCursor::new(t0);
+    let mut cursor = EventTriggerCursor::new(old_seq);
     assert!(cursor.record_seen(&seen_evt));
     assert!(!cursor.record_seen(&seen_evt));
 
-    // Reconcile after lag: only matching, unseen events at/after cutoff in chronological order
-    let recovered = collect_lagged_events(&db, "inbox.jira.*", 12, &mut cursor).unwrap();
+    // Reconcile after lag: only matching, unseen events after cursor.last_seq() in strict seq order
+    let recovered = collect_lagged_events(&db, "inbox.jira.*", &mut cursor).unwrap();
     let recovered_ids: Vec<&str> = recovered.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(recovered_ids, vec!["evt-missed-1", "evt-missed-2"]);
+    assert_eq!(cursor.last_seq(), missed_2.seq.unwrap());
 
     // Subsequent reconcile or late broadcast delivery of already-reconciled events must deduplicate
-    let second_pass = collect_lagged_events(&db, "inbox.jira.*", 12, &mut cursor).unwrap();
+    let second_pass = collect_lagged_events(&db, "inbox.jira.*", &mut cursor).unwrap();
     assert!(second_pass.is_empty());
     assert!(!cursor.record_seen(&missed_1));
     assert!(!cursor.record_seen(&missed_2));
 
-    // Verify bounded FIFO eviction on EventTriggerCursor
-    let mut ring_cursor = EventTriggerCursor::new(t0);
+    // Verify bounded FIFO eviction on EventTriggerCursor for unsequenced (`seq: None`) events
+    let mut ring_cursor = EventTriggerCursor::new(0);
     let first_ring_evt = make_event("ring-0", "inbox.jira.ping", t0);
     assert!(ring_cursor.record_seen(&first_ring_evt));
     for i in 1..=SEEN_EVENT_ID_CAP {
@@ -627,6 +631,272 @@ fn event_trigger_lag_catchup_reconciles_chronologically_and_deduplicates() {
     );
     assert!(!ring_cursor.record_seen(&latest_ring_evt));
     assert!(ring_cursor.record_seen(&first_ring_evt));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct CountingHarness {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl CountingHarness {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            prompts: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn take_prompts(&self) -> Vec<String> {
+        let mut guard = self.prompts.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+#[async_trait]
+impl AgentHarness for CountingHarness {
+    fn name(&self) -> &str {
+        "copilot"
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            filesystem: false,
+            shell: false,
+            mcp: false,
+            subagents: false,
+            streaming: false,
+            approvals: false,
+            clarifications: false,
+            infinite_sessions: false,
+        }
+    }
+    async fn list_builtin_tools(&self) -> anyhow::Result<Vec<HarnessToolSummary>> {
+        Ok(Vec::new())
+    }
+    async fn send_turn(
+        &self,
+        req: HarnessTurnRequest,
+        _tx: mpsc::UnboundedSender<HarnessEvent>,
+    ) -> anyhow::Result<HarnessTurnResult> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.prompts.lock().unwrap().push(req.prompt);
+        Ok(HarnessTurnResult {
+            session_id: req.session_id,
+            content: "completed single turn".to_string(),
+            reasoning_text: None,
+            already_committed: false,
+            tool_executions: Vec::new(),
+        })
+    }
+    async fn respond_permission(
+        &self,
+        _: &str,
+        _: bool,
+        _: &str,
+        _: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn configure_session(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn respond_tool_invocation(
+        &self,
+        _: &str,
+        _: bool,
+        _: String,
+        _: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+async fn wait_for_turn_count(harness: &CountingHarness, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if harness.count() >= expected {
+            // Wait a short beat to catch any stray concurrent second run (double-fire bug).
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_triggers_fire_exactly_once_and_upgrade_idempotency_record() {
+    let dir =
+        std::env::temp_dir().join(format!("jarvis-sched-singlefire-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("agents/jarvis")).unwrap();
+    fs::write(
+        dir.join("agents/jarvis/AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let harness = Arc::new(CountingHarness::new());
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness.clone(),
+        mcp_store,
+        kb,
+        agents,
+    ));
+
+    let t0 = DateTime::parse_from_rfc3339("2026-12-26T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 1. Once trigger: claim slot (`trigger_slot`) -> dispatch -> upgrades record to `mission` and fires ONCE
+    let once_key = once_slot_idempotency_key("jarvis", t0);
+    assert!(claim_scheduler_slot(&rt, &once_key, "jarvis", "once"));
+    let pre = db.get_idempotency_record(&once_key).unwrap().unwrap();
+    assert_eq!(pre.resource_type, "trigger_slot");
+    assert_eq!(pre.scope, "scheduler_trigger");
+
+    cron_interval::dispatch_once_trigger(&rt, "jarvis", t0, &once_key).await;
+    wait_for_turn_count(&harness, 1).await;
+    assert_eq!(
+        harness.count(),
+        1,
+        "once trigger must call send_turn exactly once, never twice"
+    );
+    let post = db.get_idempotency_record(&once_key).unwrap().unwrap();
+    assert_eq!(
+        post.resource_type, "mission",
+        "upsert_idempotency_record must upgrade resource_type from trigger_slot to mission"
+    );
+    assert_eq!(post.scope, "mission_create");
+    assert!(db.get_mission(&post.resource_id).unwrap().is_some());
+
+    // Re-dispatching the exact same slot_key deduplicates at MissionService and must NOT fire again
+    cron_interval::dispatch_once_trigger(&rt, "jarvis", t0, &once_key).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(harness.count(), 1, "replayed once slot must not fire again");
+
+    // 2. Cron trigger: fires ONCE
+    let cron_key = cron_slot_idempotency_key("jarvis", t0);
+    assert!(claim_scheduler_slot(&rt, &cron_key, "jarvis", "cron"));
+    cron_interval::dispatch_cron_trigger(&rt, "jarvis", "0 9 * * *", t0, &cron_key).await;
+    wait_for_turn_count(&harness, 2).await;
+    assert_eq!(harness.count(), 2, "cron trigger must call send_turn exactly once");
+    assert_eq!(
+        db.get_idempotency_record(&cron_key).unwrap().unwrap().resource_type,
+        "mission"
+    );
+
+    // 3. Interval trigger: fires ONCE
+    let interval_key = interval_slot_idempotency_key("jarvis", t0, 60);
+    assert!(claim_scheduler_slot(&rt, &interval_key, "jarvis", "interval"));
+    cron_interval::dispatch_interval_trigger(&rt, "jarvis", 60, &interval_key)
+        .await
+        .unwrap();
+    wait_for_turn_count(&harness, 3).await;
+    assert_eq!(harness.count(), 3, "interval trigger must call send_turn exactly once");
+    assert_eq!(
+        db.get_idempotency_record(&interval_key).unwrap().unwrap().resource_type,
+        "mission"
+    );
+
+    // 4. Event-bus trigger (with external_id): fires ONCE, delivers full payload, records external_threads
+    let _ = harness.take_prompts();
+    let event = BusEvent::new(
+        "inbox.jira.issue_created",
+        EventKind::InboxEventReceived,
+        None,
+        None,
+        None,
+        CorrelationContext::root(),
+        json!({
+            "source": "jira",
+            "external_id": "PROJ-777",
+            "title": "Fix race condition",
+            "body": "UNIQUE_EVENT_PAYLOAD_MARKER"
+        }),
+    );
+    let ev_key = event_idempotency_key("jarvis", &event.id);
+    events::execute_matching_event(rt.clone(), "jarvis".to_string(), event).await;
+    wait_for_turn_count(&harness, 4).await;
+    assert_eq!(harness.count(), 4, "event trigger must call send_turn exactly once");
+    let ev_prompts = harness.take_prompts();
+    assert_eq!(ev_prompts.len(), 1);
+    assert!(
+        ev_prompts[0].contains("UNIQUE_EVENT_PAYLOAD_MARKER"),
+        "event mission turn must include the event payload"
+    );
+    assert_eq!(
+        db.get_idempotency_record(&ev_key).unwrap().unwrap().resource_type,
+        "mission"
+    );
+    assert!(
+        db.get_external_thread("jira:jarvis", "PROJ-777")
+            .unwrap()
+            .is_some(),
+        "event trigger must still upsert external_threads mapping"
+    );
+
+    // 5. Watch-folder trigger: fires ONCE and delivers file preview prompt
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+    let wf_key = watch_folder_idempotency_key("jarvis", "/tmp/drop/report.md", 128, mtime);
+    assert!(claim_scheduler_slot(&rt, &wf_key, "jarvis", "watch_folder"));
+    let wf_prompt = "Watch-folder trigger detected new or updated file `report.md` (128 bytes).\n- Path: `/tmp/drop/report.md`\n\n### File Preview\n```\nWATCH_PREVIEW_MARKER\n```".to_string();
+    let wf_attachment = json!({
+        "kind": "file",
+        "name": "report.md",
+        "path": "/tmp/drop/report.md",
+        "size_bytes": 128,
+        "source": "watch_folder",
+    });
+    watch_folder::dispatch_watch_folder_trigger(&rt, "jarvis", &wf_key, wf_prompt, wf_attachment)
+        .await;
+    wait_for_turn_count(&harness, 5).await;
+    assert_eq!(
+        harness.count(),
+        5,
+        "watch_folder trigger must call send_turn exactly once"
+    );
+    let wf_prompts = harness.take_prompts();
+    assert_eq!(wf_prompts.len(), 1);
+    assert!(
+        wf_prompts[0].contains("WATCH_PREVIEW_MARKER"),
+        "watch_folder mission turn must include the file preview prompt"
+    );
+    assert_eq!(
+        db.get_idempotency_record(&wf_key).unwrap().unwrap().resource_type,
+        "mission"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

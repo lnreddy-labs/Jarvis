@@ -347,7 +347,7 @@ pub(crate) async fn tool_swarm_create(
     let title = opt_str(args, "title").map(|s| s.to_string());
     let working_directory = opt_str(args, "working_directory").map(|s| s.to_string());
 
-    let detail = crate::missions::swarm::create_swarm(
+    let detail = crate::missions::swarm::create_swarm_with_source(
         rt,
         CreateSwarmRequest {
             title,
@@ -357,6 +357,7 @@ pub(crate) async fn tool_swarm_create(
             workers: Vec::new(),
             auto_start_coordinator: false,
         },
+        jarvis_core::MissionSource::Chat,
     )
     .await?;
 

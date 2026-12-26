@@ -228,6 +228,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         <div style={{ width: "100%", maxWidth: "780px", margin: "0 auto" }}>
           <VoiceModeOverlay
             active={voiceModeActive}
+            threadId={thread.id}
             onClose={onCloseVoiceMode}
             onSendMessage={onVoiceSendMessage}
             onInsertDraft={onDictationTranscript}

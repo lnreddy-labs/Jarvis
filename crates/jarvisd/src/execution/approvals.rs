@@ -2,7 +2,7 @@ use crate::browser::ControlWaitOutcome;
 use crate::execution::derive_memory_slug;
 use crate::policy::{classify_app_tool, PolicyCallSource, PolicyEvalContext, PolicyRequest};
 use crate::state::{
-    AgentRuntime, AppToolApprovalDecision, AppToolCallContext, ApprovalWakeup,
+    AgentRuntime, AppToolApprovalDecision, AppToolCallContext, ApprovalWakeup, BudgetSignal,
     PendingHarnessApproval,
 };
 use crate::workforce::resolve_for_agent;
@@ -274,7 +274,8 @@ impl AgentRuntime {
             }
         }
 
-        // If this approval belongs to a live Copilot SDK harness turn, resume it directly via RPC.
+        // If this approval belongs to a live Copilot SDK harness turn, re-acquire its
+        // concurrency permit before resuming execution so `max_concurrent_runs` is strictly honored.
         let harness_pending = self
             .pending_harness_approvals
             .write()
@@ -282,9 +283,18 @@ impl AgentRuntime {
             .and_then(|mut g| g.remove(approval_id));
 
         if let Some(pending) = harness_pending {
+            self.resume_run_permit(&pending.run_id).await;
             let _ = self
                 .db
                 .update_run(&pending.run_id, RunStatus::Running, 0, None);
+            if let Some(ref mid) = mission_id {
+                self.budget_signals.emit(
+                    mid,
+                    BudgetSignal::RunResumedFromHuman {
+                        run_id: pending.run_id.clone(),
+                    },
+                );
+            }
             match pending.wakeup {
                 ApprovalWakeup::HarnessRpc => {
                     self.harness
@@ -296,6 +306,15 @@ impl AgentRuntime {
                 }
             }
             return Ok(decided);
+        }
+
+        if let Some(ref mid) = mission_id {
+            self.budget_signals.emit(
+                mid,
+                BudgetSignal::RunResumedFromHuman {
+                    run_id: decided.run_id.clone(),
+                },
+            );
         }
 
         // Durable restart-safe wakeup: if this approval's live RPC handle was lost across a
@@ -464,26 +483,33 @@ impl AgentRuntime {
             .map(|m| m.autonomy_tier);
 
         if let Some(ref agent) = agent_def {
-            let workdir = thread
+            let workdir_str = thread
                 .as_ref()
-                .and_then(|t| t.working_directory.as_deref())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(self.current_default_working_directory()));
-            let thread_mcps = thread
-                .as_ref()
-                .map(|t| t.enabled_mcp_servers.as_slice())
-                .unwrap_or(&[]);
-            let spec = resolve_for_agent(
-                agent,
-                thread.as_ref().map(|t| t.permission_mode.as_str()),
-                mission_tier,
-                thread_mcps,
-                &self.default_enabled_mcp_names(),
-                workdir,
-                &guardrails.default_mission_budget,
-                self.memory_config().proactive_wiki_recall,
-                dry_run,
-            );
+                .and_then(|t| t.working_directory.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.current_default_working_directory());
+            let spec = if let Some(ref t) = thread {
+                self.resolve_capability_spec_for_thread(
+                    agent,
+                    t,
+                    mission_tier,
+                    &workdir_str,
+                    dry_run,
+                )
+                .0
+            } else {
+                resolve_for_agent(
+                    agent,
+                    None,
+                    mission_tier,
+                    &[],
+                    &self.default_enabled_mcp_names(),
+                    PathBuf::from(&workdir_str),
+                    &guardrails.default_mission_budget,
+                    self.memory_config().proactive_wiki_recall,
+                    dry_run,
+                )
+            };
             let is_mission_self_report = ctx.mission_id.is_some()
                 && matches!(
                     tool_name,
@@ -515,10 +541,30 @@ impl AgentRuntime {
                 default_mission_budget: guardrails.default_mission_budget.clone(),
                 budgets_enabled: guardrails.budgets_enabled,
             };
+            let effective_args = if let Some(spec_id) =
+                crate::policy::activate_specialist_lookup_id(tool_name, arguments)
+            {
+                let clean_id: String = spec_id
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
+                    .collect();
+                match self.get_agent(&clean_id) {
+                    Ok(def) => crate::policy::enrich_activate_specialist_args(
+                        arguments,
+                        &def.meta.id,
+                        def.resolved_autonomy_tier(),
+                    ),
+                    Err(_) => arguments.clone(),
+                }
+            } else {
+                arguments.clone()
+            };
             let policy_req = PolicyRequest {
                 source: PolicyCallSource::ControlPlaneAppTool,
                 tool_name: tool_name.to_string(),
-                arguments: arguments.clone(),
+                arguments: effective_args,
                 category,
                 risk,
                 target_resource: None,
@@ -599,6 +645,16 @@ impl AgentRuntime {
                                 thread_id: ctx.thread_id.clone(),
                                 agent_id: ctx.agent_id.clone(),
                                 wakeup: ApprovalWakeup::InProcessTool(tx),
+                            },
+                        );
+                    }
+                    // Park compute permit and suspend mission wall-clock while waiting on human approval
+                    self.park_run_permit(&ctx.run_id).await;
+                    if let Some(ref mid) = ctx.mission_id {
+                        self.budget_signals.emit(
+                            mid,
+                            BudgetSignal::RunPausedForHuman {
+                                run_id: ctx.run_id.clone(),
                             },
                         );
                     }
@@ -690,6 +746,24 @@ impl AgentRuntime {
                 anyhow!("clarification `{clarification_id}` not found or already answered")
             })?;
 
+        let mission_id = updated
+            .mission_id
+            .clone()
+            .or_else(|| {
+                self.db
+                    .get_run(&updated.run_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.mission_id)
+            })
+            .or_else(|| {
+                self.db
+                    .get_thread(&updated.thread_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.mission_id)
+            });
+
         let mut memory_key: Option<String> = None;
         if remember && !dismissed {
             if let Some(ref ans) = clean_answer {
@@ -717,7 +791,8 @@ impl AgentRuntime {
                     let workdir = thread_info
                         .as_ref()
                         .and_then(|t| t.working_directory.clone());
-                    let thread_mission_id = thread_info.and_then(|t| t.mission_id);
+                    let thread_mission_id =
+                        mission_id.clone().or_else(|| thread_info.and_then(|t| t.mission_id));
                     let meta = json!({
                         "clarification_id": updated.id,
                         "remember": remember,
@@ -759,21 +834,24 @@ impl AgentRuntime {
             hop_count: 0,
             causation_event_id: None,
         };
-        let _ = self.bus.publish(BusEvent::new(
-            format!("clarification.{}", updated.id),
-            EventKind::ClarificationAnswered,
-            Some(updated.agent_id.clone()),
-            Some(updated.thread_id.clone()),
-            Some(updated.run_id.clone()),
-            correlation,
-            json!({
-                "clarification_id": updated.id,
-                "answer": updated.answer,
-                "dismissed": dismissed,
-                "remembered": updated.remembered,
-                "memory_key": memory_key,
-            }),
-        ));
+        let _ = self.bus.publish(
+            BusEvent::new(
+                format!("clarification.{}", updated.id),
+                EventKind::ClarificationAnswered,
+                Some(updated.agent_id.clone()),
+                Some(updated.thread_id.clone()),
+                Some(updated.run_id.clone()),
+                correlation,
+                json!({
+                    "clarification_id": updated.id,
+                    "answer": updated.answer,
+                    "dismissed": dismissed,
+                    "remembered": updated.remembered,
+                    "memory_key": memory_key,
+                }),
+            )
+            .with_mission_id(mission_id.clone()),
+        );
 
         let harness_pending = self
             .pending_harness_clarifications
@@ -782,9 +860,18 @@ impl AgentRuntime {
             .and_then(|mut g| g.remove(clarification_id));
 
         if let Some(pending) = harness_pending {
+            self.resume_run_permit(&pending.run_id).await;
             let _ = self
                 .db
                 .update_run(&pending.run_id, RunStatus::Running, 0, None);
+            if let Some(ref mid) = mission_id {
+                self.budget_signals.emit(
+                    mid,
+                    BudgetSignal::RunResumedFromHuman {
+                        run_id: pending.run_id.clone(),
+                    },
+                );
+            }
             let answer_str = clean_answer.unwrap_or_default();
             let was_freeform = dismissed
                 || !updated
@@ -794,39 +881,49 @@ impl AgentRuntime {
             self.harness
                 .respond_user_input(clarification_id, answer_str, was_freeform, dismissed)
                 .await?;
-        } else if !dismissed {
-            // Durable restart-safe wakeup: resume sleeping thread cleanly if daemon restarted
-            // while waiting for the human's clarification answer.
-            if let Some(answer_str) = clean_answer {
-                if let Ok(Some(thread)) = self.db.get_thread(&updated.thread_id) {
-                    if let Ok(agent) = self.get_agent(&updated.agent_id) {
-                        let resume_prompt = format!(
-                            "Answer to your clarification question \"{}\": {}",
-                            updated.question, answer_str
-                        );
-                        let _ = self
-                            .db
-                            .update_run(&updated.run_id, RunStatus::Completed, 0, None);
-                        let _ = self.db.append_message(
-                            &updated.thread_id,
-                            "user",
-                            &resume_prompt,
-                            None,
-                            None,
-                        );
-                        let _ = self.spawn_run(
-                            agent,
-                            thread,
-                            resume_prompt,
-                            Vec::new(),
-                            false,
-                            "clarification_resumed".to_string(),
-                            CorrelationContext {
-                                correlation_id: updated.correlation_id.clone(),
-                                hop_count: 0,
-                                causation_event_id: None,
-                            },
-                        );
+        } else {
+            if let Some(ref mid) = mission_id {
+                self.budget_signals.emit(
+                    mid,
+                    BudgetSignal::RunResumedFromHuman {
+                        run_id: updated.run_id.clone(),
+                    },
+                );
+            }
+            if !dismissed {
+                // Durable restart-safe wakeup: resume sleeping thread cleanly if daemon restarted
+                // while waiting for the human's clarification answer.
+                if let Some(answer_str) = clean_answer {
+                    if let Ok(Some(thread)) = self.db.get_thread(&updated.thread_id) {
+                        if let Ok(agent) = self.get_agent(&updated.agent_id) {
+                            let resume_prompt = format!(
+                                "Answer to your clarification question \"{}\": {}",
+                                updated.question, answer_str
+                            );
+                            let _ = self
+                                .db
+                                .update_run(&updated.run_id, RunStatus::Completed, 0, None);
+                            let _ = self.db.append_message(
+                                &updated.thread_id,
+                                "user",
+                                &resume_prompt,
+                                None,
+                                None,
+                            );
+                            let _ = self.spawn_run(
+                                agent,
+                                thread,
+                                resume_prompt,
+                                Vec::new(),
+                                false,
+                                "clarification_resumed".to_string(),
+                                CorrelationContext {
+                                    correlation_id: updated.correlation_id.clone(),
+                                    hop_count: 0,
+                                    causation_event_id: None,
+                                },
+                            );
+                        }
                     }
                 }
             }

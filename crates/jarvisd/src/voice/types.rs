@@ -167,6 +167,23 @@ pub struct RealtimeSessionRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub voice: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RealtimeTranscriptRequest {
+    pub thread_id: String,
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealtimeTranscriptResponse {
+    pub ok: bool,
+    pub message: jarvis_core::MessageRecord,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

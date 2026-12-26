@@ -604,9 +604,9 @@ impl AgentRuntime {
             json!({ "message": msg }),
         ));
 
-        // Handle `/swarm <goal>`: create Swarm linked to this thread & launch coordinator run
+        // Handle `/swarm <goal>`: create Mission-backed Swarm linked to this thread & launch tracked coordinator Plan run
         if let Some(goal) = swarm_goal {
-            let detail = crate::missions::swarm::create_swarm(
+            let detail = crate::missions::swarm::create_swarm_with_source(
                 self,
                 CreateSwarmRequest {
                     title: None,
@@ -616,9 +616,25 @@ impl AgentRuntime {
                     workers: Vec::new(),
                     auto_start_coordinator: false,
                 },
+                jarvis_core::MissionSource::Chat,
             )
             .await?;
             let coord_prompt = crate::missions::swarm::build_coordinator_prompt(self, &detail.swarm);
+            if let Some(ref mission_id) = detail.swarm.mission_id {
+                return crate::missions::lifecycle::launch_swarm_coordinator_turn(
+                    self,
+                    mission_id,
+                    &detail.swarm.id,
+                    agent,
+                    thread,
+                    coord_prompt,
+                    harness_attachments,
+                    dry_run,
+                    "swarm_command".to_string(),
+                    correlation,
+                    false,
+                );
+            }
             return self.spawn_run(
                 agent,
                 thread,
@@ -1060,7 +1076,7 @@ impl AgentRuntime {
         let Some(mut run) = self.db.get_run(run_id)? else {
             return Ok(None);
         };
-        let thread = self.db.get_thread(&run.thread_id)?;
+        let mut thread = self.db.get_thread(&run.thread_id)?;
         let mut messages = self.db.list_messages(&run.thread_id, 500)?;
         let mut approvals = self.db.list_approvals_for_run(run_id)?;
         let mut clarifications = self.db.list_clarifications_for_run(run_id)?;
@@ -1071,10 +1087,34 @@ impl AgentRuntime {
             if let Some(ref err) = run.error {
                 run.error = Some(crate::redact::redact_str(err));
             }
+            if let Some(ref mut t) = thread {
+                t.title = crate::redact::redact_str(&t.title);
+                if let Some(ref wd) = t.working_directory {
+                    t.working_directory = Some(crate::redact::redact_str(wd));
+                }
+                if let Some(ref sid) = t.harness_session_id {
+                    t.harness_session_id = Some(crate::redact::redact_str(sid));
+                }
+            }
             for m in &mut messages {
                 m.content = crate::redact::redact_str(&m.content);
+                if let Some(ref reasoning) = m.reasoning_text {
+                    m.reasoning_text = Some(crate::redact::redact_str(reasoning));
+                }
                 if let Some(ref args) = m.tool_args {
                     m.tool_args = Some(crate::redact::redact_json(args));
+                }
+                for att in &mut m.attachments {
+                    att.name = crate::redact::redact_str(&att.name);
+                    if let Some(ref p) = att.path {
+                        att.path = Some(crate::redact::redact_str(p));
+                    }
+                    if let Some(ref u) = att.url {
+                        att.url = Some(crate::redact::redact_str(u));
+                    }
+                    if let Some(ref preview) = att.preview_text {
+                        att.preview_text = Some(crate::redact::redact_str(preview));
+                    }
                 }
             }
             for a in &mut approvals {
@@ -1097,11 +1137,19 @@ impl AgentRuntime {
                 e.payload = crate::redact::redact_json(&e.payload);
             }
             for s in &mut subagents {
+                s.name = crate::redact::redact_str(&s.name);
+                s.display_name = crate::redact::redact_str(&s.display_name);
+                if let Some(ref desc) = s.description {
+                    s.description = Some(crate::redact::redact_str(desc));
+                }
                 if let Some(ref p) = s.prompt {
                     s.prompt = Some(crate::redact::redact_str(p));
                 }
                 if let Some(ref out) = s.output_text {
                     s.output_text = Some(crate::redact::redact_str(out));
+                }
+                if let Some(ref reasoning) = s.reasoning_text {
+                    s.reasoning_text = Some(crate::redact::redact_str(reasoning));
                 }
                 if let Some(ref err) = s.error {
                     s.error = Some(crate::redact::redact_str(err));
@@ -1129,5 +1177,218 @@ impl AgentRuntime {
             subagents,
         }))
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary, JarvisConfig, SubagentRunRecord};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct DummyHarness;
+
+    #[async_trait]
+    impl AgentHarness for DummyHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn build_run_audit_bundle_redacts_reasoning_text_and_thread_fields() {
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-audit-redact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.security.redact_secrets_in_logs = true;
+
+        let jarvis_dir = dir.join("agents").join("jarvis");
+        std::fs::create_dir_all(&jarvis_dir).unwrap();
+        std::fs::write(
+            jarvis_dir.join("AGENT.md"),
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+        let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db.clone(),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            agents,
+        ));
+
+        let raw_msg_secret = "ghp_ReasoningLeakSecret1234567890";
+        let raw_sub_secret = "glpat-SubagentReasoningSecret987654";
+        let raw_title_secret = "xapp-1-ThreadTitleSecret999999";
+
+        let thread = db
+            .create_thread("jarvis", &format!("Debug key {raw_title_secret}"))
+            .unwrap();
+        let run = db
+            .create_run("jarvis", &thread.id, "corr-audit-1", "manual")
+            .unwrap();
+
+        db.append_message_full(
+            &thread.id,
+            "assistant",
+            "Completed analysis.",
+            Some(format!("Thinking with token {raw_msg_secret}")),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        db.upsert_subagent_run(&SubagentRunRecord {
+            id: "sub-rec-1".to_string(),
+            subagent_id: "sub-1".to_string(),
+            run_id: run.id.clone(),
+            thread_id: thread.id.clone(),
+            parent_subagent_id: None,
+            tool_call_id: None,
+            name: "analyst".to_string(),
+            display_name: "Analyst".to_string(),
+            agent_type: None,
+            execution_mode: None,
+            model: None,
+            description: Some("Inspect headers".to_string()),
+            prompt: Some("Analyze".to_string()),
+            status: "completed".to_string(),
+            tool_calls: Vec::new(),
+            output_text: Some("All clear.".to_string()),
+            reasoning_text: Some(format!("Subagent thought saw {raw_sub_secret}")),
+            error: None,
+            total_tool_calls: 0,
+            total_tokens: None,
+            usage: None,
+            duration_ms: None,
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+        })
+        .unwrap();
+
+        let bundle = rt
+            .build_run_audit_bundle(&run.id)
+            .unwrap()
+            .expect("audit bundle present");
+        let serialized = serde_json::to_string(&bundle).unwrap();
+
+        assert!(
+            !serialized.contains(raw_msg_secret),
+            "message reasoning_text secret leaked into audit bundle"
+        );
+        assert!(
+            !serialized.contains(raw_sub_secret),
+            "subagent reasoning_text secret leaked into audit bundle"
+        );
+        assert!(
+            !serialized.contains(raw_title_secret),
+            "thread title secret leaked into audit bundle"
+        );
+
+        assert_eq!(
+            bundle.thread.as_ref().map(|t| t.title.as_str()),
+            Some("Debug key [REDACTED]")
+        );
+        assert_eq!(
+            bundle.messages[0].reasoning_text.as_deref(),
+            Some("Thinking with token [REDACTED]")
+        );
+        assert_eq!(
+            bundle.subagents[0].reasoning_text.as_deref(),
+            Some("Subagent thought saw [REDACTED]")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -128,6 +128,7 @@ pub struct HarnessTurnRequest {
     pub prompt: String,
     pub attachments: Vec<HarnessAttachment>,
     pub system_instruction: Option<String>,
+    pub turn_context: Option<String>,
     pub working_directory: Option<String>,
     pub additional_directories: Vec<String>,
     pub permission_mode: String,
@@ -137,6 +138,7 @@ pub struct HarnessTurnRequest {
     pub custom_agents: Vec<HarnessCustomAgentConfig>,
     pub selected_agent: Option<String>,
     pub timeout_ms: Option<u64>,
+    pub idle_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

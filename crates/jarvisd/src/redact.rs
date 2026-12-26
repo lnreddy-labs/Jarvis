@@ -79,15 +79,18 @@ impl SecretRedactor {
     }
 
     /// Redacts exact registered secrets as well as inline secret patterns
-    /// (Bearer tokens, well-known API key prefixes, and inline sensitive `key=value` / `"key": "value"` pairs).
+    /// (PEM private keys, Bearer/Basic auth, well-known API key prefixes, Telegram bot tokens,
+    /// and inline sensitive `key=value` / `"key": "value"` / `header: value` pairs).
     pub fn redact_str(&self, input: &str) -> String {
         if input.is_empty() {
             return String::new();
         }
         let step0 = self.redact_registered_secrets(input);
-        let step1 = redact_bearer_tokens(&step0);
-        let step2 = redact_prefixed_tokens(&step1);
-        redact_inline_kv_pairs(&step2)
+        let step1 = redact_pem_private_keys(&step0);
+        let step2 = redact_bearer_tokens(&step1);
+        let step3 = redact_prefixed_tokens(&step2);
+        let step4 = redact_telegram_tokens(&step3);
+        redact_inline_kv_pairs(&step4)
     }
 }
 
@@ -126,14 +129,19 @@ const SENSITIVE_KEY_TERMS: &[&str] = &[
     "secret",
     "token",
     "api_key",
+    "api-key",
     "apikey",
     "authorization",
     "cookie",
     "set-cookie",
     "private_key",
+    "private-key",
     "client_secret",
+    "client-secret",
     "access_key",
+    "access-key",
     "webhook_url",
+    "webhook-url",
     "credential",
 ];
 
@@ -159,15 +167,37 @@ const INLINE_KV_SENSITIVE_TERMS: &[&str] = &[
     "credential",
 ];
 
+const SENSITIVE_HEADER_NAMES: &[&str] = &[
+    "api-key",
+    "api_key",
+    "apikey",
+    "x-api-key",
+    "x-goog-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-api-token",
+    "x-secret-key",
+    "x-client-secret",
+    "x-webhook-secret",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "authorization",
+    "proxy-authorization",
+];
+
 /// Well-known secret token prefixes paired with a minimum suffix length to avoid
 /// false positives on short unrelated fragments.
 const KNOWN_TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("github_pat_", 4),
     ("ghp_", 4),
     ("gho_", 4),
+    ("glpat-", 4),
     ("AIza", 6),
     ("xoxb-", 4),
     ("xoxp-", 4),
+    ("xapp-", 4),
+    ("xoxe-", 4),
+    ("npm_", 6),
     ("AKIA", 6),
     ("sk-", 6),
 ];
@@ -207,7 +237,8 @@ pub fn redact_json(value: &Value) -> Value {
 }
 
 /// Redacts exact registered runtime secrets as well as inline secret patterns
-/// (Bearer tokens, well-known API key prefixes, and inline sensitive `key=value` / `"key": "value"` pairs).
+/// (PEM private keys, Bearer/Basic auth, well-known API key prefixes, Telegram bot tokens,
+/// and inline sensitive `key=value` / `"key": "value"` / `header: value` pairs).
 pub fn redact_str(input: &str) -> String {
     #[cfg(not(test))]
     {
@@ -221,6 +252,10 @@ pub fn redact_str(input: &str) -> String {
 
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+fn is_telegram_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
 }
 
 fn is_bearer_value_char(b: u8) -> bool {
@@ -249,6 +284,200 @@ fn is_sensitive_inline_kv_key(key: &str) -> bool {
         }
     }
     false
+}
+
+fn is_sensitive_header_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if SENSITIVE_HEADER_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.starts_with("x-")
+        && (lower.ends_with("-api-key")
+            || lower.ends_with("-token")
+            || lower.ends_with("-secret"))
+}
+
+fn redact_pem_private_keys(input: &str) -> String {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const END_PREFIX: &str = "-----END ";
+    const DASHES: &str = "-----";
+
+    if !input.contains(BEGIN_PREFIX) {
+        return input.to_string();
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if input[i..].starts_with(BEGIN_PREFIX) {
+            let label_start = i + BEGIN_PREFIX.len();
+            let max_label_end = (label_start + 64).min(bytes.len());
+            let mut label_end: Option<usize> = None;
+            let mut cursor = label_start;
+            while cursor < max_label_end {
+                let b = bytes[cursor];
+                if b == b'\n' || b == b'\r' {
+                    break;
+                }
+                if input[cursor..].starts_with(DASHES) {
+                    label_end = Some(cursor);
+                    break;
+                }
+                cursor += 1;
+            }
+
+            if let Some(l_end) = label_end {
+                let label = &input[label_start..l_end];
+                if label.to_ascii_lowercase().contains("private key") {
+                    let after_begin = l_end + DASHES.len();
+                    let mut search_pos = after_begin;
+                    let mut block_end: Option<usize> = None;
+
+                    while let Some(rel_end) = input[search_pos..].find(END_PREFIX) {
+                        let end_start = search_pos + rel_end;
+                        let end_label_start = end_start + END_PREFIX.len();
+                        let end_max = (end_label_start + 64).min(bytes.len());
+                        let mut end_cursor = end_label_start;
+                        let mut end_label_close: Option<usize> = None;
+                        while end_cursor < end_max {
+                            let b = bytes[end_cursor];
+                            if b == b'\n' || b == b'\r' {
+                                break;
+                            }
+                            if input[end_cursor..].starts_with(DASHES) {
+                                end_label_close = Some(end_cursor);
+                                break;
+                            }
+                            end_cursor += 1;
+                        }
+                        if let Some(e_close) = end_label_close {
+                            let end_label = &input[end_label_start..e_close];
+                            if end_label.to_ascii_lowercase().contains("private key") {
+                                block_end = Some(e_close + DASHES.len());
+                                break;
+                            }
+                        }
+                        search_pos = end_label_start;
+                    }
+
+                    let final_end = match block_end {
+                        Some(end) => end,
+                        None => {
+                            // Truncated PEM private key block without closing footer:
+                            // consume base64/escaped-newline body until quote or blank line.
+                            let mut pos = after_begin;
+                            while pos < bytes.len() {
+                                if input[pos..].starts_with("\n\n")
+                                    || input[pos..].starts_with("\r\n\r\n")
+                                {
+                                    break;
+                                }
+                                if bytes[pos] == b'\\'
+                                    && pos + 1 < bytes.len()
+                                    && matches!(bytes[pos + 1], b'n' | b'r')
+                                {
+                                    pos += 2;
+                                    continue;
+                                }
+                                let b = bytes[pos];
+                                if b.is_ascii_alphanumeric()
+                                    || matches!(b, b'+' | b'/' | b'=' | b'\n' | b'\r' | b' ' | b'\t')
+                                {
+                                    pos += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            pos
+                        }
+                    };
+
+                    out.push_str(REDACTED);
+                    i = final_end;
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn redact_telegram_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+
+    while i < bytes.len() {
+        // Case A: `bot<digits>:<token>` (e.g. `https://api.telegram.org/bot12345678:AAH.../sendMessage`)
+        if is_word_boundary_before(prev)
+            && i + 3 < bytes.len()
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"bot")
+        {
+            let d_start = i + 3;
+            let mut d_end = d_start;
+            while d_end < bytes.len() && bytes[d_end].is_ascii_digit() {
+                d_end += 1;
+            }
+            let digit_len = d_end - d_start;
+            if (6..=15).contains(&digit_len) && d_end < bytes.len() && bytes[d_end] == b':' {
+                let t_start = d_end + 1;
+                let mut t_end = t_start;
+                while t_end < bytes.len() && is_telegram_token_char(bytes[t_end]) {
+                    t_end += 1;
+                }
+                if t_end - t_start >= 15 {
+                    out.push_str(REDACTED);
+                    i = t_end;
+                    prev = Some(']');
+                    continue;
+                }
+            }
+        }
+
+        // Case B: standalone `<8-12 digits>:AA<alnum_- 28+>` (total 30+ chars after `:`)
+        if is_word_boundary_before(prev) && prev != Some(':') && bytes[i].is_ascii_digit() {
+            let mut d_end = i;
+            while d_end < bytes.len() && bytes[d_end].is_ascii_digit() {
+                d_end += 1;
+            }
+            let digit_len = d_end - i;
+            if (8..=12).contains(&digit_len)
+                && d_end + 3 <= bytes.len()
+                && &bytes[d_end..d_end + 3] == b":AA"
+            {
+                let t_start = d_end + 3;
+                let mut t_end = t_start;
+                while t_end < bytes.len() && is_telegram_token_char(bytes[t_end]) {
+                    t_end += 1;
+                }
+                if t_end - t_start >= 28 {
+                    out.push_str(REDACTED);
+                    i = t_end;
+                    prev = Some(']');
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        prev = Some(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 fn redact_bearer_tokens(input: &str) -> String {
@@ -337,6 +566,32 @@ fn redact_prefixed_tokens(input: &str) -> String {
     out
 }
 
+const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "apikey", "digest", "negotiate"];
+
+fn match_auth_scheme_prefix(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'-') {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let word = &input[start..end];
+    if !AUTH_SCHEMES.iter().any(|s| word.eq_ignore_ascii_case(s)) {
+        return None;
+    }
+    let mut ws_end = end;
+    while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+        ws_end += 1;
+    }
+    if ws_end > end && ws_end < bytes.len() {
+        Some(ws_end)
+    } else {
+        None
+    }
+}
+
 fn redact_inline_kv_pairs(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -356,7 +611,7 @@ fn redact_inline_kv_pairs(input: &str) -> String {
             }
         }
 
-        // Case 2: Unquoted key followed by `=`, e.g. `api_key=secret` or `password="my secret"`
+        // Case 2 & 3: Unquoted key followed by `=` (sensitive inline KV) or `:` (sensitive HTTP header)
         if is_word_boundary_before(prev)
             && prev != Some('-')
             && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
@@ -371,45 +626,107 @@ fn redact_inline_kv_pairs(input: &str) -> String {
             }
 
             let key = &input[i..key_end];
-            if is_sensitive_inline_kv_key(key) {
-                let mut eq_pos = key_end;
-                while eq_pos < bytes.len() && matches!(bytes[eq_pos], b' ' | b'\t') {
-                    eq_pos += 1;
+            let mut sep_pos = key_end;
+            while sep_pos < bytes.len() && matches!(bytes[sep_pos], b' ' | b'\t') {
+                sep_pos += 1;
+            }
+
+            if sep_pos < bytes.len() && bytes[sep_pos] == b'=' && is_sensitive_inline_kv_key(key) {
+                let mut val_start = sep_pos + 1;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
                 }
-                if eq_pos < bytes.len() && bytes[eq_pos] == b'=' {
-                    let mut val_start = eq_pos + 1;
-                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
-                        val_start += 1;
+
+                if val_start < bytes.len() {
+                    if input[val_start..].starts_with(REDACTED) {
+                        let end = val_start + REDACTED.len();
+                        out.push_str(&input[i..end]);
+                        i = end;
+                        prev = Some(']');
+                        continue;
                     }
 
-                    if val_start < bytes.len() {
-                        if input[val_start..].starts_with(REDACTED) {
-                            let end = val_start + REDACTED.len();
-                            out.push_str(&input[i..end]);
-                            i = end;
+                    if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
+                        let quote = bytes[val_start];
+                        if let Some(close_q) = find_closing_quote(input, val_start + 1, quote) {
+                            out.push_str(&input[i..val_start + 1]);
+                            out.push_str(REDACTED);
+                            out.push(quote as char);
+                            i = close_q + 1;
+                            prev = Some(quote as char);
+                            continue;
+                        }
+                    } else {
+                        let val_end = scan_unquoted_kv_value(input, val_start);
+                        if val_end > val_start {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = val_end;
                             prev = Some(']');
                             continue;
                         }
+                    }
+                }
+            } else if sep_pos < bytes.len()
+                && bytes[sep_pos] == b':'
+                && is_sensitive_header_name(key)
+            {
+                let mut val_start = sep_pos + 1;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
 
-                        if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
-                            let quote = bytes[val_start];
-                            if let Some(close_q) = find_closing_quote(input, val_start + 1, quote) {
-                                out.push_str(&input[i..val_start + 1]);
-                                out.push_str(REDACTED);
-                                out.push(quote as char);
-                                i = close_q + 1;
-                                prev = Some(quote as char);
-                                continue;
-                            }
-                        } else {
-                            let val_end = scan_unquoted_kv_value(input, val_start);
-                            if val_end > val_start {
-                                out.push_str(&input[i..val_start]);
-                                out.push_str(REDACTED);
-                                i = val_end;
+                if val_start < bytes.len() {
+                    // For `Authorization:` / `Proxy-Authorization:`, preserve scheme prefix
+                    // (e.g. `Authorization: Basic [REDACTED]`, `Authorization: Bearer [REDACTED]`).
+                    if key.eq_ignore_ascii_case("authorization")
+                        || key.eq_ignore_ascii_case("proxy-authorization")
+                    {
+                        if let Some(cred_start) = match_auth_scheme_prefix(input, val_start) {
+                            if input[cred_start..].starts_with(REDACTED) {
+                                let end = cred_start + REDACTED.len();
+                                out.push_str(&input[i..end]);
+                                i = end;
                                 prev = Some(']');
                                 continue;
                             }
+                            let cred_end = scan_unquoted_kv_value(input, cred_start);
+                            if cred_end > cred_start {
+                                out.push_str(&input[i..cred_start]);
+                                out.push_str(REDACTED);
+                                i = cred_end;
+                                prev = Some(']');
+                                continue;
+                            }
+                        }
+                    }
+
+                    if input[val_start..].starts_with(REDACTED) {
+                        let end = val_start + REDACTED.len();
+                        out.push_str(&input[i..end]);
+                        i = end;
+                        prev = Some(']');
+                        continue;
+                    }
+
+                    if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
+                        let quote = bytes[val_start];
+                        if let Some(close_q) = find_closing_quote(input, val_start + 1, quote) {
+                            out.push_str(&input[i..val_start + 1]);
+                            out.push_str(REDACTED);
+                            out.push(quote as char);
+                            i = close_q + 1;
+                            prev = Some(quote as char);
+                            continue;
+                        }
+                    } else {
+                        let val_end = scan_unquoted_kv_value(input, val_start);
+                        if val_end > val_start {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = val_end;
+                            prev = Some(']');
+                            continue;
                         }
                     }
                 }
@@ -762,5 +1079,130 @@ mod tests {
         assert_eq!(scrubbed["auth_token"], "[REDACTED]");
         assert_eq!(scrubbed["api_token"], "[REDACTED]");
         assert_eq!(scrubbed["token"], "[REDACTED]");
+    }
+
+    #[test]
+    fn redacts_colon_delimited_sensitive_headers_and_basic_auth() {
+        let cases = [
+            (
+                "x-goog-api-key: my-custom-gemini-secret-999",
+                "x-goog-api-key: [REDACTED]",
+            ),
+            ("X-API-Key: super_secret_header_123", "X-API-Key: [REDACTED]"),
+            ("api-key: azure_cognitive_key_456", "api-key: [REDACTED]"),
+            ("x-auth-token: tok_header_val_789", "x-auth-token: [REDACTED]"),
+            (
+                "Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==",
+                "Authorization: Basic [REDACTED]",
+            ),
+            (
+                "Proxy-Authorization: Basic YWRtaW46cGFzc3dvcmQ=",
+                "Proxy-Authorization: Basic [REDACTED]",
+            ),
+            (
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def",
+                "Authorization: Bearer [REDACTED]",
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let once = redact_str(raw);
+            assert_eq!(once, expected, "failed header redaction for: {raw}");
+            assert_eq!(redact_str(&once), once, "not idempotent for: {raw}");
+        }
+
+        // Hyphenated JSON header keys are also scrubbed
+        let hdr_json = json!({
+            "x-goog-api-key": "raw-gemini-key",
+            "x-api-key": "raw-api-key",
+            "api-key": "raw-azure-key",
+            "content-type": "application/json"
+        });
+        let scrubbed_json = redact_json(&hdr_json);
+        assert_eq!(scrubbed_json["x-goog-api-key"], "[REDACTED]");
+        assert_eq!(scrubbed_json["x-api-key"], "[REDACTED]");
+        assert_eq!(scrubbed_json["api-key"], "[REDACTED]");
+        assert_eq!(scrubbed_json["content-type"], "application/json");
+    }
+
+    #[test]
+    fn redacts_pem_private_key_blocks_and_preserves_public_certificates() {
+        let multiline_rsa = concat!(
+            "loaded key:\n-----BEGIN ",
+            "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtSecretKeyMaterialLine1\n",
+            "MIIEowIBAAKCAQEAtSecretKeyMaterialLine2\n-----END ",
+            "RSA PRIVATE KEY-----\nready"
+        );
+        let scrubbed_rsa = redact_str(multiline_rsa);
+        assert_eq!(scrubbed_rsa, "loaded key:\n[REDACTED]\nready");
+        assert!(!scrubbed_rsa.contains("SecretKeyMaterial"));
+        assert_eq!(redact_str(&scrubbed_rsa), scrubbed_rsa);
+
+        let single_line = concat!(
+            r#"{"pem": "-----BEGIN "#,
+            r#"PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END "#,
+            r#"PRIVATE KEY-----"}"#
+        );
+        let scrubbed_single = redact_str(single_line);
+        assert_eq!(scrubbed_single, r#"{"pem": "[REDACTED]"}"#);
+        assert!(!scrubbed_single.contains("MIIEvQIBADAN"));
+
+        let openssh = concat!(
+            "-----BEGIN ",
+            "OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA=\n-----END ",
+            "OPENSSH PRIVATE KEY-----"
+        );
+        assert_eq!(redact_str(openssh), "[REDACTED]");
+
+        let truncated = concat!(
+            "-----BEGIN ",
+            "EC PRIVATE KEY-----\nMHcCAQEEIPartialLeakedKeyData123456"
+        );
+        let scrubbed_trunc = redact_str(truncated);
+        assert_eq!(scrubbed_trunc, "[REDACTED]");
+        assert!(!scrubbed_trunc.contains("PartialLeakedKeyData"));
+
+        // Public certificates are not private keys and must be preserved
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----";
+        assert_eq!(redact_str(cert), cert);
+    }
+
+    #[test]
+    fn redacts_telegram_bot_tokens_and_extended_provider_prefixes() {
+        let tg_url = concat!(
+            "POST https://api.telegram.org/bot",
+            "12345678:",
+            "AAH1234567890abcdefghijklmnopqrstuv/sendMessage failed"
+        );
+        let scrubbed_url = redact_str(tg_url);
+        assert_eq!(
+            scrubbed_url,
+            "POST https://api.telegram.org/[REDACTED]/sendMessage failed"
+        );
+        assert!(!scrubbed_url.contains("AAH1234567890"));
+
+        let tg_standalone = concat!(
+            "bot token 123456789:",
+            "AAH_abcdefghijklmnopqrstuvwxyz12345 leaked"
+        );
+        let scrubbed_standalone = redact_str(tg_standalone);
+        assert_eq!(scrubbed_standalone, "bot token [REDACTED] leaked");
+        assert!(!scrubbed_standalone.contains("AAH_abcdef"));
+
+        let extended_prefixes = [
+            concat!("glpat", "-abcdef1234567890xyz"),
+            concat!("xapp", "-1-A0123456789-9876543210-abcdef012345"),
+            concat!("xoxe", "-1-MyRotationToken1234567890"),
+            concat!("npm", "_1234567890abcdef1234567890abcdef"),
+        ];
+        for tok in extended_prefixes {
+            let line = format!("Detected secret {tok} in stderr");
+            let out = redact_str(&line);
+            assert_eq!(
+                out, "Detected secret [REDACTED] in stderr",
+                "failed to redact prefix token: {tok}"
+            );
+            assert!(!out.contains(tok));
+        }
     }
 }

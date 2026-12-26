@@ -713,7 +713,7 @@ pub(super) async fn create_swarm(
     State(rt): State<Arc<AgentRuntime>>,
     Json(req): Json<CreateSwarmRequest>,
 ) -> impl IntoResponse {
-    match crate::missions::swarm::create_swarm(&rt, req).await {
+    match crate::missions::swarm::create_swarm_with_source(&rt, req, MissionSource::Api).await {
         Ok(detail) => (StatusCode::OK, Json(json!(detail))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,

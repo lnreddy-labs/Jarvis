@@ -796,6 +796,26 @@ mod security_tests {
             "/ws/browser/:id?token= with valid token must pass auth middleware"
         );
 
+        let ws_gemini_bad = Request::builder()
+            .method(Method::GET)
+            .uri("/ws/voice/realtime/gemini?token=wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(ws_gemini_bad).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let ws_gemini_ok = Request::builder()
+            .method(Method::GET)
+            .uri("/ws/voice/realtime/gemini?token=s01-super-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(ws_gemini_ok).await.unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/voice/realtime/gemini?token= with valid token must pass auth middleware"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,502 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import {
+  activeRequests,
+  activeSessions,
+  hasPendingHumanGateForRequest,
+  pendingPermissions,
+  pendingToolInvocations,
+  pendingUserInputs,
+  sessionInitPromises,
+} from "../dist/protocol.js";
+import {
+  SDK_UNBOUNDED_SEND_TIMEOUT_MS,
+  composeEffectivePrompt,
+  getOrCreateManagedSession,
+  handleSessionSend,
+} from "../dist/sessions.js";
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function createFakeSession(sessionId, options = {}) {
+  const typedListeners = new Map();
+  const wildcardListeners = new Set();
+  const sentPayloads = [];
+  const sendTimeouts = [];
+  let abortCalls = 0;
+  let disconnectCalls = 0;
+  let setModelCalls = [];
+
+  const session = {
+    sessionId,
+    sentPayloads,
+    sendTimeouts,
+    get abortCalls() {
+      return abortCalls;
+    },
+    get disconnectCalls() {
+      return disconnectCalls;
+    },
+    get setModelCalls() {
+      return setModelCalls;
+    },
+    rpc: {
+      permissions: {
+        setMode: async () => {},
+      },
+      mode: {
+        set: async () => {},
+      },
+      agent: {
+        select: async () => {},
+        deselect: async () => {},
+      },
+    },
+    on(eventTypeOrHandler, maybeHandler) {
+      if (typeof eventTypeOrHandler === "string" && typeof maybeHandler === "function") {
+        if (!typedListeners.has(eventTypeOrHandler)) {
+          typedListeners.set(eventTypeOrHandler, new Set());
+        }
+        typedListeners.get(eventTypeOrHandler).add(maybeHandler);
+        return () => {
+          typedListeners.get(eventTypeOrHandler)?.delete(maybeHandler);
+        };
+      }
+      wildcardListeners.add(eventTypeOrHandler);
+      return () => {
+        wildcardListeners.delete(eventTypeOrHandler);
+      };
+    },
+    emit(event) {
+      const typed = typedListeners.get(event.type);
+      if (typed) {
+        for (const fn of typed) fn(event);
+      }
+      for (const fn of wildcardListeners) fn(event);
+    },
+    async sendAndWait(payload, timeout) {
+      sentPayloads.push(payload);
+      sendTimeouts.push(timeout);
+      if (typeof options.onSendAndWait === "function") {
+        return await options.onSendAndWait(payload, timeout, session);
+      }
+      return {
+        type: "assistant.message",
+        data: {
+          messageId: `msg-${sentPayloads.length}`,
+          content: `reply:${payload.prompt}`,
+        },
+      };
+    },
+    async setModel(nextModel) {
+      setModelCalls.push(nextModel);
+    },
+    async abort() {
+      abortCalls += 1;
+      if (typeof options.onAbort === "function") {
+        await options.onAbort();
+      }
+    },
+    async disconnect() {
+      disconnectCalls += 1;
+    },
+  };
+
+  return session;
+}
+
+function createFakeClient(options = {}) {
+  let resumeCalls = 0;
+  let createCalls = 0;
+  const createdSessions = [];
+  const createConfigs = [];
+
+  const client = {
+    get resumeCalls() {
+      return resumeCalls;
+    },
+    get createCalls() {
+      return createCalls;
+    },
+    createdSessions,
+    createConfigs,
+    async resumeSession(sessionId, config) {
+      resumeCalls += 1;
+      if (options.resumeDelayMs) {
+        await delay(options.resumeDelayMs);
+      }
+      if (options.allowResume) {
+        const s = createFakeSession(sessionId, options.sessionOptions);
+        createdSessions.push(s);
+        createConfigs.push(config);
+        return s;
+      }
+      throw new Error("session not found");
+    },
+    async createSession(config) {
+      createCalls += 1;
+      if (options.createDelayMs) {
+        await delay(options.createDelayMs);
+      }
+      if (typeof options.onCreateSession === "function") {
+        return await options.onCreateSession(config);
+      }
+      const s = createFakeSession(config.sessionId, options.sessionOptions);
+      createdSessions.push(s);
+      createConfigs.push(config);
+      return s;
+    },
+    async deleteSession() {},
+  };
+
+  return client;
+}
+
+describe("copilot-bridge sessions P0-6 / P0-8 / P0-9", () => {
+  const originalStdoutWrite = process.stdout.write.bind(process.stdout);
+  let capturedNotifications = [];
+
+  beforeEach(() => {
+    capturedNotifications = [];
+    process.stdout.write = (chunk, encoding, cb) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (text.trimStart().startsWith('{"jsonrpc":"2.0"')) {
+        try {
+          capturedNotifications.push(JSON.parse(text));
+        } catch {
+          // ignore non-json fragments
+        }
+        if (typeof encoding === "function") encoding();
+        else if (typeof cb === "function") cb();
+        return true;
+      }
+      return originalStdoutWrite(chunk, encoding, cb);
+    };
+  });
+
+  afterEach(() => {
+    process.stdout.write = originalStdoutWrite;
+    activeSessions.clear();
+    activeRequests.clear();
+    sessionInitPromises.clear();
+    pendingPermissions.clear();
+    pendingUserInputs.clear();
+    pendingToolInvocations.clear();
+  });
+
+  it("P0-6: deduplicates concurrent getOrCreateManagedSession calls for the same sessionId", async () => {
+    const client = createFakeClient({ createDelayMs: 40 });
+    const baseOpts = {
+      client,
+      sessionId: "sess-concurrent-1",
+      model: "gpt-4.1",
+      workingDirectory: "/tmp/work",
+      additionalDirectories: undefined,
+      mcpServers: undefined,
+      customTools: undefined,
+      customAgents: undefined,
+      selectedAgent: null,
+      systemInstruction: "Base static instruction",
+      permissionMode: "manual",
+      agentMode: "interactive",
+      byokProvider: undefined,
+    };
+
+    const [m1, m2, m3] = await Promise.all([
+      getOrCreateManagedSession(baseOpts),
+      getOrCreateManagedSession(baseOpts),
+      getOrCreateManagedSession(baseOpts),
+    ]);
+
+    assert.equal(client.createCalls, 1, "only one CopilotSession should be created");
+    assert.equal(client.resumeCalls, 1, "only one resume attempt should occur");
+    assert.equal(m1, m2, "concurrent callers must share the exact same ManagedSession");
+    assert.equal(m2, m3);
+    assert.equal(sessionInitPromises.size, 0, "in-flight map must be cleaned up in finally");
+  });
+
+  it("P0-6: cleans up sessionInitPromises when session initialization fails so retries succeed", async () => {
+    let attempts = 0;
+    const client = createFakeClient({
+      onCreateSession: async (config) => {
+        attempts += 1;
+        if (attempts === 1) {
+          await delay(15);
+          throw new Error("transient init failure");
+        }
+        return createFakeSession(config.sessionId);
+      },
+    });
+
+    const opts = {
+      client,
+      sessionId: "sess-retry-1",
+      model: "gpt-4.1",
+      workingDirectory: undefined,
+      additionalDirectories: undefined,
+      mcpServers: undefined,
+      customTools: undefined,
+      customAgents: undefined,
+      selectedAgent: null,
+      systemInstruction: "Static sys",
+      permissionMode: "manual",
+      agentMode: "interactive",
+      byokProvider: undefined,
+    };
+
+    await assert.rejects(() => getOrCreateManagedSession(opts), /transient init failure/);
+    assert.equal(sessionInitPromises.size, 0);
+
+    const recovered = await getOrCreateManagedSession(opts);
+    assert.equal(recovered.sessionId, "sess-retry-1");
+    assert.equal(sessionInitPromises.size, 0);
+  });
+
+  it("P0-9: delivers turn_context on warm Turn 2 without recreating session, and invalidates configMatches when system_instruction changes", async () => {
+    const client = createFakeClient();
+    const deps = { getClient: async () => ({ client }) };
+
+    assert.equal(
+      composeEffectivePrompt("Hello", "  [OrchestratorDelta] state=ready  "),
+      "[OrchestratorDelta] state=ready\n\nHello"
+    );
+    assert.equal(composeEffectivePrompt("Hello", "   "), "Hello");
+    assert.equal(composeEffectivePrompt("Hello", null), "Hello");
+
+    // Turn 1: creates session with static base system_instruction
+    const res1 = await handleSessionSend(
+      "req-turn-1",
+      {
+        session_id: "sess-warm-1",
+        model: "gpt-4.1",
+        system_instruction: "Static Jarvis identity v1",
+        prompt: "Turn 1 user question",
+      },
+      deps
+    );
+    assert.equal(client.createCalls, 1);
+    assert.equal(res1.content, "reply:Turn 1 user question");
+    assert.equal(client.createConfigs[0].systemMessage.content, "Static Jarvis identity v1");
+
+    const firstSession = client.createdSessions[0];
+    assert.equal(firstSession.sentPayloads[0].prompt, "Turn 1 user question");
+    assert.equal(firstSession.sendTimeouts[0], SDK_UNBOUNDED_SEND_TIMEOUT_MS);
+
+    // Turn 2: same static system_instruction + dynamic turn_context -> reuses warm session!
+    const res2 = await handleSessionSend(
+      "req-turn-2",
+      {
+        session_id: "sess-warm-1",
+        model: "gpt-4.1",
+        system_instruction: "Static Jarvis identity v1",
+        turn_context: "[OrchestratorDelta]\nRecall: User prefers Rust.",
+        prompt: "Turn 2 follow-up",
+      },
+      deps
+    );
+    assert.equal(client.createCalls, 1, "warm session must NOT be recreated for turn_context");
+    assert.equal(firstSession.disconnectCalls, 0);
+    assert.equal(firstSession.sentPayloads.length, 2);
+    assert.equal(
+      firstSession.sentPayloads[1].prompt,
+      "[OrchestratorDelta]\nRecall: User prefers Rust.\n\nTurn 2 follow-up"
+    );
+    assert.equal(
+      res2.content,
+      "reply:[OrchestratorDelta]\nRecall: User prefers Rust.\n\nTurn 2 follow-up"
+    );
+
+    // Turn 3: changed static system_instruction -> invalidates configMatches and recreates session!
+    await handleSessionSend(
+      "req-turn-3",
+      {
+        session_id: "sess-warm-1",
+        model: "gpt-4.1",
+        system_instruction: "Static Jarvis identity v2 (updated persona)",
+        prompt: "Turn 3 after persona edit",
+      },
+      deps
+    );
+    assert.equal(client.createCalls, 2, "changing system_instruction must invalidate configMatches");
+    assert.equal(firstSession.disconnectCalls, 1, "previous session must be disconnected");
+    assert.equal(
+      client.createConfigs[1].systemMessage.content,
+      "Static Jarvis identity v2 (updated persona)"
+    );
+  });
+
+  it("P0-8: does NOT time out while a pendingPermissions human gate exists for requestId, and completes after approval", async () => {
+    let finishTurn;
+    const client = createFakeClient({
+      sessionOptions: {
+        onSendAndWait: async (payload) => {
+          return await new Promise((resolve) => {
+            finishTurn = () =>
+              resolve({
+                type: "assistant.message",
+                data: {
+                  messageId: "msg-after-approval",
+                  content: `approved:${payload.prompt}`,
+                },
+              });
+          });
+        },
+      },
+    });
+    const deps = {
+      getClient: async () => ({ client }),
+      watchdogCheckIntervalMs: 25,
+    };
+
+    const requestId = "req-human-gate-perm";
+    // Simulate an active pending permission gate for this requestId
+    pendingPermissions.set("appr-long-wait", {
+      approvalId: "appr-long-wait",
+      sessionId: "sess-watchdog-perm",
+      requestId,
+      request: { kind: "shell", fullCommandText: "rm -rf build" },
+      resolve: () => {},
+    });
+
+    assert.equal(hasPendingHumanGateForRequest(requestId), true);
+    assert.equal(hasPendingHumanGateForRequest("other-req"), false);
+
+    const sendPromise = handleSessionSend(
+      requestId,
+      {
+        session_id: "sess-watchdog-perm",
+        model: "gpt-4.1",
+        prompt: "Run guarded command",
+        idle_timeout_ms: 150,
+      },
+      deps
+    );
+
+    // Wait 400ms (> 2.6x idle_timeout_ms) while permission gate is still pending
+    await delay(400);
+    assert.equal(
+      client.createdSessions[0].abortCalls,
+      0,
+      "watchdog must NOT abort while pendingPermissions entry exists"
+    );
+
+    // Human approves -> remove pending permission and let turn complete 50ms later
+    pendingPermissions.delete("appr-long-wait");
+    assert.equal(hasPendingHumanGateForRequest(requestId), false);
+    await delay(50);
+    finishTurn();
+
+    const result = await sendPromise;
+    assert.equal(result.content, "approved:Run guarded command");
+    assert.equal(client.createdSessions[0].abortCalls, 0);
+  });
+
+  it("P0-8: does NOT time out while a pendingUserInputs clarification gate exists for requestId", async () => {
+    let finishTurn;
+    const client = createFakeClient({
+      sessionOptions: {
+        onSendAndWait: async () =>
+          await new Promise((resolve) => {
+            finishTurn = () =>
+              resolve({
+                type: "assistant.message",
+                data: { messageId: "msg-clarified", content: "clarified" },
+              });
+          }),
+      },
+    });
+    const deps = {
+      getClient: async () => ({ client }),
+      watchdogCheckIntervalMs: 25,
+    };
+
+    const requestId = "req-human-gate-clar";
+    pendingUserInputs.set("clar-long-wait", {
+      clarificationId: "clar-long-wait",
+      sessionId: "sess-watchdog-clar",
+      requestId,
+      resolve: () => {},
+    });
+
+    const sendPromise = handleSessionSend(
+      requestId,
+      {
+        session_id: "sess-watchdog-clar",
+        model: "gpt-4.1",
+        prompt: "Ask user before continuing",
+        idle_timeout_ms: 150,
+      },
+      deps
+    );
+
+    await delay(350);
+    assert.equal(client.createdSessions[0].abortCalls, 0);
+
+    pendingUserInputs.delete("clar-long-wait");
+    finishTurn();
+
+    const result = await sendPromise;
+    assert.equal(result.content, "clarified");
+  });
+
+  it("P0-8: resets idle clock on session activity events and times out cleanly when truly idle with no human gate", async () => {
+    let activeSessionRef = null;
+    const client = createFakeClient({
+      sessionOptions: {
+        onSendAndWait: async (_payload, _timeout, session) => {
+          activeSessionRef = session;
+          // Hang indefinitely to test activity keepalive followed by true inactivity timeout
+          return await new Promise(() => {});
+        },
+      },
+    });
+    const deps = {
+      getClient: async () => ({ client }),
+      watchdogCheckIntervalMs: 25,
+    };
+
+    const requestId = "req-idle-timeout";
+    const startedAt = Date.now();
+    const sendPromise = handleSessionSend(
+      requestId,
+      {
+        session_id: "sess-watchdog-idle",
+        model: "gpt-4.1",
+        prompt: "Do something that stalls",
+        idle_timeout_ms: 150,
+      },
+      deps
+    );
+
+    // Emit 3 activity events spaced 70ms apart (~210ms total > 150ms idle timeout)
+    for (let i = 0; i < 3; i += 1) {
+      await delay(70);
+      activeSessionRef.emit({
+        type: "assistant.message_delta",
+        data: { deltaContent: `chunk-${i}` },
+      });
+    }
+    assert.equal(
+      activeSessionRef.abortCalls,
+      0,
+      "session events should refresh lastActivityAt and prevent timeout"
+    );
+
+    // Now stop emitting events and let the idle watchdog fire
+    await assert.rejects(
+      () => sendPromise,
+      /Session turn timed out after 150ms of inactivity\./
+    );
+
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs >= 340, `expected >=340ms total elapsed, got ${elapsedMs}ms`);
+    assert.equal(
+      activeSessionRef.abortCalls,
+      1,
+      "idle timeout must call session.abort()"
+    );
+    assert.equal(activeRequests.has(requestId), false, "activeRequests must be cleaned up");
+  });
+});

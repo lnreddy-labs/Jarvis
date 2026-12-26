@@ -102,6 +102,19 @@ export interface RealtimeSessionRequest {
   provider?: RealtimeSessionProvider;
   model?: string;
   voice?: string;
+  thread_id?: string;
+}
+
+export interface RealtimeTranscriptResponse {
+  ok: boolean;
+  message?: {
+    id: string;
+    thread_id: string;
+    role: string;
+    content: string;
+    agent_id?: string | null;
+    created_at?: string;
+  };
 }
 
 export interface RealtimeSessionResponse {
@@ -517,6 +530,7 @@ export async function createRealtimeVoiceSession(
   if (request.provider) body.provider = request.provider;
   if (request.model?.trim()) body.model = request.model.trim();
   if (request.voice?.trim()) body.voice = request.voice.trim();
+  if (request.thread_id?.trim()) body.thread_id = request.thread_id.trim();
 
   const resp = await fetch(`${baseUrl}/api/voice/realtime/session`, {
     method: "POST",
@@ -573,6 +587,41 @@ export async function createRealtimeVoiceSession(
         ) as Array<Record<string, unknown>>)
       : [],
   };
+}
+
+export async function persistRealtimeTranscript(
+  threadId: string,
+  role: "user" | "assistant",
+  text: string,
+  options?: { provider?: string; baseUrl?: string; signal?: AbortSignal }
+): Promise<RealtimeTranscriptResponse | null> {
+  const cleanThreadId = threadId.trim();
+  const cleanText = text.trim();
+  if (!cleanThreadId || !cleanText) return null;
+
+  const baseUrl = options?.baseUrl ?? resolveVoiceApiBase();
+  const body: Record<string, string> = {
+    thread_id: cleanThreadId,
+    role,
+    text: cleanText,
+  };
+  if (options?.provider?.trim()) {
+    body.provider = options.provider.trim();
+  }
+
+  const resp = await fetch(`${baseUrl}/api/voice/realtime/transcript`, {
+    method: "POST",
+    headers: buildAuthHeaders(),
+    body: JSON.stringify(body),
+    signal: options?.signal,
+  });
+
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => "");
+    throw new Error(extractErrorMessage(raw, resp.status));
+  }
+
+  return (await resp.json()) as RealtimeTranscriptResponse;
 }
 
 export async function invokeRealtimeVoiceTool(

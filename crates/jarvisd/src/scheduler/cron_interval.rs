@@ -1,12 +1,12 @@
 use crate::db::missions::MissionListFilter;
 use crate::state::AgentRuntime;
 use crate::scheduler::{
-    claim_scheduler_slot, cron_slot_idempotency_key, ensure_scheduled_mission,
-    interval_slot_idempotency_key, once_slot_idempotency_key,
+    claim_scheduler_slot, cron_slot_idempotency_key, interval_slot_idempotency_key,
+    is_mission_guardrail_rejection, launch_scheduled_mission, once_slot_idempotency_key,
 };
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Timelike, Utc, Weekday};
 use cron::Schedule;
-use jarvis_core::{CorrelationContext, MissionSource, SchedulerConfig};
+use jarvis_core::{CorrelationContext, MissionSource, MissionStatus, SchedulerConfig};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -123,6 +123,153 @@ pub(crate) fn has_single_flight_blocker(
     false
 }
 
+pub(crate) async fn dispatch_cron_trigger(
+    rt: &Arc<AgentRuntime>,
+    agent_id: &str,
+    expression: &str,
+    slot_utc: DateTime<Utc>,
+    slot_key: &str,
+) {
+    let goal = format!(
+        "Scheduled cron run for `{agent_id}` (`{expression}` at {}). Follow your AGENT.md runbook and report status.",
+        slot_utc.to_rfc3339()
+    );
+    match launch_scheduled_mission(rt, agent_id, "cron", slot_key, goal, None, None).await {
+        Ok(_) => {}
+        Err(err) => {
+            if is_mission_guardrail_rejection(&err) {
+                warn!(
+                    agent_id = %agent_id,
+                    idempotency_key = %slot_key,
+                    %err,
+                    "Cron mission rejected by guardrail; skipping fallback trigger"
+                );
+                return;
+            }
+            warn!(
+                agent_id = %agent_id,
+                idempotency_key = %slot_key,
+                %err,
+                "Failed to create tracked Mission for cron run; falling back to direct trigger"
+            );
+            if let Err(err) = rt
+                .trigger_agent_with_fresh_thread(
+                    agent_id,
+                    None,
+                    None,
+                    None,
+                    "cron",
+                    CorrelationContext::root(),
+                    false,
+                    Vec::new(),
+                )
+                .await
+            {
+                error!(agent_id = %agent_id, %err, "Cron agent run failed");
+            }
+        }
+    }
+}
+
+pub(crate) async fn dispatch_interval_trigger(
+    rt: &Arc<AgentRuntime>,
+    agent_id: &str,
+    every_secs: u64,
+    slot_key: &str,
+) -> anyhow::Result<()> {
+    let goal = format!(
+        "Scheduled interval polling run for `{agent_id}` (every {every_secs}s). Follow your AGENT.md runbook and report status."
+    );
+    match launch_scheduled_mission(rt, agent_id, "interval", slot_key, goal, None, None).await {
+        Ok(resp) => {
+            if resp.mission.status == MissionStatus::Failed {
+                let msg = resp
+                    .mission
+                    .error
+                    .unwrap_or_else(|| "scheduled interval mission failed at launch".to_string());
+                return Err(anyhow::anyhow!(msg));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if is_mission_guardrail_rejection(&err) {
+                warn!(
+                    agent_id = %agent_id,
+                    idempotency_key = %slot_key,
+                    %err,
+                    "Interval mission rejected by guardrail; skipping fallback trigger"
+                );
+                return Err(err);
+            }
+            warn!(
+                agent_id = %agent_id,
+                idempotency_key = %slot_key,
+                %err,
+                "Failed to create tracked Mission for interval run; falling back to direct trigger"
+            );
+            rt.trigger_agent_with_fresh_thread(
+                agent_id,
+                None,
+                None,
+                None,
+                "interval",
+                CorrelationContext::root(),
+                false,
+                Vec::new(),
+            )
+            .await
+            .map(|_| ())
+        }
+    }
+}
+
+pub(crate) async fn dispatch_once_trigger(
+    rt: &Arc<AgentRuntime>,
+    agent_id: &str,
+    target_utc: DateTime<Utc>,
+    slot_key: &str,
+) {
+    let goal = format!(
+        "Scheduled one-time run for `{agent_id}` at {}. Follow your AGENT.md runbook and report status.",
+        target_utc.to_rfc3339()
+    );
+    match launch_scheduled_mission(rt, agent_id, "once", slot_key, goal, None, None).await {
+        Ok(_) => {}
+        Err(err) => {
+            if is_mission_guardrail_rejection(&err) {
+                warn!(
+                    agent_id = %agent_id,
+                    idempotency_key = %slot_key,
+                    %err,
+                    "One-time mission rejected by guardrail; skipping fallback trigger"
+                );
+                return;
+            }
+            warn!(
+                agent_id = %agent_id,
+                idempotency_key = %slot_key,
+                %err,
+                "Failed to create tracked Mission for one-time run; falling back to direct trigger"
+            );
+            if let Err(err) = rt
+                .trigger_agent_with_fresh_thread(
+                    agent_id,
+                    None,
+                    None,
+                    Some(true),
+                    "once",
+                    CorrelationContext::root(),
+                    false,
+                    Vec::new(),
+                )
+                .await
+            {
+                error!(agent_id = %agent_id, %err, "One-time agent run failed");
+            }
+        }
+    }
+}
+
 pub(crate) fn spawn_cron_trigger(
     agent_id: String,
     expression: String,
@@ -177,36 +324,7 @@ pub(crate) fn spawn_cron_trigger(
                     let id = agent_id.clone();
                     let expr = expression.clone();
                     tokio::spawn(async move {
-                        let goal = format!(
-                            "Scheduled cron run for `{id}` (`{expr}` at {}).",
-                            next.to_rfc3339()
-                        );
-                        let tracked = ensure_scheduled_mission(
-                            &rt,
-                            &id,
-                            "cron",
-                            &slot_key,
-                            goal,
-                            None,
-                        )
-                        .await;
-                        let thread_id = tracked.as_ref().and_then(|(_, tid)| tid.clone());
-                        let fresh = if thread_id.is_some() { Some(false) } else { None };
-                        if let Err(err) = rt
-                            .trigger_agent_with_fresh_thread(
-                                &id,
-                                None,
-                                thread_id,
-                                fresh,
-                                "cron",
-                                CorrelationContext::root(),
-                                false,
-                                Vec::new(),
-                            )
-                            .await
-                        {
-                            error!(agent_id = %id, %err, "Cron agent run failed");
-                        }
+                        dispatch_cron_trigger(&rt, &id, &expr, next, &slot_key).await;
                     });
                 }
                 _ = shutdown_rx.changed() => {
@@ -280,34 +398,9 @@ pub(crate) fn spawn_interval_trigger(
                         idempotency_key = %slot_key,
                         "Firing interval polling trigger"
                     );
-                    let goal = format!(
-                        "Scheduled interval polling run for `{agent_id}` (every {every_secs}s)."
-                    );
-                    let tracked = ensure_scheduled_mission(
-                        &runtime,
-                        &agent_id,
-                        "interval",
-                        &slot_key,
-                        goal,
-                        None,
-                    )
-                    .await;
-                    let thread_id = tracked.as_ref().and_then(|(_, tid)| tid.clone());
-                    let fresh = if thread_id.is_some() { Some(false) } else { None };
-                    match runtime
-                        .trigger_agent_with_fresh_thread(
-                            &agent_id,
-                            None,
-                            thread_id,
-                            fresh,
-                            "interval",
-                            CorrelationContext::root(),
-                            false,
-                            Vec::new(),
-                        )
-                        .await
+                    match dispatch_interval_trigger(&runtime, &agent_id, every_secs, &slot_key).await
                     {
-                        Ok(_) => {
+                        Ok(()) => {
                             if consecutive_failures > 0 {
                                 info!(
                                     agent_id = %agent_id,
@@ -446,36 +539,7 @@ pub(crate) fn spawn_once_trigger(
             idempotency_key = %slot_key,
             "Firing one-time trigger"
         );
-        let goal = format!(
-            "Scheduled one-time run for `{agent_id}` at {}.",
-            target_utc.to_rfc3339()
-        );
-        let tracked = ensure_scheduled_mission(
-            &runtime,
-            &agent_id,
-            "once",
-            &slot_key,
-            goal,
-            None,
-        )
-        .await;
-        let thread_id = tracked.as_ref().and_then(|(_, tid)| tid.clone());
-        let fresh = if thread_id.is_some() { Some(false) } else { Some(true) };
-        if let Err(err) = runtime
-            .trigger_agent_with_fresh_thread(
-                &agent_id,
-                None,
-                thread_id,
-                fresh,
-                "once",
-                CorrelationContext::root(),
-                false,
-                Vec::new(),
-            )
-            .await
-        {
-            error!(agent_id = %agent_id, %err, "One-time agent run failed");
-        }
+        dispatch_once_trigger(&runtime, &agent_id, target_utc, &slot_key).await;
 
         if is_one_time {
             if let Err(err) = runtime.archive_automation_on_disk(&agent_id, true) {

@@ -1,51 +1,61 @@
 use crate::db::Database;
 use crate::scheduler::{
-    claim_scheduler_slot, ensure_scheduled_mission, event_idempotency_key,
+    claim_scheduler_slot, event_idempotency_key, is_mission_guardrail_rejection,
+    launch_scheduled_mission,
 };
 use crate::state::AgentRuntime;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jarvis_core::BusEvent;
+use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
 pub(crate) const SEEN_EVENT_ID_CAP: usize = 512;
+const LAG_CATCHUP_BATCH_SIZE: usize = 256;
 
-/// Bounded cursor tracking the high-water mark and recently seen durable event IDs
-/// so SQLite outbox catch-up on broadcast lag replays missed matching events in
-/// chronological order without double-dispatching already-seen events.
+/// Monotonic `events.seq` cursor (with a bounded FIFO recent-ID fallback for unsequenced
+/// events) so SQLite outbox catch-up on broadcast lag replays every missed matching event
+/// in strict ascending `seq` order without drops or duplicates.
 #[derive(Debug)]
 pub(crate) struct EventTriggerCursor {
-    last_seen_at: DateTime<Utc>,
+    last_seq: i64,
     recent_ids: VecDeque<String>,
     recent_id_set: HashSet<String>,
 }
 
 impl EventTriggerCursor {
-    pub(crate) fn new(now: DateTime<Utc>) -> Self {
+    pub(crate) fn new(initial_seq: i64) -> Self {
         Self {
-            last_seen_at: now,
+            last_seq: initial_seq,
             recent_ids: VecDeque::with_capacity(SEEN_EVENT_ID_CAP),
             recent_id_set: HashSet::with_capacity(SEEN_EVENT_ID_CAP),
         }
     }
 
-    pub(crate) fn catchup_cutoff(&self) -> DateTime<Utc> {
-        self.last_seen_at - ChronoDuration::seconds(1)
+    pub(crate) fn last_seq(&self) -> i64 {
+        self.last_seq
     }
 
-    /// Advances the timestamp watermark without consuming dedup ring capacity.
-    pub(crate) fn advance_watermark(&mut self, created_at: DateTime<Utc>) {
-        if created_at > self.last_seen_at {
-            self.last_seen_at = created_at;
+    /// Advances the monotonic `seq` watermark without consuming unsequenced dedup capacity.
+    pub(crate) fn advance_seq(&mut self, seq: Option<i64>) {
+        if let Some(s) = seq {
+            if s > self.last_seq {
+                self.last_seq = s;
+            }
         }
     }
 
-    /// Records `event.id` in the bounded dedup ring and advances the timestamp watermark.
-    /// Returns `true` if this event ID has not been seen recently, or `false` if duplicate.
+    /// Records `event` as seen, returning `true` if it has not been processed yet or `false` if
+    /// it is a duplicate (`seq <= last_seq`, or already in the bounded ring when `seq` is `None`).
     pub(crate) fn record_seen(&mut self, event: &BusEvent) -> bool {
-        self.advance_watermark(event.created_at);
+        if let Some(seq) = event.seq {
+            if seq <= self.last_seq {
+                return false;
+            }
+            self.last_seq = seq;
+            return true;
+        }
         if !self.recent_id_set.insert(event.id.clone()) {
             return false;
         }
@@ -150,40 +160,74 @@ pub(crate) fn extract_event_external_key(
     Some((composite_source, external_id, title))
 }
 
+/// Paginates forward through the SQLite durable event outbox (`seq > cursor.last_seq()`)
+/// to reconcile missed matching events in strict ascending `seq` order, advancing `cursor`
+/// only after each event is processed by `on_match`.
+pub(crate) fn reconcile_lagged_events<F>(
+    db: &Database,
+    topic: &str,
+    cursor: &mut EventTriggerCursor,
+    mut on_match: F,
+) -> anyhow::Result<usize>
+where
+    F: FnMut(BusEvent),
+{
+    let mut dispatched = 0usize;
+    loop {
+        let batch = db.list_events_after_seq(cursor.last_seq(), LAG_CATCHUP_BATCH_SIZE)?;
+        let count = batch.len();
+        if count == 0 {
+            break;
+        }
+        let prev_seq = cursor.last_seq();
+        for event in batch {
+            if event.seq.is_some_and(|s| s <= cursor.last_seq()) {
+                continue;
+            }
+            let ev_seq = event.seq;
+            if !event_topic_matches(topic, &event.topic) {
+                cursor.advance_seq(ev_seq);
+                continue;
+            }
+            if ev_seq.is_none() && !cursor.record_seen(&event) {
+                continue;
+            }
+            on_match(event);
+            cursor.advance_seq(ev_seq);
+            dispatched += 1;
+        }
+        if count < LAG_CATCHUP_BATCH_SIZE || cursor.last_seq() <= prev_seq {
+            break;
+        }
+    }
+    Ok(dispatched)
+}
+
 /// Queries the SQLite durable event outbox to reconcile missed events after broadcast lag.
-/// Returns matching, unseen events at or after the cursor's catch-up cutoff in chronological order.
+/// Returns matching, unseen events after `cursor.last_seq()` in strict ascending `seq` order.
+#[cfg(test)]
 pub(crate) fn collect_lagged_events(
     db: &Database,
     topic: &str,
-    skipped: u64,
     cursor: &mut EventTriggerCursor,
 ) -> anyhow::Result<Vec<BusEvent>> {
-    let fetch_limit = (skipped.min(500) as usize).saturating_add(64);
-    let cutoff = cursor.catchup_cutoff();
-    let recent = db.list_events(fetch_limit)?;
     let mut recovered = Vec::new();
-    // `list_events` returns newest first; replay chronologically.
-    for event in recent.into_iter().rev() {
-        if event.created_at < cutoff {
-            continue;
-        }
-        if !event_topic_matches(topic, &event.topic) {
-            cursor.advance_watermark(event.created_at);
-            continue;
-        }
-        if !cursor.record_seen(&event) {
-            continue;
-        }
-        recovered.push(event);
-    }
+    reconcile_lagged_events(db, topic, cursor, |event| recovered.push(event))?;
     Ok(recovered)
 }
 
-fn dispatch_matching_event(runtime: &Arc<AgentRuntime>, agent_id: &str, event: BusEvent) {
-    if event.agent_id.as_deref() == Some(agent_id) {
+/// Executes a matched event trigger once via `MissionService` (single tracked run), falling back
+/// to `trigger_agent_with_fresh_thread` ONLY if mission creation itself fails for a non-guardrail
+/// reason. Never double-fires.
+pub(crate) async fn execute_matching_event(
+    rt: Arc<AgentRuntime>,
+    agent_id: String,
+    event: BusEvent,
+) {
+    if event.agent_id.as_deref() == Some(agent_id.as_str()) {
         return;
     }
-    let max_hops = runtime.guardrails_config().max_event_hops;
+    let max_hops = rt.guardrails_config().max_event_hops;
     if event.correlation.hop_count >= max_hops {
         warn!(
             agent_id = %agent_id,
@@ -194,8 +238,8 @@ fn dispatch_matching_event(runtime: &Arc<AgentRuntime>, agent_id: &str, event: B
         );
         return;
     }
-    let slot_key = event_idempotency_key(agent_id, &event.id);
-    if !claim_scheduler_slot(runtime, &slot_key, agent_id, "event_bus") {
+    let slot_key = event_idempotency_key(&agent_id, &event.id);
+    if !claim_scheduler_slot(&rt, &slot_key, &agent_id, "event_bus") {
         return;
     }
     let next_corr = event.correlation.next_hop(&event.id);
@@ -205,82 +249,73 @@ fn dispatch_matching_event(runtime: &Arc<AgentRuntime>, agent_id: &str, event: B
         "Triggered by event `{}` (correlation {}):\n{}",
         event.topic, next_corr.correlation_id, truncated_payload
     );
-    let rt = Arc::clone(runtime);
-    let id = agent_id.to_string();
-    let ext_key = extract_event_external_key(&event, &id);
+    let ext_key = extract_event_external_key(&event, &agent_id);
     let event_payload = event.payload;
     let event_topic = event.topic;
-    tokio::spawn(async move {
-        if let Some((composite_source, ext_id, title_opt)) = ext_key {
-            let existing_thread_id = match rt.db.get_external_thread(&composite_source, &ext_id) {
-                Ok(Some(existing)) => match rt.db.get_thread(&existing.thread_id) {
-                    Ok(Some(_)) => Some(existing.thread_id),
-                    Ok(None) => None,
-                    Err(err) => {
-                        warn!(
-                            agent_id = %id,
-                            composite_source = %composite_source,
-                            external_id = %ext_id,
-                            %err,
-                            "Failed to verify external thread existence; starting fresh thread"
-                        );
-                        None
-                    }
-                },
+
+    if let Some((composite_source, ext_id, title_opt)) = ext_key {
+        let existing_thread_id = match rt.db.get_external_thread(&composite_source, &ext_id) {
+            Ok(Some(existing)) => match rt.db.get_thread(&existing.thread_id) {
+                Ok(Some(_)) => Some(existing.thread_id),
                 Ok(None) => None,
                 Err(err) => {
                     warn!(
-                        agent_id = %id,
+                        agent_id = %agent_id,
                         composite_source = %composite_source,
                         external_id = %ext_id,
                         %err,
-                        "Failed to query external thread mapping; starting fresh thread"
+                        "Failed to verify external thread existence; starting fresh thread"
                     );
                     None
                 }
-            };
-            let goal = format!(
-                "Handle event `{event_topic}` (external_id `{ext_id}`) for `{id}`."
-            );
-            let tracked = ensure_scheduled_mission(
-                &rt,
-                &id,
-                "event_bus",
-                &slot_key,
-                goal,
-                existing_thread_id.clone(),
-            )
-            .await;
-            let effective_thread = existing_thread_id.or_else(|| tracked.and_then(|(_, tid)| tid));
-            let (thread_id_opt, fresh_thread_opt) = match effective_thread {
-                Some(tid) => (Some(tid), Some(false)),
-                None => (None, Some(true)),
-            };
-            match rt
-                .trigger_agent_with_fresh_thread(
-                    &id,
-                    Some(prompt),
-                    thread_id_opt,
-                    fresh_thread_opt,
-                    "event_bus",
-                    next_corr,
-                    false,
-                    Vec::new(),
-                )
-                .await
-            {
-                Ok(run) => {
+            },
+            Ok(None) => None,
+            Err(err) => {
+                warn!(
+                    agent_id = %agent_id,
+                    composite_source = %composite_source,
+                    external_id = %ext_id,
+                    %err,
+                    "Failed to query external thread mapping; starting fresh thread"
+                );
+                None
+            }
+        };
+        let extra = json!({
+            "event_topic": event_topic,
+            "external_id": ext_id,
+            "correlation_id": next_corr.correlation_id,
+        });
+        match launch_scheduled_mission(
+            &rt,
+            &agent_id,
+            "event_bus",
+            &slot_key,
+            prompt.clone(),
+            existing_thread_id.clone(),
+            Some(extra),
+        )
+        .await
+        {
+            Ok(resp) => {
+                let effective_thread = resp.mission.coordinator_thread_id.or(existing_thread_id);
+                let run_id = rt
+                    .db
+                    .list_mission_steps(&resp.mission.id)
+                    .ok()
+                    .and_then(|steps| steps.into_iter().last().and_then(|s| s.run_id));
+                if let Some(tid) = effective_thread {
                     if let Err(err) = rt.db.upsert_external_thread(
                         &composite_source,
                         &ext_id,
-                        &run.thread_id,
-                        Some(&run.id),
-                        &id,
+                        &tid,
+                        run_id.as_deref(),
+                        &agent_id,
                         title_opt.as_deref(),
                         &event_payload,
                     ) {
                         warn!(
-                            agent_id = %id,
+                            agent_id = %agent_id,
                             composite_source = %composite_source,
                             external_id = %ext_id,
                             %err,
@@ -288,43 +323,123 @@ fn dispatch_matching_event(runtime: &Arc<AgentRuntime>, agent_id: &str, event: B
                         );
                     }
                 }
-                Err(err) => {
-                    warn!(agent_id = %id, %err, "Event-triggered agent run skipped or failed");
+            }
+            Err(err) => {
+                if is_mission_guardrail_rejection(&err) {
+                    warn!(
+                        agent_id = %agent_id,
+                        idempotency_key = %slot_key,
+                        %err,
+                        "Event-triggered mission rejected by guardrail; skipping fallback trigger"
+                    );
+                    return;
+                }
+                warn!(
+                    agent_id = %agent_id,
+                    idempotency_key = %slot_key,
+                    %err,
+                    "Failed to create tracked Mission for event run; falling back to direct trigger"
+                );
+                let (thread_id_opt, fresh_thread_opt) = match existing_thread_id {
+                    Some(tid) => (Some(tid), Some(false)),
+                    None => (None, Some(true)),
+                };
+                match rt
+                    .trigger_agent_with_fresh_thread(
+                        &agent_id,
+                        Some(prompt),
+                        thread_id_opt,
+                        fresh_thread_opt,
+                        "event_bus",
+                        next_corr,
+                        false,
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    Ok(run) => {
+                        if let Err(err) = rt.db.upsert_external_thread(
+                            &composite_source,
+                            &ext_id,
+                            &run.thread_id,
+                            Some(&run.id),
+                            &agent_id,
+                            title_opt.as_deref(),
+                            &event_payload,
+                        ) {
+                            warn!(
+                                agent_id = %agent_id,
+                                composite_source = %composite_source,
+                                external_id = %ext_id,
+                                %err,
+                                "Failed to upsert external thread mapping"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(agent_id = %agent_id, %err, "Event-triggered agent run skipped or failed");
+                    }
                 }
             }
-        } else {
-            let goal = format!("Handle event `{event_topic}` for `{id}`.");
-            let tracked = ensure_scheduled_mission(
-                &rt,
-                &id,
-                "event_bus",
-                &slot_key,
-                goal,
-                None,
-            )
-            .await;
-            let thread_id = tracked.and_then(|(_, tid)| tid);
-            let fresh = if thread_id.is_some() {
-                Some(false)
-            } else {
-                None
-            };
-            if let Err(err) = rt
-                .trigger_agent_with_fresh_thread(
-                    &id,
-                    Some(prompt),
-                    thread_id,
-                    fresh,
-                    "event_bus",
-                    next_corr,
-                    false,
-                    Vec::new(),
-                )
-                .await
-            {
-                warn!(agent_id = %id, %err, "Event-triggered agent run skipped or failed");
+        }
+    } else {
+        let extra = json!({
+            "event_topic": event_topic,
+            "correlation_id": next_corr.correlation_id,
+        });
+        match launch_scheduled_mission(
+            &rt,
+            &agent_id,
+            "event_bus",
+            &slot_key,
+            prompt.clone(),
+            None,
+            Some(extra),
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(err) => {
+                if is_mission_guardrail_rejection(&err) {
+                    warn!(
+                        agent_id = %agent_id,
+                        idempotency_key = %slot_key,
+                        %err,
+                        "Event-triggered mission rejected by guardrail; skipping fallback trigger"
+                    );
+                    return;
+                }
+                warn!(
+                    agent_id = %agent_id,
+                    idempotency_key = %slot_key,
+                    %err,
+                    "Failed to create tracked Mission for event run; falling back to direct trigger"
+                );
+                if let Err(err) = rt
+                    .trigger_agent_with_fresh_thread(
+                        &agent_id,
+                        Some(prompt),
+                        None,
+                        None,
+                        "event_bus",
+                        next_corr,
+                        false,
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    warn!(agent_id = %agent_id, %err, "Event-triggered agent run skipped or failed");
+                }
             }
         }
+    }
+}
+
+fn dispatch_matching_event(runtime: &Arc<AgentRuntime>, agent_id: &str, event: BusEvent) {
+    let rt = Arc::clone(runtime);
+    let id = agent_id.to_string();
+    tokio::spawn(async move {
+        execute_matching_event(rt, id, event).await;
     });
 }
 
@@ -335,10 +450,17 @@ pub(crate) fn spawn_event_trigger(
     mut shutdown_rx: watch::Receiver<bool>,
     mut gen_rx: watch::Receiver<bool>,
 ) {
+    // Subscribe BEFORE reading `latest_event_seq` so no event committed in between can be missed.
     let mut bus_rx = runtime.bus.subscribe_durable();
+    let initial_seq = runtime.db.latest_event_seq().unwrap_or(0);
     tokio::spawn(async move {
-        info!(agent_id = %agent_id, topic = %topic, "Event bus subscription active");
-        let mut cursor = EventTriggerCursor::new(Utc::now());
+        info!(
+            agent_id = %agent_id,
+            topic = %topic,
+            initial_seq,
+            "Event bus subscription active"
+        );
+        let mut cursor = EventTriggerCursor::new(initial_seq);
         loop {
             if *shutdown_rx.borrow() || *gen_rx.borrow() {
                 break;
@@ -347,10 +469,15 @@ pub(crate) fn spawn_event_trigger(
                 recv = bus_rx.recv() => {
                     match recv {
                         Ok(event) => {
+                            if event.seq.is_some_and(|s| s <= cursor.last_seq()) {
+                                continue;
+                            }
+                            let ev_seq = event.seq;
                             if !event_topic_matches(&topic, &event.topic) {
-                                cursor.advance_watermark(event.created_at);
-                            } else if cursor.record_seen(&event) {
+                                cursor.advance_seq(ev_seq);
+                            } else if ev_seq.is_some() || cursor.record_seen(&event) {
                                 dispatch_matching_event(&runtime, &agent_id, event);
+                                cursor.advance_seq(ev_seq);
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -358,23 +485,23 @@ pub(crate) fn spawn_event_trigger(
                                 agent_id = %agent_id,
                                 topic = %topic,
                                 skipped,
-                                "Event subscriber lagged; reconciling from SQLite outbox"
+                                last_seq = cursor.last_seq(),
+                                "Event subscriber lagged; reconciling forward from SQLite outbox"
                             );
-                            match collect_lagged_events(&runtime.db, &topic, skipped, &mut cursor) {
-                                Ok(recovered) => {
-                                    for event in recovered {
-                                        dispatch_matching_event(&runtime, &agent_id, event);
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        agent_id = %agent_id,
-                                        topic = %topic,
-                                        skipped,
-                                        %err,
-                                        "Event subscriber SQLite outbox catch-up query failed"
-                                    );
-                                }
+                            if let Err(err) = reconcile_lagged_events(
+                                &runtime.db,
+                                &topic,
+                                &mut cursor,
+                                |event| dispatch_matching_event(&runtime, &agent_id, event),
+                            ) {
+                                warn!(
+                                    agent_id = %agent_id,
+                                    topic = %topic,
+                                    skipped,
+                                    last_seq = cursor.last_seq(),
+                                    %err,
+                                    "Event subscriber SQLite outbox catch-up query failed"
+                                );
                             }
                         }
                         Err(_) => break,

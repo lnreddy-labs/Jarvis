@@ -973,3 +973,281 @@ async fn spawn_swarm_watchdog_exits_cleanly_on_shutdown_signal() {
         "swarm watchdog task should exit cleanly once shutdown_rx becomes true"
     );
 }
+
+#[tokio::test]
+async fn superseded_budget_watchdog_does_not_unregister_replacement_signal_channel() {
+    let (harness, _) = TestHarness::instant("ok");
+    let (_dir, rt) = make_runtime("watchdog-supersede", harness);
+    let svc = MissionService::new(Arc::clone(&rt));
+
+    let created = svc
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Supersession Test".to_string()),
+                goal: "Ensure Watchdog #2 survives Watchdog #1 exit".to_string(),
+                mode: MissionMode::Single,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: Some(MissionBudget {
+                    profile: Some("custom".to_string()),
+                    max_tokens: None,
+                    max_tool_calls: Some(3),
+                    max_wall_clock_secs: None,
+                    max_workers: None,
+                    max_ai_credits: None,
+                    max_premium_requests: None,
+                    warn_threshold_pct: 80,
+                }),
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: false,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let mid = created.mission.id.clone();
+    rt.db
+        .transition_mission_status(&mid, MissionStatus::Running, None, None, None, None)
+        .unwrap();
+
+    // Spawn Watchdog #1 then immediately supersede with Watchdog #2
+    spawn_mission_budget_watchdog_with_tick(Arc::clone(&rt), mid.clone(), Duration::from_millis(30));
+    spawn_mission_budget_watchdog_with_tick(Arc::clone(&rt), mid.clone(), Duration::from_millis(30));
+
+    // Yield 60ms so Watchdog #1 exits and runs its unregister_if_gen cleanup
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Emit 3 tool-call signals -> Watchdog #2 MUST still be registered and enforce PausedBudget
+    for i in 1..=3 {
+        assert!(
+            rt.budget_signals.emit(
+                &mid,
+                BudgetSignal::ToolCallStarted {
+                    run_id: "r-sup-1".to_string(),
+                    tool_name: format!("tool_{i}"),
+                }
+            ),
+            "Watchdog #2 signal channel must remain registered after Watchdog #1 exits"
+        );
+    }
+
+    let mut paused = false;
+    for _ in 0..40 {
+        if let Some(m) = svc.get_mission(&mid).unwrap() {
+            if m.status == MissionStatus::PausedBudget {
+                paused = true;
+                assert_eq!(
+                    m.budget_breach.as_ref().map(|b| b.dimension),
+                    Some(BudgetDimension::ToolCalls)
+                );
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(paused, "Watchdog #2 must enforce PausedBudget after Watchdog #1 exits");
+    stop_mission_budget_watchdog(&rt, &mid);
+}
+
+#[tokio::test]
+async fn mission_clarification_pauses_then_resumes_active_wall_clock_to_breach() {
+    struct ClarificationPauseHarness {
+        answered: Arc<tokio::sync::Notify>,
+        asked_id: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for ClarificationPauseHarness {
+        fn name(&self) -> &str {
+            "clarification-pause"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: true,
+                shell: true,
+                mcp: true,
+                subagents: true,
+                streaming: true,
+                approvals: true,
+                clarifications: true,
+                infinite_sessions: true,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            let cid = format!("clar-{}", uuid::Uuid::new_v4());
+            *self.asked_id.lock().unwrap() = Some(cid.clone());
+            let _ = event_tx.send(HarnessEvent::UserInputRequest {
+                clarification_id: cid,
+                question: "Which target branch?".to_string(),
+                choices: vec!["main".to_string(), "staging".to_string()],
+                allow_freeform: true,
+            });
+            // Wait until human answers clarification, then stay running so wall-clock can breach
+            self.answered.notified().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "done".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            self.answered.notify_one();
+            Ok(())
+        }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let answered = Arc::new(tokio::sync::Notify::new());
+    let asked_id = Arc::new(std::sync::Mutex::new(None));
+    let harness: Arc<dyn AgentHarness> = Arc::new(ClarificationPauseHarness {
+        answered: Arc::clone(&answered),
+        asked_id: Arc::clone(&asked_id),
+    });
+    let (_dir, rt) = make_runtime("clarification-resume-wc", harness);
+    let svc = MissionService::new(Arc::clone(&rt));
+
+    let created = svc
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Clarification Wall Clock".to_string()),
+                goal: "Ask a clarification then resume active wall-clock".to_string(),
+                mode: MissionMode::Single,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: None,
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: Some(MissionBudget {
+                    profile: Some("custom".to_string()),
+                    max_tokens: None,
+                    max_tool_calls: None,
+                    max_wall_clock_secs: Some(1),
+                    max_workers: None,
+                    max_ai_credits: None,
+                    max_premium_requests: None,
+                    warn_threshold_pct: 80,
+                }),
+                workers: Vec::new(),
+                task_ids: Vec::new(),
+                auto_start: false,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let mid = created.mission.id.clone();
+    let tid = created.mission.coordinator_thread_id.clone().unwrap();
+    rt.db
+        .transition_mission_status(&mid, MissionStatus::Running, None, None, None, None)
+        .unwrap();
+
+    spawn_mission_budget_watchdog_with_tick(Arc::clone(&rt), mid.clone(), Duration::from_millis(40));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let agent = rt.get_agent("jarvis").unwrap();
+    let thread = rt.db.get_thread(&tid).unwrap().unwrap();
+    let _run = crate::missions::lifecycle::spawn_mission_run(
+        &rt,
+        agent,
+        thread,
+        &mid,
+        None,
+        "Need your input".to_string(),
+        false,
+        "mission".to_string(),
+        jarvis_core::CorrelationContext::root(),
+        false,
+    )
+    .unwrap();
+
+    // Wait for mission to transition into WaitingInput
+    let mut saw_waiting_input = false;
+    for _ in 0..40 {
+        if let Some(m) = svc.get_mission(&mid).unwrap() {
+            if m.status == MissionStatus::WaitingInput {
+                saw_waiting_input = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_waiting_input, "mission must transition to WaitingInput on UserInputRequest");
+
+    // Sleep 1.2s (> 1s budget) while waiting for human input -> MUST NOT breach wall-clock
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        svc.get_mission(&mid).unwrap().unwrap().status,
+        MissionStatus::WaitingInput,
+        "mission wall-clock must remain paused during WaitingInput"
+    );
+
+    // Resolve clarification -> mission transitions back to Running and wall-clock resumes to breach 1s
+    let cid = asked_id.lock().unwrap().clone().expect("clarification id recorded");
+    rt.resolve_clarification(&cid, Some("main".to_string()), false, false)
+        .await
+        .expect("resolve clarification");
+
+    let mut saw_running_or_breached = false;
+    let mut breached_wall_clock = false;
+    for _ in 0..60 {
+        if let Some(m) = svc.get_mission(&mid).unwrap() {
+            if m.status == MissionStatus::Running {
+                saw_running_or_breached = true;
+            }
+            if m.status == MissionStatus::PausedBudget {
+                saw_running_or_breached = true;
+                breached_wall_clock = m.budget_breach.as_ref().map(|b| b.dimension)
+                    == Some(BudgetDimension::WallClockSecs);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_running_or_breached,
+        "mission must resume from WaitingInput after resolve_clarification"
+    );
+    assert!(
+        breached_wall_clock,
+        "active wall-clock must resume advancing and breach max_wall_clock_secs=1 after resolve_clarification"
+    );
+    stop_mission_budget_watchdog(&rt, &mid);
+}

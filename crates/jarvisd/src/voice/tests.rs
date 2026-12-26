@@ -1412,20 +1412,18 @@ async fn realtime_session_endpoint_returns_503_fallback_and_detects_realtime_pro
         Some("no-store")
     );
     let gem_bytes = gem_resp.into_body().collect().await.unwrap().to_bytes();
+    let gem_raw = String::from_utf8_lossy(&gem_bytes);
+    assert!(
+        !gem_raw.contains("AIzaSyTestRealtimeGeminiKey9999"),
+        "SEC-01: Gemini API key must NEVER appear in /api/voice/realtime/session response"
+    );
     let gem_session: RealtimeSessionResponse = serde_json::from_slice(&gem_bytes).unwrap();
     assert_eq!(gem_session.provider, "gemini");
     assert_eq!(gem_session.transport, "websocket");
     assert_eq!(gem_session.model, DEFAULT_GEMINI_LIVE_MODEL);
     assert_eq!(gem_session.voice, "Kore");
-    assert!(gem_session
-        .ws_url
-        .as_deref()
-        .unwrap_or("")
-        .starts_with("wss://"));
-    assert_eq!(
-        gem_session.api_key_ephemeral_token_or_ws_auth.as_deref(),
-        Some("AIzaSyTestRealtimeGeminiKey9999")
-    );
+    assert_eq!(gem_session.ws_url.as_deref(), Some(GEMINI_LIVE_WS_PROXY_PATH));
+    assert_eq!(gem_session.api_key_ephemeral_token_or_ws_auth, None);
     assert_eq!(gem_session.tools.len(), ALLOWED_REALTIME_VOICE_TOOLS.len());
     assert!(!gem_session.instructions.is_empty());
 
@@ -1475,7 +1473,7 @@ async fn realtime_instructions_pick_up_jarvis_personality_and_voice_profile() {
     let (dir, rt) = make_voice_test_runtime_with_profiles(Some(personality), Some(voice));
 
     // Direct helper picks up Jarvis's structured personality + voice profile dynamically
-    let instructions = build_realtime_voice_instructions(&rt).await;
+    let instructions = build_realtime_voice_instructions(&rt, None).await;
     assert!(instructions.contains("You are Jarvis Prime, the user's dedicated voice Chief of Staff."));
     assert!(instructions.contains("Tone: razor-sharp executive."));
     assert!(instructions.contains("Style: crisp operational summaries."));
@@ -1511,8 +1509,12 @@ async fn realtime_instructions_pick_up_jarvis_personality_and_voice_profile() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(!body_str.contains("AIzaSyTestProfileVoiceGemini1234"));
     let session: RealtimeSessionResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(session.voice, "Kore");
+    assert_eq!(session.ws_url.as_deref(), Some(GEMINI_LIVE_WS_PROXY_PATH));
+    assert!(session.api_key_ephemeral_token_or_ws_auth.is_none());
     assert!(session
         .instructions
         .contains("You are Jarvis Prime, the user's dedicated voice Chief of Staff."));
@@ -1548,4 +1550,347 @@ fn realtime_instructions_compose_from_repo_jarvis_agent_md() {
     assert!(composed.contains("Traits: composed, proactive, precise."));
     assert!(composed.contains("mission_briefing"));
     assert!(composed.contains("decide_approval"));
+}
+
+#[tokio::test]
+async fn sec01_gemini_realtime_session_never_exposes_voice_gemini_api_key() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+    let voice_gemini_env = rt.voice_config().gemini_api_key_env;
+    let secret_val = "AIzaSySuperSecretVoiceGeminiKey8888";
+    rt.secrets
+        .set_secret(&voice_gemini_env, secret_val, "voice", "test")
+        .unwrap();
+
+    let app = router().with_state(Arc::clone(&rt));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/session")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "provider": "gemini" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let raw_str = String::from_utf8_lossy(&raw);
+    assert!(
+        !raw_str.contains(secret_val),
+        "SEC-01 regression: raw VOICE_GEMINI_API_KEY leaked in realtime session response: {raw_str}"
+    );
+    assert!(
+        !raw_str.contains("?key="),
+        "SEC-01 regression: raw ?key= query leaked in realtime session response"
+    );
+
+    let session: RealtimeSessionResponse = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(session.provider, "gemini");
+    assert_eq!(session.transport, "websocket");
+    assert_eq!(session.ws_url.as_deref(), Some(GEMINI_LIVE_WS_PROXY_PATH));
+    assert_eq!(session.api_key_ephemeral_token_or_ws_auth, None);
+
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn voc01_realtime_session_injects_thread_context_and_respects_enterprise_zone_isolation() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use jarvis_core::{
+        ContextZone, MemoryCategory, MemoryVisibility, UpsertContinuityMemory,
+    };
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+    let voice_gemini_env = rt.voice_config().gemini_api_key_env;
+    rt.secrets
+        .set_secret(
+            &voice_gemini_env,
+            "AIzaSyVoc01TestGeminiKey1234",
+            "voice",
+            "test",
+        )
+        .unwrap();
+
+    // Configure Enterprise default zone for this workspace
+    {
+        let mut mem_cfg = rt.live_memory.write().unwrap();
+        mem_cfg.continuity.enabled = true;
+        mem_cfg.continuity.default_zone = "enterprise".to_string();
+    }
+
+    // Seed one Personal Goal memory and one Enterprise Goal memory so both would render
+    // as SpokenExecutive open loops if zone isolation were violated.
+    rt.continuity
+        .remember(UpsertContinuityMemory {
+            category: MemoryCategory::Goal,
+            subtype: "milestone".to_string(),
+            zone: ContextZone::Personal,
+            scope: "global".to_string(),
+            visibility: Some(MemoryVisibility::Orchestrator),
+            title: "Personal dentist appointment".to_string(),
+            content: "PERSONAL_ONLY_DENTIST_SECRET_42".to_string(),
+            tags: vec!["personal".to_string()],
+            structured: None,
+            pinned: Some(true),
+            confidence: Some(1.0),
+            salience: Some(1.0),
+            due_at: None,
+            source_kind: None,
+            source_thread_id: None,
+            source_run_id: None,
+            source_mission_id: None,
+            wiki_path: None,
+            supersedes_id: None,
+        })
+        .await
+        .unwrap();
+
+    rt.continuity
+        .remember(UpsertContinuityMemory {
+            category: MemoryCategory::Goal,
+            subtype: "milestone".to_string(),
+            zone: ContextZone::Enterprise,
+            scope: "global".to_string(),
+            visibility: Some(MemoryVisibility::Orchestrator),
+            title: "Enterprise Q4 release readiness".to_string(),
+            content: "ENTERPRISE_Q4_RELEASE_CHECKLIST_99".to_string(),
+            tags: vec!["release".to_string()],
+            structured: None,
+            pinned: Some(true),
+            confidence: Some(1.0),
+            salience: Some(1.0),
+            due_at: None,
+            source_kind: None,
+            source_thread_id: None,
+            source_run_id: None,
+            source_mission_id: None,
+            wiki_path: None,
+            supersedes_id: None,
+        })
+        .await
+        .unwrap();
+
+    let thread = rt
+        .db
+        .create_thread("jarvis", "Enterprise voice planning")
+        .unwrap();
+
+    // Append 8 messages so only the last 6 are included, plus an embedded secret to verify redaction
+    rt.db
+        .append_message(&thread.id, "user", "OLD_TURN_ONE_SHOULD_BE_DROPPED", None, None)
+        .unwrap();
+    rt.db
+        .append_message(&thread.id, "assistant", "OLD_TURN_TWO_SHOULD_BE_DROPPED", None, None)
+        .unwrap();
+    rt.db
+        .append_message(&thread.id, "user", "Turn 3: Check Q4 release blockers.", None, None)
+        .unwrap();
+    rt.db
+        .append_message(&thread.id, "assistant", "Turn 4: Two CI checks are pending.", None, None)
+        .unwrap();
+    rt.db
+        .append_message(&thread.id, "user", "Turn 5: Rotate key sk-1234567890abcdef123456 today.", None, None)
+        .unwrap();
+    rt.db
+        .append_message(&thread.id, "assistant", "Turn 6: Scheduled key rotation.", None, None)
+        .unwrap();
+    rt.db
+        .append_message(&thread.id, "user", "Turn 7: Summarize launch sign-off.", None, None)
+        .unwrap();
+    rt.db
+        .append_message(&thread.id, "assistant", "Turn 8: Ready pending security review.", None, None)
+        .unwrap();
+
+    let app = router().with_state(Arc::clone(&rt));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/session")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider": "gemini",
+                        "thread_id": thread.id,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let session: RealtimeSessionResponse = serde_json::from_slice(&raw).unwrap();
+
+    // Recent 6 turns included, oldest 2 excluded, secret redacted
+    assert!(session.instructions.contains("Turn 3: Check Q4 release blockers."));
+    assert!(session.instructions.contains("Turn 8: Ready pending security review."));
+    assert!(!session.instructions.contains("OLD_TURN_ONE_SHOULD_BE_DROPPED"));
+    assert!(!session.instructions.contains("OLD_TURN_TWO_SHOULD_BE_DROPPED"));
+    assert!(!session.instructions.contains("sk-1234567890abcdef123456"));
+    assert!(session.instructions.contains(redact::REDACTED));
+
+    // Enterprise zone isolation: Enterprise memory allowed, Personal memory strictly excluded
+    assert!(
+        session.instructions.contains("Enterprise Q4 release readiness"),
+        "expected Enterprise memory in voice instructions: {}",
+        session.instructions
+    );
+    assert!(
+        !session.instructions.contains("Personal dentist appointment")
+            && !session.instructions.contains("PERSONAL_ONLY_DENTIST_SECRET_42"),
+        "Enterprise voice session must NOT leak Personal memories: {}",
+        session.instructions
+    );
+
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn voc01_realtime_transcript_persists_message_and_publishes_message_posted() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use jarvis_core::EventKind;
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+    let thread = rt
+        .db
+        .create_thread("jarvis", "Realtime transcript thread")
+        .unwrap();
+    let mut bus_rx = rt.bus.subscribe_durable();
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. Validation failures
+    for (payload, expected_status) in [
+        (
+            json!({ "thread_id": "", "role": "user", "text": "hello" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "thread_id": thread.id, "role": "system", "text": "hello" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "thread_id": thread.id, "role": "user", "text": "   " }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "thread_id": "nonexistent-thread-id", "role": "user", "text": "hello" }),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/realtime/transcript")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status);
+    }
+
+    // 2. Persist finalized user turn (with secret redaction)
+    let user_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/transcript")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "thread_id": thread.id,
+                        "role": "user",
+                        "text": "Please verify token sk-1234567890abcdef123456 before launch.",
+                        "provider": "gemini"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_resp.status(), StatusCode::CREATED);
+    let user_bytes = user_resp.into_body().collect().await.unwrap().to_bytes();
+    let user_parsed: RealtimeTranscriptResponse = serde_json::from_slice(&user_bytes).unwrap();
+    assert!(user_parsed.ok);
+    assert_eq!(user_parsed.message.role, "user");
+    assert_eq!(user_parsed.message.thread_id, thread.id);
+    assert!(!user_parsed.message.content.contains("sk-1234567890abcdef123456"));
+    assert!(user_parsed.message.content.contains(redact::REDACTED));
+
+    let evt1 = bus_rx.recv().await.expect("expected MessagePosted event for user turn");
+    assert_eq!(evt1.kind, EventKind::MessagePosted);
+    assert_eq!(evt1.thread_id.as_deref(), Some(thread.id.as_str()));
+    assert_eq!(
+        evt1.payload.pointer("/message/id").and_then(|v| v.as_str()),
+        Some(user_parsed.message.id.as_str())
+    );
+
+    // 3. Persist finalized assistant turn
+    let asst_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/transcript")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "thread_id": thread.id,
+                        "role": "assistant",
+                        "text": "All launch checks look green and no approvals are pending.",
+                        "provider": "gemini"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asst_resp.status(), StatusCode::CREATED);
+    let asst_bytes = asst_resp.into_body().collect().await.unwrap().to_bytes();
+    let asst_parsed: RealtimeTranscriptResponse = serde_json::from_slice(&asst_bytes).unwrap();
+    assert!(asst_parsed.ok);
+    assert_eq!(asst_parsed.message.role, "assistant");
+    assert_eq!(asst_parsed.message.agent_id.as_deref(), Some("jarvis"));
+
+    let evt2 = bus_rx
+        .recv()
+        .await
+        .expect("expected MessagePosted event for assistant turn");
+    assert_eq!(evt2.kind, EventKind::MessagePosted);
+    assert_eq!(evt2.thread_id.as_deref(), Some(thread.id.as_str()));
+
+    let stored = rt.db.list_messages(&thread.id, 10).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].role, "user");
+    assert_eq!(stored[1].role, "assistant");
+    assert_eq!(
+        stored[1].content,
+        "All launch checks look green and no approvals are pending."
+    );
+
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
 }

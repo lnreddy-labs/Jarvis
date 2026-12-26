@@ -149,46 +149,24 @@ pub fn app_tool_approval_reason(
         budgets_enabled: guardrails.budgets_enabled,
     };
 
-    // Normalize tool aliases & enrich preset-only mission budgets / drafted specialist tiers
-    // before calling the single authoritative control-plane policy gate.
-    let canonical_tool = match tool_name {
-        "jarvis_workforce_activate_specialist" => "jarvis_activate_specialist",
-        other => other,
+    let effective_args = if let Some(spec_id) =
+        crate::policy::activate_specialist_lookup_id(tool_name, args)
+    {
+        if let Ok(def) = rt.get_agent(&sanitize_agent_id(spec_id)) {
+            crate::policy::enrich_activate_specialist_args(
+                args,
+                &def.meta.id,
+                def.resolved_autonomy_tier(),
+            )
+        } else {
+            args.clone()
+        }
+    } else {
+        args.clone()
     };
 
-    let mut effective_args = args.clone();
-    if canonical_tool == "jarvis_mission_create" && effective_args.get("budget").is_none() {
-        if let Some(profile) = opt_str(args, "budget_profile") {
-            if let Some(preset) = MissionBudget::preset(profile) {
-                if let (Some(obj), Ok(val)) = (
-                    effective_args.as_object_mut(),
-                    serde_json::to_value(preset),
-                ) {
-                    obj.insert("budget".to_string(), val);
-                }
-            }
-        }
-    } else if canonical_tool == "jarvis_activate_specialist" {
-        let has_override = opt_str(args, "autonomy_tier_override")
-            .or_else(|| opt_str(args, "autonomy_tier"))
-            .is_some();
-        if !has_override {
-            if let Some(spec_id) = opt_str(args, "id").or_else(|| opt_str(args, "specialist_id")) {
-                if let Ok(def) = rt.get_agent(&sanitize_agent_id(spec_id)) {
-                    if def.resolved_autonomy_tier() == AutonomyTier::Execute {
-                        if let Some(obj) = effective_args.as_object_mut() {
-                            obj.insert("autonomy_tier".to_string(), json!("execute"));
-                            obj.entry("id".to_string())
-                                .or_insert_with(|| json!(def.meta.id));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     rt.policy
-        .evaluate_control_plane_gate(&subject, &eval_ctx, canonical_tool, &effective_args)
+        .evaluate_control_plane_gate(&subject, &eval_ctx, tool_name, &effective_args)
         .map(|(reason, _, _)| reason)
 }
 

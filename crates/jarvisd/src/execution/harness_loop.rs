@@ -9,7 +9,6 @@ use crate::state::{
     AgentRuntime, AppToolCallContext, ApprovalWakeup, BudgetSignal, CancelGuard, CancelReason,
     ConcurrencyLane, PendingHarnessApproval, PendingHarnessClarification, wait_canceled,
 };
-use crate::workforce::resolve_for_agent;
 use chrono::Utc;
 use jarvis_core::{
     AgentDefinition, BusEvent, ClarificationRecord, ContextUsageSnapshot, CorrelationContext,
@@ -18,7 +17,6 @@ use jarvis_core::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,11 +35,41 @@ impl AgentRuntime {
         dry_run: bool,
         trigger_source: String,
         correlation: CorrelationContext,
-        cancel_rx: watch::Receiver<Option<CancelReason>>,
+        mut cancel_rx: watch::Receiver<Option<CancelReason>>,
     ) {
         let _cancel_guard = CancelGuard {
             map: Arc::clone(&self.active_cancels),
             run_id: run.id.clone(),
+        };
+
+        // Serialize overlapping runs on the same thread BEFORE acquiring a global concurrency
+        // permit so queued runs on one thread never occupy compute slots while waiting.
+        let _thread_guard = tokio::select! {
+            biased;
+            cancel_reason = wait_canceled(&mut cancel_rx) => {
+                let note = cancel_reason.display_message();
+                let is_budget = cancel_reason.is_budget_exceeded();
+                let _ = self.db.expire_pending_gates_for_run(&run.id, &note);
+                let _ = self.db.update_run(&run.id, RunStatus::Canceled, 0, Some(note.clone()));
+                let _ = self.bus.publish(
+                    BusEvent::new(
+                        format!("agent.{}.canceled", agent.meta.id),
+                        EventKind::AgentRunCanceled,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation,
+                        json!({
+                            "steps": 0,
+                            "reason": note,
+                            "budget_exceeded": is_budget,
+                        }),
+                    )
+                    .with_mission_id(run.mission_id.clone()),
+                );
+                return;
+            }
+            guard = self.acquire_thread_run_lock(&thread.id) => guard,
         };
 
         // Acquire compute slot (interactive chat uses reserved lane so background missions never starve UX).
@@ -70,18 +98,22 @@ impl AgentRuntime {
             Ok(resolved) => resolved,
             Err(err) => {
                 let msg = err.to_string();
+                let _ = self.db.expire_pending_gates_for_run(&run.id, &msg);
                 let _ = self
                     .db
                     .update_run(&run.id, RunStatus::Failed, 0, Some(msg.clone()));
-                let _ = self.bus.publish(BusEvent::new(
-                    format!("agent.{}.failed", agent.meta.id),
-                    EventKind::AgentRunFailed,
-                    Some(agent.meta.id.clone()),
-                    Some(thread.id.clone()),
-                    Some(run.id.clone()),
-                    correlation,
-                    json!({ "error": msg }),
-                ));
+                let _ = self.bus.publish(
+                    BusEvent::new(
+                        format!("agent.{}.failed", agent.meta.id),
+                        EventKind::AgentRunFailed,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation,
+                        json!({ "error": msg }),
+                    )
+                    .with_mission_id(run.mission_id.clone()),
+                );
                 return;
             }
         };
@@ -113,7 +145,7 @@ impl AgentRuntime {
             effective_model,
             correlation,
             cancel_rx,
-            Some(permit),
+            Some((permit, lane)),
         )
         .await;
     }
@@ -159,8 +191,12 @@ impl AgentRuntime {
         effective_model: Option<String>,
         correlation: CorrelationContext,
         mut cancel_rx: watch::Receiver<Option<CancelReason>>,
-        permit: Option<Arc<tokio::sync::Mutex<crate::state::RunPermitGuard>>>,
+        permit: Option<(Arc<tokio::sync::Mutex<crate::state::RunPermitGuard>>, ConcurrencyLane)>,
     ) {
+        let _permit_reg_guard = permit
+            .as_ref()
+            .map(|(p, lane)| self.register_run_permit(&run.id, Arc::clone(p), *lane));
+
         let session_id = match thread
             .harness_session_id
             .as_deref()
@@ -189,8 +225,23 @@ impl AgentRuntime {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.current_default_working_directory());
 
-        let mcp_servers = if agent.meta.id != thread.agent_id && !agent.meta.mcp_servers.is_empty()
-        {
+        let guardrails = self.guardrails_config();
+        let mission_tier = run
+            .mission_id
+            .as_deref()
+            .and_then(|mid| self.db.get_mission(mid).ok().flatten())
+            .map(|m| m.autonomy_tier);
+        let (capability_spec, is_swarm_worker) = self.resolve_capability_spec_for_thread(
+            agent,
+            thread,
+            mission_tier,
+            &working_directory,
+            dry_run,
+        );
+        let mcp_servers = if is_swarm_worker {
+            self.build_mcp_servers_for_names(&capability_spec.allowed_mcp_servers)
+                .await
+        } else if agent.meta.id != thread.agent_id && !agent.meta.mcp_servers.is_empty() {
             let mut merged = thread.enabled_mcp_servers.clone();
             for name in &agent.meta.mcp_servers {
                 if !merged.iter().any(|existing| existing == name) {
@@ -201,24 +252,7 @@ impl AgentRuntime {
         } else {
             self.build_thread_mcp_servers(thread).await
         };
-        let guardrails = self.guardrails_config();
-        let mission_tier = run
-            .mission_id
-            .as_deref()
-            .and_then(|mid| self.db.get_mission(mid).ok().flatten())
-            .map(|m| m.autonomy_tier);
-        let capability_spec = resolve_for_agent(
-            agent,
-            Some(thread.permission_mode.as_str()),
-            mission_tier,
-            &thread.enabled_mcp_servers,
-            &self.default_enabled_mcp_names(),
-            PathBuf::from(&working_directory),
-            &guardrails.default_mission_budget,
-            self.memory_config().proactive_wiki_recall,
-            dry_run,
-        );
-        let system_instruction = self
+        let (system_instruction, turn_context) = self
             .build_harness_system_instruction_with_continuity(
                 agent,
                 thread,
@@ -227,6 +261,7 @@ impl AgentRuntime {
                 &user_prompt,
                 &working_directory,
                 &capability_spec,
+                is_swarm_worker,
                 dry_run,
             )
             .await;
@@ -285,6 +320,7 @@ impl AgentRuntime {
             prompt: user_prompt,
             attachments,
             system_instruction: Some(system_instruction),
+            turn_context,
             working_directory: Some(working_directory),
             additional_directories,
             permission_mode: effective_permission_mode,
@@ -296,6 +332,7 @@ impl AgentRuntime {
             // Generous per-turn RPC safety backstop; NEVER clamped to active mission wall-clock
             // budget so human approval waits are not killed prematurely (`04-review-checklist` §2.1).
             timeout_ms: Some(300_000),
+            idle_timeout_ms: None,
         };
 
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<HarnessEvent>();
@@ -316,7 +353,7 @@ impl AgentRuntime {
         let c_mission_id = run.mission_id.clone();
         let c_spec = capability_spec.clone();
         let c_default_budget = guardrails.default_mission_budget.clone();
-        let c_permit = permit.clone();
+        let c_permit = permit.as_ref().map(|(p, _)| Arc::clone(p));
         let c_corr = correlation.clone();
         let latest_task_complete: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -1261,18 +1298,6 @@ impl AgentRuntime {
                                 category: p_cat,
                                 ..
                             } => {
-                                // Park compute permit while waiting for human approval
-                                if let Some(ref p_lock) = c_permit {
-                                    p_lock.lock().await.park();
-                                }
-                                if let Some(ref mid) = c_mission_id {
-                                    consumer_runtime.budget_signals.emit(
-                                        mid,
-                                        BudgetSignal::RunPausedForHuman {
-                                            run_id: c_run_id.clone(),
-                                        },
-                                    );
-                                }
                                 match consumer_db.create_approval_full(
                                     &approval_id,
                                     &c_run_id,
@@ -1300,6 +1325,19 @@ impl AgentRuntime {
                                                     thread_id: c_thread_id.clone(),
                                                     agent_id: c_agent_id.clone(),
                                                     wakeup: ApprovalWakeup::HarnessRpc,
+                                                },
+                                            );
+                                        }
+                                        // Park compute permit and suspend mission wall-clock after
+                                        // persisting the pending approval so watchdog DB sync sees it.
+                                        if let Some(ref p_lock) = c_permit {
+                                            p_lock.lock().await.park();
+                                        }
+                                        if let Some(ref mid) = c_mission_id {
+                                            consumer_runtime.budget_signals.emit(
+                                                mid,
+                                                BudgetSignal::RunPausedForHuman {
+                                                    run_id: c_run_id.clone(),
                                                 },
                                             );
                                         }
@@ -1334,17 +1372,6 @@ impl AgentRuntime {
                         choices,
                         allow_freeform,
                     } => {
-                        if let Some(ref p_lock) = c_permit {
-                            p_lock.lock().await.park();
-                        }
-                        if let Some(ref mid) = c_mission_id {
-                            consumer_runtime.budget_signals.emit(
-                                mid,
-                                BudgetSignal::RunPausedForHuman {
-                                    run_id: c_run_id.clone(),
-                                },
-                            );
-                        }
                         let record = ClarificationRecord {
                             id: clarification_id.clone(),
                             run_id: c_run_id.clone(),
@@ -1388,18 +1415,32 @@ impl AgentRuntime {
                                         },
                                     );
                                 }
-                                let _ = consumer_bus.publish(BusEvent::new(
-                                    format!("clarification.requested.{c_agent_id}"),
-                                    EventKind::ClarificationRequested,
-                                    Some(c_agent_id.clone()),
-                                    Some(c_thread_id.clone()),
-                                    Some(c_run_id.clone()),
-                                    c_corr.clone(),
-                                    json!({
-                                        "clarification": clarification,
-                                        "allow_freeform": allow_freeform,
-                                    }),
-                                ));
+                                if let Some(ref p_lock) = c_permit {
+                                    p_lock.lock().await.park();
+                                }
+                                if let Some(ref mid) = c_mission_id {
+                                    consumer_runtime.budget_signals.emit(
+                                        mid,
+                                        BudgetSignal::RunPausedForHuman {
+                                            run_id: c_run_id.clone(),
+                                        },
+                                    );
+                                }
+                                let _ = consumer_bus.publish(
+                                    BusEvent::new(
+                                        format!("clarification.requested.{c_agent_id}"),
+                                        EventKind::ClarificationRequested,
+                                        Some(c_agent_id.clone()),
+                                        Some(c_thread_id.clone()),
+                                        Some(c_run_id.clone()),
+                                        c_corr.clone(),
+                                        json!({
+                                            "clarification": clarification,
+                                            "allow_freeform": allow_freeform,
+                                        }),
+                                    )
+                                    .with_mission_id(c_mission_id.clone()),
+                                );
                             }
                             Err(err) => {
                                 error!(clarification_id = %clarification_id, %err, "Failed to persist harness clarification request");
@@ -1621,6 +1662,7 @@ impl AgentRuntime {
             Err(cancel_reason) => {
                 let note = cancel_reason.display_message();
                 let is_budget = cancel_reason.is_budget_exceeded();
+                let _ = self.db.expire_pending_gates_for_run(&run.id, &note);
                 let msg = self
                     .db
                     .append_message_with_agent(
@@ -1771,18 +1813,21 @@ impl AgentRuntime {
                 let _ = self
                     .db
                     .update_run(&run.id, RunStatus::Completed, total_steps, None);
-                let _ = self.bus.publish(BusEvent::new(
-                    format!("agent.{}.completed", agent.meta.id),
-                    EventKind::AgentRunCompleted,
-                    Some(agent.meta.id.clone()),
-                    Some(thread.id.clone()),
-                    Some(run.id.clone()),
-                    correlation,
-                    json!({
-                        "steps": total_steps,
-                        "session_id": result.session_id,
-                    }),
-                ));
+                let _ = self.bus.publish(
+                    BusEvent::new(
+                        format!("agent.{}.completed", agent.meta.id),
+                        EventKind::AgentRunCompleted,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation,
+                        json!({
+                            "steps": total_steps,
+                            "session_id": result.session_id,
+                        }),
+                    )
+                    .with_mission_id(run.mission_id.clone()),
+                );
                 run.status = RunStatus::Completed;
                 run.steps_taken = total_steps;
                 // Best-effort compounding memory: archive completed daily briefings into `raw/`.
@@ -1791,6 +1836,7 @@ impl AgentRuntime {
             Ok(Err(err)) => {
                 if let Some(reason) = observed_cancel {
                     let note = reason.display_message();
+                    let _ = self.db.expire_pending_gates_for_run(&run.id, &note);
                     let _ = self.db.update_run(
                         &run.id,
                         RunStatus::Canceled,
@@ -1813,11 +1859,17 @@ impl AgentRuntime {
                         )
                         .with_mission_id(run.mission_id.clone()),
                     );
+                    run.status = RunStatus::Canceled;
+                    run.error = Some(note);
                     return;
                 }
 
                 error!(agent_id = %agent.meta.id, run_id = %run.id, %err, "Harness session turn failed");
                 let err_str = err.to_string();
+                let _ = self.db.expire_pending_gates_for_run(
+                    &run.id,
+                    &format!("Expired: run failed ({err_str})"),
+                );
                 if let Ok(msg) = self.db.append_message_with_agent(
                     &thread.id,
                     "assistant",
@@ -1843,15 +1895,18 @@ impl AgentRuntime {
                     steps_taken,
                     Some(err_str.clone()),
                 );
-                let _ = self.bus.publish(BusEvent::new(
-                    format!("agent.{}.failed", agent.meta.id),
-                    EventKind::AgentRunFailed,
-                    Some(agent.meta.id.clone()),
-                    Some(thread.id.clone()),
-                    Some(run.id.clone()),
-                    correlation,
-                    json!({ "error": err_str }),
-                ));
+                let _ = self.bus.publish(
+                    BusEvent::new(
+                        format!("agent.{}.failed", agent.meta.id),
+                        EventKind::AgentRunFailed,
+                        Some(agent.meta.id.clone()),
+                        Some(thread.id.clone()),
+                        Some(run.id.clone()),
+                        correlation,
+                        json!({ "error": err_str }),
+                    )
+                    .with_mission_id(run.mission_id.clone()),
+                );
                 run.status = RunStatus::Failed;
                 run.error = Some(err_str);
             }

@@ -3,7 +3,7 @@ use crate::policy::{relay, PolicyEngine};
 use crate::relay_transport;
 use crate::secrets::SecretStore;
 use crate::teams_webhook;
-use chrono::{DateTime, Datelike, Local, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Local, Timelike, Weekday};
 use jarvis_core::{BusEvent, EventKind, NotificationsConfig};
 pub use jarvis_core::build_action_url;
 use serde_json::json;
@@ -15,9 +15,10 @@ use tracing::{debug, info, warn};
 
 const MAX_BODY_CHARS: usize = 500;
 const SEEN_EVENT_CACHE_CAPACITY: usize = 512;
+const LAG_CATCHUP_BATCH_SIZE: usize = 256;
 
-/// Bounded FIFO set tracking recently handled durable event IDs so SQLite catch-up
-/// on broadcast lag never double-dispatches an already-seen event.
+/// Bounded FIFO set tracking recently handled event IDs as a fallback when an event
+/// carries `seq: None` so lag catch-up never double-dispatches an already-seen event.
 #[derive(Debug, Default)]
 struct SeenEventIds {
     order: VecDeque<String>,
@@ -118,11 +119,14 @@ impl NotificationRouter {
     ) {
         let initial = cfg
             .read()
-            .expect("notifications config rwlock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // Subscribe BEFORE reading `latest_event_seq` so no event committed in between can be missed.
         let mut rx = bus.subscribe_durable();
+        let initial_seq = bus.db().latest_event_seq().unwrap_or(0);
         info!(
             enabled = initial.enabled,
+            initial_seq,
             teams_env = %initial.teams_webhook_url_env,
             dedup_window_secs = initial.dedup_window_secs,
             weekdays_only = initial.weekdays_only,
@@ -134,7 +138,7 @@ impl NotificationRouter {
         tokio::spawn(async move {
             let mut dedup = DedupCache::new(initial.dedup_window_secs);
             let mut seen_ids = SeenEventIds::default();
-            let mut last_seen_at: DateTime<Utc> = Utc::now();
+            let mut last_seq: i64 = initial_seq;
 
             loop {
                 tokio::select! {
@@ -147,70 +151,85 @@ impl NotificationRouter {
                     recv = rx.recv() => {
                         match recv {
                             Ok(event) => {
-                                if !seen_ids.record(&event.id) {
+                                if event.seq.is_some_and(|s| s <= last_seq) {
                                     continue;
                                 }
-                                if event.created_at > last_seen_at {
-                                    last_seen_at = event.created_at;
+                                if event.seq.is_none() && !seen_ids.record(&event.id) {
+                                    continue;
                                 }
                                 let snapshot = cfg
                                     .read()
-                                    .expect("notifications config rwlock poisoned")
+                                    .unwrap_or_else(|e| e.into_inner())
                                     .clone();
-                                if !snapshot.enabled {
-                                    continue;
+                                if snapshot.enabled {
+                                    Self::handle_event(
+                                        &snapshot,
+                                        &bus,
+                                        &secrets,
+                                        &policy,
+                                        &mut dedup,
+                                        &event,
+                                    );
                                 }
-                                Self::handle_event(
-                                    &snapshot,
-                                    &bus,
-                                    &secrets,
-                                    &policy,
-                                    &mut dedup,
-                                    &event,
-                                );
+                                if let Some(seq) = event.seq {
+                                    last_seq = seq;
+                                }
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 warn!(
                                     skipped,
-                                    "NotificationRouter lagged behind durable EventBus; catching up from SQLite"
+                                    last_seq,
+                                    "NotificationRouter lagged behind durable EventBus; catching up forward from SQLite"
                                 );
-                                let fetch_limit = (skipped.min(500) as usize).saturating_add(64);
-                                match bus.db().list_events(fetch_limit) {
-                                    Ok(mut recent) => {
-                                        // `list_events` returns newest first; replay chronologically.
-                                        recent.reverse();
-                                        let snapshot = cfg
-                                            .read()
-                                            .expect("notifications config rwlock poisoned")
-                                            .clone();
-                                        for event in recent {
-                                            if event.created_at < last_seen_at {
-                                                continue;
+                                loop {
+                                    if *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                    match bus.db().list_events_after_seq(last_seq, LAG_CATCHUP_BATCH_SIZE) {
+                                        Ok(batch) => {
+                                            let count = batch.len();
+                                            if count == 0 {
+                                                break;
                                             }
-                                            if !seen_ids.record(&event.id) {
-                                                continue;
+                                            let prev_seq = last_seq;
+                                            let snapshot = cfg
+                                                .read()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .clone();
+                                            for event in batch {
+                                                if event.seq.is_some_and(|s| s <= last_seq) {
+                                                    continue;
+                                                }
+                                                if event.seq.is_none() && !seen_ids.record(&event.id) {
+                                                    continue;
+                                                }
+                                                if snapshot.enabled {
+                                                    Self::handle_event(
+                                                        &snapshot,
+                                                        &bus,
+                                                        &secrets,
+                                                        &policy,
+                                                        &mut dedup,
+                                                        &event,
+                                                    );
+                                                }
+                                                if let Some(seq) = event.seq {
+                                                    last_seq = seq;
+                                                }
                                             }
-                                            if event.created_at > last_seen_at {
-                                                last_seen_at = event.created_at;
-                                            }
-                                            if snapshot.enabled {
-                                                Self::handle_event(
-                                                    &snapshot,
-                                                    &bus,
-                                                    &secrets,
-                                                    &policy,
-                                                    &mut dedup,
-                                                    &event,
-                                                );
+                                            if count < LAG_CATCHUP_BATCH_SIZE || last_seq <= prev_seq {
+                                                break;
                                             }
                                         }
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            %err,
-                                            skipped,
-                                            "Failed to catch up lagged NotificationRouter events from SQLite"
-                                        );
+                                        Err(err) => {
+                                            warn!(
+                                                %err,
+                                                skipped,
+                                                last_seq,
+                                                "Failed to catch up lagged NotificationRouter events from SQLite"
+                                            );
+                                            break;
+                                        }
                                     }
                                 }
                             }

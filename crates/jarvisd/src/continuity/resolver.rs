@@ -575,6 +575,16 @@ fn load_live_overlay(db: &Database, now: DateTime<Utc>) -> LiveOperationalSummar
     overlay
 }
 
+fn parse_project_snapshot_zone(snapshot_key: &str) -> Option<(&str, &str)> {
+    let rest = snapshot_key.strip_prefix("project:")?;
+    let (maybe_zone, slug) = rest.split_once(':')?;
+    if matches!(maybe_zone, "global" | "enterprise" | "personal") && !slug.is_empty() {
+        Some((maybe_zone, slug))
+    } else {
+        None
+    }
+}
+
 fn load_relevant_snapshots(
     db: &Database,
     req: &ContextRequest,
@@ -582,6 +592,16 @@ fn load_relevant_snapshots(
     inferred_scope: &str,
 ) -> Result<Vec<ContinuitySnapshot>> {
     let all = db.list_continuity_snapshots(None)?;
+    let partitioned_project_scopes: HashSet<(ContextZone, String)> = all
+        .iter()
+        .filter(|s| {
+            parse_project_snapshot_zone(&s.snapshot_key)
+                .map(|(z, _)| z == s.zone.as_str())
+                .unwrap_or(false)
+        })
+        .map(|s| (s.zone, s.scope.to_ascii_lowercase()))
+        .collect();
+
     let mut selected = Vec::new();
 
     for snap in all {
@@ -592,10 +612,40 @@ fn load_relevant_snapshots(
             continue;
         }
 
+        // Never load legacy unpartitioned `identity:core` (could mix Personal + Enterprise).
+        // For partitioned `identity:core:<zone>` and `work:active_state:<zone>`, require key zone == row zone.
+        if snap.snapshot_key == "identity:core" {
+            continue;
+        }
+        if let Some(zone_suffix) = snap.snapshot_key.strip_prefix("identity:core:") {
+            if zone_suffix != snap.zone.as_str() {
+                continue;
+            }
+        }
+        if let Some(zone_suffix) = snap.snapshot_key.strip_prefix("work:active_state:") {
+            if zone_suffix != snap.zone.as_str() {
+                continue;
+            }
+        }
+        if snap.snapshot_key.starts_with("project:") {
+            if let Some((key_zone, _)) = parse_project_snapshot_zone(&snap.snapshot_key) {
+                if key_zone != snap.zone.as_str() {
+                    continue;
+                }
+            } else if partitioned_project_scopes
+                .contains(&(snap.zone, snap.scope.to_ascii_lowercase()))
+            {
+                // Prefer the zone-partitioned snapshot when both exist during migration.
+                continue;
+            }
+        }
+
         // Strict isolation for swarm workers and specialists
         match req.profile {
             InjectionProfile::SwarmWorkerMinimal => {
-                if !snap.snapshot_key.starts_with("project:") {
+                if snap.zone == ContextZone::Personal
+                    || !snap.snapshot_key.starts_with("project:")
+                {
                     continue;
                 }
                 if inferred_scope != "global" && !snap.scope.eq_ignore_ascii_case(inferred_scope) {
@@ -603,7 +653,9 @@ fn load_relevant_snapshots(
                 }
             }
             InjectionProfile::SpecialistScoped => {
-                if snap.snapshot_key == "identity:core" {
+                if snap.snapshot_key == "identity:core"
+                    || snap.snapshot_key.starts_with("identity:core:")
+                {
                     continue;
                 }
             }
@@ -628,17 +680,31 @@ fn load_relevant_snapshots(
         selected.push(snap);
     }
 
-    // Order: identity:core -> work:active_state:* -> project:*
-    selected.sort_by_key(|s| {
-        if s.snapshot_key == "identity:core" {
-            0u8
-        } else if s.snapshot_key.starts_with("work:active_state:") {
-            1u8
-        } else {
-            2u8
-        }
+    // Order: identity:core:* -> work:active_state:* -> project:*
+    // Within each category, prioritize the active session zone before Global.
+    selected.sort_by(|a, b| {
+        let kind_rank = |k: &str| -> u8 {
+            if k.starts_with("identity:core:") {
+                0
+            } else if k.starts_with("work:active_state:") {
+                1
+            } else {
+                2
+            }
+        };
+        let zone_rank = |z: ContextZone| -> u8 {
+            if z == req.zone {
+                0
+            } else {
+                1
+            }
+        };
+        kind_rank(&a.snapshot_key)
+            .cmp(&kind_rank(&b.snapshot_key))
+            .then_with(|| zone_rank(a.zone).cmp(&zone_rank(b.zone)))
+            .then_with(|| a.snapshot_key.cmp(&b.snapshot_key))
     });
-    selected.truncate(4);
+    selected.truncate(6);
     Ok(selected)
 }
 

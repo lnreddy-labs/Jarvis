@@ -10,18 +10,69 @@ mod tests;
 use crate::harness::{HarnessCustomAgentConfig, HarnessMcpServer};
 use crate::mcp_store::{resolve_map_with_secrets, resolve_template_with_secrets};
 use crate::state::AgentRuntime;
+use crate::workforce::{resolve_for_agent, EffectiveCapabilitySpec};
 use anyhow::Result;
 use chrono::{Duration, Local, Utc};
 use jarvis_core::{
-    AgentDefinition, ContextRequest, ContextZone, CorrelationContext, InjectionProfile,
-    MemoryCategory, MemoryVisibility, ThreadRecord, WikiLibrarianRunResponse,
+    AgentDefinition, AutonomyTier, ContextRequest, ContextZone, CorrelationContext,
+    InjectionProfile, MemoryCategory, MemoryVisibility, ThreadRecord, WikiLibrarianRunResponse,
 };
 use serde_json::json;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{info, warn};
 
 impl AgentRuntime {
+    /// Resolves the authoritative `EffectiveCapabilitySpec` for a thread, returning
+    /// `(spec, is_swarm_worker)`. Swarm worker threads are detected via SQLite
+    /// (`swarm_workers.thread_id`), never by mutable thread title prefixes.
+    pub(crate) fn resolve_capability_spec_for_thread(
+        &self,
+        agent: &AgentDefinition,
+        thread: &ThreadRecord,
+        mission_tier: Option<AutonomyTier>,
+        working_directory: &str,
+        dry_run: bool,
+    ) -> (EffectiveCapabilitySpec, bool) {
+        if let Ok(Some((swarm, worker))) = self.db.find_swarm_worker_by_thread_id(&thread.id) {
+            let workspace_is_worktree =
+                worker.workspace_mode == "worktree" || worker.worktree_path.is_some();
+            let (_arch, mut spec) = crate::missions::swarm::resolve_worker_capability_spec(
+                self,
+                &swarm,
+                &worker.roster_name,
+                Some(worker.agent_id.as_str()),
+                worker.archetype,
+                working_directory,
+                workspace_is_worktree,
+            );
+            if let Some(mt) = mission_tier {
+                spec.autonomy_tier = spec.autonomy_tier.narrow(mt);
+            }
+            if dry_run {
+                spec.dry_run = true;
+                spec.autonomy_tier = AutonomyTier::Observe;
+                spec.use_assisted_judge = false;
+            }
+            return (spec, true);
+        }
+
+        let guardrails = self.guardrails_config();
+        let spec = resolve_for_agent(
+            agent,
+            Some(thread.permission_mode.as_str()),
+            mission_tier,
+            &thread.enabled_mcp_servers,
+            &self.default_enabled_mcp_names(),
+            PathBuf::from(working_directory),
+            &guardrails.default_mission_budget,
+            self.memory_config().proactive_wiki_recall,
+            dry_run,
+        );
+        (spec, false)
+    }
+
     /// Trigger the Automatic Wiki Librarian on a fresh thread to compile uncompiled `raw/` sources.
     pub async fn trigger_wiki_librarian(
         self: &Arc<Self>,
@@ -70,6 +121,12 @@ impl AgentRuntime {
         })
     }
 
+    /// Builds `(static_system_instruction, dynamic_turn_context)` for a harness turn.
+    ///
+    /// Keeping `static_system_instruction` stable across turns preserves warm Copilot SDK
+    /// sessions (`systemInstructionHash` stability), while `dynamic_turn_context` delivers
+    /// per-turn Continuity injections (`OrchestratorFull` / `OrchestratorDelta` / scoped profiles),
+    /// proactive wiki recall, and current local time on EVERY turn including warm sessions.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn build_harness_system_instruction_with_continuity(
         &self,
@@ -79,12 +136,17 @@ impl AgentRuntime {
         mission_id: Option<&str>,
         user_prompt: &str,
         working_directory: &str,
-        capability_spec: &crate::workforce::EffectiveCapabilitySpec,
+        capability_spec: &EffectiveCapabilitySpec,
+        is_swarm_worker: bool,
         dry_run: bool,
-    ) -> String {
+    ) -> (String, Option<String>) {
         let continuity_cfg = self.continuity_config();
+        let is_swarm_worker_thread = is_swarm_worker
+            || matches!(
+                capability_spec.origin,
+                crate::workforce::spec::WorkerOrigin::EphemeralWorker
+            );
         let continuity_block = if continuity_cfg.enabled {
-            let is_swarm_worker_thread = thread.title.starts_with("[Swarm] ");
             let last_injection = self
                 .db
                 .last_injection_time_for_thread(&thread.id)
@@ -175,7 +237,17 @@ impl AgentRuntime {
                     ContextZone::Global
                 };
 
-                let mut allowed_scopes = capability_spec.memory_scope.read_scopes.clone();
+                let mut allowed_scopes: Vec<String> = if is_swarm_worker_thread {
+                    let mut scopes = vec!["global".to_string(), "workspace".to_string()];
+                    for s in &capability_spec.memory_scope.read_scopes {
+                        if s != "*" && !scopes.contains(s) {
+                            scopes.push(s.clone());
+                        }
+                    }
+                    scopes
+                } else {
+                    capability_spec.memory_scope.read_scopes.clone()
+                };
                 if !inferred_scope.is_empty() && !allowed_scopes.contains(&inferred_scope) {
                     allowed_scopes.push(inferred_scope);
                 }
@@ -217,7 +289,7 @@ impl AgentRuntime {
 
                 match self.continuity.prepare_injection(&ctx_req).await {
                     Ok(rendered) if !rendered.prompt_block.trim().is_empty() => {
-                        Some(format!("\n\n{}", rendered.prompt_block.trim()))
+                        Some(rendered.prompt_block.trim().to_string())
                     }
                     Ok(_) => None,
                     Err(err) => {
@@ -235,23 +307,56 @@ impl AgentRuntime {
             None
         };
 
-        self.compose_harness_system_instruction(
+        let system_instruction = self.compose_harness_system_instruction(
             agent,
             thread,
-            user_prompt,
             dry_run,
-            continuity_block.as_deref(),
             !continuity_cfg.enabled,
-        )
+        );
+
+        let proactive_recall = if self.memory_config().proactive_wiki_recall && !dry_run {
+            let block = self.kb.proactive_recall_block(user_prompt, 3, 4500);
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
+        let mut turn_parts: Vec<String> = Vec::new();
+        let continuity_has_time = continuity_block
+            .as_deref()
+            .is_some_and(|b| b.contains("Local time:"));
+        if !continuity_has_time {
+            turn_parts.push(format!(
+                "## Turn Context\n- Local time: `{}`",
+                Local::now().format("%Y-%m-%d %H:%M:%S %:z")
+            ));
+        }
+        if let Some(block) = continuity_block {
+            turn_parts.push(block);
+        }
+        if let Some(recall) = proactive_recall {
+            turn_parts.push(recall);
+        }
+
+        let turn_context = if turn_parts.is_empty() {
+            None
+        } else {
+            Some(turn_parts.join("\n\n"))
+        };
+
+        (system_instruction, turn_context)
     }
 
     fn compose_harness_system_instruction(
         &self,
         agent: &AgentDefinition,
         thread: &ThreadRecord,
-        user_prompt: &str,
         dry_run: bool,
-        continuity_block: Option<&str>,
         include_legacy_memories: bool,
     ) -> String {
         let memory_block = if include_legacy_memories {
@@ -285,28 +390,22 @@ impl AgentRuntime {
         };
 
         let kb_block = self.kb.prompt_context();
-        let proactive_recall = if self.memory_config().proactive_wiki_recall && !dry_run {
-            self.kb.proactive_recall_block(user_prompt, 3, 4500)
-        } else {
-            String::new()
-        };
 
         let control_plane_block = format!(
             "\n\n## Session Context\n\
-             - Thread: `{}` (`{}`) | Mode: `{}` / `{}` | Local time: `{}`\n\
+             - Thread: `{}` (`{}`) | Mode: `{}` / `{}`\n\
              - Native `jarvis_*` control-plane tools are available (via tool search if deferred).",
             thread.id,
             thread.title,
             thread.agent_mode,
             thread.permission_mode,
-            Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
         );
 
         let tasks_block = if agent.meta.id == "jarvis" {
             "\n\n## Native Tasks & Reminders\n\
              - Whenever the user shares pending work, to-dos, deadlines, or asks to track, query, update, snooze, or complete tasks/reminders, use `jarvis_create_tasks`, `jarvis_list_tasks`, `jarvis_update_task`, and `jarvis_delete_task` directly.\n\
              - Do NOT create separate `AGENT.md` automations for normal personal tasks or reminders.\n\
-             - Use RFC-3339 timestamps with the current local timezone offset (from Local time above) for `due_at`/`remind_at`, or `YYYY-MM-DD` for date-only deadlines."
+             - Use RFC-3339 timestamps with the current local timezone offset (from Local time in Turn Context) for `due_at`/`remind_at`, or `YYYY-MM-DD` for date-only deadlines."
         } else {
             ""
         };
@@ -403,21 +502,17 @@ impl AgentRuntime {
             ""
         };
 
-        let continuity_section = continuity_block.unwrap_or("");
-
         format!(
-            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}{}{}{}{}",
+            "You are `{}` ({}) in the Jarvis control plane. Follow your runbook; ask a concise question if intent or required values are unclear.\n\n## Runbook\n{}{}{}{}{}{}{}{}{}",
             agent.meta.name,
             agent.meta.id,
             agent.instructions,
             playbook_block,
             control_plane_block,
-            continuity_section,
             tasks_block,
             delegation_block,
             linked_swarms_block,
             kb_block,
-            proactive_recall,
             memory_block,
             dry_run_note
         )

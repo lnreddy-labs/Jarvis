@@ -440,14 +440,14 @@ pub fn spawn_mission_budget_watchdog_with_tick(
         }
     }
 
-    let mut signal_rx = rt.budget_signals.register(&mission_id);
+    let (signal_gen, mut signal_rx) = rt.budget_signals.register(&mission_id);
     let mut bus_rx = rt.bus.subscribe();
 
     tokio::spawn(async move {
         let initial_mission = match rt.db.get_mission(&mission_id) {
             Ok(Some(m)) if m.status.is_active() => m,
             _ => {
-                rt.budget_signals.unregister(&mission_id);
+                rt.budget_signals.unregister_if_gen(&mission_id, signal_gen);
                 return;
             }
         };
@@ -683,7 +683,7 @@ pub fn spawn_mission_budget_watchdog_with_tick(
                 guard.remove(&mission_id);
             }
         }
-        rt.budget_signals.unregister(&mission_id);
+        rt.budget_signals.unregister_if_gen(&mission_id, signal_gen);
     });
 }
 

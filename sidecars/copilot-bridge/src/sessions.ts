@@ -27,10 +27,12 @@ import {
   activeRequests,
   activeSessions,
   cancelPendingForTarget,
+  hasPendingHumanGateForRequest,
   normalizeAgentMode,
   pendingPermissions,
   pendingUserInputs,
   sendNotification,
+  sessionInitPromises,
   sha256,
   stableStringify,
   type ActiveRequestHandle,
@@ -45,6 +47,7 @@ import {
   type SessionSendParams,
   type SessionSendResult,
   type ToolCallOut,
+  type TurnContext,
   type UserInputHandler,
   type UserInputRequest,
   type UserInputResponse,
@@ -55,6 +58,26 @@ import {
   normalizeCustomAgents,
   normalizeMcpServers,
 } from "./tools.js";
+
+export { hasPendingHumanGateForRequest, sessionInitPromises };
+
+export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+/**
+ * Maximum 32-bit signed setTimeout delay (~24.85 days). Passed to SDK
+ * `sendAndWait` so the SDK's own wall-clock timer never kills a turn while
+ * waiting on human approval/clarification; the approval-aware idle watchdog
+ * in `handleSessionSend` owns inactivity timeout enforcement.
+ */
+export const SDK_UNBOUNDED_SEND_TIMEOUT_MS = 2_147_483_647;
+
+export function composeEffectivePrompt(
+  prompt: string,
+  turnContext?: string | null
+): string {
+  const trimmedContext =
+    typeof turnContext === "string" ? turnContext.trim() : "";
+  return trimmedContext ? `${trimmedContext}\n\n${prompt}` : prompt;
+}
 
 // ---------------------------------------------------------------------------
 // Native Copilot SDK Session Handlers (Permissions & User Input)
@@ -79,13 +102,21 @@ export function createSessionUserInputHandler(
     const turn = state.currentTurn;
     const clarificationId = crypto.randomUUID();
     const requestId = turn?.requestId ?? "";
+    if (turn) {
+      turn.lastActivityAt = Date.now();
+    }
 
     return await new Promise<UserInputResponse>((resolve) => {
       pendingUserInputs.set(clarificationId, {
         clarificationId,
         sessionId: state.sessionId,
         requestId,
-        resolve,
+        resolve: (response) => {
+          if (state.currentTurn && state.currentTurn.requestId === requestId) {
+            state.currentTurn.lastActivityAt = Date.now();
+          }
+          resolve(response);
+        },
       });
 
       sendNotification("session.user_input_request", {
@@ -130,7 +161,7 @@ export async function applyLiveSessionModes(
   }
 }
 
-export async function getOrCreateManagedSession(opts: {
+export interface GetOrCreateManagedSessionOptions {
   client: CopilotClient;
   sessionId: string;
   model: string;
@@ -144,7 +175,16 @@ export async function getOrCreateManagedSession(opts: {
   permissionMode: SessionPermissionMode;
   agentMode: SessionAgentMode;
   byokProvider: ProviderConfig | undefined;
-}): Promise<ManagedSession> {
+}
+
+export interface SessionSendDependencies {
+  getClient?: (isByok: boolean) => Promise<{ client: CopilotClient }>;
+  watchdogCheckIntervalMs?: number;
+}
+
+async function getOrCreateManagedSessionUnlocked(
+  opts: GetOrCreateManagedSessionOptions
+): Promise<ManagedSession> {
   const {
     client,
     sessionId,
@@ -162,6 +202,8 @@ export async function getOrCreateManagedSession(opts: {
   } = opts;
 
   const isByok = Boolean(byokProvider);
+  const normalizedSystemInstruction = systemInstruction?.trim() || undefined;
+  const systemInstructionHash = sha256(normalizedSystemInstruction ?? "");
   const mcpHash = sha256(stableStringify(mcpServers ?? {}));
   const toolsHash = sha256(stableStringify(customTools ?? []));
   const customAgentsHash = sha256(stableStringify(customAgents ?? []));
@@ -180,6 +222,7 @@ export async function getOrCreateManagedSession(opts: {
   if (existing) {
     const configMatches =
       existing.workingDirectory === workingDirectory &&
+      existing.systemInstructionHash === systemInstructionHash &&
       existing.mcpHash === mcpHash &&
       existing.toolsHash === toolsHash &&
       existing.customAgentsHash === customAgentsHash &&
@@ -264,10 +307,10 @@ export async function getOrCreateManagedSession(opts: {
   if (byokProvider) {
     baseConfig.provider = byokProvider;
   }
-  if (systemInstruction) {
+  if (normalizedSystemInstruction) {
     baseConfig.systemMessage = {
       mode: "append",
-      content: systemInstruction,
+      content: normalizedSystemInstruction,
     };
   }
   if (workingDirectory) {
@@ -329,6 +372,7 @@ export async function getOrCreateManagedSession(opts: {
     model,
     workingDirectory,
     additionalDirectoriesHash,
+    systemInstructionHash,
     mcpHash,
     toolsHash,
     customAgentsHash,
@@ -341,13 +385,46 @@ export async function getOrCreateManagedSession(opts: {
   return managed;
 }
 
+export async function getOrCreateManagedSession(
+  opts: GetOrCreateManagedSessionOptions
+): Promise<ManagedSession> {
+  const { sessionId } = opts;
+
+  while (true) {
+    const inFlight = sessionInitPromises.get(sessionId);
+    if (inFlight) {
+      try {
+        await inFlight;
+      } catch {
+        // Previous init failed; loop to attempt initialization for this caller.
+      }
+      continue;
+    }
+
+    let initPromise!: Promise<ManagedSession>;
+    initPromise = (async () => {
+      try {
+        return await getOrCreateManagedSessionUnlocked(opts);
+      } finally {
+        if (sessionInitPromises.get(sessionId) === initPromise) {
+          sessionInitPromises.delete(sessionId);
+        }
+      }
+    })();
+
+    sessionInitPromises.set(sessionId, initPromise);
+    return await initPromise;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Session RPC Handlers (send / configure / cancel / delete / complete)
 // ---------------------------------------------------------------------------
 
 export async function handleSessionSend(
   requestId: string,
-  params: SessionSendParams
+  params: SessionSendParams,
+  deps?: SessionSendDependencies
 ): Promise<SessionSendResult> {
   const sessionId = params.session_id?.trim() || crypto.randomUUID();
   const threadId = params.thread_id;
@@ -388,10 +465,13 @@ export async function handleSessionSend(
       ? params.selected_agent.trim()
       : null;
   const systemInstruction = params.system_instruction?.trim() || undefined;
-  const timeoutMs =
-    typeof params.timeout_ms === "number" && params.timeout_ms > 0
-      ? params.timeout_ms
-      : 300_000;
+  const effectivePrompt = composeEffectivePrompt(prompt, params.turn_context);
+  const idleTimeoutMs =
+    typeof params.idle_timeout_ms === "number" && params.idle_timeout_ms > 0
+      ? params.idle_timeout_ms
+      : typeof params.timeout_ms === "number" && params.timeout_ms > 0
+        ? params.timeout_ms
+        : DEFAULT_IDLE_TIMEOUT_MS;
 
   const materialized = materializeAttachments(
     Array.isArray(params.attachments) ? params.attachments : []
@@ -413,7 +493,8 @@ export async function handleSessionSend(
       );
     }
 
-    const { client } = await getSharedClient(Boolean(byokProvider));
+    const resolveClient = deps?.getClient ?? getSharedClient;
+    const { client } = await resolveClient(Boolean(byokProvider));
     if (handle.aborted) {
       throw new Error("Session turn canceled before Copilot session started.");
     }
@@ -435,12 +516,14 @@ export async function handleSessionSend(
     });
 
     const session = managed.session;
-    managed.state.currentTurn = {
+    const turnContext: TurnContext = {
       requestId,
       sessionId: session.sessionId,
       threadId,
       runId,
+      lastActivityAt: Date.now(),
     };
+    managed.state.currentTurn = turnContext;
 
     handle.abort = async () => {
       handle.aborted = true;
@@ -466,14 +549,77 @@ export async function handleSessionSend(
       isByokDefault: Boolean(byokProvider),
       handle,
     });
+    const unsubscribeActivity = session.on(() => {
+      if (!handle.aborted) {
+        turnContext.lastActivityAt = Date.now();
+      }
+    });
+
+    let settled = false;
+    let timedOut = false;
+    let timeoutError: Error | null = null;
+    let watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
     try {
-      const sendPayload: MessageOptions = { prompt };
+      const sendPayload: MessageOptions = { prompt: effectivePrompt };
       if (materialized.files.length > 0) {
         sendPayload.attachments = materialized.files;
       }
 
-      const reply = await session.sendAndWait(sendPayload, timeoutMs);
+      const sendPromise = session.sendAndWait(
+        sendPayload,
+        SDK_UNBOUNDED_SEND_TIMEOUT_MS
+      );
+      // Prevent unhandled rejection if the idle watchdog rejects first and
+      // session.abort() later causes sendAndWait to reject.
+      sendPromise.catch(() => {});
+
+      const idleCheckIntervalMs =
+        typeof deps?.watchdogCheckIntervalMs === "number" &&
+        deps.watchdogCheckIntervalMs > 0
+          ? deps.watchdogCheckIntervalMs
+          : Math.max(10, Math.min(1_000, Math.floor(idleTimeoutMs / 4) || 10));
+
+      const watchdogPromise = new Promise<never>((_resolve, reject) => {
+        watchdogTimer = setInterval(() => {
+          if (settled || handle.aborted) {
+            return;
+          }
+          const now = Date.now();
+          if (hasPendingHumanGateForRequest(requestId)) {
+            // Human approval or clarification is actively pending: pause/reset
+            // the idle clock so waits > 5 minutes are never killed.
+            turnContext.lastActivityAt = now;
+            return;
+          }
+          if (now - turnContext.lastActivityAt >= idleTimeoutMs) {
+            timedOut = true;
+            settled = true;
+            if (watchdogTimer) {
+              clearInterval(watchdogTimer);
+              watchdogTimer = null;
+            }
+            cancelPendingForTarget({ requestId, sessionId: session.sessionId });
+            timeoutError = new Error(
+              `Session turn timed out after ${idleTimeoutMs}ms of inactivity.`
+            );
+            reject(timeoutError);
+            try {
+              const abortPromise = session.abort();
+              if (abortPromise && typeof abortPromise.catch === "function") {
+                abortPromise.catch(() => {
+                  // ignore abort race on idle timeout
+                });
+              }
+            } catch {
+              // ignore synchronous abort error on idle timeout
+            }
+          }
+        }, idleCheckIntervalMs);
+      });
+
+      const reply = await Promise.race([sendPromise, watchdogPromise]);
+      settled = true;
 
       if (handle.aborted) {
         throw new Error("Session turn canceled by Jarvis host.");
@@ -481,6 +627,9 @@ export async function handleSessionSend(
 
       return turnEvents.buildFinalResult(reply);
     } catch (err) {
+      if (timedOut && timeoutError) {
+        throw timeoutError;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (
         msg.toLowerCase().includes("disconnect") ||
@@ -490,6 +639,16 @@ export async function handleSessionSend(
       }
       throw err;
     } finally {
+      settled = true;
+      if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+      try {
+        unsubscribeActivity();
+      } catch {
+        // ignore unsubscribe errors
+      }
       turnEvents.unsubscribe();
       if (managed.state.currentTurn?.requestId === requestId) {
         managed.state.currentTurn = null;
@@ -588,6 +747,11 @@ export async function handleSessionDelete(params: SessionDeleteParams): Promise<
   }
 
   await handleSessionCancel({ session_id: sessionId });
+
+  const inFlightInit = sessionInitPromises.get(sessionId);
+  if (inFlightInit) {
+    await inFlightInit.catch(() => {});
+  }
 
   const managed = activeSessions.get(sessionId);
   if (managed) {

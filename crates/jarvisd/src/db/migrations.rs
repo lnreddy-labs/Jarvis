@@ -23,6 +23,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "002_additive_baseline",
         apply: apply_additive_migrations,
     },
+    Migration {
+        version: 3,
+        name: "003_events_monotonic_seq",
+        apply: apply_events_monotonic_seq,
+    },
 ];
 
 pub(super) fn run_migrations(conn: &Connection) -> Result<()> {
@@ -730,6 +735,21 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
         tracing::warn!(error = %err, "SQLite FTS5 unavailable for continuity_memories_fts; falling back to LIKE search");
     }
 
+    Ok(())
+}
+
+fn apply_events_monotonic_seq(conn: &Connection) -> Result<()> {
+    ensure_column(
+        conn,
+        "events",
+        "seq",
+        "ALTER TABLE events ADD COLUMN seq INTEGER",
+    )?;
+    conn.execute_batch(
+        "UPDATE events SET seq = rowid WHERE seq IS NULL;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_events_seq ON events(seq);",
+    )
+    .context("failed to backfill events.seq and create idx_events_seq")?;
     Ok(())
 }
 

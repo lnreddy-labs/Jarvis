@@ -31,12 +31,13 @@ pub use workers::{
 };
 pub use worktrees::{get_worker_worktree_diff, merge_worker_worktree};
 
-use crate::db::{derive_thread_title_from_prompt, CreateThreadOptions};
+use crate::db::derive_thread_title_from_prompt;
 use crate::state::AgentRuntime;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
-    BusEvent, CorrelationContext, CreateSwarmRequest, EventKind, SwarmDetailResponse,
-    SwarmMessageRecord, SwarmRecord,
+    BusEvent, CancelMissionRequest, CompleteMissionRequest, CorrelationContext,
+    CreateMissionRequest, CreateSwarmRequest, EventKind, FailMissionRequest, MissionMode,
+    MissionSource, MissionStatus, SwarmDetailResponse, SwarmMessageRecord, SwarmRecord,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -104,9 +105,18 @@ pub fn get_swarm_detail(rt: &AgentRuntime, swarm_id: &str) -> Result<Option<Swar
     Ok(Some(SwarmDetailResponse { swarm, messages }))
 }
 
+#[cfg(test)]
 pub async fn create_swarm(
     rt: &Arc<AgentRuntime>,
     req: CreateSwarmRequest,
+) -> Result<SwarmDetailResponse> {
+    create_swarm_with_source(rt, req, MissionSource::Manual).await
+}
+
+pub async fn create_swarm_with_source(
+    rt: &Arc<AgentRuntime>,
+    req: CreateSwarmRequest,
+    source: MissionSource,
 ) -> Result<SwarmDetailResponse> {
     let goal = req.goal.trim();
     if goal.is_empty() {
@@ -149,88 +159,48 @@ pub async fn create_swarm(
         })
         .unwrap_or_else(|| rt.current_default_working_directory());
 
-    let swarm = rt.db.create_swarm(
-        &title,
-        goal,
-        coordinator_thread_id.as_deref(),
-        Some(&working_directory),
-    )?;
+    let should_auto_dispatch = req.auto_start_coordinator || !req.workers.is_empty();
+    let source_ref = coordinator_thread_id
+        .as_deref()
+        .map(|tid| format!("thread:{tid}"));
 
-    let _ = rt.bus.publish(BusEvent::new(
-        format!("swarm.{}.created", swarm.id),
-        EventKind::SwarmCreated,
+    let created = Box::pin(crate::missions::lifecycle::create_mission(
+        rt,
+        CreateMissionRequest {
+            title: Some(title),
+            goal: goal.to_string(),
+            mode: MissionMode::Swarm,
+            source: Some(source),
+            source_ref,
+            idempotency_key: None,
+            owner_agent_id: Some("jarvis".to_string()),
+            coordinator_thread_id,
+            working_directory: Some(working_directory),
+            model: None,
+            autonomy_tier: None,
+            priority: None,
+            budget: None,
+            workers: req.workers,
+            task_ids: Vec::new(),
+            auto_start: should_auto_dispatch,
+            metadata: json!({}),
+        },
         None,
-        swarm.coordinator_thread_id.clone(),
-        None,
-        CorrelationContext::root(),
-        json!({ "swarm": swarm }),
-    ));
+    ))
+    .await?;
 
-    // Post initial goal message #1 on the shared board
-    let init_msg = rt
-        .db
-        .post_swarm_message(&swarm.id, "user", &[], goal, "brief")?;
-    let _ = rt.db.set_swarm_coordinator_seen_seq(&swarm.id, init_msg.seq);
-    let _ = rt.bus.publish(BusEvent::new(
-        format!("swarm.{}.message", swarm.id),
-        EventKind::SwarmMessagePosted,
-        None,
-        swarm.coordinator_thread_id.clone(),
-        None,
-        CorrelationContext::root(),
-        json!({ "swarm_id": swarm.id, "message": init_msg }),
-    ));
-
-    // Spawn any initial workers supplied in the request
-    let pre_added_count = req.workers.len();
-    for worker_req in req.workers {
-        let _ = add_worker(rt, &swarm.id, worker_req).await?;
+    if !should_auto_dispatch {
+        let _ = crate::missions::lifecycle::activate_linked_swarm_mission(rt, &created.mission.id)
+            .await?;
     }
 
-    // Optionally kick off coordinator planning when no initial workers were pre-added
-    if req.auto_start_coordinator && pre_added_count == 0 {
-        let coord_tid = match coordinator_thread_id {
-            Some(tid) if rt.db.get_thread(&tid)?.is_some() => tid,
-            _ => {
-                let default_mcp = rt.default_chat_mcp_names();
-                let created = rt.db.create_thread_with_options(
-                    "jarvis",
-                    &format!("Swarm: {}", swarm.title),
-                    CreateThreadOptions {
-                        harness: None,
-                        working_directory: Some(working_directory.clone()),
-                        permission_mode: Some("assisted".to_string()),
-                        agent_mode: Some("autopilot".to_string()),
-                        enabled_mcp_servers: Some(default_mcp.clone()),
-                        model: None,
-                    },
-                    Some(&working_directory),
-                    &default_mcp,
-                )?;
-                let _ = rt.db.set_swarm_coordinator_thread(&swarm.id, &created.id);
-                created.id
-            }
-        };
+    let swarm_id = created
+        .mission
+        .swarm_id
+        .ok_or_else(|| anyhow!("swarm mission `{}` missing backing swarm", created.mission.id))?;
 
-        let prompt = build_coordinator_prompt(rt, &swarm);
-        if let Err(err) = rt
-            .trigger_agent(
-                "jarvis",
-                Some(prompt),
-                Some(coord_tid),
-                "swarm_coordinator",
-                CorrelationContext::root(),
-                false,
-                Vec::new(),
-            )
-            .await
-        {
-            warn!(swarm_id = %swarm.id, %err, "Failed to auto-start swarm coordinator");
-        }
-    }
-
-    get_swarm_detail(rt, &swarm.id)?
-        .ok_or_else(|| anyhow!("swarm `{}` disappeared after creation", swarm.id))
+    get_swarm_detail(rt, &swarm_id)?
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` disappeared after creation"))
 }
 
 pub async fn stop_swarm(
@@ -328,9 +298,111 @@ pub async fn stop_swarm(
         if target_status == "completed" && previous_status != "completed" {
             let _ = archive_completed_swarm(rt, updated_swarm);
         }
+        if let Some(ref mid) = updated_swarm.mission_id {
+            if matches!(target_status, "completed" | "failed") {
+                propagate_swarm_terminal_to_mission(
+                    rt,
+                    updated_swarm,
+                    mid,
+                    target_status,
+                    Some(stop_reason),
+                )
+                .await;
+            }
+        }
     }
 
     Ok(refreshed)
+}
+
+async fn propagate_swarm_terminal_to_mission(
+    rt: &Arc<AgentRuntime>,
+    swarm: &SwarmRecord,
+    mission_id: &str,
+    target_status: &str,
+    reason: Option<&str>,
+) {
+    let Ok(Some(mission)) = rt.db.get_mission(mission_id) else {
+        return;
+    };
+    if !mission.status.is_active() {
+        return;
+    }
+
+    // Ensure valid state-machine transition from `Queued` / `WaitingApproval` / `WaitingInput`
+    // before transitioning into `Completed` or `Failed`.
+    if mission.status != MissionStatus::Running {
+        let _ = rt.db.transition_mission_status(
+            mission_id,
+            MissionStatus::Running,
+            Some(None),
+            None,
+            None,
+            None,
+        );
+    }
+
+    match target_status {
+        "completed" => {
+            let summary = reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    rt.db
+                        .list_swarm_messages(&swarm.id, None, 50)
+                        .ok()
+                        .and_then(|msgs| {
+                            msgs.into_iter()
+                                .rev()
+                                .find(|m| m.kind == "done" || m.content.contains("[done]"))
+                                .map(|m| truncate_summary(&m.content, 400))
+                        })
+                })
+                .unwrap_or_else(|| "Swarm completed.".to_string());
+            if let Err(err) = Box::pin(crate::missions::lifecycle::complete_mission(
+                rt,
+                mission_id,
+                CompleteMissionRequest {
+                    summary: Some(summary),
+                    accept_partial: false,
+                },
+            ))
+            .await
+            {
+                warn!(
+                    swarm_id = %swarm.id,
+                    mission_id = %mission_id,
+                    %err,
+                    "Failed to propagate completed swarm status to parent mission"
+                );
+            }
+        }
+        "failed" => {
+            let fail_reason = reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Swarm failed.")
+                .to_string();
+            if let Err(err) = Box::pin(crate::missions::lifecycle::fail_mission(
+                rt,
+                mission_id,
+                FailMissionRequest {
+                    reason: Some(fail_reason),
+                },
+            ))
+            .await
+            {
+                warn!(
+                    swarm_id = %swarm.id,
+                    mission_id = %mission_id,
+                    %err,
+                    "Failed to propagate failed swarm status to parent mission"
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 pub async fn update_swarm_status(
@@ -398,6 +470,11 @@ pub async fn update_swarm_status(
         if normalized == "completed" && previous_status.as_deref() != Some("completed") {
             // Best-effort compounding memory: never fail the status update.
             let _ = archive_completed_swarm(rt, swarm);
+        }
+        if let Some(ref mid) = swarm.mission_id {
+            if matches!(normalized, "completed" | "failed") {
+                propagate_swarm_terminal_to_mission(rt, swarm, mid, normalized, None).await;
+            }
         }
     }
     Ok(updated)
@@ -525,6 +602,23 @@ pub async fn delete_swarm(
     let Some(existing) = rt.db.get_swarm(swarm_id)? else {
         return Ok(None);
     };
+
+    if let Some(ref mid) = existing.mission_id {
+        if let Ok(Some(mission)) = rt.db.get_mission(mid) {
+            if mission.status.is_active() {
+                let _ = Box::pin(crate::missions::lifecycle::cancel_mission(
+                    rt,
+                    mid,
+                    CancelMissionRequest {
+                        reason: Some("Backing swarm deleted.".to_string()),
+                    },
+                ))
+                .await;
+            } else {
+                crate::missions::budget::stop_mission_budget_watchdog(rt, mid);
+            }
+        }
+    }
 
     for worker in &existing.workers {
         if let Some(ref rid) = worker.active_run_id {
