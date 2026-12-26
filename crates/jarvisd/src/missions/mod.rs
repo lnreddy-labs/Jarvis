@@ -12,19 +12,16 @@ pub mod swarm;
 #[cfg(test)]
 mod tests;
 
-use crate::db::missions::{
-    DeliverableListFilter, MissionListFilter, MissionRecoveryReport, NewMissionStepParams,
-};
+use crate::db::missions::{DeliverableListFilter, MissionListFilter, MissionRecoveryReport};
 use crate::state::AgentRuntime;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
     BusEvent, CancelMissionRequest, CaptureToWikiResponse, CompleteMissionRequest,
     CorrelationContext, CreateMissionDeliverableRequest, CreateMissionRequest,
     CreateMissionResponse, EventKind, FailMissionRequest, MissionDeliverable,
-    MissionDetailResponse, MissionEventRecord, MissionRecord, MissionStepKind, MissionStepRecord,
-    MissionStepStatus, PromoteThreadToMissionRequest, ResumeMissionRequest,
-    SaveDeliverableToWikiRequest, UpdateMissionBudgetRequest, UpdateMissionDeliverableRequest,
-    UpdateMissionRequest,
+    MissionDetailResponse, MissionEventRecord, MissionRecord, PromoteThreadToMissionRequest,
+    ResumeMissionRequest, SaveDeliverableToWikiRequest, UpdateMissionBudgetRequest,
+    UpdateMissionDeliverableRequest, UpdateMissionRequest,
 };
 use serde_json::json;
 use std::fs;
@@ -38,11 +35,6 @@ pub struct MissionService {
 impl MissionService {
     pub fn new(rt: Arc<AgentRuntime>) -> Self {
         Self { rt }
-    }
-
-    #[allow(dead_code)]
-    pub fn runtime(&self) -> &Arc<AgentRuntime> {
-        &self.rt
     }
 
     /// Create a new `single` or `swarm` Mission with SHA-256 idempotency deduplication,
@@ -200,48 +192,6 @@ impl MissionService {
         limit: usize,
     ) -> Result<Vec<MissionEventRecord>> {
         self.rt.db.list_mission_events(mission_id, since_seq, limit)
-    }
-
-    #[allow(dead_code)]
-    pub fn add_mission_step(
-        &self,
-        mission_id: &str,
-        step_kind: MissionStepKind,
-        title: String,
-        agent_id: String,
-        archetype: Option<jarvis_core::ArchetypeId>,
-        roster_name: Option<String>,
-    ) -> Result<MissionStepRecord> {
-        let next_idx = self
-            .rt
-            .db
-            .list_mission_steps(mission_id)
-            .map(|list| list.iter().map(|s| s.step_index).max().unwrap_or(0) + 1)
-            .unwrap_or(1);
-        let step = self.rt.db.create_mission_step(NewMissionStepParams {
-            mission_id: mission_id.to_string(),
-            step_index: next_idx,
-            step_kind,
-            title,
-            agent_id,
-            archetype,
-            roster_name,
-            status: MissionStepStatus::Pending,
-            thread_id: None,
-            run_id: None,
-            swarm_worker_id: None,
-            model: None,
-        })?;
-        let corr = self
-            .rt
-            .db
-            .get_mission(mission_id)
-            .ok()
-            .flatten()
-            .map(|m| m.correlation_id)
-            .unwrap_or_else(|| CorrelationContext::root().correlation_id);
-        lifecycle::emit_mission_step_updated(&self.rt, mission_id, &step, &corr);
-        Ok(step)
     }
 
     pub fn record_deliverable(

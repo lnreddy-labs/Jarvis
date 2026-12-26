@@ -22,36 +22,6 @@ impl Database {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn list_memories_for_scopes(
-        &self,
-        scopes: &[String],
-        limit: usize,
-    ) -> Result<Vec<(String, String, String)>> {
-        if scopes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = vec!["?"; scopes.len()].join(", ");
-        let sql = format!(
-            "SELECT scope, key, value FROM memories WHERE scope IN ({placeholders}) ORDER BY updated_at DESC LIMIT ?"
-        );
-        self.with_reader(|conn| {
-            let mut stmt = conn.prepare(&sql)?;
-            let limit_i64 = limit.clamp(1, 200) as i64;
-            let mut dyn_params: Vec<&dyn rusqlite::ToSql> =
-                scopes.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-            dyn_params.push(&limit_i64);
-            let rows = stmt.query_map(dyn_params.as_slice(), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
-        })
-    }
-
     pub fn list_all_memories(&self, limit: usize) -> Result<Vec<MemoryRecord>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(

@@ -1,12 +1,30 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use jarvis_core::{
-    ContextRequest, ContextZone, ContinuityEntity, ContinuityInjectionRecord, ContinuityMemory,
-    ContinuityPreviewRequest, ContinuityPreviewResponse, ContinuityQuery, ContinuitySignal,
-    ContinuityStateBrief, IngestOutcome, InjectionProfile, MaintenanceReport,
+    BusEvent, ContextRequest, ContextZone, ContinuityEntity, ContinuityInjectionRecord,
+    ContinuityMemory, ContinuityPreviewRequest, ContinuityPreviewResponse, ContinuityQuery,
+    ContinuitySignal, ContinuityStateBrief, IngestOutcome, InjectionProfile, MaintenanceReport,
     RenderedContextInjection, ResolvedContext, ScoredMemory, UpdateContinuityMemoryRequest,
     UpsertContinuityMemory,
 };
+
+/// Narrow Layer 2 port for publishing durable continuity domain events.
+pub trait ContinuityEventPublisher: Send + Sync {
+    fn publish(&self, event: BusEvent) -> Result<()>;
+}
+
+/// Narrow Layer 2 port for projecting continuity syntheses into the Personal Knowledge Base.
+pub trait ContinuityWikiPort: Send + Sync {
+    fn read_page_content(&self, rel_path: &str) -> Result<Option<String>>;
+    fn write_page(&self, rel_path: &str, content: &str, log_note: Option<&str>) -> Result<()>;
+}
+
+/// Narrow Layer 2 port for optional fast-utility LLM completion (extraction & snapshot polishing).
+#[async_trait]
+pub trait ContinuityLlmPort: Send + Sync {
+    fn is_available(&self) -> bool;
+    async fn complete_utility(&self, system_prompt: &str, user_prompt: &str) -> Result<Option<String>>;
+}
 
 #[async_trait]
 pub trait ContinuityPort: Send + Sync {

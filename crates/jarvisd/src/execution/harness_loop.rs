@@ -118,7 +118,7 @@ impl AgentRuntime {
         .await;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_harness_run(
         self: &Arc<Self>,
@@ -1121,14 +1121,11 @@ impl AgentRuntime {
                             classify_harness_permission(&kind, &tool_name, outside_workspace);
                         let eval_ctx = PolicyEvalContext {
                             thread_id: c_thread_id.clone(),
-                            run_id: c_run_id.clone(),
-                            mission_id: c_mission_id.clone(),
                             default_mission_budget: c_default_budget.clone(),
                             budgets_enabled: true,
                         };
                         let policy_req = PolicyRequest {
                             source: PolicyCallSource::HarnessPermissionRpc {
-                                kind: kind.clone(),
                                 outside_workspace,
                                 advisory_approved,
                                 advisory_rationale,
@@ -1411,7 +1408,6 @@ impl AgentRuntime {
                     }
                     HarnessEvent::ToolInvoke {
                         invocation_id,
-                        tool_call_id: _,
                         tool_name,
                         arguments,
                     } => {

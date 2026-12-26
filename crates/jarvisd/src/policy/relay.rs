@@ -7,7 +7,7 @@
 //! - Atomic single-use nonce consumption and constant-time webhook secret verification
 //!
 //! Outbound Slack/Telegram payload formatting, command parsing, and HTTP delivery live in Layer 6
-//! (`crate::api::relay_transport`).
+//! (`crate::relay_transport`).
 
 use crate::db::Database;
 use crate::secrets::SecretStore;
@@ -37,14 +37,6 @@ impl RelayAction {
         match self {
             Self::Approve => "approve",
             Self::Reject => "reject",
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Approve => "Approve",
-            Self::Reject => "Reject",
         }
     }
 
@@ -102,22 +94,18 @@ impl std::error::Error for RelayVerifyError {}
 
 #[derive(Debug, Clone)]
 pub struct MintedApprovalRelayPair {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub approve_token: String,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub reject_token: String,
     pub approve_url: String,
     pub reject_url: String,
-    #[allow(dead_code)]
-    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
 pub struct MintedTelegramCallbacks {
     pub approve_callback_data: String,
     pub reject_callback_data: String,
-    #[allow(dead_code)]
-    pub expires_at: DateTime<Utc>,
 }
 
 /// Generates a cryptographically random 32-byte ephemeral HMAC-SHA256 signing key
@@ -387,9 +375,10 @@ pub fn mint_approval_relay_pair(
     Ok(MintedApprovalRelayPair {
         approve_url: build_approval_callback_url(public_callback_base_url, &approve_token),
         reject_url: build_approval_callback_url(public_callback_base_url, &reject_token),
+        #[cfg(test)]
         approve_token,
+        #[cfg(test)]
         reject_token,
-        expires_at,
     })
 }
 
@@ -427,7 +416,6 @@ pub fn mint_telegram_approval_callbacks(
     Ok(MintedTelegramCallbacks {
         approve_callback_data: format!("approve:{approve_tok}"),
         reject_callback_data: format!("reject:{reject_tok}"),
-        expires_at,
     })
 }
 

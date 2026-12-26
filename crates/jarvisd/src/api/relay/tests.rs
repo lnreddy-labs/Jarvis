@@ -1,10 +1,10 @@
 use super::chat_bridge::TELEGRAM_JARVIS_THREAD_TITLE;
-use super::{
+use super::commands::process_telegram_poller_message;
+use super::short_id;
+use super::telegram_poller::{
     process_telegram_clarification_callback, process_telegram_poller_callback,
-    process_telegram_poller_message, short_id,
 };
 use crate::api::build_router;
-use crate::api::relay_transport;
 use crate::bus::EventBus;
 use crate::db::missions::MissionListFilter;
 use crate::db::Database;
@@ -12,6 +12,7 @@ use crate::harness::copilot::CopilotSdkHarness;
 use crate::mcp_store::McpStore;
 use crate::missions::MissionService;
 use crate::policy::relay::{self, RelayAction};
+use crate::relay_transport;
 use crate::secrets::SecretStore;
 use crate::state::AgentRuntime;
 use crate::wiki::KnowledgeBase;

@@ -14,6 +14,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  architecture:
+    name: Architecture Compliance Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run 7-layer architecture compliance gate
+        run: python3 scripts/check_architecture.py
+
   rust:
     name: Rust (jarvis-core & jarvisd)
     runs-on: ubuntu-latest

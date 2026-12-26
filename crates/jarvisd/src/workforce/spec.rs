@@ -9,24 +9,14 @@ use jarvis_core::{
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerOrigin {
     Orchestrator,
-    PersistentSpecialist {
-        agent_id: String,
-    },
-    EphemeralWorker {
-        mission_id: String,
-        worker_id: String,
-        roster_name: String,
-        base_archetype: ArchetypeId,
-        base_specialist_id: Option<String>,
-    },
+    PersistentSpecialist,
+    EphemeralWorker,
 }
 
 /// Resolved 3-layer memory permissions for a single execution subject.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMemoryScope {
     /// KV scopes readable by this subject (e.g. `global`, `workspace`, `agent:<id>`, `mission:<id>`).
@@ -35,16 +25,12 @@ pub struct ResolvedMemoryScope {
     pub allowed_write_scopes: Vec<String>,
     /// Default KV scope when tool call omits `scope`.
     pub default_write_scope: String,
-    /// Whether Layer 2 User Wiki KB pages are readable.
-    pub wiki_read: bool,
     /// Allowed relative `wiki/` write prefixes (`["*"]` for `jarvis`, narrow prefixes for specialists, empty for workers).
     pub wiki_write_prefixes: Vec<String>,
     /// Layer 3 specialist playbook path (`wiki/playbooks/<id>.md`), if applicable.
     pub playbook_path: Option<String>,
     /// Whether this subject may write to its Layer 3 playbook.
     pub playbook_writable: bool,
-    /// Whether Layer 2 proactive wiki recall is enabled for this subject.
-    pub proactive_recall: bool,
     /// Continuity memory categories accessible to this subject.
     pub continuity_categories: Vec<MemoryCategory>,
     /// Continuity context zones accessible to this subject.
@@ -83,22 +69,16 @@ impl ResolvedMemoryScope {
 }
 
 /// Unified runtime capability envelope for Jarvis, persistent specialists, and ephemeral mission workers.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct EffectiveCapabilitySpec {
     pub origin: WorkerOrigin,
     pub agent_id: String,
-    pub display_name: String,
-    pub instructions: String,
-    pub model: Option<String>,
-    pub working_directory: PathBuf,
     pub autonomy_tier: AutonomyTier,
     pub legacy_permission_mode: String,
     pub use_assisted_judge: bool,
     pub permissions: AgentPermissions,
     pub allowed_app_tools: BTreeSet<String>,
     pub allowed_mcp_servers: Vec<String>,
-    pub budget: MissionBudget,
     pub memory_scope: ResolvedMemoryScope,
     pub dry_run: bool,
 }
@@ -108,9 +88,9 @@ impl EffectiveCapabilitySpec {
         matches!(self.origin, WorkerOrigin::Orchestrator)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_ephemeral_worker(&self) -> bool {
-        matches!(self.origin, WorkerOrigin::EphemeralWorker { .. })
+        matches!(self.origin, WorkerOrigin::EphemeralWorker)
     }
 }
 
@@ -122,18 +102,16 @@ pub fn resolve_for_agent(
     mission_tier_override: Option<AutonomyTier>,
     thread_mcps: &[String],
     globally_enabled_mcps: &[String],
-    working_directory: PathBuf,
-    default_budget: &MissionBudget,
-    global_proactive_recall: bool,
+    _working_directory: PathBuf,
+    _default_budget: &MissionBudget,
+    _global_proactive_recall: bool,
     dry_run: bool,
 ) -> EffectiveCapabilitySpec {
     let is_jarvis = agent.meta.id == "jarvis";
     let origin = if is_jarvis {
         WorkerOrigin::Orchestrator
     } else {
-        WorkerOrigin::PersistentSpecialist {
-            agent_id: agent.meta.id.clone(),
-        }
+        WorkerOrigin::PersistentSpecialist
     };
 
     let legacy_pm = thread_permission_mode
@@ -205,29 +183,17 @@ pub fn resolve_for_agent(
         .filter(|m| enabled_set.is_empty() || enabled_set.contains(m))
         .collect();
 
-    let budget = agent
-        .meta
-        .default_budget
-        .as_ref()
-        .map(|d| d.to_mission_budget(default_budget))
-        .unwrap_or_else(|| default_budget.clone());
-
-    let memory_scope = resolve_memory_scope_for_agent(agent, is_jarvis, global_proactive_recall);
+    let memory_scope = resolve_memory_scope_for_agent(agent, is_jarvis);
 
     EffectiveCapabilitySpec {
         origin,
         agent_id: agent.meta.id.clone(),
-        display_name: agent.meta.name.clone(),
-        instructions: agent.instructions.clone(),
-        model: agent.meta.model.clone(),
-        working_directory,
         autonomy_tier,
         legacy_permission_mode: legacy_pm,
         use_assisted_judge,
         permissions: agent.meta.permissions.clone(),
         allowed_app_tools,
         allowed_mcp_servers,
-        budget,
         memory_scope,
         dry_run,
     }
@@ -243,18 +209,18 @@ pub fn resolve_for_agent(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_for_ephemeral_worker(
     mission_id: &str,
-    worker_id: &str,
-    roster_name: &str,
+    _worker_id: &str,
+    _roster_name: &str,
     base_specialist: Option<&AgentDefinition>,
     requested_archetype: Option<ArchetypeId>,
     parent_mission_tier: AutonomyTier,
     worker_tier_override: Option<AutonomyTier>,
     parent_allowed_mcps: &[String],
     globally_enabled_mcps: &[String],
-    working_directory: PathBuf,
+    _working_directory: PathBuf,
     workspace_is_worktree: bool,
-    budget: MissionBudget,
-    global_proactive_recall: bool,
+    _budget: MissionBudget,
+    _global_proactive_recall: bool,
     dry_run: bool,
 ) -> EffectiveCapabilitySpec {
     // Reject fallback to `jarvis` orchestrator for ephemeral workers
@@ -348,53 +314,25 @@ pub fn resolve_for_ephemeral_worker(
         read_scopes,
         allowed_write_scopes: vec![mission_scope.clone()],
         default_write_scope: mission_scope,
-        wiki_read: specialist
-            .and_then(|s| s.meta.memory_scope.as_ref())
-            .map(|m| m.wiki_read)
-            .unwrap_or(true),
         // Ephemeral workers NEVER write directly to Layer 2 User Wiki KB
         wiki_write_prefixes: Vec::new(),
         playbook_path,
         // Ephemeral workers have read-only access to Layer 3 specialist playbooks
         playbook_writable: false,
-        proactive_recall: specialist
-            .and_then(|s| s.meta.memory_scope.as_ref())
-            .and_then(|m| m.proactive_recall)
-            .unwrap_or(global_proactive_recall),
         continuity_categories: vec![MemoryCategory::Semantic, MemoryCategory::Procedural],
         continuity_zones: vec![ContextZone::Global, ContextZone::Enterprise],
         continuity_visibilities: vec![MemoryVisibility::Workforce],
         injection_profile: InjectionProfile::SwarmWorkerMinimal,
     };
 
-    let (agent_id, display_name, instructions, model) = match specialist {
-        Some(sp) => (
-            sp.meta.id.clone(),
-            format!("@{} ({})", roster_name, sp.meta.name),
-            sp.instructions.clone(),
-            sp.meta.model.clone(),
-        ),
-        None => (
-            format!("archetype:{}", base_archetype.as_str()),
-            format!("@{} ({})", roster_name, template.label),
-            template.template_markdown.clone(),
-            None,
-        ),
+    let agent_id = match specialist {
+        Some(sp) => sp.meta.id.clone(),
+        None => format!("archetype:{}", base_archetype.as_str()),
     };
 
     EffectiveCapabilitySpec {
-        origin: WorkerOrigin::EphemeralWorker {
-            mission_id: mission_id.to_string(),
-            worker_id: worker_id.to_string(),
-            roster_name: roster_name.to_string(),
-            base_archetype,
-            base_specialist_id: specialist.map(|s| s.meta.id.clone()),
-        },
+        origin: WorkerOrigin::EphemeralWorker,
         agent_id,
-        display_name,
-        instructions,
-        model,
-        working_directory,
         autonomy_tier,
         legacy_permission_mode: match autonomy_tier {
             AutonomyTier::Observe => "manual".to_string(),
@@ -405,7 +343,6 @@ pub fn resolve_for_ephemeral_worker(
         permissions,
         allowed_app_tools,
         allowed_mcp_servers,
-        budget,
         memory_scope,
         dry_run,
     }
@@ -414,18 +351,15 @@ pub fn resolve_for_ephemeral_worker(
 fn resolve_memory_scope_for_agent(
     agent: &AgentDefinition,
     is_jarvis: bool,
-    global_proactive_recall: bool,
 ) -> ResolvedMemoryScope {
     if is_jarvis {
         return ResolvedMemoryScope {
             read_scopes: vec!["global".into(), "workspace".into(), "jarvis".into()],
             allowed_write_scopes: vec!["*".into()],
             default_write_scope: "global".into(),
-            wiki_read: true,
             wiki_write_prefixes: vec!["*".into()],
             playbook_path: None,
             playbook_writable: true,
-            proactive_recall: global_proactive_recall,
             continuity_categories: vec![
                 MemoryCategory::Identity,
                 MemoryCategory::Episodic,
@@ -480,11 +414,9 @@ fn resolve_memory_scope_for_agent(
         read_scopes,
         allowed_write_scopes,
         default_write_scope,
-        wiki_read: cfg.wiki_read,
         wiki_write_prefixes: cfg.wiki_write_prefixes,
         playbook_path,
         playbook_writable: cfg.playbook_enabled,
-        proactive_recall: cfg.proactive_recall.unwrap_or(global_proactive_recall),
         continuity_categories: vec![
             MemoryCategory::Semantic,
             MemoryCategory::Goal,

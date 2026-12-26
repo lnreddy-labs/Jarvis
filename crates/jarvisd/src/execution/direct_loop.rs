@@ -383,25 +383,6 @@ impl AgentRuntime {
         )
     }
 
-    #[allow(dead_code)]
-    pub async fn handle_user_reply(
-        self: &Arc<Self>,
-        thread_id: &str,
-        content: &str,
-        dry_run: bool,
-        attachments: Vec<Value>,
-    ) -> Result<RunRecord> {
-        self.handle_user_reply_with_options(
-            thread_id,
-            content,
-            dry_run,
-            attachments,
-            None,
-            CorrelationContext::root(),
-        )
-        .await
-    }
-
     pub async fn handle_user_reply_with_target(
         self: &Arc<Self>,
         thread_id: &str,

@@ -3,35 +3,33 @@ pub mod builder;
 pub mod registry;
 pub mod spec;
 
-#[allow(unused_imports)]
-pub use archetypes::{
-    builtin_archetype, builtin_archetypes, ephemeral_worker_allowed_app_tools, BASELINE_APP_TOOLS,
-    READ_AND_MEMORY_APP_TOOLS,
-};
-#[allow(unused_imports)]
+pub use archetypes::builtin_archetypes;
 pub use builder::{
-    activate_specialist, canonicalize_specialist_id, check_anti_sprawl, draft_specialist,
-    record_dry_run_outcome, DraftSpecialistResult, SprawlCheckOutcome,
+    activate_specialist, check_anti_sprawl, draft_specialist, record_dry_run_outcome,
+    SprawlCheckOutcome,
 };
 pub use registry::{
     archive_automation_on_disk, build_automation_record, list_agent_summaries, reload_agents_map,
+    WorkforceStatsPort,
 };
-#[allow(unused_imports)]
-pub use spec::{
-    resolve_for_agent, resolve_for_ephemeral_worker, EffectiveCapabilitySpec, ResolvedMemoryScope,
-    WorkerOrigin,
-};
+pub use spec::{resolve_for_agent, resolve_for_ephemeral_worker, EffectiveCapabilitySpec};
 
 #[cfg(test)]
 mod tests {
+    use super::archetypes::BASELINE_APP_TOOLS;
+    use super::builder::canonicalize_specialist_id;
     use super::*;
+    use anyhow::Result;
+    use chrono::{DateTime, Utc};
     use jarvis_core::{
         ActivateSpecialistRequest, AgentDefinition, AgentFrontmatter, AgentPermissions,
         ArchetypeId, AutonomyTier, DraftSpecialistRequest, ExecutionMode, FilesystemScope,
         MissionBudget, NetworkScope, TriggerSpec,
     };
+    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::RwLock;
 
     fn make_agent(id: &str, tier: AutonomyTier, fs_scope: FilesystemScope) -> AgentDefinition {
         AgentDefinition {
@@ -178,6 +176,9 @@ mod tests {
             sentinel_draft.agent.meta.autonomy_tier,
             Some(AutonomyTier::Observe)
         );
+        assert_eq!(sentinel_draft.agent.meta.permission_mode, None);
+        let sentinel_md = fs::read_to_string(&sentinel_draft.agent.source_path).expect("read drafted md");
+        assert!(!sentinel_md.contains("permission_mode:"));
 
         let eng_draft = draft_specialist(
             &dir,
@@ -208,6 +209,7 @@ mod tests {
             eng_draft.agent.meta.autonomy_tier,
             Some(AutonomyTier::Recommend)
         );
+        assert_eq!(eng_draft.agent.meta.permission_mode, None);
 
         // 3. Dry-run outcome persistence + activation
         let after_dry = record_dry_run_outcome(&dir, "ci-sentinel", true).expect("record dry run");
@@ -227,6 +229,9 @@ mod tests {
         assert!(!activated.meta.draft);
         assert!(activated.meta.enabled);
         assert_eq!(activated.meta.autonomy_tier, Some(AutonomyTier::Recommend));
+        assert_eq!(activated.meta.permission_mode, None);
+        let activated_md = fs::read_to_string(&activated.source_path).expect("read activated md");
+        assert!(!activated_md.contains("permission_mode:"));
 
         // 4. Anti-sprawl blocks one-time personal reminder specialists
         let reminder_err = draft_specialist(
@@ -345,5 +350,52 @@ mod tests {
         assert!(worker_spec
             .allowed_app_tools
             .contains("jarvis_mission_record_deliverable"));
+    }
+
+    struct InMemoryWorkforceStats {
+        latest_runs: HashMap<String, DateTime<Utc>>,
+        active_missions: HashMap<String, usize>,
+    }
+
+    impl WorkforceStatsPort for InMemoryWorkforceStats {
+        fn latest_run_at_by_agent(&self) -> Result<HashMap<String, DateTime<Utc>>> {
+            Ok(self.latest_runs.clone())
+        }
+
+        fn count_active_missions_by_agent(&self) -> Result<HashMap<String, usize>> {
+            Ok(self.active_missions.clone())
+        }
+    }
+
+    #[test]
+    fn list_agent_summaries_works_with_in_memory_stats_port_without_sqlite() {
+        let last_run = Utc::now();
+        let mut agents = HashMap::new();
+        let mut eng = make_agent("repo-eng", AutonomyTier::Execute, FilesystemScope::IsolatedWrite);
+        eng.meta.provider = Some("gemini".to_string());
+        agents.insert(eng.meta.id.clone(), eng);
+        let scout = make_agent("alpha-scout", AutonomyTier::Observe, FilesystemScope::ReadOnly);
+        agents.insert(scout.meta.id.clone(), scout);
+
+        let agents_lock = RwLock::new(agents);
+        let stats = InMemoryWorkforceStats {
+            latest_runs: HashMap::from([("repo-eng".to_string(), last_run)]),
+            active_missions: HashMap::from([("repo-eng".to_string(), 3), ("alpha-scout".to_string(), 1)]),
+        };
+
+        let summaries = list_agent_summaries(&agents_lock, "copilot", &stats);
+        assert_eq!(summaries.len(), 2);
+        // Sorted alphabetically by agent id
+        assert_eq!(summaries[0].id, "alpha-scout");
+        assert_eq!(summaries[0].provider, "copilot");
+        assert_eq!(summaries[0].last_run_at, None);
+        assert_eq!(summaries[0].active_mission_count, 1);
+        assert_eq!(summaries[0].autonomy_tier, Some(AutonomyTier::Observe));
+
+        assert_eq!(summaries[1].id, "repo-eng");
+        assert_eq!(summaries[1].provider, "gemini");
+        assert_eq!(summaries[1].last_run_at, Some(last_run));
+        assert_eq!(summaries[1].active_mission_count, 3);
+        assert_eq!(summaries[1].autonomy_tier, Some(AutonomyTier::Execute));
     }
 }

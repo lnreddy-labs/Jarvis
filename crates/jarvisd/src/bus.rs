@@ -8,6 +8,13 @@ use tracing::{info, warn};
 const DURABLE_CHANNEL_CAPACITY: usize = 2048;
 const EPHEMERAL_CHANNEL_CAPACITY: usize = 2048;
 
+/// Narrow publishing abstraction over `EventBus` so downstream services can depend on
+/// a trait boundary rather than the concrete in-process bus implementation.
+pub trait EventPublisher: Send + Sync {
+    fn publish(&self, event: BusEvent) -> Result<()>;
+    fn publish_ephemeral(&self, event: BusEvent);
+}
+
 /// In-process event bus backed by SQLite WAL durable event outbox.
 ///
 /// Uses separate broadcast channels for durable domain events (`publish`) and
@@ -23,7 +30,7 @@ pub struct EventBus {
 }
 
 impl EventBus {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(db: Arc<Database>, max_hops: u8) -> Self {
         Self::with_redaction(db, max_hops, true)
     }
@@ -73,14 +80,24 @@ impl EventBus {
 
     /// Broadcasts a high-frequency transient event (such as streaming token deltas)
     /// to ephemeral subscribers without writing to SQLite or contending with durable subscribers.
-    pub fn publish_ephemeral(&self, mut event: BusEvent) {
+    pub fn publish_ephemeral(&self, event: BusEvent) {
+        <Self as EventPublisher>::publish_ephemeral(self, event)
+    }
+
+    pub fn publish(&self, event: BusEvent) -> Result<()> {
+        <Self as EventPublisher>::publish(self, event)
+    }
+}
+
+impl EventPublisher for EventBus {
+    fn publish_ephemeral(&self, mut event: BusEvent) {
         if self.redact_secrets {
             event.payload = crate::redact::redact_json(&event.payload);
         }
         let _ = self.ephemeral_tx.send(event);
     }
 
-    pub fn publish(&self, mut event: BusEvent) -> Result<()> {
+    fn publish(&self, mut event: BusEvent) -> Result<()> {
         if event.correlation.hop_count > self.max_hops {
             warn!(
                 correlation_id = %event.correlation.correlation_id,
@@ -166,6 +183,44 @@ mod tests {
             ephemeral_rx.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_publisher_trait_dispatches_durable_and_ephemeral() {
+        let dir = std::env::temp_dir().join(format!("jarvis-bus-trait-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = EventBus::new(db, 4);
+
+        let mut durable_rx = bus.subscribe_durable();
+        let mut ephemeral_rx = bus.subscribe_ephemeral();
+        let publisher: &dyn EventPublisher = &bus;
+
+        publisher
+            .publish(BusEvent::new(
+                "mission.updated",
+                EventKind::MissionUpdated,
+                Some("jarvis".into()),
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "ok": true }),
+            ))
+            .unwrap();
+        publisher.publish_ephemeral(BusEvent::new(
+            "message.delta",
+            EventKind::MessageDelta,
+            Some("jarvis".into()),
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({ "chunk": "hi" }),
+        ));
+
+        assert_eq!(durable_rx.try_recv().unwrap().topic, "mission.updated");
+        assert_eq!(ephemeral_rx.try_recv().unwrap().topic, "message.delta");
 
         let _ = fs::remove_dir_all(&dir);
     }

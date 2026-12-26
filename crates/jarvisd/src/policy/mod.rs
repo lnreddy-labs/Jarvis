@@ -24,8 +24,6 @@ pub enum PolicyCallSource {
     /// requests) route through `jarvisd`'s `PolicyEngine` with optional advisory judge metadata
     /// so Stages 1–4 invariants and audit logging remain strictly authoritative.
     HarnessPermissionRpc {
-        #[allow(dead_code)]
-        kind: String,
         outside_workspace: bool,
         advisory_approved: bool,
         advisory_rationale: Option<String>,
@@ -47,10 +45,6 @@ pub struct PolicyRequest {
 #[derive(Debug, Clone)]
 pub struct PolicyEvalContext {
     pub thread_id: String,
-    #[allow(dead_code)]
-    pub run_id: String,
-    #[allow(dead_code)]
-    pub mission_id: Option<String>,
     pub default_mission_budget: MissionBudget,
     pub budgets_enabled: bool,
 }
@@ -81,12 +75,6 @@ pub trait PolicyEngine: Send + Sync {
         approval: &ApprovalRecord,
         decision: &ApprovalDecisionRequest,
     ) -> Result<Option<StandingRuleRecord>>;
-
-    #[allow(dead_code)]
-    async fn list_standing_rules(
-        &self,
-        agent_id: Option<&str>,
-    ) -> Result<Vec<StandingRuleRecord>>;
 }
 
 #[cfg(test)]
@@ -189,8 +177,6 @@ mod tests {
     fn eval_ctx() -> PolicyEvalContext {
         PolicyEvalContext {
             thread_id: "t-1".to_string(),
-            run_id: "r-1".to_string(),
-            mission_id: Some("m-1".to_string()),
             default_mission_budget: MissionBudget::standard(),
             budgets_enabled: true,
         }
@@ -221,7 +207,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "shell".to_string(),
                         outside_workspace: false,
                         advisory_approved: false,
                         advisory_rationale: None,
@@ -261,7 +246,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "write".to_string(),
                         outside_workspace: false,
                         advisory_approved: false,
                         advisory_rationale: None,
@@ -301,7 +285,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "mcp".to_string(),
                         outside_workspace: false,
                         advisory_approved: false,
                         advisory_rationale: None,
@@ -341,7 +324,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "write".to_string(),
                         outside_workspace: false,
                         advisory_approved: false,
                         advisory_rationale: None,
@@ -383,7 +365,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "write".to_string(),
                         outside_workspace: false,
                         advisory_approved: false,
                         advisory_rationale: None,
@@ -413,7 +394,6 @@ mod tests {
         );
         let shell_req = PolicyRequest {
             source: PolicyCallSource::HarnessPermissionRpc {
-                kind: "shell".to_string(),
                 outside_workspace: false,
                 advisory_approved: false,
                 advisory_rationale: None,
@@ -504,7 +484,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "write".to_string(),
                         outside_workspace: false,
                         advisory_approved: true,
                         advisory_rationale: Some("Safe edit inside workspace".to_string()),
@@ -533,7 +512,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "write".to_string(),
                         outside_workspace: false,
                         advisory_approved: true,
                         advisory_rationale: Some("Looks safe".to_string()),
@@ -562,7 +540,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "write".to_string(),
                         outside_workspace: true,
                         advisory_approved: true,
                         advisory_rationale: Some("Looks safe".to_string()),
@@ -585,7 +562,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "shell".to_string(),
                         outside_workspace: false,
                         advisory_approved: true,
                         advisory_rationale: Some("Looks safe".to_string()),
@@ -608,7 +584,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "read".to_string(),
                         outside_workspace: false,
                         advisory_approved: false,
                         advisory_rationale: None,
@@ -636,7 +611,6 @@ mod tests {
                 &ctx,
                 &PolicyRequest {
                     source: PolicyCallSource::HarnessPermissionRpc {
-                        kind: "read".to_string(),
                         outside_workspace: false,
                         advisory_approved: false,
                         advisory_rationale: None,

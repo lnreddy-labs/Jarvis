@@ -698,11 +698,6 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())?
                 .to_string();
-            let tool_call_id = params
-                .get("tool_call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
             let tool_name = params
                 .get("tool_name")
                 .and_then(|v| v.as_str())
@@ -711,7 +706,6 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
             let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
             Some(HarnessEvent::ToolInvoke {
                 invocation_id,
-                tool_call_id,
                 tool_name,
                 arguments,
             })

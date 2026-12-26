@@ -34,8 +34,6 @@ pub struct IdempotencyRecord {
 #[derive(Debug, Clone, Default)]
 pub struct MissionRecoveryReport {
     pub recovered_runs: usize,
-    #[allow(dead_code)]
-    pub recovered_subagents: usize,
     pub expired_approvals: usize,
     pub dismissed_clarifications: usize,
     pub recovered_missions: Vec<MissionRecord>,
@@ -185,7 +183,7 @@ impl Database {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get_mission_by_swarm_id(&self, swarm_id: &str) -> Result<Option<MissionRecord>> {
         let id: Option<String> = self.with_reader(|conn| {
             let id = conn
@@ -494,37 +492,6 @@ impl Database {
             .get_mission(mission_id)?
             .ok_or_else(|| anyhow::anyhow!("mission `{mission_id}` disappeared after update"))?;
         Ok((prev_status, updated))
-    }
-
-    #[allow(dead_code)]
-    pub fn checkpoint_mission_active_ms(&self, mission_id: &str) -> Result<u64> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        self.with_writer(|conn| {
-            let row: Option<(String, i64, Option<String>)> = conn
-                .query_row(
-                    "SELECT status, elapsed_active_ms, resumed_at FROM missions WHERE id = ?1",
-                    params![mission_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let Some((status_str, elapsed_ms, resumed_at_str)) = row else {
-                return Ok(0);
-            };
-            if status_str != "running" {
-                return Ok(elapsed_ms.max(0) as u64);
-            }
-            let delta = resumed_at_str
-                .as_deref()
-                .map(|s| (now - parse_dt(s)).num_milliseconds().max(0))
-                .unwrap_or(0);
-            let next_elapsed = elapsed_ms.saturating_add(delta);
-            conn.execute(
-                "UPDATE missions SET elapsed_active_ms = ?1, resumed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
-                params![next_elapsed, now_str, mission_id],
-            )?;
-            Ok(next_elapsed.max(0) as u64)
-        })
     }
 
     pub fn update_mission_usage_snapshot(
@@ -1181,7 +1148,7 @@ impl Database {
                 params![now_str],
             )?;
 
-            report.recovered_subagents = tx.execute(
+            tx.execute(
                 "UPDATE subagent_runs
                  SET status = 'interrupted',
                      error = COALESCE(error, 'Daemon restarted while subagent was in progress'),
@@ -1308,13 +1275,6 @@ impl Database {
     }
 }
 
-const MISSION_SELECT_COLS: &str =
-    "id, title, goal, mode, status, source, source_ref, idempotency_key,
-     owner_agent_id, coordinator_thread_id, swarm_id, working_directory, model,
-     autonomy_tier, priority, budget_json, usage_json, elapsed_active_ms,
-     resumed_at, pause_reason, budget_breach_json, summary, error, correlation_id,
-     metadata_json, created_at, updated_at, started_at, finished_at";
-
 const MISSION_SELECT_BY_ID: &str = "SELECT id, title, goal, mode, status, source, source_ref, idempotency_key,
      owner_agent_id, coordinator_thread_id, swarm_id, working_directory, model,
      autonomy_tier, priority, budget_json, usage_json, elapsed_active_ms,
@@ -1340,11 +1300,6 @@ const DELIVERABLE_SELECT_BY_ID: &str =
             summary, content, file_path, uri, mime_type, size_bytes, checksum_sha256,
             status, metadata_json, created_at, updated_at
      FROM mission_deliverables WHERE id = ?1";
-
-#[allow(dead_code)]
-fn _keep_cols_const() -> &'static str {
-    MISSION_SELECT_COLS
-}
 
 fn row_to_mission(row: &Row<'_>) -> rusqlite::Result<MissionRecord> {
     let budget_json: String = row.get(15)?;

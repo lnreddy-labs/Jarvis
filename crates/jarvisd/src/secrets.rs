@@ -59,6 +59,7 @@ impl Drop for MasterKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Platform-conditional variants (WindowsCredentialManager/WindowsDpapiFile on Windows, FileKey on Unix).
 #[allow(dead_code)]
 pub enum SecretBackendKind {
     WindowsCredentialManager,
@@ -92,8 +93,6 @@ impl SecretBackendKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSecret {
-    #[allow(dead_code)]
-    pub name: String,
     pub value: String,
     pub source: &'static str, // "env" | "vault" | "dotenv"
 }
@@ -260,43 +259,8 @@ impl SecretStore {
         store
     }
 
-    #[allow(dead_code)]
-    pub fn new_env_only(
-        db: Arc<Database>,
-        scrub_subprocess_env: bool,
-        dotenv_path: PathBuf,
-        dotenv_fallback: HashMap<String, String>,
-    ) -> Self {
-        let mut known: HashSet<String> = KNOWN_SECRET_ENV_NAMES
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for k in dotenv_fallback.keys() {
-            known.insert(k.clone());
-        }
-
-        let store = Self {
-            db,
-            master_key: None,
-            backend: SecretBackendKind::EnvOnly,
-            backend_healthy: true,
-            backend_detail: "Vault disabled (env_only mode)".to_string(),
-            scrub_subprocess_env,
-            dotenv_path,
-            dotenv_fallback: RwLock::new(dotenv_fallback),
-            known_secret_keys: RwLock::new(known),
-        };
-        store.sync_redactor();
-        store
-    }
-
     pub fn backend_kind(&self) -> SecretBackendKind {
         self.backend
-    }
-
-    #[allow(dead_code)]
-    pub fn backend_healthy(&self) -> bool {
-        self.backend_healthy
     }
 
     pub fn backend_detail(&self) -> &str {
@@ -309,11 +273,6 @@ impl SecretStore {
 
     pub fn scrub_subprocess_env(&self) -> bool {
         self.scrub_subprocess_env
-    }
-
-    #[allow(dead_code)]
-    pub fn dotenv_path(&self) -> &Path {
-        &self.dotenv_path
     }
 
     /// Resolution precedence:
@@ -330,7 +289,6 @@ impl SecretStore {
             let trimmed = env_val.trim();
             if !trimmed.is_empty() {
                 return Some(ResolvedSecret {
-                    name: key.to_string(),
                     value: trimmed.to_string(),
                     source: "env",
                 });
@@ -341,7 +299,6 @@ impl SecretStore {
             let trimmed = vault_val.trim();
             if !trimmed.is_empty() {
                 return Some(ResolvedSecret {
-                    name: key.to_string(),
                     value: trimmed.to_string(),
                     source: "vault",
                 });
@@ -353,7 +310,6 @@ impl SecretStore {
                 let trimmed = dot_val.trim();
                 if !trimmed.is_empty() {
                     return Some(ResolvedSecret {
-                        name: key.to_string(),
                         value: trimmed.to_string(),
                         source: "dotenv",
                     });
@@ -1437,24 +1393,6 @@ fn write_windows_credential_key(target: &str, key: &[u8; 32]) -> Result<()> {
         return Err(anyhow!("CredWriteW failed with Win32 error {code}"));
     }
     Ok(())
-}
-
-#[cfg(windows)]
-#[allow(dead_code)]
-fn delete_windows_credential_key(target: &str) -> Result<bool> {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
-    use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
-
-    let target_w = to_wide_null(target);
-    let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        if code == ERROR_NOT_FOUND {
-            return Ok(false);
-        }
-        return Err(anyhow!("CredDeleteW failed with Win32 error {code}"));
-    }
-    Ok(true)
 }
 
 #[cfg(windows)]

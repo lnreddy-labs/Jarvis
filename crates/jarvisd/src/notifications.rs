@@ -1,6 +1,6 @@
-use crate::api::relay_transport;
 use crate::bus::EventBus;
 use crate::policy::{relay, PolicyEngine};
+use crate::relay_transport;
 use crate::secrets::SecretStore;
 use crate::teams_webhook;
 use chrono::{DateTime, Datelike, Local, Timelike, Utc, Weekday};

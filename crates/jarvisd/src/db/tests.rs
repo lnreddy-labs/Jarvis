@@ -1377,3 +1377,179 @@ use jarvis_core::agent::load_agents_from_dir;
         let _ = fs::remove_file(format!("{}-wal", path.display()));
         let _ = fs::remove_file(format!("{}-shm", path.display()));
     }
+
+    #[test]
+    fn fresh_db_records_schema_migrations_v1_and_v2() {
+        let path = temp_db_path("migrations-fresh");
+        let db = Database::open(&path).expect("open fresh db");
+
+        let recorded: Vec<(i64, String, String)> = db
+            .with_reader(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT version, name, applied_at
+                     FROM schema_migrations
+                     ORDER BY version ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })
+            .expect("query schema_migrations");
+
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, 1);
+        assert_eq!(recorded[0].1, "001_initial_schema");
+        assert!(
+            DateTime::parse_from_rfc3339(&recorded[0].2).is_ok(),
+            "v1 applied_at should be valid RFC3339: {}",
+            recorded[0].2
+        );
+        assert_eq!(recorded[1].0, 2);
+        assert_eq!(recorded[1].1, "002_additive_baseline");
+        assert!(
+            DateTime::parse_from_rfc3339(&recorded[1].2).is_ok(),
+            "v2 applied_at should be valid RFC3339: {}",
+            recorded[1].2
+        );
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn reopening_db_skips_applied_migrations_and_preserves_timestamps() {
+        let path = temp_db_path("migrations-reopen");
+        let db = Database::open(&path).expect("open db first time");
+
+        let read_migrations = |db: &Database| -> Vec<(i64, String, String)> {
+            db.with_reader(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT version, name, applied_at
+                     FROM schema_migrations
+                     ORDER BY version ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })
+            .expect("read schema_migrations")
+        };
+
+        let first = read_migrations(&db);
+        assert_eq!(first.len(), 2);
+        drop(db);
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        let reopened = Database::open(&path).expect("reopen db");
+        let second = read_migrations(&reopened);
+        assert_eq!(
+            second, first,
+            "reopening an already-migrated DB must skip recorded migrations and preserve applied_at"
+        );
+
+        drop(reopened);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn legacy_db_without_schema_migrations_adopts_cleanly() {
+        // Case 1: Existing pre-versioning DB that already has v1 + additive schema but no schema_migrations table
+        let full_legacy_path = temp_db_path("migrations-legacy-full");
+        {
+            let db = Database::open(&full_legacy_path).expect("seed legacy db");
+            db.create_thread("jarvis", "Pre-upgrade Thread")
+                .expect("seed thread");
+            db.upsert_memory_record("global", "legacy_key", "legacy_val")
+                .expect("seed memory");
+            db.with_writer(|conn| {
+                conn.execute_batch("DROP TABLE schema_migrations;")?;
+                Ok(())
+            })
+            .expect("drop schema_migrations to simulate legacy db");
+        }
+
+        let upgraded = Database::open(&full_legacy_path).expect("open legacy full db");
+        let versions: Vec<(i64, String)> = upgraded
+            .with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })
+            .expect("query schema_migrations after upgrade");
+        assert_eq!(
+            versions,
+            vec![
+                (1, "001_initial_schema".to_string()),
+                (2, "002_additive_baseline".to_string()),
+            ]
+        );
+        let threads = upgraded.list_threads().expect("list preserved threads");
+        assert!(threads.iter().any(|t| t.title == "Pre-upgrade Thread"));
+        let memories = upgraded
+            .list_all_memories(10)
+            .expect("list preserved memories");
+        assert!(memories
+            .iter()
+            .any(|m| m.key == "legacy_key" && m.value == "legacy_val"));
+        drop(upgraded);
+        let _ = fs::remove_file(&full_legacy_path);
+        let _ = fs::remove_file(format!("{}-wal", full_legacy_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", full_legacy_path.display()));
+
+        // Case 2: Minimal v1-only legacy DB (only 001_initial.sql applied, no additive columns or schema_migrations)
+        let v1_legacy_path = temp_db_path("migrations-legacy-v1");
+        {
+            let conn = Connection::open(&v1_legacy_path).expect("open raw v1 sqlite db");
+            conn.execute_batch(include_str!("migrations/001_initial.sql"))
+                .expect("apply raw 001_initial.sql");
+            conn.execute(
+                "INSERT INTO threads (id, agent_id, title, status, created_at, updated_at)
+                 VALUES (?1, 'jarvis', 'Minimal V1 Thread', 'active', ?2, ?2)",
+                rusqlite::params!["legacy-v1-thread", Utc::now().to_rfc3339()],
+            )
+            .expect("insert v1 thread");
+        }
+
+        let upgraded_v1 = Database::open(&v1_legacy_path).expect("open legacy v1 db");
+        let v1_versions: Vec<i64> = upgraded_v1
+            .with_reader(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT version FROM schema_migrations ORDER BY version ASC")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })
+            .expect("query schema_migrations on upgraded v1 db");
+        assert_eq!(v1_versions, vec![1, 2]);
+
+        let preserved = upgraded_v1
+            .get_thread("legacy-v1-thread")
+            .expect("fetch migrated v1 thread")
+            .expect("v1 thread still exists");
+        assert_eq!(preserved.title, "Minimal V1 Thread");
+        assert_eq!(preserved.harness, "copilot");
+
+        drop(upgraded_v1);
+        let _ = fs::remove_file(&v1_legacy_path);
+        let _ = fs::remove_file(format!("{}-wal", v1_legacy_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", v1_legacy_path.display()));
+    }

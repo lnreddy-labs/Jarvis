@@ -1,6 +1,6 @@
 use super::commands::TelegramMessageOutcome;
-use crate::api::relay_transport;
 use crate::db::CreateThreadOptions;
+use crate::relay_transport;
 use crate::state::AgentRuntime;
 use jarvis_core::{CorrelationContext, EventKind, RunStatus, ThreadRecord};
 use serde_json::json;

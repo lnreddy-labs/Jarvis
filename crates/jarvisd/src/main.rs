@@ -13,6 +13,7 @@ mod notifications;
 mod policy;
 mod providers;
 mod redact;
+mod relay_transport;
 mod scheduler;
 mod secrets;
 mod state;
@@ -181,9 +182,9 @@ pub async fn run_daemon(
     let continuity: Arc<dyn continuity::ContinuityPort> =
         Arc::new(continuity::DefaultContinuityEngine::new(
             Arc::clone(&db),
-            Arc::clone(&bus),
-            Arc::clone(&kb),
-            Arc::clone(&providers),
+            Arc::clone(&bus) as Arc<dyn continuity::ContinuityEventPublisher>,
+            Arc::clone(&kb) as Arc<dyn continuity::ContinuityWikiPort>,
+            Arc::clone(&providers) as Arc<dyn continuity::ContinuityLlmPort>,
             Arc::clone(&live_memory),
         ));
 

@@ -41,13 +41,13 @@ pub enum ControlWaitOutcome {
 
 #[derive(Debug, Clone)]
 pub struct BrowserControlSnapshot {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub control_owner: String,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub headed: bool,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub handoff_reason: Option<String>,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub handoff_url: Option<String>,
     pub handoff_agent_id: Option<String>,
     pub handoff_thread_id: Option<String>,
@@ -191,9 +191,13 @@ impl BrowserManager {
     pub fn control_snapshot(&self) -> BrowserControlSnapshot {
         let guard = self.inner.lock().expect("browser mutex poisoned");
         BrowserControlSnapshot {
+            #[cfg(test)]
             control_owner: guard.control_owner.clone(),
+            #[cfg(test)]
             headed: guard.headed,
+            #[cfg(test)]
             handoff_reason: guard.handoff_reason.clone(),
+            #[cfg(test)]
             handoff_url: guard.handoff_url.clone(),
             handoff_agent_id: guard.handoff_agent_id.clone(),
             handoff_thread_id: guard.handoff_thread_id.clone(),
@@ -319,28 +323,10 @@ impl BrowserManager {
         guard.tab_owners.remove(tab_id.trim());
     }
 
+    #[cfg(test)]
     pub fn get_tab_owner(&self, tab_id: &str) -> Option<BrowserTabOwner> {
         let guard = self.inner.lock().expect("browser mutex poisoned");
         guard.tab_owners.get(tab_id.trim()).cloned()
-    }
-
-    #[allow(dead_code)]
-    pub async fn open_isolated_agent_tab(
-        &self,
-        agent_id: &str,
-        label: &str,
-        url: Option<&str>,
-        mission_id: Option<String>,
-    ) -> Result<BrowserTabInfo> {
-        self.ensure_running().await?;
-        let mut tab = self.new_tab(url).await?;
-        self.claim_tab_for_agent(&tab.id, agent_id, label, mission_id);
-        if let Some(owner) = self.get_tab_owner(&tab.id) {
-            tab.owner_agent_id = Some(owner.agent_id);
-            tab.owner_label = Some(owner.label);
-            tab.is_agent_tab = true;
-        }
-        Ok(tab)
     }
 
     pub async fn is_cdp_reachable(&self) -> bool {

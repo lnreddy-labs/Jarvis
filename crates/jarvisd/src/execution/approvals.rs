@@ -512,8 +512,6 @@ impl AgentRuntime {
             };
             let eval_ctx = PolicyEvalContext {
                 thread_id: ctx.thread_id.clone(),
-                run_id: ctx.run_id.clone(),
-                mission_id: ctx.mission_id.clone(),
                 default_mission_budget: guardrails.default_mission_budget.clone(),
                 budgets_enabled: guardrails.budgets_enabled,
             };

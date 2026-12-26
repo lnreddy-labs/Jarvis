@@ -201,7 +201,7 @@ impl Database {
         Ok(existing)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_swarm_worker(
         &self,

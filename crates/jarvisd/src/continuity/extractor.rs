@@ -1,6 +1,6 @@
 use crate::continuity::collector::{is_secret_only_text, sanitize_text, slugify_scope, NormalizedSignal};
+use crate::continuity::ports::ContinuityLlmPort;
 use crate::db::Database;
-use crate::providers::{ChatMessage, ProviderRegistry};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use jarvis_core::{ContinuityConfig, MemoryCategory, MemoryVisibility};
@@ -42,10 +42,10 @@ pub struct ExtractionBatch {
 }
 
 /// Hybrid extraction entry point: runs fast deterministic rules first, then optionally enriches
-/// with a Copilot-SDK-independent fast utility HTTP provider when enabled and within rate limits.
+/// via `ContinuityLlmPort` when enabled and within rate limits.
 pub async fn extract_with_optional_llm(
     db: &Arc<Database>,
-    providers: Option<&ProviderRegistry>,
+    llm: Option<&dyn ContinuityLlmPort>,
     signal: &NormalizedSignal,
     cfg: &ContinuityConfig,
 ) -> ExtractionBatch {
@@ -55,12 +55,12 @@ pub async fn extract_with_optional_llm(
         return batch;
     }
 
-    let Some(registry) = providers else {
+    let Some(llm_port) = llm else {
         return batch;
     };
-    let Some((provider, model_override)) = registry.resolve_fast_utility() else {
+    if !llm_port.is_available() {
         return batch;
-    };
+    }
 
     // Enforce hourly LLM extraction rate limit
     if cfg.max_extractions_per_hour > 0 {
@@ -102,46 +102,26 @@ pub async fn extract_with_optional_llm(
         truncate_chars(&signal.text, 3500)
     );
 
-    let messages = vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: system_prompt.to_string(),
-            images: Vec::new(),
-            tool_call_id: None,
-            name: None,
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            content: user_content,
-            images: Vec::new(),
-            tool_call_id: None,
-            name: None,
-        },
-    ];
-
     let call = tokio::time::timeout(
         std::time::Duration::from_secs(12),
-        provider.complete(model_override.as_deref(), &messages, &[]),
+        llm_port.complete_utility(system_prompt, &user_content),
     )
     .await;
 
     match call {
-        Ok(Ok(resp)) => {
-            if let Some(raw_json) = resp.content.as_deref() {
-                match parse_llm_extraction_json(raw_json) {
-                    Ok(llm_batch) => {
-                        merge_extraction_batches(&mut batch, llm_batch);
-                        batch.used_llm = true;
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "Continuity LLM extractor returned malformed JSON; kept deterministic extraction"
-                        );
-                    }
-                }
+        Ok(Ok(Some(raw_json))) => match parse_llm_extraction_json(&raw_json) {
+            Ok(llm_batch) => {
+                merge_extraction_batches(&mut batch, llm_batch);
+                batch.used_llm = true;
             }
-        }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Continuity LLM extractor returned malformed JSON; kept deterministic extraction"
+                );
+            }
+        },
+        Ok(Ok(None)) => {}
         Ok(Err(err)) => {
             tracing::debug!(
                 error = %err,

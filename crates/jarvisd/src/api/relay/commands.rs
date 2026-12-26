@@ -1,10 +1,10 @@
 use super::chat_bridge::handle_telegram_chat;
 use super::{short_id, truncate_inline};
-use crate::api::relay_transport::{self, TelegramBotCommand};
 use crate::db::missions::MissionListFilter;
 use crate::missions::budget::dimension_label;
 use crate::missions::MissionService;
 use crate::policy::relay;
+use crate::relay_transport::{self, TelegramBotCommand};
 use crate::state::AgentRuntime;
 use jarvis_core::{
     CancelMissionRequest, CreateMissionRequest, MissionMode, MissionRecord, MissionSource,
@@ -12,11 +12,10 @@ use jarvis_core::{
 };
 use serde_json::json;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
-pub(crate) struct TelegramMessageOutcome {
+pub(super) struct TelegramMessageOutcome {
     pub command: String,
     pub reply_text: String,
     pub mission_id: Option<String>,
@@ -24,6 +23,21 @@ pub(crate) struct TelegramMessageOutcome {
     pub thread_id: Option<String>,
     pub run_id: Option<String>,
     pub approvals_listed: usize,
+}
+
+impl TelegramMessageOutcome {
+    pub(super) fn log_debug(&self) {
+        debug!(
+            command = %self.command,
+            reply_len = self.reply_text.len(),
+            mission_id = ?self.mission_id,
+            deduplicated = self.deduplicated,
+            thread_id = ?self.thread_id,
+            run_id = ?self.run_id,
+            approvals_listed = self.approvals_listed,
+            "Handled Telegram message"
+        );
+    }
 }
 
 fn mission_status_emoji(status: MissionStatus) -> &'static str {
@@ -158,7 +172,7 @@ fn resolve_mission_by_prefix(
 
 /// Processes a single incoming Telegram `message` received via outbound long-polling.
 /// Enforces strict `telegram_chat_id` authorization before executing any command or calling Jarvis.
-pub(crate) async fn process_telegram_poller_message(
+pub(super) async fn process_telegram_poller_message(
     rt: &Arc<AgentRuntime>,
     client: &reqwest::Client,
     bot_token: &str,

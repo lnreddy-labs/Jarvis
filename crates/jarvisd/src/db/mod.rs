@@ -15,10 +15,6 @@ pub mod usage;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub use missions::{
-    DeliverableListFilter, IdempotencyRecord, MissionListFilter, MissionRecoveryReport,
-};
 pub use tasks::parse_task_timestamp;
 pub use threads::{
     derive_thread_title_from_prompt, is_generic_thread_title, sanitize_llm_thread_title,
@@ -50,7 +46,6 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, TryLockError};
 use uuid::Uuid;
 
-pub(crate) const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
 const READ_POOL_SIZE: usize = 4;
 
 fn is_in_memory_path(path: &Path) -> bool {
@@ -114,8 +109,6 @@ pub struct EncryptedSecretRow {
     pub nonce: Vec<u8>,
     pub ciphertext: Vec<u8>,
     pub masked_hint: String,
-    #[allow(dead_code)]
-    pub created_at: String,
     pub updated_at: String,
 }
 
@@ -165,12 +158,8 @@ impl Database {
              PRAGMA busy_timeout = 5000;",
         )?;
 
-        writer
-            .execute_batch(MIGRATION_001)
-            .context("failed to apply 001_initial.sql migration")?;
-
-        migrations::apply_additive_migrations(&writer)
-            .context("failed to apply additive schema migrations")?;
+        migrations::run_migrations(&writer)
+            .context("failed to apply database schema migrations")?;
 
         let mut readers = Vec::new();
         if !in_memory {
@@ -248,7 +237,7 @@ impl Database {
         f(&guard)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn reader_pool_size(&self) -> usize {
         self.readers.len()
     }

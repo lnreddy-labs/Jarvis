@@ -4,7 +4,6 @@ name: Friday Timesheet Assistant
 version: 1.1.0
 description: Checks every Friday whether the current week's timesheet is submitted, inspects screenshots visually, asks clarifying questions for missing fields, and asks before submitting.
 enabled: false
-permission_mode: manual
 max_steps: 8
 triggers:
 - type: cron

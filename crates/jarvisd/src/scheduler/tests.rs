@@ -1,4 +1,6 @@
-use super::events::extract_event_external_key;
+use super::events::{
+    collect_lagged_events, extract_event_external_key, EventTriggerCursor, SEEN_EVENT_ID_CAP,
+};
 use super::*;
 use crate::bus::EventBus;
 use crate::db::Database;
@@ -539,6 +541,92 @@ fn scheduler_manager_implements_scheduler_port() {
         port.next_run_for_agent(cron_agent).is_some(),
         "SchedulerPort::next_run_for_agent must compute upcoming cron run"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn event_trigger_lag_catchup_reconciles_chronologically_and_deduplicates() {
+    let dir = std::env::temp_dir().join(format!("jarvis-sched-lag-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let db = Database::open(&dir.join("jarvis.db")).unwrap();
+
+    let t0 = DateTime::parse_from_rfc3339("2026-12-26T04:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let make_event = |id: &str, topic: &str, created_at: DateTime<Utc>| {
+        let mut evt = BusEvent::new(
+            topic,
+            EventKind::InboxEventReceived,
+            None,
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({ "event_id": id }),
+        );
+        evt.id = id.to_string();
+        evt.created_at = created_at;
+        evt
+    };
+
+    let old_evt = make_event("evt-old", "inbox.jira.created", t0 - ChronoDuration::seconds(10));
+    let seen_evt = make_event("evt-seen", "inbox.jira.created", t0);
+    let unrelated_evt = make_event(
+        "evt-unrelated",
+        "agent.coder.completed",
+        t0 + ChronoDuration::seconds(1),
+    );
+    let missed_1 = make_event(
+        "evt-missed-1",
+        "inbox.jira.updated",
+        t0 + ChronoDuration::seconds(2),
+    );
+    let missed_2 = make_event(
+        "evt-missed-2",
+        "inbox.jira.commented",
+        t0 + ChronoDuration::seconds(3),
+    );
+
+    for evt in [&old_evt, &seen_evt, &unrelated_evt, &missed_1, &missed_2] {
+        db.insert_event(evt).unwrap();
+    }
+
+    let mut cursor = EventTriggerCursor::new(t0);
+    assert!(cursor.record_seen(&seen_evt));
+    assert!(!cursor.record_seen(&seen_evt));
+
+    // Reconcile after lag: only matching, unseen events at/after cutoff in chronological order
+    let recovered = collect_lagged_events(&db, "inbox.jira.*", 12, &mut cursor).unwrap();
+    let recovered_ids: Vec<&str> = recovered.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(recovered_ids, vec!["evt-missed-1", "evt-missed-2"]);
+
+    // Subsequent reconcile or late broadcast delivery of already-reconciled events must deduplicate
+    let second_pass = collect_lagged_events(&db, "inbox.jira.*", 12, &mut cursor).unwrap();
+    assert!(second_pass.is_empty());
+    assert!(!cursor.record_seen(&missed_1));
+    assert!(!cursor.record_seen(&missed_2));
+
+    // Verify bounded FIFO eviction on EventTriggerCursor
+    let mut ring_cursor = EventTriggerCursor::new(t0);
+    let first_ring_evt = make_event("ring-0", "inbox.jira.ping", t0);
+    assert!(ring_cursor.record_seen(&first_ring_evt));
+    for i in 1..=SEEN_EVENT_ID_CAP {
+        let evt = make_event(
+            &format!("ring-{i}"),
+            "inbox.jira.ping",
+            t0 + ChronoDuration::milliseconds(i as i64),
+        );
+        assert!(ring_cursor.record_seen(&evt));
+    }
+    // `ring-0` was evicted after pushing SEEN_EVENT_ID_CAP newer IDs, while the newest remains tracked
+    let latest_ring_evt = make_event(
+        &format!("ring-{SEEN_EVENT_ID_CAP}"),
+        "inbox.jira.ping",
+        t0 + ChronoDuration::milliseconds(SEEN_EVENT_ID_CAP as i64),
+    );
+    assert!(!ring_cursor.record_seen(&latest_ring_evt));
+    assert!(ring_cursor.record_seen(&first_ring_evt));
 
     let _ = fs::remove_dir_all(&dir);
 }

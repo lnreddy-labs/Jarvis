@@ -4,7 +4,9 @@ use crate::db::Database;
 use crate::state::MissionCoordinationState;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
-use jarvis_core::{CreateMissionRequest, InboxEventRequest, MissionRecord};
+#[cfg(test)]
+use jarvis_core::InboxEventRequest;
+use jarvis_core::{CreateMissionRequest, MissionRecord};
 use ring::digest::{digest, SHA256};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -60,7 +62,7 @@ pub fn hash_mission_create_request(req: &CreateMissionRequest) -> String {
 }
 
 /// Derives an idempotency key for an incoming webhook/inbox event (`01-mission-schema.md` §4.1).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn derive_inbox_idempotency_key(
     source: &str,
     req: &InboxEventRequest,

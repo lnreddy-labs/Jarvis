@@ -27,7 +27,7 @@ const CLARIFICATION_SELECT: &str =
      LEFT JOIN runs r ON r.id = c.run_id";
 
 impl Database {
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn create_approval_with_id(
         &self,

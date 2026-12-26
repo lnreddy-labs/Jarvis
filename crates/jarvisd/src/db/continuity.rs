@@ -20,13 +20,9 @@ const CONTINUITY_EDGE_COLUMNS: &str =
 const CONTINUITY_SNAPSHOT_COLUMNS: &str =
     "snapshot_key, zone, scope, content_md, token_estimate, source_cursor_ts, stale, updated_at";
 
-const CONTINUITY_SIGNAL_COLUMNS: &str =
-    "id, event_id, source_kind, thread_id, run_id, agent_id, status, extracted_count, error, created_at, processed_at";
-
 const CONTINUITY_INJECTION_COLUMNS: &str =
     "id, run_id, thread_id, agent_id, profile, memory_ids_json, snapshot_keys_json, token_estimate, latency_ms, created_at";
 
-#[allow(dead_code)]
 impl Database {
     // -----------------------------------------------------------------------
     // Continuity Memories
@@ -1179,25 +1175,6 @@ impl Database {
         })
     }
 
-    pub fn list_recent_continuity_signals(&self, limit: usize) -> Result<Vec<ContinuitySignalRecord>> {
-        self.with_reader(|conn| {
-            let sql = format!(
-                "SELECT {CONTINUITY_SIGNAL_COLUMNS}
-                 FROM continuity_signals
-                 ORDER BY created_at DESC
-                 LIMIT ?1"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows =
-                stmt.query_map(params![limit.clamp(1, 200) as i64], row_to_continuity_signal)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
-        })
-    }
-
     // -----------------------------------------------------------------------
     // Continuity Injections (Provenance)
     // -----------------------------------------------------------------------
@@ -1588,26 +1565,6 @@ fn row_to_continuity_snapshot(row: &Row<'_>) -> rusqlite::Result<ContinuitySnaps
         source_cursor_ts: cursor_str.as_deref().map(parse_dt),
         stale: stale_i != 0,
         updated_at: parse_dt(&updated_str),
-    })
-}
-
-fn row_to_continuity_signal(row: &Row<'_>) -> rusqlite::Result<ContinuitySignalRecord> {
-    let extracted_i: i64 = row.get(7)?;
-    let created_str: String = row.get(9)?;
-    let processed_str: Option<String> = row.get(10)?;
-
-    Ok(ContinuitySignalRecord {
-        id: row.get(0)?,
-        event_id: row.get(1)?,
-        source_kind: row.get(2)?,
-        thread_id: row.get(3)?,
-        run_id: row.get(4)?,
-        agent_id: row.get(5)?,
-        status: row.get(6)?,
-        extracted_count: extracted_i.max(0) as u32,
-        error: row.get(8)?,
-        created_at: parse_dt(&created_str),
-        processed_at: processed_str.as_deref().map(parse_dt),
     })
 }
 

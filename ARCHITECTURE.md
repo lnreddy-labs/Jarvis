@@ -13,59 +13,77 @@ Jarvis is a local-first personal AI Chief of Staff and multi-session control pla
    - `AgentHarness` (`crates/jarvisd/src/harness/mod.rs`) defines the execution runtime contract (`send_turn`, `respond_permission`, `respond_user_input`, `cancel_session`, `delete_session`, `list_builtin_tools`).
    - `CopilotSdkHarness` (`crates/jarvisd/src/harness/copilot.rs`) speaks newline-delimited JSON-RPC 2.0 over stdio to `sidecars/copilot-bridge` (`@github/copilot-sdk`), enabling persistent resumable sessions (`threads.harness_session_id`), native tools (`powershell`, `view`, `create`, `edit`, `glob`, `grep`, `web_fetch`, `task`, `skill`), native MCP pass-through, BYOK or native GitHub Copilot auth, and live `onPermissionRequest` / `onUserInputRequest` callbacks.
    - Direct non-harness LLM providers (`gemini`, `openai_compat`, `[providers.custom.*]`) remain supported via `ProviderRegistry` and `execution/direct_loop.rs`.
-3. **Single-Binary Durability (SQLite WAL + Dual Event Bus)**:
-   - All durable records (threads, messages, missions, steps, deliverables, swarms, runs, approvals, clarifications, standing rules, idempotency records, traces, memory, usage, encrypted secrets) live in a single SQLite WAL database (`./data/jarvis.db`).
-   - `EventBus` isolates durable domain events (`publish(...)` + SQLite `events` outbox on `durable_tx`) from high-frequency transient streaming deltas (`publish_ephemeral(...)` on `ephemeral_tx`) so token streaming never stalls disk I/O or evicts durable approval, mission, continuity, or notification events.
-4. **Encrypted Secrets Vault & Subprocess Isolation**:
+3. **Single-Binary Durability (SQLite WAL + Versioned `schema_migrations` + Dual Event Bus)**:
+   - All durable records (threads, messages, missions, steps, deliverables, swarms, runs, approvals, clarifications, standing rules, idempotency records, traces, memory, usage, encrypted secrets) live in a single SQLite WAL database (`./data/jarvis.db`) managed by a unified versioned `schema_migrations` runner (`crates/jarvisd/src/db/migrations.rs`).
+   - `EventBus` (implementing `EventPublisher`) isolates durable domain events (`publish(...)` + SQLite `events` outbox on `durable_tx`) from high-frequency transient streaming deltas (`publish_ephemeral(...)` on `ephemeral_tx`) so token streaming never stalls disk I/O or evicts durable approval, mission, continuity, or notification events.
+4. **Encrypted Secrets Vault, Scoped Redaction & Subprocess Isolation**:
    - Secrets are encrypted at rest with AES-256-GCM using a 32-byte master key in Windows Credential Manager (fallback: DPAPI `./data/.jarvis_master.dpapi`).
-   - Sensitive `.env` entries are isolated inside `SecretStore` (never exported into `std::env`), and `scrub_subprocess_env = true` strips ambient secrets from child sidecars and MCP servers while supporting `${secret:NAME}` template interpolation in `data/mcp.json`.
+   - Sensitive `.env` entries are isolated inside `SecretStore` (never exported into `std::env`), `redact.rs` provides both a scoped `SecretRedactor` and thread-isolated test redaction, and `scrub_subprocess_env = true` strips ambient secrets from child sidecars and MCP servers while supporting `${secret:NAME}` template interpolation in `data/mcp.json`.
 
 ---
 
 ## 7-Layer Strictly Acyclic `jarvisd` Module Tree
 
-Dependencies flow strictly downward from Layer 6 to Layer 0 with zero circular imports between layers (inward/upward inversion uses Layer 3 ports `ToolExecutor` and `SchedulerPort` wired in `main.rs`):
+Dependencies flow strictly downward from Layer 6 to Layer 0 with zero circular imports between layers. Upward inversion uses Layer 3 ports (`ToolExecutor`, `SchedulerPort`) wired in `main.rs`, while Layer 1 (`WorkforceStatsPort`) and Layer 2 (`ContinuityEventPublisher`, `ContinuityWikiPort`, `ContinuityLlmPort`) invert concrete Layer 0 dependencies via narrow traits implemented in Layer 3 (`state.rs`). These invariants are enforced automatically in CI by `scripts/check_architecture.py` (`.github/workflows/ci.yml` `architecture` job).
 
 ```text
 Composition Root
          └── main.rs    (startup wiring, non-loopback auth guard, port injection & registration)
                     │
-Layer 6  API, Voice, Notifications & OS Integration
+Layer 6  API, Voice, Notifications, Relay Transport & OS Integration
          ├── api/ (health, settings, workforce, threads, attachments, missions, memory,
-         │         continuity, activity, relay, relay_transport, inbox, workspace, browser, ws)
+         │         continuity, activity, relay, inbox, workspace, browser, ws)
+         ├── relay_transport.rs (shared Teams/Slack/Telegram outbound HTTP transport; zero notifications → api edge)
          ├── voice.rs          (STT, Neural TTS, Mission Briefing, Realtime Mission-Bridge)
-         ├── notifications.rs  (Teams/Slack/Telegram routing, quiet hours, dedup)
+         ├── notifications.rs  (Teams/Slack/Telegram routing, quiet hours, dedup via relay_transport)
          └── windows_service.rs (Windows SCM `JarvisDaemon` lifecycle via injected runner closure)
                     │
 Layer 5  Control-Plane Tools & Background Scheduler
          ├── app_tools/ (missions, workforce, threads, tasks, swarm, memory_kb, continuity, integrations)
-         └── scheduler/ (SchedulerManager implementing SchedulerPort; cron_interval, events,
-                         reminders, continuity, librarian, watch_folder)
+         └── scheduler/ (SchedulerManager implementing SchedulerPort; cron_interval, events with
+                         SQLite outbox lag catch-up, reminders, continuity, librarian, watch_folder)
                     │
 Layer 4  Execution Loops & Mission Engine
          ├── execution/ (harness_loop, direct_loop, approvals, ports)
          └── missions/  (lifecycle, budget, idempotency, recovery, swarm)
                     │
-Layer 3  Shared Runtime State & Coordination
+Layer 3  Shared Runtime State, Port Adapters & Coordination
          └── state.rs   (AgentRuntime, ToolExecutor port, SchedulerPort, MissionCoordinationState,
-                         CancelReason, concurrency permits, wakeups, live RwLocks)
+                         CancelReason, concurrency permits, wakeups, live RwLocks, and L3 trait
+                         adapters: WorkforceStatsPort, ContinuityEventPublisher, ContinuityWikiPort,
+                         ContinuityLlmPort)
                     │
 Layer 2  Unified Autonomy, Policy & Continuity Engines
          ├── policy/    (PolicyEngine trait, DefaultPolicyEngine, control_plane, standing_rules,
-         │               HMAC relay signing/nonce verification)
-         └── continuity/ (ContinuityPort trait, DefaultContinuityEngine, collector, consolidator,
-                          extractor, injector, resolver, summarizer, temporal)
+         │               HMAC relay signing/nonce verification — zero HTTP/reqwest calls)
+         └── continuity/ (ContinuityPort, ContinuityEventPublisher, ContinuityWikiPort,
+                          ContinuityLlmPort, DefaultContinuityEngine, collector, consolidator,
+                          extractor, injector, resolver, summarizer, temporal — zero concrete
+                          bus/wiki/providers imports)
                     │
 Layer 1  Unified Workforce & Capability Resolution
-         └── workforce/ (archetypes, builder, registry, spec)
+         └── workforce/ (archetypes, builder, registry + WorkforceStatsPort, spec — zero concrete db imports)
                     │
 Layer 0  Storage, Bus, Secrets, Wiki, Harness & Providers
-         ├── db/        (migrations, threads, runs, missions, swarms, approvals, continuity,
-         │               standing_rules, tasks, memory, events, usage, secrets)
+         ├── db/        (unified schema_migrations runner, threads, runs, missions, swarms, approvals,
+         │               continuity, standing_rules, tasks, memory, events, usage, secrets)
          ├── attachment_store.rs (20 MiB path-safe thread attachment disk storage & validation)
-         ├── bus.rs · secrets.rs · redact.rs · mcp_store.rs · wiki.rs
+         ├── bus.rs (EventBus + EventPublisher) · secrets.rs · redact.rs (SecretRedactor) · mcp_store.rs · wiki.rs
          └── harness/ · providers/ · browser.rs · teams_webhook.rs
 ```
+
+### Automated Architecture Compliance Gate (`scripts/check_architecture.py`)
+
+Every PR runs `python3 scripts/check_architecture.py` in CI to verify:
+- Every `mod <name>;` in `crates/jarvisd/src/main.rs` is assigned to an explicit layer (`L0`–`L6`).
+- Zero upward layer imports (`src_layer < dst_layer`) and zero Tarjan SCC cycles.
+- Zero `notifications → api` edges (outbound relay delivery lives in top-level L6 `relay_transport.rs`).
+- Zero `workforce → db` concrete imports (inverted via `WorkforceStatsPort`).
+- Zero `continuity → {bus, wiki, providers}` concrete imports (inverted via `ContinuityEventPublisher`, `ContinuityWikiPort`, `ContinuityLlmPort`).
+- Zero `reqwest` / Slack / Telegram HTTP calls inside `policy/`.
+- Zero production `.unwrap()` calls across `crates/jarvisd/src` and `crates/jarvis-core/src`.
+- Zero mutable `OnceLock` statics in `crates/jarvisd/src` outside `redact.rs`.
+- Zero legacy `permission_mode:` lines in `agents/*/AGENT.md` frontmatter (`autonomy_tier` is the single source of truth).
 
 ---
 
@@ -89,12 +107,12 @@ Layer 0  Storage, Bus, Secrets, Wiki, Harness & Providers
      - Live-configurable presets in `[guardrails.budget_presets.*]`: `quick` (150k tokens / 20 tools / 300s / 1 worker), `standard` (500k / 60 / 900s / 3 workers), `deep` (1.5M / 180 / 3600s / 4 workers).
   4. **Boot Restart Recovery (`missions/recovery.rs`)**: On startup, `MissionService::recover_interrupted_on_boot()` transitions orphaned active missions/runs from a prior daemon process to `interrupted` and expires/dismisses zombie pending approvals and clarifications so no stale gate blocks recovery.
 
-### 2. Unified Autonomy Engine, Standing Rules & Remote Approval Relays (`policy/`, `api/relay.rs`)
+### 2. Unified Autonomy Engine, Standing Rules & Remote Approval Relays (`policy/`, `relay_transport.rs`, `api/relay/`)
 
-- **Autonomy Tiers (`AutonomyTier`)**: `Observe` (read-only / ask before mutations), `Recommend` *(global default)*, and `Execute`. Evaluated uniformly by `DefaultPolicyEngine` for both Copilot SDK `session.permission_request` RPCs and in-process `app_tools`.
+- **Autonomy Tiers (`AutonomyTier`)**: `Observe` (read-only / ask before mutations), `Recommend` *(global default)*, and `Execute`. Evaluated uniformly by `DefaultPolicyEngine` for both Copilot SDK `session.permission_request` RPCs and in-process `app_tools`. All `agents/*/AGENT.md` frontmatter uses `autonomy_tier` as the single source of truth (legacy `permission_mode` remains a read-only fallback in `jarvis-core`).
 - **Standing Rules (`policy/standing_rules.rs`)**: Persistent allow/deny grants scoped by agent, action category, tool name, and resource glob pattern (with optional expiry), manageable live via `/api/rules`.
 - **Interactive Remote Approval Relays (Phase 3B)**:
-  - **Teams & Slack**: `NotificationRouter` mints single-use HMAC-SHA256 tokens (TTL `relay_token_ttl_secs`, default `3600`s) embedded in Teams Adaptive Card / Slack action URLs pointing at `public_callback_base_url`. `GET /api/relay/approvals/:token` renders an explicit confirmation page (immune to link-scanner prefetching) and `POST /api/relay/approvals/:token/confirm` consumes the nonce once and resumes the paused harness/tool gate.
+  - **Teams & Slack**: `NotificationRouter` mints single-use HMAC-SHA256 tokens (TTL `relay_token_ttl_secs`, default `3600`s) embedded in Teams Adaptive Card / Slack action URLs pointing at `public_callback_base_url` and dispatches cards through top-level L6 `relay_transport.rs`. `GET /api/relay/approvals/:token` renders an explicit confirmation page (immune to link-scanner prefetching) and `POST /api/relay/approvals/:token/confirm` consumes the nonce once and resumes the paused harness/tool gate.
   - **Zero-Tunnel Telegram Outbound Long-Polling & Two-Way Bot Control**:
     - `api::relay::spawn_telegram_poller` polls Telegram `getUpdates` (`allowed_updates: ["callback_query", "message"]`) outbound over HTTPS — requiring **zero public URL or inbound tunnel** (while `POST /api/relay/telegram/webhook` remains supported for webhook setups).
     - Strict authorization check (`is_authorized_telegram_chat`) enforces `notifications.telegram_chat_id` on every callback and incoming message.
@@ -103,8 +121,9 @@ Layer 0  Storage, Bus, Secrets, Wiki, Harness & Providers
 ### 3. Unified Workforce & Personal Knowledge Base (`workforce/`, `wiki.rs`)
 
 - **`EffectiveCapabilitySpec` (`workforce/spec.rs`)**: Resolves effective autonomy tier, filesystem/network/execution scopes, allowed MCP servers, app tool allowlists, and memory scopes for persistent specialists and ephemeral swarm workers. Ephemeral workers monotonically narrow privileges and never inherit `jarvis`'s full control-plane write tools.
+- **`WorkforceStatsPort` (`workforce/registry.rs`)**: Narrow L1 trait inverting summary stats (`latest_run_at_by_agent`, `count_active_missions_by_agent`) from Layer 0 `Database` (implemented in Layer 3 `state.rs`), keeping `workforce/` free of concrete SQLite imports.
 - **Starter Archetypes (`workforce/archetypes.rs`)**: Built-in `engineer`, `researcher`, `sentinel`, `analyst`, and `custom` templates exposed via `GET /api/workforce/templates`.
-- **Guided Specialist Lifecycle (`workforce/builder.rs`)**: **Draft → Dry-Run → Activate** (`POST /api/workforce/specialists/draft`, `.../dry-run`, `.../activate`) with anti-sprawl similarity checks against existing specialists before writing new `agents/<id>/AGENT.md` definitions.
+- **Guided Specialist Lifecycle (`workforce/builder.rs`)**: **Draft → Dry-Run → Activate** (`POST /api/workforce/specialists/draft`, `.../dry-run`, `.../activate`) with anti-sprawl similarity checks against existing specialists before writing new `agents/<id>/AGENT.md` definitions (emitting `autonomy_tier` without legacy `permission_mode`).
 - **Layer 3 Playbooks & LLM Wiki (`wiki.rs`)**:
   - `./data/knowledge/raw/` stores ingested raw artifacts; `./data/knowledge/wiki/` stores compiled Markdown pages; `./data/knowledge/wiki/playbooks/<agent-id>.md` stores specialist playbooks (automatically injected into non-`jarvis` specialist prompts, capped at 2,000 chars).
   - `scheduler/librarian.rs` runs a nightly Wiki Librarian sweep (configurable hour via `[memory] librarian_hour_local = 2`).

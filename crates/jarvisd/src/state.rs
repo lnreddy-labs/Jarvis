@@ -3,6 +3,7 @@ use crate::bus::EventBus;
 pub use crate::continuity::ContinuityPort;
 #[cfg(test)]
 use crate::continuity::DefaultContinuityEngine;
+use crate::continuity::{ContinuityEventPublisher, ContinuityLlmPort, ContinuityWikiPort};
 use crate::db::Database;
 use crate::harness::{AgentHarness, HarnessAuthStatus, HarnessCustomToolSpec};
 use crate::mcp_store::McpStore;
@@ -12,7 +13,7 @@ use crate::policy::PolicyEngine;
 use crate::providers::ProviderRegistry;
 use crate::secrets::SecretStore;
 use crate::wiki::KnowledgeBase;
-use crate::workforce::{self, EffectiveCapabilitySpec};
+use crate::workforce::{self, EffectiveCapabilitySpec, WorkforceStatsPort};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -39,10 +40,6 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 pub enum CancelReason {
     UserCanceled(String),
     BudgetExceeded(BudgetBreachInfo),
-    #[allow(dead_code)]
-    ThreadDeleted,
-    #[allow(dead_code)]
-    Shutdown,
 }
 
 impl CancelReason {
@@ -59,8 +56,6 @@ impl CancelReason {
                 "Paused: mission budget exceeded ({:?}: observed {:.2} >= limit {:.2}).",
                 breach.dimension, breach.observed, breach.limit
             ),
-            Self::ThreadDeleted => "Thread was deleted.".to_string(),
-            Self::Shutdown => "Daemon shutting down.".to_string(),
         }
     }
 
@@ -204,7 +199,7 @@ pub enum ConcurrencyLane {
     Background,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConcurrencySnapshot {
     pub active_background: usize,
@@ -246,7 +241,7 @@ impl RunConcurrencyLimiter {
         self.notify.notify_waiters();
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn snapshot(&self) -> ConcurrencySnapshot {
         let st = self.state.lock().expect("concurrency limiter poisoned");
         ConcurrencySnapshot {
@@ -269,7 +264,6 @@ impl RunConcurrencyLimiter {
                             st.active_interactive += 1;
                             return RunPermitGuard {
                                 limiter: Arc::clone(self),
-                                lane,
                                 held_slot: Some(HeldSlot::Interactive),
                             };
                         }
@@ -277,7 +271,6 @@ impl RunConcurrencyLimiter {
                             st.active_background += 1;
                             return RunPermitGuard {
                                 limiter: Arc::clone(self),
-                                lane,
                                 held_slot: Some(HeldSlot::Background),
                             };
                         }
@@ -287,7 +280,6 @@ impl RunConcurrencyLimiter {
                             st.active_background += 1;
                             return RunPermitGuard {
                                 limiter: Arc::clone(self),
-                                lane,
                                 held_slot: Some(HeldSlot::Background),
                             };
                         }
@@ -295,45 +287,6 @@ impl RunConcurrencyLimiter {
                 }
             }
             notified.await;
-        }
-    }
-
-    /// Non-blocking check for unit tests or pre-flight diagnostics.
-    #[allow(dead_code)]
-    pub fn try_acquire(self: &Arc<Self>, lane: ConcurrencyLane) -> Option<RunPermitGuard> {
-        let mut st = self.state.lock().expect("concurrency limiter poisoned");
-        match lane {
-            ConcurrencyLane::Interactive => {
-                if st.active_interactive < st.interactive_reserve {
-                    st.active_interactive += 1;
-                    Some(RunPermitGuard {
-                        limiter: Arc::clone(self),
-                        lane,
-                        held_slot: Some(HeldSlot::Interactive),
-                    })
-                } else if st.active_background < st.max_background {
-                    st.active_background += 1;
-                    Some(RunPermitGuard {
-                        limiter: Arc::clone(self),
-                        lane,
-                        held_slot: Some(HeldSlot::Background),
-                    })
-                } else {
-                    None
-                }
-            }
-            ConcurrencyLane::Background => {
-                if st.active_background < st.max_background {
-                    st.active_background += 1;
-                    Some(RunPermitGuard {
-                        limiter: Arc::clone(self),
-                        lane,
-                        held_slot: Some(HeldSlot::Background),
-                    })
-                } else {
-                    None
-                }
-            }
         }
     }
 
@@ -362,17 +315,10 @@ enum HeldSlot {
 /// and clarification waits (`01-mission-schema.md` §4.2).
 pub struct RunPermitGuard {
     limiter: Arc<RunConcurrencyLimiter>,
-    #[allow(dead_code)]
-    lane: ConcurrencyLane,
     held_slot: Option<HeldSlot>,
 }
 
 impl RunPermitGuard {
-    #[allow(dead_code)]
-    pub fn is_held(&self) -> bool {
-        self.held_slot.is_some()
-    }
-
     /// Temporarily release the compute slot while blocked on a human gate (`WaitingApproval`/`WaitingInput`).
     pub fn park(&mut self) {
         if let Some(slot) = self.held_slot.take() {
@@ -381,12 +327,12 @@ impl RunPermitGuard {
     }
 
     /// Re-acquire a compute slot before resuming harness execution after a human gate resolves.
-    #[allow(dead_code)]
-    pub async fn resume(&mut self) {
+    #[cfg(test)]
+    pub async fn resume(&mut self, lane: ConcurrencyLane) {
         if self.held_slot.is_some() {
             return;
         }
-        let fresh = self.limiter.acquire(self.lane).await;
+        let fresh = self.limiter.acquire(lane).await;
         self.held_slot = fresh.held_slot;
         // Prevent double-release when `fresh` drops
         std::mem::forget(fresh);
@@ -599,7 +545,6 @@ impl AgentRuntime {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn new(
         cfg: JarvisConfig,
         db: Arc<Database>,
@@ -655,9 +600,9 @@ impl AgentRuntime {
         let live_memory = Arc::new(RwLock::new(cfg.memory.clone()));
         let continuity: Arc<dyn ContinuityPort> = Arc::new(DefaultContinuityEngine::new(
             Arc::clone(&db),
-            Arc::clone(&bus),
-            Arc::clone(&kb),
-            Arc::clone(&providers),
+            Arc::clone(&bus) as Arc<dyn ContinuityEventPublisher>,
+            Arc::clone(&kb) as Arc<dyn ContinuityWikiPort>,
+            Arc::clone(&providers) as Arc<dyn ContinuityLlmPort>,
             Arc::clone(&live_memory),
         ));
         Self::new_with_services(
@@ -1001,6 +946,77 @@ impl AgentRuntime {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Layer 3 Port Implementations (L1 Workforce & L2 Continuity -> L0 Services)
+// ---------------------------------------------------------------------------
+
+impl WorkforceStatsPort for Database {
+    fn latest_run_at_by_agent(&self) -> Result<HashMap<String, DateTime<Utc>>> {
+        Database::latest_run_at_by_agent(self)
+    }
+
+    fn count_active_missions_by_agent(&self) -> Result<HashMap<String, usize>> {
+        Database::count_active_missions_by_agent(self)
+    }
+}
+
+impl ContinuityEventPublisher for EventBus {
+    fn publish(&self, event: jarvis_core::BusEvent) -> Result<()> {
+        EventBus::publish(self, event)
+    }
+}
+
+impl ContinuityWikiPort for KnowledgeBase {
+    fn read_page_content(&self, rel_path: &str) -> Result<Option<String>> {
+        match self.read_page(rel_path) {
+            Ok(page) => Ok(Some(page.content)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn write_page(&self, rel_path: &str, content: &str, log_note: Option<&str>) -> Result<()> {
+        self.write_wiki_page(rel_path, content, log_note)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ContinuityLlmPort for ProviderRegistry {
+    fn is_available(&self) -> bool {
+        self.resolve_fast_utility().is_some()
+    }
+
+    async fn complete_utility(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<Option<String>> {
+        let Some((provider, model_override)) = self.resolve_fast_utility() else {
+            return Ok(None);
+        };
+        let messages = vec![
+            crate::providers::ChatMessage {
+                role: "system".to_string(),
+                content: system_prompt.to_string(),
+                images: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            },
+            crate::providers::ChatMessage {
+                role: "user".to_string(),
+                content: user_prompt.to_string(),
+                images: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let resp = provider
+            .complete(model_override.as_deref(), &messages, &[])
+            .await?;
+        Ok(resp.content)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,7 +1059,7 @@ mod tests {
 
         // 4. Live-reconfiguring limit upwards wakes a waiting resume()
         let bg1_resume_task = tokio::spawn(async move {
-            bg1.resume().await;
+            bg1.resume(ConcurrencyLane::Background).await;
             bg1
         });
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1059,6 +1075,8 @@ mod tests {
         let snap = limiter.snapshot();
         assert_eq!(snap.max_background, 3);
         assert_eq!(snap.active_background, 3);
+        assert_eq!(snap.active_interactive, 0);
+        assert_eq!(snap.interactive_reserve, 1);
 
         drop(bg3);
     }

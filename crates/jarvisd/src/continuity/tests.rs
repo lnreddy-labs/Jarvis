@@ -1,7 +1,9 @@
 use crate::bus::EventBus;
 use crate::continuity::collector::{infer_scope_from_context, infer_zone_from_context, sanitize_text};
 use crate::continuity::extractor::parse_llm_extraction_json;
-use crate::continuity::ports::ContinuityPort;
+use crate::continuity::ports::{
+    ContinuityEventPublisher, ContinuityPort, ContinuityWikiPort,
+};
 use crate::continuity::service::DefaultContinuityEngine;
 use crate::continuity::temporal;
 use crate::db::Database;
@@ -42,8 +44,8 @@ impl TestHarness {
 
         let engine = DefaultContinuityEngine::new_for_tests(
             Arc::clone(&db),
-            bus,
-            Arc::clone(&kb),
+            bus as Arc<dyn ContinuityEventPublisher>,
+            Arc::clone(&kb) as Arc<dyn ContinuityWikiPort>,
             config,
         );
 
@@ -940,4 +942,137 @@ fn zone_scope_inference_and_llm_json_parser_work_cleanly() {
     assert_eq!(parsed.resolved_loop_titles, vec!["Finalize HTTP router choice"]);
 
     assert!(parse_llm_extraction_json("not json at all").is_err());
+}
+
+#[tokio::test]
+async fn continuity_engine_operates_with_in_memory_mock_ports() {
+    use crate::continuity::ports::ContinuityLlmPort;
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use jarvis_core::BusEvent;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockEvents {
+        published: Mutex<Vec<String>>,
+    }
+    impl ContinuityEventPublisher for MockEvents {
+        fn publish(&self, event: BusEvent) -> Result<()> {
+            self.published.lock().expect("lock").push(event.topic);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockWiki {
+        pages: Mutex<HashMap<String, String>>,
+    }
+    impl ContinuityWikiPort for MockWiki {
+        fn read_page_content(&self, rel_path: &str) -> Result<Option<String>> {
+            Ok(self.pages.lock().expect("lock").get(rel_path).cloned())
+        }
+        fn write_page(&self, rel_path: &str, content: &str, _log_note: Option<&str>) -> Result<()> {
+            self.pages
+                .lock()
+                .expect("lock")
+                .insert(rel_path.to_string(), content.to_string());
+            Ok(())
+        }
+    }
+
+    struct MockLlm {
+        response: String,
+    }
+    #[async_trait]
+    impl ContinuityLlmPort for MockLlm {
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn complete_utility(
+            &self,
+            _system_prompt: &str,
+            _user_prompt: &str,
+        ) -> Result<Option<String>> {
+            Ok(Some(self.response.clone()))
+        }
+    }
+
+    let suffix = Uuid::new_v4();
+    let db_path = std::env::temp_dir().join(format!("jarvis-cont-mock-{suffix}.db"));
+    let db = Arc::new(Database::open(&db_path).expect("open temp sqlite db"));
+
+    let events = Arc::new(MockEvents::default());
+    let wiki = Arc::new(MockWiki::default());
+    let llm = Arc::new(MockLlm {
+        response: r#"{
+            "memories": [{
+                "category": "semantic",
+                "subtype": "fact",
+                "title": "Mock LLM extracted architecture fact",
+                "content": "Continuity engine uses narrow ports for bus, wiki, and LLM.",
+                "tags": ["architecture", "ports"],
+                "confidence": 0.9,
+                "salience": 0.9
+            }],
+            "entities": [],
+            "resolved_loop_titles": []
+        }"#
+        .to_string(),
+    });
+
+    let mut mem_cfg = MemoryConfig::default();
+    mem_cfg.continuity.llm_extraction_enabled = true;
+    mem_cfg.continuity.wiki_sync_enabled = true;
+    let config = Arc::new(RwLock::new(mem_cfg));
+
+    let engine = DefaultContinuityEngine::new(
+        Arc::clone(&db),
+        Arc::clone(&events) as Arc<dyn ContinuityEventPublisher>,
+        Arc::clone(&wiki) as Arc<dyn ContinuityWikiPort>,
+        llm as Arc<dyn ContinuityLlmPort>,
+        config,
+    );
+
+    let outcome = engine
+        .ingest_signal(ContinuitySignal {
+            event_id: "evt-mock-port-1".to_string(),
+            source_kind: "turn".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-mock".to_string()),
+            run_id: Some("r-mock".to_string()),
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:jarvis".to_string(),
+            title: None,
+            text: "Architecture discussion about narrow dependency inversion ports in jarvisd."
+                .to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("ingest with mock llm");
+    assert!(outcome.used_llm);
+    assert_eq!(outcome.memories_created, 1);
+
+    let report = engine
+        .run_maintenance_tick(true)
+        .await
+        .expect("maintenance with mock wiki");
+    assert!(report.wiki_pages_synced >= 1);
+
+    let published_topics = events.published.lock().expect("lock").clone();
+    assert!(published_topics.contains(&"continuity.signal.ingested".to_string()));
+    assert!(published_topics.contains(&"continuity.memory.updated".to_string()));
+    assert!(published_topics.contains(&"continuity.snapshot.refreshed".to_string()));
+
+    let written_pages = wiki.pages.lock().expect("lock");
+    assert!(written_pages.contains_key("wiki/syntheses/continuity-brief.md"));
+
+    drop(written_pages);
+    drop(engine);
+    drop(db);
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = fs::remove_file(format!("{}-shm", db_path.display()));
 }

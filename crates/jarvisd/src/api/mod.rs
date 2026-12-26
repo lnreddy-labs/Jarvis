@@ -7,7 +7,6 @@ mod inbox;
 mod memory;
 mod missions;
 pub mod relay;
-pub mod relay_transport;
 mod settings;
 mod threads;
 mod workforce;

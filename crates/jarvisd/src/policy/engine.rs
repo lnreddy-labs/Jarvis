@@ -160,7 +160,6 @@ impl PolicyEngine for DefaultPolicyEngine {
                 outside_workspace,
                 advisory_approved,
                 advisory_rationale,
-                ..
             } => (
                 *outside_workspace,
                 *advisory_approved,
@@ -464,13 +463,6 @@ impl PolicyEngine for DefaultPolicyEngine {
             expires_at: None,
         })?;
         Ok(Some(rule))
-    }
-
-    async fn list_standing_rules(
-        &self,
-        agent_id: Option<&str>,
-    ) -> Result<Vec<StandingRuleRecord>> {
-        self.db.list_standing_rules(agent_id, false)
     }
 }
 

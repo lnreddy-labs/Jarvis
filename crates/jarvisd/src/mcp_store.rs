@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -166,11 +166,6 @@ impl McpStore {
             }
         }
         refs
-    }
-
-    #[allow(dead_code)]
-    pub fn config_path(&self) -> &Path {
-        &self.config_path
     }
 
     pub fn config_path_display(&self) -> String {
@@ -681,14 +676,9 @@ pub fn resolve_map_with_secrets(
 }
 
 /// Resolve `${secret:NAME}` and `${env:NAME}` placeholders using process environment variables.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn resolve_env_template(raw: &str) -> String {
     resolve_template_with_secrets(raw, None)
-}
-
-#[allow(dead_code)]
-pub fn resolve_env_map(map: &HashMap<String, String>) -> HashMap<String, String> {
-    resolve_map_with_secrets(map, None)
 }
 
 fn collect_missing_refs(raw: &str, secrets: Option<&SecretStore>, missing: &mut Vec<String>) {

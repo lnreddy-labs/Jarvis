@@ -3,7 +3,7 @@ use rusqlite::{params, OptionalExtension, Row};
 use super::usage::{attach_run_usage, attach_subagent_usage};
 
 impl Database {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn create_run(
         &self,
         agent_id: &str,
@@ -459,7 +459,7 @@ impl Database {
 
     /// Startup crash recovery: mark orphaned `running` runs and subagents as failed/interrupted
     /// so single-flight scheduler locks and UI badges do not get stuck after a daemon restart.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn recover_orphaned_runs(&self) -> Result<usize> {
         let now = Utc::now().to_rfc3339();
         let reason = "Daemon restarted while run was in progress";

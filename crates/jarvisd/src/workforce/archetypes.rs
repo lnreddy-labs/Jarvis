@@ -1,4 +1,4 @@
-pub use jarvis_core::{builtin_archetype, builtin_archetypes, ArchetypeId};
+pub use jarvis_core::{builtin_archetypes, ArchetypeId};
 use std::collections::BTreeSet;
 
 /// Baseline user-interaction, continuity recall, and browser observation tools

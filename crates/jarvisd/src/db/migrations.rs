@@ -1,10 +1,86 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-pub(super) fn apply_additive_migrations(conn: &Connection) -> Result<()> {
+const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
+
+struct Migration {
+    version: i64,
+    name: &'static str,
+    apply: fn(&Connection) -> Result<()>,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "001_initial_schema",
+        apply: apply_initial_schema,
+    },
+    Migration {
+        version: 2,
+        name: "002_additive_baseline",
+        apply: apply_additive_migrations,
+    },
+];
+
+pub(super) fn run_migrations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
+    )
+    .context("failed to initialize schema_migrations table")?;
+
+    for migration in MIGRATIONS {
+        let already_applied: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                params![migration.version],
+                |row| row.get(0),
+            )
+            .optional()
+            .with_context(|| {
+                format!(
+                    "failed to query schema_migrations for v{} ({})",
+                    migration.version, migration.name
+                )
+            })?;
+        if already_applied.is_some() {
+            continue;
+        }
+
+        (migration.apply)(conn).with_context(|| {
+            format!(
+                "failed to apply schema migration v{} ({})",
+                migration.version, migration.name
+            )
+        })?;
+
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![migration.version, migration.name, Utc::now().to_rfc3339()],
+        )
+        .with_context(|| {
+            format!(
+                "failed to record schema migration v{} ({})",
+                migration.version, migration.name
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+fn apply_initial_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(MIGRATION_001)
+        .context("failed to apply 001_initial.sql migration")
+}
+
+fn apply_additive_migrations(conn: &Connection) -> Result<()> {
     // --- Existing v1 additive columns ---
     let thread_columns: &[(&str, &str)] = &[
         (
@@ -908,7 +984,7 @@ pub(super) fn backfill_legacy_swarms_to_missions(conn: &Connection) -> Result<us
     Ok(migrated)
 }
 
-pub(super) fn ensure_column(
+fn ensure_column(
     conn: &Connection,
     table: &str,
     col_name: &str,

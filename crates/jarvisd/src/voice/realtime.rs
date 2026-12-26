@@ -724,8 +724,6 @@ fn build_voice_bridge_policy_spec(
     );
     let eval_ctx = PolicyEvalContext {
         thread_id: "voice-realtime-bridge".to_string(),
-        run_id: "voice-realtime-bridge".to_string(),
-        mission_id: None,
         default_mission_budget: guardrails.default_mission_budget,
         budgets_enabled: guardrails.budgets_enabled,
     };

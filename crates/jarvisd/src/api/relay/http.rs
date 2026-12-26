@@ -2,8 +2,8 @@ use super::pages::{
     html_response, render_confirmation_page, render_status_page, verify_error_status, wants_json,
 };
 use super::truncate_inline;
-use crate::api::relay_transport;
 use crate::policy::relay;
+use crate::relay_transport;
 use crate::state::AgentRuntime;
 use crate::teams_webhook;
 use axum::extract::{Path, State};

@@ -1,7 +1,7 @@
 use super::commands::process_telegram_poller_message;
 use super::truncate_inline;
-use crate::api::relay_transport::{self, TelegramBotCommand};
 use crate::policy::relay::{self, RelayAction};
+use crate::relay_transport::{self, TelegramBotCommand};
 use crate::state::AgentRuntime;
 use chrono::Utc;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 /// Processes a single Telegram `callback_query` received via outbound long-polling,
 /// enforcing configured `telegram_chat_id` authorization + HMAC single-use verification.
-pub(crate) async fn process_telegram_poller_callback(
+pub(super) async fn process_telegram_poller_callback(
     rt: &Arc<AgentRuntime>,
     client: &reqwest::Client,
     bot_token: &str,
@@ -119,7 +119,7 @@ pub(crate) async fn process_telegram_poller_callback(
 
 /// Processes a single Telegram 1-tap clarification choice `callback_query` (`cl:<short_id>:<idx>`)
 /// received via outbound long-polling, enforcing configured `telegram_chat_id` authorization.
-pub(crate) async fn process_telegram_clarification_callback(
+pub(super) async fn process_telegram_clarification_callback(
     rt: &Arc<AgentRuntime>,
     client: &reqwest::Client,
     bot_token: &str,
@@ -350,7 +350,7 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
                                 let client_bg = client.clone();
                                 let token_bg = token.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = process_telegram_poller_message(
+                                    match process_telegram_poller_message(
                                         &rt_bg,
                                         &client_bg,
                                         &token_bg,
@@ -359,18 +359,22 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
                                     )
                                     .await
                                     {
-                                        warn!(error = %err, "Telegram background chat turn failed");
+                                        Ok(outcome) => outcome.log_debug(),
+                                        Err(err) => {
+                                            warn!(error = %err, "Telegram background chat turn failed");
+                                        }
                                     }
                                 });
-                            } else {
-                                let _ = process_telegram_poller_message(
-                                    &rt,
-                                    &client,
-                                    &token,
-                                    &chat_id,
-                                    &msg,
-                                )
-                                .await;
+                            } else if let Ok(outcome) = process_telegram_poller_message(
+                                &rt,
+                                &client,
+                                &token,
+                                &chat_id,
+                                &msg,
+                            )
+                            .await
+                            {
+                                outcome.log_debug();
                             }
                         }
                     }

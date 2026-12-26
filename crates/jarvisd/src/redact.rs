@@ -1,47 +1,123 @@
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-use std::sync::{OnceLock, RwLock};
+#[cfg(not(test))]
+use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 pub const REDACTED: &str = "[REDACTED]";
 
-static RUNTIME_SECRETS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+/// Scoped exact-value + pattern secret redactor.
+///
+/// Holds an isolated, longest-first list of runtime secret values behind `Arc<RwLock<Vec<String>>>`.
+/// Module-level [`redact_str`] / [`redact_json`] / [`set_runtime_secrets`] delegate to a shared
+/// process-wide `SecretRedactor` in production and to a `thread_local!` `SecretRedactor` under
+/// `#[cfg(test)]` so parallel Rust unit tests never bleed runtime secrets across threads.
+#[derive(Debug, Default, Clone)]
+pub struct SecretRedactor {
+    secrets: Arc<RwLock<Vec<String>>>,
+}
 
-/// Updates the global runtime exact-value secret registry used by `redact_str` and `redact_json`.
-/// Strings shorter than 6 characters or equal to `[REDACTED]` are ignored to avoid false positives.
-/// Values are deduplicated and sorted longest-first so longer tokens/URLs match before substrings.
-pub fn set_runtime_secrets(secrets: Vec<String>) {
-    let mut seen = HashSet::new();
-    let mut cleaned: Vec<String> = secrets
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.chars().count() >= 6 && s != REDACTED)
-        .filter(|s| seen.insert(s.clone()))
-        .collect();
-    cleaned.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+impl SecretRedactor {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-    let lock = RUNTIME_SECRETS.get_or_init(|| RwLock::new(Vec::new()));
-    if let Ok(mut guard) = lock.write() {
-        *guard = cleaned;
+    /// Replaces the exact-value secret list used by this redactor.
+    /// Strings shorter than 6 characters or equal to `[REDACTED]` are ignored to avoid false positives.
+    /// Values are deduplicated and sorted longest-first so longer tokens/URLs match before substrings.
+    pub fn set_secrets(&self, secrets: Vec<String>) {
+        let mut seen = HashSet::new();
+        let mut cleaned: Vec<String> = secrets
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.chars().count() >= 6 && s != REDACTED)
+            .filter(|s| seen.insert(s.clone()))
+            .collect();
+        cleaned.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        if let Ok(mut guard) = self.secrets.write() {
+            *guard = cleaned;
+        }
+    }
+
+    fn redact_registered_secrets(&self, input: &str) -> String {
+        let Ok(guard) = self.secrets.read() else {
+            return input.to_string();
+        };
+        if guard.is_empty() {
+            return input.to_string();
+        }
+        let mut out = input.to_string();
+        for secret in guard.iter() {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), REDACTED);
+            }
+        }
+        out
+    }
+
+    /// Recursively redacts sensitive keys, registered exact secrets, and inline secret patterns across a JSON value.
+    pub fn redact_json(&self, value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut out = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if is_sensitive_key(k) {
+                        out.insert(k.clone(), Value::String(REDACTED.to_string()));
+                    } else {
+                        out.insert(k.clone(), self.redact_json(v));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| self.redact_json(v)).collect())
+            }
+            Value::String(s) => Value::String(self.redact_str(s)),
+            other => other.clone(),
+        }
+    }
+
+    /// Redacts exact registered secrets as well as inline secret patterns
+    /// (Bearer tokens, well-known API key prefixes, and inline sensitive `key=value` / `"key": "value"` pairs).
+    pub fn redact_str(&self, input: &str) -> String {
+        if input.is_empty() {
+            return String::new();
+        }
+        let step0 = self.redact_registered_secrets(input);
+        let step1 = redact_bearer_tokens(&step0);
+        let step2 = redact_prefixed_tokens(&step1);
+        redact_inline_kv_pairs(&step2)
     }
 }
 
-fn redact_runtime_secrets(input: &str) -> String {
-    let Some(lock) = RUNTIME_SECRETS.get() else {
-        return input.to_string();
-    };
-    let Ok(guard) = lock.read() else {
-        return input.to_string();
-    };
-    if guard.is_empty() {
-        return input.to_string();
+#[cfg(not(test))]
+static RUNTIME_SECRETS: OnceLock<SecretRedactor> = OnceLock::new();
+
+#[cfg(not(test))]
+fn default_redactor() -> &'static SecretRedactor {
+    RUNTIME_SECRETS.get_or_init(SecretRedactor::new)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RUNTIME_SECRETS: SecretRedactor = SecretRedactor::new();
+}
+
+/// Updates the runtime exact-value secret registry used by `redact_str` and `redact_json`.
+/// Strings shorter than 6 characters or equal to `[REDACTED]` are ignored to avoid false positives.
+/// Values are deduplicated and sorted longest-first so longer tokens/URLs match before substrings.
+///
+/// Under `#[cfg(test)]`, updates are isolated to the calling thread so parallel tests never interfere.
+pub fn set_runtime_secrets(secrets: Vec<String>) {
+    #[cfg(not(test))]
+    {
+        default_redactor().set_secrets(secrets);
     }
-    let mut out = input.to_string();
-    for secret in guard.iter() {
-        if out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), REDACTED);
-        }
+    #[cfg(test)]
+    {
+        TEST_RUNTIME_SECRETS.with(|r| r.set_secrets(secrets));
     }
-    out
 }
 
 const SENSITIVE_KEY_TERMS: &[&str] = &[
@@ -96,42 +172,51 @@ const KNOWN_TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("sk-", 6),
 ];
 
+/// Non-secret LLM token-count telemetry keys that contain the substring `"token"`
+/// (e.g. `max_tokens`, `total_tokens`, `input_tokens`, `token_count`) and must not
+/// be overwritten with `"[REDACTED]"` in structured JSON telemetry payloads.
+fn is_llm_token_metric_key(lower: &str) -> bool {
+    lower == "tokens"
+        || lower.ends_with("_tokens")
+        || lower.ends_with("-tokens")
+        || matches!(
+            lower,
+            "token_count" | "token_limit" | "token_budget" | "tokens_used" | "tokens_remaining"
+        )
+}
+
 /// Returns `true` if a JSON object key name contains any sensitive credential term.
 pub fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    if is_llm_token_metric_key(&lower) {
+        return false;
+    }
     SENSITIVE_KEY_TERMS.iter().any(|term| lower.contains(term))
 }
 
 /// Recursively redacts sensitive keys and inline secret patterns across a JSON value.
 pub fn redact_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                if is_sensitive_key(k) {
-                    out.insert(k.clone(), Value::String(REDACTED.to_string()));
-                } else {
-                    out.insert(k.clone(), redact_json(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
-        Value::String(s) => Value::String(redact_str(s)),
-        other => other.clone(),
+    #[cfg(not(test))]
+    {
+        default_redactor().redact_json(value)
+    }
+    #[cfg(test)]
+    {
+        TEST_RUNTIME_SECRETS.with(|r| r.redact_json(value))
     }
 }
 
 /// Redacts exact registered runtime secrets as well as inline secret patterns
 /// (Bearer tokens, well-known API key prefixes, and inline sensitive `key=value` / `"key": "value"` pairs).
 pub fn redact_str(input: &str) -> String {
-    if input.is_empty() {
-        return String::new();
+    #[cfg(not(test))]
+    {
+        default_redactor().redact_str(input)
     }
-    let step0 = redact_runtime_secrets(input);
-    let step1 = redact_bearer_tokens(&step0);
-    let step2 = redact_prefixed_tokens(&step1);
-    redact_inline_kv_pairs(&step2)
+    #[cfg(test)]
+    {
+        TEST_RUNTIME_SECRETS.with(|r| r.redact_str(input))
+    }
 }
 
 fn is_token_char(b: u8) -> bool {
@@ -584,7 +669,98 @@ mod tests {
         assert_eq!(rval["message"], "Webhook failed at [REDACTED]");
         assert_eq!(rval["safe"], "short");
 
-        // Clean up global state so parallel tests are unaffected
+        // Clean up thread-local state
         set_runtime_secrets(Vec::new());
+    }
+
+    #[test]
+    fn scoped_secret_redactor_and_thread_local_test_isolation() {
+        let r1 = SecretRedactor::new();
+        let r2 = SecretRedactor::new();
+        r1.set_secrets(vec!["alpha-scoped-secret-111".to_string()]);
+        r2.set_secrets(vec!["beta-scoped-secret-222".to_string()]);
+
+        let sample = "vals: alpha-scoped-secret-111 and beta-scoped-secret-222";
+        assert_eq!(
+            r1.redact_str(sample),
+            "vals: [REDACTED] and beta-scoped-secret-222"
+        );
+        assert_eq!(
+            r2.redact_str(sample),
+            "vals: alpha-scoped-secret-111 and [REDACTED]"
+        );
+
+        let j = json!({ "note": sample });
+        assert_eq!(
+            r1.redact_json(&j)["note"],
+            "vals: [REDACTED] and beta-scoped-secret-222"
+        );
+        assert_eq!(
+            r2.redact_json(&j)["note"],
+            "vals: alpha-scoped-secret-111 and [REDACTED]"
+        );
+
+        // Thread-local isolation for set_runtime_secrets under #[cfg(test)]
+        set_runtime_secrets(vec!["main-thread-only-secret-999".to_string()]);
+        assert_eq!(
+            redact_str("saw main-thread-only-secret-999"),
+            "saw [REDACTED]"
+        );
+
+        let handle = std::thread::spawn(|| {
+            // Must NOT see the parent thread's runtime secret
+            assert_eq!(
+                redact_str("saw main-thread-only-secret-999"),
+                "saw main-thread-only-secret-999"
+            );
+            set_runtime_secrets(vec!["child-thread-only-secret-888".to_string()]);
+            assert_eq!(
+                redact_str("saw child-thread-only-secret-888"),
+                "saw [REDACTED]"
+            );
+        });
+        handle.join().expect("child thread joined");
+
+        // Parent thread still has its own secret and does NOT see child's secret
+        assert_eq!(
+            redact_str("saw main-thread-only-secret-999 and child-thread-only-secret-888"),
+            "saw [REDACTED] and child-thread-only-secret-888"
+        );
+        set_runtime_secrets(Vec::new());
+    }
+
+    #[test]
+    fn preserves_llm_token_telemetry_fields_in_json_while_redacting_auth_tokens() {
+        let payload = json!({
+            "budget": {
+                "max_tokens": 500_000,
+                "max_tool_calls": 60,
+                "token_limit": 128_000
+            },
+            "usage": {
+                "total_tokens": 2_500,
+                "input_tokens": 2_100,
+                "output_tokens": 400,
+                "cache_read_tokens": 120,
+                "reasoning_tokens": 42,
+                "token_count": 2_500
+            },
+            "auth_token": "tok_secret_123",
+            "api_token": "tok_secret_456",
+            "token": "tok_secret_789"
+        });
+
+        let scrubbed = redact_json(&payload);
+        assert_eq!(scrubbed["budget"]["max_tokens"], 500_000);
+        assert_eq!(scrubbed["budget"]["token_limit"], 128_000);
+        assert_eq!(scrubbed["usage"]["total_tokens"], 2_500);
+        assert_eq!(scrubbed["usage"]["input_tokens"], 2_100);
+        assert_eq!(scrubbed["usage"]["output_tokens"], 400);
+        assert_eq!(scrubbed["usage"]["cache_read_tokens"], 120);
+        assert_eq!(scrubbed["usage"]["reasoning_tokens"], 42);
+        assert_eq!(scrubbed["usage"]["token_count"], 2_500);
+        assert_eq!(scrubbed["auth_token"], "[REDACTED]");
+        assert_eq!(scrubbed["api_token"], "[REDACTED]");
+        assert_eq!(scrubbed["token"], "[REDACTED]");
     }
 }

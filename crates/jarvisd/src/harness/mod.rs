@@ -195,8 +195,6 @@ pub enum HarnessEvent {
     },
     ToolInvoke {
         invocation_id: String,
-        #[allow(dead_code)]
-        tool_call_id: String,
         tool_name: String,
         arguments: Value,
     },

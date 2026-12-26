@@ -293,10 +293,7 @@ pub fn draft_specialist(
             provider: existing_def.and_then(|a| a.meta.provider.clone()),
             model: req.model.clone(),
             working_directory: req.working_directory.clone(),
-            permission_mode: Some(match autonomy_tier {
-                jarvis_core::AutonomyTier::Execute => "allow-all".to_string(),
-                _ => "manual".to_string(),
-            }),
+            permission_mode: None,
             agent_mode: Some("autopilot".to_string()),
             fresh_thread_per_run: Some(true),
             max_steps: 10,
@@ -378,11 +375,9 @@ pub fn activate_specialist(
     def.meta.enabled = req.enable_triggers;
     if let Some(tier) = req.autonomy_tier_override {
         def.meta.autonomy_tier = Some(tier);
-        def.meta.permission_mode = Some(match tier {
-            jarvis_core::AutonomyTier::Execute => "allow-all".to_string(),
-            _ => "manual".to_string(),
-        });
     }
+    // Single source of truth: rely strictly on `autonomy_tier` (legacy `permission_mode` is read-only fallback).
+    def.meta.permission_mode = None;
     let markdown = def.to_markdown_string()?;
     fs::write(&path, markdown)?;
     Ok(def)

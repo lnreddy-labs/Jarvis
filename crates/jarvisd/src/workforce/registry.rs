@@ -1,4 +1,3 @@
-use crate::db::Database;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use jarvis_core::agent::load_agents_from_dir;
@@ -8,7 +7,25 @@ use jarvis_core::{
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+
+/// Narrow Layer 1 port for runtime agent summary statistics.
+/// Implemented for Layer 0 `Database` in Layer 3 (`state.rs`) so `workforce/` stays
+/// decoupled from SQLite and directly unit-testable with in-memory mocks.
+pub trait WorkforceStatsPort: Send + Sync {
+    fn latest_run_at_by_agent(&self) -> Result<HashMap<String, DateTime<Utc>>>;
+    fn count_active_missions_by_agent(&self) -> Result<HashMap<String, usize>>;
+}
+
+impl<T: WorkforceStatsPort + ?Sized> WorkforceStatsPort for Arc<T> {
+    fn latest_run_at_by_agent(&self) -> Result<HashMap<String, DateTime<Utc>>> {
+        (**self).latest_run_at_by_agent()
+    }
+
+    fn count_active_missions_by_agent(&self) -> Result<HashMap<String, usize>> {
+        (**self).count_active_missions_by_agent()
+    }
+}
 
 pub fn reload_agents_map(
     agents_dir: &Path,
@@ -28,10 +45,10 @@ pub fn reload_agents_map(
 pub fn list_agent_summaries(
     agents_lock: &RwLock<HashMap<String, AgentDefinition>>,
     default_provider: &str,
-    db: &Database,
+    stats: &(impl WorkforceStatsPort + ?Sized),
 ) -> Vec<AgentSummary> {
-    let latest_runs = db.latest_run_at_by_agent().unwrap_or_default();
-    let active_missions = db.count_active_missions_by_agent().unwrap_or_default();
+    let latest_runs = stats.latest_run_at_by_agent().unwrap_or_default();
+    let active_missions = stats.count_active_missions_by_agent().unwrap_or_default();
 
     let guard = agents_lock.read().expect("agents rwlock poisoned");
     let mut out: Vec<AgentSummary> = guard

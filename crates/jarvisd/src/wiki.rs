@@ -213,11 +213,6 @@ impl KnowledgeBase {
         Ok(kb)
     }
 
-    #[allow(dead_code)]
-    pub fn root_dir(&self) -> &Path {
-        &self.root_dir
-    }
-
     pub fn root_dir_display(&self) -> String {
         let canon = fs::canonicalize(&self.root_dir).unwrap_or_else(|_| self.root_dir.clone());
         let s = canon.to_string_lossy().to_string();
@@ -894,7 +889,7 @@ impl KnowledgeBase {
     }
 
     /// Create or update a specialist's Layer-3 playbook at `wiki/playbooks/<agent_id>.md`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn upsert_playbook(
         &self,
         agent_id: &str,
@@ -922,7 +917,7 @@ impl KnowledgeBase {
     }
 
     /// List all Layer-3 specialist playbooks under `wiki/playbooks/`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn list_playbooks(&self) -> Result<Vec<WikiPageSummary>> {
         let overview = self.overview()?;
         Ok(overview

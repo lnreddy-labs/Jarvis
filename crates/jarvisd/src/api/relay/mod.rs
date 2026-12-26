@@ -19,17 +19,8 @@ mod tests;
 pub(super) use http::{
     confirm_approval_relay, get_approval_confirmation_page, telegram_webhook, test_relay,
 };
-#[allow(unused_imports)]
-pub(super) use http::{TelegramCallbackQuery, TelegramUpdate};
 
 pub use telegram_poller::spawn_telegram_poller;
-#[allow(unused_imports)]
-pub(crate) use telegram_poller::{
-    process_telegram_clarification_callback, process_telegram_poller_callback,
-};
-
-#[allow(unused_imports)]
-pub(crate) use commands::{process_telegram_poller_message, TelegramMessageOutcome};
 
 fn short_id(id: &str) -> &str {
     let end = id

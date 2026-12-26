@@ -1,4 +1,3 @@
-use crate::bus::EventBus;
 use crate::continuity::collector::{
     normalize_signal, sanitize_memory_patch, sanitize_memory_upsert,
 };
@@ -7,13 +6,13 @@ use crate::continuity::consolidator::{
 };
 use crate::continuity::extractor::extract_with_optional_llm;
 use crate::continuity::injector;
-use crate::continuity::ports::ContinuityPort;
+use crate::continuity::ports::{
+    ContinuityEventPublisher, ContinuityLlmPort, ContinuityPort, ContinuityWikiPort,
+};
 use crate::continuity::resolver;
 use crate::continuity::summarizer;
 use crate::continuity::temporal::build_temporal_cue;
 use crate::db::Database;
-use crate::providers::ProviderRegistry;
-use crate::wiki::KnowledgeBase;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -31,9 +30,9 @@ use std::time::Instant;
 
 pub struct DefaultContinuityEngine {
     db: Arc<Database>,
-    bus: Arc<EventBus>,
-    kb: Arc<KnowledgeBase>,
-    providers: Option<Arc<ProviderRegistry>>,
+    events: Arc<dyn ContinuityEventPublisher>,
+    wiki: Arc<dyn ContinuityWikiPort>,
+    llm: Option<Arc<dyn ContinuityLlmPort>>,
     config: Arc<RwLock<MemoryConfig>>,
     last_maintenance_at: RwLock<Option<DateTime<Utc>>>,
 }
@@ -41,16 +40,16 @@ pub struct DefaultContinuityEngine {
 impl DefaultContinuityEngine {
     pub fn new(
         db: Arc<Database>,
-        bus: Arc<EventBus>,
-        kb: Arc<KnowledgeBase>,
-        providers: Arc<ProviderRegistry>,
+        events: Arc<dyn ContinuityEventPublisher>,
+        wiki: Arc<dyn ContinuityWikiPort>,
+        llm: Arc<dyn ContinuityLlmPort>,
         config: Arc<RwLock<MemoryConfig>>,
     ) -> Self {
         Self {
             db,
-            bus,
-            kb,
-            providers: Some(providers),
+            events,
+            wiki,
+            llm: Some(llm),
             config,
             last_maintenance_at: RwLock::new(None),
         }
@@ -59,15 +58,15 @@ impl DefaultContinuityEngine {
     #[cfg(test)]
     pub(crate) fn new_for_tests(
         db: Arc<Database>,
-        bus: Arc<EventBus>,
-        kb: Arc<KnowledgeBase>,
+        events: Arc<dyn ContinuityEventPublisher>,
+        wiki: Arc<dyn ContinuityWikiPort>,
         config: Arc<RwLock<MemoryConfig>>,
     ) -> Self {
         Self {
             db,
-            bus,
-            kb,
-            providers: None,
+            events,
+            wiki,
+            llm: None,
             config,
             last_maintenance_at: RwLock::new(None),
         }
@@ -111,7 +110,7 @@ impl DefaultContinuityEngine {
             payload,
         )
         .with_mission_id(mission_id);
-        let _ = self.bus.publish(event);
+        let _ = self.events.publish(event);
     }
 }
 
@@ -223,7 +222,7 @@ impl ContinuityPort for DefaultContinuityEngine {
 
         let batch = extract_with_optional_llm(
             &self.db,
-            self.providers.as_deref(),
+            self.llm.as_deref(),
             &normalized,
             &cfg,
         )
@@ -673,15 +672,17 @@ impl ContinuityPort for DefaultContinuityEngine {
                 .apply_continuity_decay_batch(0.96, cfg.open_loop_stale_days, 0.15)?;
 
         let snapshots_refreshed =
-            summarizer::refresh_snapshots(&self.db, self.providers.as_deref(), &cfg).await?;
+            summarizer::refresh_snapshots(&self.db, self.llm.as_deref(), &cfg).await?;
 
         let wiki_pages_synced = if sync_wiki && cfg.wiki_sync_enabled {
             let db = Arc::clone(&self.db);
-            let kb = Arc::clone(&self.kb);
+            let wiki = Arc::clone(&self.wiki);
             let cfg_clone = cfg.clone();
-            tokio::task::spawn_blocking(move || summarizer::sync_to_wiki(&db, &kb, &cfg_clone))
-                .await
-                .map_err(|err| anyhow::anyhow!("continuity wiki sync task failed: {err}"))??
+            tokio::task::spawn_blocking(move || {
+                summarizer::sync_to_wiki(&db, wiki.as_ref(), &cfg_clone)
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("continuity wiki sync task failed: {err}"))??
         } else {
             0
         };

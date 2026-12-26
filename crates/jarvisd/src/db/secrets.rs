@@ -26,7 +26,7 @@ impl Database {
                 params![name, scope, description, nonce, ciphertext, masked_hint, now, now],
             )?;
             let row = conn.query_row(
-                "SELECT name, scope, description, nonce, ciphertext, masked_hint, created_at, updated_at
+                "SELECT name, scope, description, nonce, ciphertext, masked_hint, updated_at
                  FROM secrets WHERE name = ?1",
                 params![name],
                 |r| {
@@ -37,8 +37,7 @@ impl Database {
                         nonce: r.get(3)?,
                         ciphertext: r.get(4)?,
                         masked_hint: r.get(5)?,
-                        created_at: r.get(6)?,
-                        updated_at: r.get(7)?,
+                        updated_at: r.get(6)?,
                     })
                 },
             )?;
@@ -49,7 +48,7 @@ impl Database {
     pub fn get_secret_row(&self, name: &str) -> Result<Option<EncryptedSecretRow>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT name, scope, description, nonce, ciphertext, masked_hint, created_at, updated_at
+                "SELECT name, scope, description, nonce, ciphertext, masked_hint, updated_at
                  FROM secrets WHERE name = ?1",
             )?;
             let row = stmt
@@ -61,8 +60,7 @@ impl Database {
                         nonce: r.get(3)?,
                         ciphertext: r.get(4)?,
                         masked_hint: r.get(5)?,
-                        created_at: r.get(6)?,
-                        updated_at: r.get(7)?,
+                        updated_at: r.get(6)?,
                     })
                 })
                 .optional()?;
@@ -73,7 +71,7 @@ impl Database {
     pub fn list_secret_rows(&self) -> Result<Vec<EncryptedSecretRow>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT name, scope, description, nonce, ciphertext, masked_hint, created_at, updated_at
+                "SELECT name, scope, description, nonce, ciphertext, masked_hint, updated_at
                  FROM secrets ORDER BY name ASC",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -84,8 +82,7 @@ impl Database {
                     nonce: r.get(3)?,
                     ciphertext: r.get(4)?,
                     masked_hint: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    updated_at: r.get(6)?,
                 })
             })?;
             let mut out = Vec::new();

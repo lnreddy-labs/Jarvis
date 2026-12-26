@@ -63,7 +63,8 @@ export const MissionStatusBadge: React.FC<{ status: MissionStatus | string }> = 
 };
 
 function formatElapsedSecs(ms: number): string {
-  const secs = Math.max(0, Math.round(ms / 1000));
+  const safeMs = typeof ms === "number" && Number.isFinite(ms) ? ms : 0;
+  const secs = Math.max(0, Math.round(safeMs / 1000));
   if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
@@ -73,6 +74,7 @@ function formatElapsedSecs(ms: number): string {
 }
 
 function formatLimitSecs(secs: number): string {
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs <= 0) return "0s";
   if (secs < 60) return `${secs}s`;
   const mins = Math.round(secs / 60);
   if (mins < 60) return `${mins}m`;
@@ -106,8 +108,9 @@ function buildGauges(
     limitText: string,
     breachDim: string
   ) => {
-    if (!limit || limit <= 0) return;
-    const rawPct = Math.round((used / limit) * 100);
+    if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) return;
+    const safeUsed = typeof used === "number" && Number.isFinite(used) ? Math.max(0, used) : 0;
+    const rawPct = Math.round((safeUsed / limit) * 100);
     const pct = Math.max(0, Math.min(100, rawPct));
     const breached = breach?.dimension === breachDim || rawPct >= 100;
     const tone: "ok" | "warn" | "err" = breached ? "err" : rawPct >= warnPct ? "warn" : "ok";

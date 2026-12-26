@@ -11,16 +11,20 @@ mod workforce;
 mod tests;
 
 use crate::harness::HarnessCustomToolSpec;
+#[cfg(test)]
 use crate::policy::PolicyEvalContext;
 use crate::state::{AgentRuntime, AppToolCallContext, ToolExecutor};
+#[cfg(test)]
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Result};
+#[cfg(test)]
 use jarvis_core::{
-    AgentDefinition, AgentFrontmatter, AgentPermissions, AutonomyTier, BusEvent, EventKind,
-    MissionBudget, RunStatus, TriggerSpec,
+    AgentDefinition, AgentFrontmatter, AgentPermissions, AutonomyTier, MissionBudget, TriggerSpec,
 };
+use jarvis_core::{BusEvent, EventKind, RunStatus};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -71,7 +75,7 @@ impl ToolExecutor for AppToolRegistry {
 /// before execution by delegating cleanly to `rt.policy.evaluate_control_plane_gate`.
 /// Enforced directly inside `jarvisd` across all thread permission modes (`manual`, `assisted`,
 /// and `allow-all`) with zero duplicated gate logic.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn app_tool_approval_reason(
     rt: &AgentRuntime,
     ctx: &AppToolCallContext,
@@ -141,11 +145,6 @@ pub fn app_tool_approval_reason(
 
     let eval_ctx = PolicyEvalContext {
         thread_id: ctx.thread_id.clone(),
-        run_id: ctx.run_id.clone(),
-        mission_id: ctx
-            .mission_id
-            .clone()
-            .or_else(|| thread.and_then(|t| t.mission_id)),
         default_mission_budget: guardrails.default_mission_budget.clone(),
         budgets_enabled: guardrails.budgets_enabled,
     };

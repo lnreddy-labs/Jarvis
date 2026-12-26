@@ -9,7 +9,7 @@ pub fn is_main_stream_thread_id(thread_id: &str) -> bool {
 }
 
 impl Database {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn create_thread(&self, agent_id: &str, title: &str) -> Result<ThreadRecord> {
         let cwd = std::env::current_dir()
             .ok()
@@ -107,7 +107,7 @@ impl Database {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get_or_create_default_thread(
         &self,
         agent_id: &str,
@@ -270,7 +270,7 @@ impl Database {
     }
 
     /// Fetch a thread regardless of status (including soft-deleted threads), for audit/usage.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get_thread_any_status(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(

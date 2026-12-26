@@ -1,8 +1,7 @@
 use crate::continuity::collector::slugify_scope;
+use crate::continuity::ports::{ContinuityLlmPort, ContinuityWikiPort};
 use crate::continuity::temporal::format_deadline_label;
 use crate::db::Database;
-use crate::providers::{ChatMessage, ProviderRegistry};
-use crate::wiki::KnowledgeBase;
 use anyhow::Result;
 use chrono::Utc;
 use jarvis_core::{
@@ -26,7 +25,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// and `project:<slug>`) in SQLite. Returns the number of snapshots written/refreshed.
 pub async fn refresh_snapshots(
     db: &Arc<Database>,
-    providers: Option<&ProviderRegistry>,
+    llm: Option<&dyn ContinuityLlmPort>,
     cfg: &ContinuityConfig,
 ) -> Result<usize> {
     let now = Utc::now();
@@ -73,7 +72,7 @@ pub async fn refresh_snapshots(
                 draft.push_str(&format!("- {}: {}\n", m.title, compact_one_line(&m.content, 160)));
             }
         }
-        let polished = maybe_polish_snapshot(&draft, "identity:core", providers, cfg).await;
+        let polished = maybe_polish_snapshot(&draft, "identity:core", llm, cfg).await;
         if upsert_if_needed(
             db,
             "identity:core",
@@ -153,7 +152,7 @@ pub async fn refresh_snapshots(
         }
 
         let key = format!("work:active_state:{}", zone.as_str());
-        let polished = maybe_polish_snapshot(&draft, &key, providers, cfg).await;
+        let polished = maybe_polish_snapshot(&draft, &key, llm, cfg).await;
         if upsert_if_needed(db, &key, zone, "global", &polished, Some(now))? {
             refreshed += 1;
         }
@@ -195,7 +194,7 @@ pub async fn refresh_snapshots(
             ));
         }
         let key = format!("project:{slug}");
-        let polished = maybe_polish_snapshot(&draft, &key, providers, cfg).await;
+        let polished = maybe_polish_snapshot(&draft, &key, llm, cfg).await;
         if upsert_if_needed(db, &key, primary_zone, &scope, &polished, Some(now))? {
             refreshed += 1;
         }
@@ -210,7 +209,7 @@ pub async fn refresh_snapshots(
 /// `wiki_path` on synced records without duplicating content.
 pub fn sync_to_wiki(
     db: &Database,
-    kb: &KnowledgeBase,
+    wiki: &dyn ContinuityWikiPort,
     cfg: &ContinuityConfig,
 ) -> Result<usize> {
     if !cfg.wiki_sync_enabled {
@@ -248,7 +247,12 @@ pub fn sync_to_wiki(
         }
         let rel_path = format!("wiki/projects/{slug}-continuity.md");
         let md = render_project_wiki_page(slug, mems, &today);
-        if write_wiki_if_changed(kb, &rel_path, &md, &format!("continuity sync for project {slug}"))? {
+        if write_wiki_if_changed(
+            wiki,
+            &rel_path,
+            &md,
+            &format!("continuity sync for project {slug}"),
+        )? {
             pages_written += 1;
         }
         synced_project_slugs.insert(slug.clone());
@@ -274,7 +278,7 @@ pub fn sync_to_wiki(
         &synced_project_slugs,
         &today,
     );
-    if write_wiki_if_changed(kb, brief_path, &brief_md, "continuity synthesis sync")? {
+    if write_wiki_if_changed(wiki, brief_path, &brief_md, "continuity synthesis sync")? {
         pages_written += 1;
     }
 
@@ -318,48 +322,37 @@ fn upsert_if_needed(
 async fn maybe_polish_snapshot(
     draft: &str,
     snapshot_key: &str,
-    providers: Option<&ProviderRegistry>,
+    llm: Option<&dyn ContinuityLlmPort>,
     cfg: &ContinuityConfig,
 ) -> String {
     if !cfg.llm_extraction_enabled || draft.chars().count() < 600 {
         return draft.trim().to_string();
     }
-    let Some(registry) = providers else {
+    let Some(llm_port) = llm else {
         return draft.trim().to_string();
     };
-    let Some((provider, model_override)) = registry.resolve_fast_utility() else {
+    if !llm_port.is_available() {
         return draft.trim().to_string();
-    };
+    }
 
-    let messages = vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: "Tighten this continuity markdown snapshot into crisp, high-signal bullets under 250 words. Preserve every concrete decision, ticket ID, deadline, and preference. Output markdown only.".to_string(),
-            images: Vec::new(),
-            tool_call_id: None,
-            name: None,
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            content: format!("Snapshot `{snapshot_key}`:\n\n{draft}"),
-            images: Vec::new(),
-            tool_call_id: None,
-            name: None,
-        },
-    ];
+    let system_prompt = "Tighten this continuity markdown snapshot into crisp, high-signal bullets under 250 words. Preserve every concrete decision, ticket ID, deadline, and preference. Output markdown only.";
+    let user_prompt = format!("Snapshot `{snapshot_key}`:\n\n{draft}");
 
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        provider.complete(model_override.as_deref(), &messages, &[]),
+        llm_port.complete_utility(system_prompt, &user_prompt),
     )
     .await;
 
     match res {
-        Ok(Ok(resp)) => resp
-            .content
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| draft.trim().to_string()),
+        Ok(Ok(Some(content))) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                draft.trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
         _ => draft.trim().to_string(),
     }
 }
@@ -463,17 +456,17 @@ fn render_project_wiki_page(
 }
 
 fn write_wiki_if_changed(
-    kb: &KnowledgeBase,
+    wiki: &dyn ContinuityWikiPort,
     rel_path: &str,
     new_content: &str,
     log_note: &str,
 ) -> Result<bool> {
-    if let Ok(existing) = kb.read_page(rel_path) {
-        if strip_updated_frontmatter(&existing.content) == strip_updated_frontmatter(new_content) {
+    if let Ok(Some(existing)) = wiki.read_page_content(rel_path) {
+        if strip_updated_frontmatter(&existing) == strip_updated_frontmatter(new_content) {
             return Ok(false);
         }
     }
-    kb.write_wiki_page(rel_path, new_content, Some(log_note))?;
+    wiki.write_page(rel_path, new_content, Some(log_note))?;
     Ok(true)
 }
 

@@ -49,7 +49,7 @@ fn legacy_theme_color_for_severity(severity: &str) -> &'static str {
 ///
 /// Defaults to modern Microsoft Teams Workflows Adaptive Card v1.4 format.
 /// Falls back to legacy `MessageCard` format only when `use_legacy_card` is `true`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_teams_payload(
     title: &str,
     summary: &str,

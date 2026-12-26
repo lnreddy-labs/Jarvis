@@ -20,8 +20,6 @@ pub struct NormalizedSignal {
     pub text: String,
     pub metadata: Value,
     pub occurred_at: chrono::DateTime<chrono::Utc>,
-    #[allow(dead_code)]
-    pub raw_had_secrets: bool,
     pub blocked_as_secret_only: bool,
 }
 
@@ -77,15 +75,6 @@ pub fn sanitize_text(input: &str) -> String {
     let step3 = redact_extra_prefixed_tokens(&step2);
     let step4 = redact_uri_credentials(&step3);
     redact_natural_secret_phrases(&step4)
-}
-
-/// Returns true if the raw text contained any secret pattern that was redacted or blocked.
-pub fn contains_secret_material(raw: &str) -> bool {
-    if raw.is_empty() {
-        return false;
-    }
-    let sanitized = sanitize_text(raw);
-    sanitized != raw || raw.contains("PRIVATE KEY-----")
 }
 
 /// Returns true when the text carries no meaningful non-credential statement once secrets are scrubbed.
@@ -175,7 +164,6 @@ pub fn sanitize_memory_patch(patch: &mut UpdateContinuityMemoryRequest) -> Resul
 
 /// Normalize, zone/scope-resolve, and secret-scrub an inbound `ContinuitySignal`.
 pub fn normalize_signal(signal: ContinuitySignal, default_zone: &str) -> NormalizedSignal {
-    let raw_title = signal.title.clone().unwrap_or_default();
     let raw_text = signal.text.clone();
 
     let clean_title = signal
@@ -187,8 +175,6 @@ pub fn normalize_signal(signal: ContinuitySignal, default_zone: &str) -> Normali
     let clean_text = sanitize_text(&raw_text).trim().to_string();
     let clean_metadata = redact_json(&signal.metadata);
 
-    let raw_had_secrets = contains_secret_material(&raw_text)
-        || (!raw_title.is_empty() && contains_secret_material(&raw_title));
     let blocked_as_secret_only = is_secret_only_text(&raw_text, &clean_text);
 
     let wd = clean_metadata
@@ -225,7 +211,6 @@ pub fn normalize_signal(signal: ContinuitySignal, default_zone: &str) -> Normali
         text: clean_text,
         metadata: clean_metadata,
         occurred_at: signal.occurred_at,
-        raw_had_secrets,
         blocked_as_secret_only,
     }
 }

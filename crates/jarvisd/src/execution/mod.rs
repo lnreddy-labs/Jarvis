@@ -1,13 +1,11 @@
 pub mod approvals;
 pub mod direct_loop;
 pub mod harness_loop;
+#[cfg(test)]
 pub mod ports;
 
 #[cfg(test)]
 mod tests;
-
-#[allow(unused_imports)]
-pub use ports::{AppToolCallContext, ToolExecutor};
 
 use crate::harness::{HarnessCustomAgentConfig, HarnessMcpServer};
 use crate::mcp_store::{resolve_map_with_secrets, resolve_template_with_secrets};
@@ -70,24 +68,6 @@ impl AgentRuntime {
             run_id: Some(run.id),
             message: format!("Wiki Librarian started for {count} uncompiled raw source(s)."),
         })
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn build_harness_system_instruction(
-        &self,
-        agent: &AgentDefinition,
-        thread: &ThreadRecord,
-        user_prompt: &str,
-        dry_run: bool,
-    ) -> String {
-        self.compose_harness_system_instruction(
-            agent,
-            thread,
-            user_prompt,
-            dry_run,
-            None,
-            !self.continuity_config().enabled,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
