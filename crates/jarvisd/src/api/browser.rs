@@ -159,6 +159,18 @@ pub(super) async fn browser_new_tab(
     State(rt): State<Arc<AgentRuntime>>,
     Json(req): Json<BrowserNewTabRequest>,
 ) -> impl IntoResponse {
+    let validated_url = match crate::browser::validate_browser_url(
+        req.url.as_deref().unwrap_or("about:blank"),
+    ) {
+        Ok(u) => u,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
     if let Err(err) = rt.browser.ensure_running().await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -166,7 +178,7 @@ pub(super) async fn browser_new_tab(
         )
             .into_response();
     }
-    match rt.browser.new_tab(req.url.as_deref()).await {
+    match rt.browser.new_tab(Some(&validated_url)).await {
         Ok(tab) => (StatusCode::CREATED, Json(json!(tab))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -302,7 +314,8 @@ pub(super) async fn ws_browser_handler(
         }
     };
     let (vw, vh) = rt.browser.viewport_size();
-    ws.on_upgrade(move |socket| handle_browser_cdp_socket(socket, ws_url, vw, vh))
+    let shutdown_rx = rt.subscribe_shutdown();
+    ws.on_upgrade(move |socket| handle_browser_cdp_socket(socket, ws_url, vw, vh, shutdown_rx))
 }
 
 fn format_cdp_remote_arg(arg: &serde_json::Value) -> String {
@@ -400,13 +413,83 @@ fn build_inspect_point_js(x: f64, y: f64) -> String {
     )
 }
 
+const CDP_CHANNEL_CAPACITY: usize = 32;
+const MAX_PENDING_CDP_REQS: usize = 128;
+
+struct UiOutbound {
+    payload: String,
+    ack_session_id: Option<u64>,
+}
+
+impl UiOutbound {
+    fn text(payload: String) -> Self {
+        Self {
+            payload,
+            ack_session_id: None,
+        }
+    }
+
+    fn with_ack(payload: String, ack_session_id: Option<u64>) -> Self {
+        Self {
+            payload,
+            ack_session_id,
+        }
+    }
+}
+
+fn insert_bounded_map<V>(map: &mut HashMap<u64, V>, key: u64, val: V, max_entries: usize) {
+    if max_entries == 0 {
+        return;
+    }
+    while map.len() >= max_entries && !map.contains_key(&key) {
+        if let Some(&oldest) = map.keys().min() {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    map.insert(key, val);
+}
+
+fn insert_bounded_set(set: &mut std::collections::HashSet<u64>, key: u64, max_entries: usize) {
+    if max_entries == 0 {
+        return;
+    }
+    while set.len() >= max_entries && !set.contains(&key) {
+        if let Some(&oldest) = set.iter().min() {
+            set.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    set.insert(key);
+}
+
+async fn send_cdp(
+    tx: &tokio::sync::mpsc::Sender<String>,
+    id_gen: &Arc<std::sync::atomic::AtomicU64>,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<u64> {
+    let id = id_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let msg = json!({ "id": id, "method": method, "params": params }).to_string();
+    tx.send(msg).await.ok().map(|()| id)
+}
+
 async fn handle_browser_cdp_socket(
     client_socket: WebSocket,
     cdp_ws_url: String,
     vw: u32,
     vh: u32,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     use tokio_tungstenite::tungstenite::Message as TgMsg;
+
+    if *shutdown_rx.borrow() {
+        let mut s = client_socket;
+        let _ = s.send(Message::Close(None)).await;
+        return;
+    }
 
     let Ok((cdp_ws, _)) = tokio_tungstenite::connect_async(&cdp_ws_url).await else {
         let mut s = client_socket;
@@ -422,47 +505,13 @@ async fn handle_browser_cdp_socket(
     let (mut cdp_sink, mut cdp_stream) = cdp_ws.split();
     let (mut ui_sink, mut ui_stream) = client_socket.split();
 
-    let (cdp_tx, mut cdp_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (cdp_tx, mut cdp_rx) = tokio::sync::mpsc::channel::<String>(CDP_CHANNEL_CAPACITY);
+    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::channel::<UiOutbound>(CDP_CHANNEL_CAPACITY);
 
     let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let cur_vw = Arc::new(std::sync::atomic::AtomicU32::new(vw));
     let cur_vh = Arc::new(std::sync::atomic::AtomicU32::new(vh));
 
-    let send_cdp = |tx: &tokio::sync::mpsc::UnboundedSender<String>,
-                    id_gen: &Arc<std::sync::atomic::AtomicU64>,
-                    method: &str,
-                    params: serde_json::Value|
-     -> u64 {
-        let id = id_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let msg = json!({ "id": id, "method": method, "params": params }).to_string();
-        let _ = tx.send(msg);
-        id
-    };
-
-    // Enable Page, Runtime (console/exceptions), Log, and Network domains
-    send_cdp(&cdp_tx, &next_id, "Page.enable", json!({}));
-    send_cdp(&cdp_tx, &next_id, "Runtime.enable", json!({}));
-    send_cdp(&cdp_tx, &next_id, "Log.enable", json!({}));
-    send_cdp(&cdp_tx, &next_id, "Network.enable", json!({}));
-    send_cdp(
-        &cdp_tx,
-        &next_id,
-        "Page.startScreencast",
-        json!({
-            "format": "jpeg",
-            "quality": 90,
-            "maxWidth": vw,
-            "maxHeight": vh,
-            "everyNthFrame": 1
-        }),
-    );
-    let initial_shot_id = send_cdp(
-        &cdp_tx,
-        &next_id,
-        "Page.captureScreenshot",
-        json!({ "format": "jpeg", "quality": 90 }),
-    );
     let history_req_ids = Arc::new(std::sync::Mutex::new(HashMap::<u64, &'static str>::new()));
     let inspect_req_ids = Arc::new(std::sync::Mutex::new(HashMap::<u64, String>::new()));
     let snapshot_req_ids = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<u64>::new()));
@@ -475,13 +524,58 @@ async fn handle_browser_cdp_socket(
         }
     });
 
+    let cdp_tx_ui = cdp_tx.clone();
+    let id_gen_ui = Arc::clone(&next_id);
     let ui_writer = tokio::spawn(async move {
-        while let Some(msg) = ui_rx.recv().await {
-            if ui_sink.send(Message::Text(msg)).await.is_err() {
+        while let Some(outbound) = ui_rx.recv().await {
+            if ui_sink.send(Message::Text(outbound.payload)).await.is_err() {
                 break;
             }
+            // Send Page.screencastFrameAck ONLY AFTER ui_sink.send completes,
+            // providing true end-to-end CDP backpressure for slow/backgrounded UI tabs.
+            if let Some(sid) = outbound.ack_session_id {
+                let ack_id = id_gen_ui.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let ack_msg = json!({
+                    "id": ack_id,
+                    "method": "Page.screencastFrameAck",
+                    "params": { "sessionId": sid }
+                })
+                .to_string();
+                if cdp_tx_ui.send(ack_msg).await.is_err() {
+                    break;
+                }
+            }
         }
+        let _ = ui_sink.send(Message::Close(None)).await;
+        let _ = ui_sink.close().await;
     });
+
+    // Enable Page, Runtime (console/exceptions), Log, and Network domains
+    let _ = send_cdp(&cdp_tx, &next_id, "Page.enable", json!({})).await;
+    let _ = send_cdp(&cdp_tx, &next_id, "Runtime.enable", json!({})).await;
+    let _ = send_cdp(&cdp_tx, &next_id, "Log.enable", json!({})).await;
+    let _ = send_cdp(&cdp_tx, &next_id, "Network.enable", json!({})).await;
+    let _ = send_cdp(
+        &cdp_tx,
+        &next_id,
+        "Page.startScreencast",
+        json!({
+            "format": "jpeg",
+            "quality": 90,
+            "maxWidth": vw,
+            "maxHeight": vh,
+            "everyNthFrame": 1
+        }),
+    )
+    .await;
+    let initial_shot_id = send_cdp(
+        &cdp_tx,
+        &next_id,
+        "Page.captureScreenshot",
+        json!({ "format": "jpeg", "quality": 90 }),
+    )
+    .await
+    .unwrap_or(0);
 
     // Forward CDP events (screencast frames, navigation, console, network, inspect, snapshots) to UI
     let cdp_tx_ack = cdp_tx.clone();
@@ -494,8 +588,15 @@ async fn handle_browser_cdp_socket(
     let cur_vh_reader = Arc::clone(&cur_vh);
 
     let cdp_reader = tokio::spawn(async move {
-        while let Some(Ok(frame)) = cdp_stream.next().await {
-            let TgMsg::Text(text) = frame else { continue };
+        while let Some(frame_res) = cdp_stream.next().await {
+            let Ok(frame) = frame_res else {
+                break;
+            };
+            let text = match frame {
+                TgMsg::Text(t) => t,
+                TgMsg::Close(_) => break,
+                _ => continue,
+            };
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
@@ -504,21 +605,9 @@ async fn handle_browser_cdp_socket(
                 match method {
                     "Page.screencastFrame" => {
                         let params = val.get("params");
-                        if let Some(sid) = params
+                        let sid = params
                             .and_then(|p| p.get("sessionId"))
-                            .and_then(|s| s.as_u64())
-                        {
-                            let ack_id =
-                                id_gen_ack.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let _ = cdp_tx_ack.send(
-                                json!({
-                                    "id": ack_id,
-                                    "method": "Page.screencastFrameAck",
-                                    "params": { "sessionId": sid }
-                                })
-                                .to_string(),
-                            );
-                        }
+                            .and_then(|s| s.as_u64());
                         if let Some(data) = params
                             .and_then(|p| p.get("data"))
                             .and_then(|d| d.as_str())
@@ -534,15 +623,37 @@ async fn handle_browser_cdp_socket(
                                 .and_then(|m| m.get("deviceHeight"))
                                 .and_then(|v| v.as_f64())
                                 .unwrap_or(active_h as f64);
-                            let _ = ui_tx_ev.send(
-                                json!({
-                                    "type": "frame",
-                                    "data": data,
-                                    "width": width,
-                                    "height": height,
-                                })
-                                .to_string(),
-                            );
+                            let payload = json!({
+                                "type": "frame",
+                                "data": data,
+                                "width": width,
+                                "height": height,
+                            })
+                            .to_string();
+                            if ui_tx_ev
+                                .send(UiOutbound::with_ack(payload, sid))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else if let Some(sid) = sid {
+                            let ack_id =
+                                id_gen_ack.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if cdp_tx_ack
+                                .send(
+                                    json!({
+                                        "id": ack_id,
+                                        "method": "Page.screencastFrameAck",
+                                        "params": { "sessionId": sid }
+                                    })
+                                    .to_string(),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     "Page.frameNavigated" => {
@@ -553,9 +664,15 @@ async fn handle_browser_cdp_socket(
                                 .and_then(|f| f.get("url"))
                                 .and_then(|u| u.as_str())
                             {
-                                let _ = ui_tx_ev.send(
-                                    json!({ "type": "navigated", "url": url }).to_string(),
-                                );
+                                if ui_tx_ev
+                                    .send(UiOutbound::text(
+                                        json!({ "type": "navigated", "url": url }).to_string(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -565,8 +682,15 @@ async fn handle_browser_cdp_socket(
                             .and_then(|p| p.get("url"))
                             .and_then(|u| u.as_str())
                         {
-                            let _ = ui_tx_ev
-                                .send(json!({ "type": "navigated", "url": url }).to_string());
+                            if ui_tx_ev
+                                .send(UiOutbound::text(
+                                    json!({ "type": "navigated", "url": url }).to_string(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     "Runtime.consoleAPICalled" => {
@@ -603,18 +727,24 @@ async fn handle_browser_cdp_socket(
                                 .and_then(|arr| arr.first())
                                 .and_then(|f| f.get("lineNumber"))
                                 .and_then(|n| n.as_u64());
-                            let _ = ui_tx_ev.send(
-                                json!({
-                                    "type": "console",
-                                    "level": level,
-                                    "text": msg_text,
-                                    "url": url,
-                                    "line": line,
-                                    "source": "console",
-                                    "timestamp": chrono::Utc::now().timestamp_millis(),
-                                })
-                                .to_string(),
-                            );
+                            if ui_tx_ev
+                                .send(UiOutbound::text(
+                                    json!({
+                                        "type": "console",
+                                        "level": level,
+                                        "text": msg_text,
+                                        "url": url,
+                                        "line": line,
+                                        "source": "console",
+                                        "timestamp": chrono::Utc::now().timestamp_millis(),
+                                    })
+                                    .to_string(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     "Runtime.exceptionThrown" => {
@@ -630,18 +760,24 @@ async fn handle_browser_cdp_socket(
                                 .unwrap_or("Uncaught exception");
                             let url = details.get("url").and_then(|u| u.as_str()).unwrap_or("");
                             let line = details.get("lineNumber").and_then(|n| n.as_u64());
-                            let _ = ui_tx_ev.send(
-                                json!({
-                                    "type": "console",
-                                    "level": "error",
-                                    "text": truncate_browser_str(desc, 600),
-                                    "url": url,
-                                    "line": line,
-                                    "source": "exception",
-                                    "timestamp": chrono::Utc::now().timestamp_millis(),
-                                })
-                                .to_string(),
-                            );
+                            if ui_tx_ev
+                                .send(UiOutbound::text(
+                                    json!({
+                                        "type": "console",
+                                        "level": "error",
+                                        "text": truncate_browser_str(desc, 600),
+                                        "url": url,
+                                        "line": line,
+                                        "source": "exception",
+                                        "timestamp": chrono::Utc::now().timestamp_millis(),
+                                    })
+                                    .to_string(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     "Log.entryAdded" => {
@@ -662,17 +798,23 @@ async fn handle_browser_cdp_socket(
                                 .get("source")
                                 .and_then(|s| s.as_str())
                                 .unwrap_or("browser");
-                            let _ = ui_tx_ev.send(
-                                json!({
-                                    "type": "console",
-                                    "level": level,
-                                    "text": truncate_browser_str(text, 600),
-                                    "url": url,
-                                    "source": source,
-                                    "timestamp": chrono::Utc::now().timestamp_millis(),
-                                })
-                                .to_string(),
-                            );
+                            if ui_tx_ev
+                                .send(UiOutbound::text(
+                                    json!({
+                                        "type": "console",
+                                        "level": level,
+                                        "text": truncate_browser_str(text, 600),
+                                        "url": url,
+                                        "source": source,
+                                        "timestamp": chrono::Utc::now().timestamp_millis(),
+                                    })
+                                    .to_string(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     "Network.requestWillBeSent" => {
@@ -695,18 +837,24 @@ async fn handle_browser_cdp_socket(
                                     .get("type")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("Other");
-                                let _ = ui_tx_ev.send(
-                                    json!({
-                                        "type": "network",
-                                        "phase": "start",
-                                        "request_id": req_id,
-                                        "method": method,
-                                        "url": truncate_browser_str(url, 300),
-                                        "resource_type": res_type,
-                                        "timestamp": chrono::Utc::now().timestamp_millis(),
-                                    })
-                                    .to_string(),
-                                );
+                                if ui_tx_ev
+                                    .send(UiOutbound::text(
+                                        json!({
+                                            "type": "network",
+                                            "phase": "start",
+                                            "request_id": req_id,
+                                            "method": method,
+                                            "url": truncate_browser_str(url, 300),
+                                            "resource_type": res_type,
+                                            "timestamp": chrono::Utc::now().timestamp_millis(),
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -738,20 +886,26 @@ async fn handle_browser_cdp_socket(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Other");
                             if !req_id.is_empty() && !url.starts_with("data:") {
-                                let _ = ui_tx_ev.send(
-                                    json!({
-                                        "type": "network",
-                                        "phase": "response",
-                                        "request_id": req_id,
-                                        "status": status,
-                                        "status_text": status_text,
-                                        "mime_type": mime,
-                                        "url": truncate_browser_str(url, 300),
-                                        "resource_type": res_type,
-                                        "timestamp": chrono::Utc::now().timestamp_millis(),
-                                    })
-                                    .to_string(),
-                                );
+                                if ui_tx_ev
+                                    .send(UiOutbound::text(
+                                        json!({
+                                            "type": "network",
+                                            "phase": "response",
+                                            "request_id": req_id,
+                                            "status": status,
+                                            "status_text": status_text,
+                                            "mime_type": mime,
+                                            "url": truncate_browser_str(url, 300),
+                                            "resource_type": res_type,
+                                            "timestamp": chrono::Utc::now().timestamp_millis(),
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -770,17 +924,23 @@ async fn handle_browser_cdp_socket(
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
                             if !req_id.is_empty() {
-                                let _ = ui_tx_ev.send(
-                                    json!({
-                                        "type": "network",
-                                        "phase": "failed",
-                                        "request_id": req_id,
-                                        "error_text": err_text,
-                                        "canceled": canceled,
-                                        "timestamp": chrono::Utc::now().timestamp_millis(),
-                                    })
-                                    .to_string(),
-                                );
+                                if ui_tx_ev
+                                    .send(UiOutbound::text(
+                                        json!({
+                                            "type": "network",
+                                            "phase": "failed",
+                                            "request_id": req_id,
+                                            "error_text": err_text,
+                                            "canceled": canceled,
+                                            "timestamp": chrono::Utc::now().timestamp_millis(),
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -799,14 +959,20 @@ async fn handle_browser_cdp_socket(
                         .and_then(|r| r.get("value"))
                         .cloned()
                         .unwrap_or(serde_json::Value::Null);
-                    let _ = ui_tx_ev.send(
-                        json!({
-                            "type": "inspect_result",
-                            "mode": mode,
-                            "element": elem,
-                        })
-                        .to_string(),
-                    );
+                    if ui_tx_ev
+                        .send(UiOutbound::text(
+                            json!({
+                                "type": "inspect_result",
+                                "mode": mode,
+                                "element": elem,
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                     continue;
                 }
 
@@ -825,25 +991,37 @@ async fn handle_browser_cdp_socket(
                     let active_w = cur_vw_reader.load(std::sync::atomic::Ordering::Relaxed);
                     let active_h = cur_vh_reader.load(std::sync::atomic::Ordering::Relaxed);
                     if is_snapshot {
-                        let _ = ui_tx_ev.send(
-                            json!({
-                                "type": "snapshot",
-                                "data": data,
-                                "width": active_w,
-                                "height": active_h,
-                            })
-                            .to_string(),
-                        );
+                        if ui_tx_ev
+                            .send(UiOutbound::text(
+                                json!({
+                                    "type": "snapshot",
+                                    "data": data,
+                                    "width": active_w,
+                                    "height": active_h,
+                                })
+                                .to_string(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     } else if resp_id == initial_shot_id || !data.is_empty() {
-                        let _ = ui_tx_ev.send(
-                            json!({
-                                "type": "frame",
-                                "data": data,
-                                "width": active_w,
-                                "height": active_h,
-                            })
-                            .to_string(),
-                        );
+                        if ui_tx_ev
+                            .send(UiOutbound::text(
+                                json!({
+                                    "type": "frame",
+                                    "data": data,
+                                    "width": active_w,
+                                    "height": active_h,
+                                })
+                                .to_string(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
 
@@ -871,14 +1049,20 @@ async fn handle_browser_cdp_socket(
                                 {
                                     let nav_id = id_gen_ack
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let _ = cdp_tx_ack.send(
-                                        json!({
-                                            "id": nav_id,
-                                            "method": "Page.navigateToHistoryEntry",
-                                            "params": { "entryId": entry_id }
-                                        })
-                                        .to_string(),
-                                    );
+                                    if cdp_tx_ack
+                                        .send(
+                                            json!({
+                                                "id": nav_id,
+                                                "method": "Page.navigateToHistoryEntry",
+                                                "params": { "entryId": entry_id }
+                                            })
+                                            .to_string(),
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -888,263 +1072,666 @@ async fn handle_browser_cdp_socket(
         }
     });
 
+    enum SocketExit {
+        UiDisconnected,
+        CdpReaderEnded,
+        UiWriterEnded,
+        CdpWriterEnded,
+        DaemonShutdown,
+    }
+
+    tokio::pin!(cdp_reader);
+    tokio::pin!(ui_writer);
+    tokio::pin!(cdp_writer);
+
     // Forward human input, viewport resize, element inspection & navigation commands into CDP
-    while let Some(Ok(msg)) = ui_stream.next().await {
-        match msg {
-            Message::Text(text) => {
-                let Ok(cmd) = serde_json::from_str::<BrowserClientMsg>(&text) else {
-                    continue;
+    // while racing against CDP/UI writer health so CDP crash immediately closes client WS.
+    let exit_reason = loop {
+        tokio::select! {
+            msg_opt = ui_stream.next() => {
+                let Some(Ok(msg)) = msg_opt else {
+                    break SocketExit::UiDisconnected;
                 };
-                match cmd {
-                    BrowserClientMsg::Navigate { url } => {
-                        send_cdp(&cdp_tx, &next_id, "Page.navigate", json!({ "url": url }));
-                    }
-                    BrowserClientMsg::Reload => {
-                        send_cdp(&cdp_tx, &next_id, "Page.reload", json!({}));
-                    }
-                    BrowserClientMsg::Back => {
-                        let req_id = send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.getNavigationHistory",
-                            json!({}),
-                        );
-                        if let Ok(mut m) = history_req_ids.lock() {
-                            m.insert(req_id, "back");
-                        }
-                    }
-                    BrowserClientMsg::Forward => {
-                        let req_id = send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.getNavigationHistory",
-                            json!({}),
-                        );
-                        if let Ok(mut m) = history_req_ids.lock() {
-                            m.insert(req_id, "forward");
-                        }
-                    }
-                    BrowserClientMsg::Screenshot => {
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.captureScreenshot",
-                            json!({ "format": "jpeg", "quality": 90 }),
-                        );
-                    }
-                    BrowserClientMsg::Snapshot => {
-                        let req_id = send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.captureScreenshot",
-                            json!({ "format": "png" }),
-                        );
-                        if let Ok(mut s) = snapshot_req_ids.lock() {
-                            s.insert(req_id);
-                        }
-                    }
-                    BrowserClientMsg::Resize {
-                        width,
-                        height,
-                        mobile,
-                        device_scale_factor,
-                    } => {
-                        let w = width.clamp(280, 2560);
-                        let h = height.clamp(280, 2000);
-                        let dpr = if device_scale_factor.is_finite() && device_scale_factor > 0.0 {
-                            device_scale_factor.clamp(1.0, 2.0)
-                        } else {
-                            1.0
+                match msg {
+                    Message::Text(text) => {
+                        let Ok(cmd) = serde_json::from_str::<BrowserClientMsg>(&text) else {
+                            continue;
                         };
-                        let max_w = ((w as f64 * dpr).round() as u32).clamp(320, 2560);
-                        let max_h = ((h as f64 * dpr).round() as u32).clamp(240, 1600);
-                        cur_vw.store(w, std::sync::atomic::Ordering::Relaxed);
-                        cur_vh.store(h, std::sync::atomic::Ordering::Relaxed);
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Emulation.setDeviceMetricsOverride",
-                            json!({
-                                "width": w,
-                                "height": h,
-                                "deviceScaleFactor": dpr,
-                                "mobile": mobile,
-                            }),
-                        );
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Emulation.setTouchEmulationEnabled",
-                            json!({
-                                "enabled": mobile,
-                                "maxTouchPoints": if mobile { 5 } else { 1 },
-                            }),
-                        );
-                        send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({}));
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.startScreencast",
-                            json!({
-                                "format": "jpeg",
-                                "quality": 90,
-                                "maxWidth": max_w,
-                                "maxHeight": max_h,
-                                "everyNthFrame": 1
-                            }),
-                        );
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.captureScreenshot",
-                            json!({ "format": "jpeg", "quality": 90 }),
-                        );
-                        let _ = ui_tx.send(
-                            json!({
-                                "type": "resized",
-                                "width": w,
-                                "height": h,
-                                "mobile": mobile,
-                            })
-                            .to_string(),
-                        );
-                    }
-                    BrowserClientMsg::ResetViewport => {
-                        cur_vw.store(vw, std::sync::atomic::Ordering::Relaxed);
-                        cur_vh.store(vh, std::sync::atomic::Ordering::Relaxed);
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Emulation.clearDeviceMetricsOverride",
-                            json!({}),
-                        );
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Emulation.setTouchEmulationEnabled",
-                            json!({ "enabled": false }),
-                        );
-                        send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({}));
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.startScreencast",
-                            json!({
-                                "format": "jpeg",
-                                "quality": 90,
-                                "maxWidth": vw,
-                                "maxHeight": vh,
-                                "everyNthFrame": 1
-                            }),
-                        );
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Page.captureScreenshot",
-                            json!({ "format": "jpeg", "quality": 90 }),
-                        );
-                        let _ = ui_tx.send(
-                            json!({
-                                "type": "resized",
-                                "width": vw,
-                                "height": vh,
-                                "mobile": false,
-                            })
-                            .to_string(),
-                        );
-                    }
-                    BrowserClientMsg::InspectPoint { x, y, mode } => {
-                        let expr = build_inspect_point_js(x, y);
-                        let req_id = send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Runtime.evaluate",
-                            json!({
-                                "expression": expr,
-                                "returnByValue": true,
-                                "silent": true,
-                            }),
-                        );
-                        if let Ok(mut m) = inspect_req_ids.lock() {
-                            m.insert(req_id, mode);
+                        match cmd {
+                            BrowserClientMsg::Navigate { url } => {
+                                match crate::browser::validate_browser_url(&url) {
+                                    Ok(safe_url) => {
+                                        let _ = send_cdp(
+                                            &cdp_tx,
+                                            &next_id,
+                                            "Page.navigate",
+                                            json!({ "url": safe_url }),
+                                        )
+                                        .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = ui_tx
+                                            .send(UiOutbound::text(
+                                                json!({
+                                                    "type": "error",
+                                                    "message": err.to_string(),
+                                                })
+                                                .to_string(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
+                            BrowserClientMsg::Reload => {
+                                let _ = send_cdp(&cdp_tx, &next_id, "Page.reload", json!({})).await;
+                            }
+                            BrowserClientMsg::Back => {
+                                if let Some(req_id) = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.getNavigationHistory",
+                                    json!({}),
+                                )
+                                .await
+                                {
+                                    if let Ok(mut m) = history_req_ids.lock() {
+                                        insert_bounded_map(&mut m, req_id, "back", MAX_PENDING_CDP_REQS);
+                                    }
+                                }
+                            }
+                            BrowserClientMsg::Forward => {
+                                if let Some(req_id) = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.getNavigationHistory",
+                                    json!({}),
+                                )
+                                .await
+                                {
+                                    if let Ok(mut m) = history_req_ids.lock() {
+                                        insert_bounded_map(&mut m, req_id, "forward", MAX_PENDING_CDP_REQS);
+                                    }
+                                }
+                            }
+                            BrowserClientMsg::Screenshot => {
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.captureScreenshot",
+                                    json!({ "format": "jpeg", "quality": 90 }),
+                                )
+                                .await;
+                            }
+                            BrowserClientMsg::Snapshot => {
+                                if let Some(req_id) = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.captureScreenshot",
+                                    json!({ "format": "png" }),
+                                )
+                                .await
+                                {
+                                    if let Ok(mut s) = snapshot_req_ids.lock() {
+                                        insert_bounded_set(&mut s, req_id, MAX_PENDING_CDP_REQS);
+                                    }
+                                }
+                            }
+                            BrowserClientMsg::Resize {
+                                width,
+                                height,
+                                mobile,
+                                device_scale_factor,
+                            } => {
+                                let w = width.clamp(280, 2560);
+                                let h = height.clamp(280, 2000);
+                                let dpr = if device_scale_factor.is_finite() && device_scale_factor > 0.0 {
+                                    device_scale_factor.clamp(1.0, 2.0)
+                                } else {
+                                    1.0
+                                };
+                                let max_w = ((w as f64 * dpr).round() as u32).clamp(320, 2560);
+                                let max_h = ((h as f64 * dpr).round() as u32).clamp(240, 1600);
+                                cur_vw.store(w, std::sync::atomic::Ordering::Relaxed);
+                                cur_vh.store(h, std::sync::atomic::Ordering::Relaxed);
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Emulation.setDeviceMetricsOverride",
+                                    json!({
+                                        "width": w,
+                                        "height": h,
+                                        "deviceScaleFactor": dpr,
+                                        "mobile": mobile,
+                                    }),
+                                )
+                                .await;
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Emulation.setTouchEmulationEnabled",
+                                    json!({
+                                        "enabled": mobile,
+                                        "maxTouchPoints": if mobile { 5 } else { 1 },
+                                    }),
+                                )
+                                .await;
+                                let _ = send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({})).await;
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.startScreencast",
+                                    json!({
+                                        "format": "jpeg",
+                                        "quality": 90,
+                                        "maxWidth": max_w,
+                                        "maxHeight": max_h,
+                                        "everyNthFrame": 1
+                                    }),
+                                )
+                                .await;
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.captureScreenshot",
+                                    json!({ "format": "jpeg", "quality": 90 }),
+                                )
+                                .await;
+                                let _ = ui_tx
+                                    .send(UiOutbound::text(
+                                        json!({
+                                            "type": "resized",
+                                            "width": w,
+                                            "height": h,
+                                            "mobile": mobile,
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                            }
+                            BrowserClientMsg::ResetViewport => {
+                                cur_vw.store(vw, std::sync::atomic::Ordering::Relaxed);
+                                cur_vh.store(vh, std::sync::atomic::Ordering::Relaxed);
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Emulation.clearDeviceMetricsOverride",
+                                    json!({}),
+                                )
+                                .await;
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Emulation.setTouchEmulationEnabled",
+                                    json!({ "enabled": false }),
+                                )
+                                .await;
+                                let _ = send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({})).await;
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.startScreencast",
+                                    json!({
+                                        "format": "jpeg",
+                                        "quality": 90,
+                                        "maxWidth": vw,
+                                        "maxHeight": vh,
+                                        "everyNthFrame": 1
+                                    }),
+                                )
+                                .await;
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Page.captureScreenshot",
+                                    json!({ "format": "jpeg", "quality": 90 }),
+                                )
+                                .await;
+                                let _ = ui_tx
+                                    .send(UiOutbound::text(
+                                        json!({
+                                            "type": "resized",
+                                            "width": vw,
+                                            "height": vh,
+                                            "mobile": false,
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                            }
+                            BrowserClientMsg::InspectPoint { x, y, mode } => {
+                                let expr = build_inspect_point_js(x, y);
+                                if let Some(req_id) = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Runtime.evaluate",
+                                    json!({
+                                        "expression": expr,
+                                        "returnByValue": true,
+                                        "silent": true,
+                                    }),
+                                )
+                                .await
+                                {
+                                    if let Ok(mut m) = inspect_req_ids.lock() {
+                                        insert_bounded_map(&mut m, req_id, mode, MAX_PENDING_CDP_REQS);
+                                    }
+                                }
+                            }
+                            BrowserClientMsg::Mouse {
+                                action,
+                                x,
+                                y,
+                                button,
+                                click_count,
+                                modifiers,
+                            } => {
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Input.dispatchMouseEvent",
+                                    json!({
+                                        "type": action,
+                                        "x": x,
+                                        "y": y,
+                                        "button": button,
+                                        "clickCount": click_count,
+                                        "modifiers": modifiers
+                                    }),
+                                )
+                                .await;
+                            }
+                            BrowserClientMsg::Wheel {
+                                x,
+                                y,
+                                delta_x,
+                                delta_y,
+                            } => {
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Input.dispatchMouseEvent",
+                                    json!({
+                                        "type": "mouseWheel",
+                                        "x": x,
+                                        "y": y,
+                                        "deltaX": delta_x,
+                                        "deltaY": delta_y
+                                    }),
+                                )
+                                .await;
+                            }
+                            BrowserClientMsg::Key {
+                                action,
+                                key,
+                                code,
+                                text,
+                                key_code,
+                                modifiers,
+                            } => {
+                                let mut params = json!({
+                                    "type": action,
+                                    "key": key,
+                                    "code": code,
+                                    "windowsVirtualKeyCode": key_code,
+                                    "nativeVirtualKeyCode": key_code,
+                                    "modifiers": modifiers
+                                });
+                                if let Some(t) = text {
+                                    params["text"] = json!(t);
+                                }
+                                let _ = send_cdp(&cdp_tx, &next_id, "Input.dispatchKeyEvent", params).await;
+                            }
+                            BrowserClientMsg::Text { text } => {
+                                let _ = send_cdp(
+                                    &cdp_tx,
+                                    &next_id,
+                                    "Input.insertText",
+                                    json!({ "text": text }),
+                                )
+                                .await;
+                            }
                         }
                     }
-                    BrowserClientMsg::Mouse {
-                        action,
-                        x,
-                        y,
-                        button,
-                        click_count,
-                        modifiers,
-                    } => {
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": action,
-                                "x": x,
-                                "y": y,
-                                "button": button,
-                                "clickCount": click_count,
-                                "modifiers": modifiers
-                            }),
-                        );
-                    }
-                    BrowserClientMsg::Wheel {
-                        x,
-                        y,
-                        delta_x,
-                        delta_y,
-                    } => {
-                        send_cdp(
-                            &cdp_tx,
-                            &next_id,
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mouseWheel",
-                                "x": x,
-                                "y": y,
-                                "deltaX": delta_x,
-                                "deltaY": delta_y
-                            }),
-                        );
-                    }
-                    BrowserClientMsg::Key {
-                        action,
-                        key,
-                        code,
-                        text,
-                        key_code,
-                        modifiers,
-                    } => {
-                        let mut params = json!({
-                            "type": action,
-                            "key": key,
-                            "code": code,
-                            "windowsVirtualKeyCode": key_code,
-                            "nativeVirtualKeyCode": key_code,
-                            "modifiers": modifiers
-                        });
-                        if let Some(t) = text {
-                            params["text"] = json!(t);
+                    Message::Close(_) => break SocketExit::UiDisconnected,
+                    _ => {}
+                }
+            }
+            _ = &mut cdp_reader => {
+                break SocketExit::CdpReaderEnded;
+            }
+            _ = &mut ui_writer => {
+                break SocketExit::UiWriterEnded;
+            }
+            _ = &mut cdp_writer => {
+                break SocketExit::CdpWriterEnded;
+            }
+            _ = shutdown_rx.changed() => {
+                break SocketExit::DaemonShutdown;
+            }
+        }
+    };
+
+    match exit_reason {
+        SocketExit::UiDisconnected => {
+            cdp_reader.abort();
+            ui_writer.abort();
+            let _ = cdp_reader.await;
+            let _ = ui_writer.await;
+            drop(ui_tx);
+            // Stop screencast cleanly and flush within 500ms when the UI disconnects (browser stays alive for agent!)
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({})),
+            )
+            .await;
+            drop(cdp_tx);
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut cdp_writer)
+                .await
+                .is_err()
+            {
+                cdp_writer.abort();
+            }
+        }
+        SocketExit::UiWriterEnded => {
+            cdp_reader.abort();
+            let _ = cdp_reader.await;
+            drop(ui_tx);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({})),
+            )
+            .await;
+            drop(cdp_tx);
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut cdp_writer)
+                .await
+                .is_err()
+            {
+                cdp_writer.abort();
+            }
+        }
+        SocketExit::CdpReaderEnded => {
+            // CDP target crashed/closed: close UI WebSocket immediately
+            drop(ui_tx);
+            if tokio::time::timeout(std::time::Duration::from_millis(150), &mut ui_writer)
+                .await
+                .is_err()
+            {
+                ui_writer.abort();
+            }
+            drop(cdp_tx);
+            cdp_writer.abort();
+        }
+        SocketExit::CdpWriterEnded => {
+            cdp_reader.abort();
+            let _ = cdp_reader.await;
+            drop(ui_tx);
+            if tokio::time::timeout(std::time::Duration::from_millis(150), &mut ui_writer)
+                .await
+                .is_err()
+            {
+                ui_writer.abort();
+            }
+            drop(cdp_tx);
+        }
+        SocketExit::DaemonShutdown => {
+            cdp_reader.abort();
+            let _ = cdp_reader.await;
+            drop(ui_tx);
+            if tokio::time::timeout(std::time::Duration::from_millis(250), &mut ui_writer)
+                .await
+                .is_err()
+            {
+                ui_writer.abort();
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({})),
+            )
+            .await;
+            drop(cdp_tx);
+            if tokio::time::timeout(std::time::Duration::from_millis(250), &mut cdp_writer)
+                .await
+                .is_err()
+            {
+                cdp_writer.abort();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::Router;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message as TgMsg;
+
+    async fn spawn_bridge_server(cdp_ws_url: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let target = cdp_ws_url.clone();
+                let rx = shutdown_rx.clone();
+                async move {
+                    ws.on_upgrade(move |socket| {
+                        handle_browser_cdp_socket(socket, target, 1280, 840, rx)
+                    })
+                }
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _keep_tx = _shutdown_tx;
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("ws://{addr}/ws"), handle)
+    }
+
+    #[test]
+    fn bounded_pending_request_tables_cap_at_128_entries() {
+        let mut map = HashMap::<u64, &'static str>::new();
+        let mut set = std::collections::HashSet::<u64>::new();
+        for id in 1..=200u64 {
+            insert_bounded_map(&mut map, id, "back", MAX_PENDING_CDP_REQS);
+            insert_bounded_set(&mut set, id, MAX_PENDING_CDP_REQS);
+        }
+        assert_eq!(map.len(), MAX_PENDING_CDP_REQS);
+        assert_eq!(set.len(), MAX_PENDING_CDP_REQS);
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&200));
+        assert!(!set.contains(&1));
+        assert!(set.contains(&200));
+    }
+
+    #[tokio::test]
+    async fn cdp_socket_backpressures_screencast_ack_validates_navigate_and_flushes_stop_screencast()
+    {
+        let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_addr = cdp_listener.local_addr().unwrap();
+        let cdp_url = format!("ws://{cdp_addr}/devtools/page/test");
+
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (nav_urls_tx, nav_urls_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+
+        let mock_cdp = tokio::spawn(async move {
+            let (tcp, _) = cdp_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // Consume initial setup messages until Page.startScreencast is received
+            while let Some(Ok(msg)) = ws.next().await {
+                if let TgMsg::Text(txt) = msg {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if val.get("method").and_then(|m| m.as_str())
+                            == Some("Page.startScreencast")
+                        {
+                            break;
                         }
-                        send_cdp(&cdp_tx, &next_id, "Input.dispatchKeyEvent", params);
-                    }
-                    BrowserClientMsg::Text { text } => {
-                        send_cdp(&cdp_tx, &next_id, "Input.insertText", json!({ "text": text }));
                     }
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
-        }
+
+            // Emit one screencast frame with sessionId=77
+            let frame_ev = json!({
+                "method": "Page.screencastFrame",
+                "params": {
+                    "data": "ZmFrZS1qcGVn",
+                    "sessionId": 77,
+                    "metadata": { "deviceWidth": 1280, "deviceHeight": 840 }
+                }
+            })
+            .to_string();
+            ws.send(TgMsg::Text(frame_ev)).await.unwrap();
+
+            let mut ack_tx = Some(ack_tx);
+            let mut stop_tx = Some(stop_tx);
+            let mut nav_urls = Vec::new();
+
+            while let Some(Ok(msg)) = ws.next().await {
+                let TgMsg::Text(txt) = msg else {
+                    if matches!(msg, TgMsg::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                    continue;
+                };
+                match val.get("method").and_then(|m| m.as_str()) {
+                    Some("Page.screencastFrameAck") => {
+                        if let Some(sid) = val
+                            .pointer("/params/sessionId")
+                            .and_then(|s| s.as_u64())
+                        {
+                            if let Some(tx) = ack_tx.take() {
+                                let _ = tx.send(sid);
+                            }
+                        }
+                    }
+                    Some("Page.navigate") => {
+                        if let Some(u) = val.pointer("/params/url").and_then(|u| u.as_str()) {
+                            nav_urls.push(u.to_string());
+                        }
+                    }
+                    Some("Page.stopScreencast") => {
+                        if let Some(tx) = stop_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = nav_urls_tx.send(nav_urls);
+        });
+
+        let (bridge_url, bridge_task) = spawn_bridge_server(cdp_url).await;
+        let (mut ui_ws, _) = tokio_tungstenite::connect_async(&bridge_url).await.unwrap();
+
+        // 1. UI receives the screencast frame
+        let ui_msg = tokio::time::timeout(Duration::from_secs(3), ui_ws.next())
+            .await
+            .expect("UI receives frame promptly")
+            .unwrap()
+            .unwrap();
+        let ui_val: serde_json::Value = match ui_msg {
+            TgMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected text frame, got {other:?}"),
+        };
+        assert_eq!(ui_val["type"], "frame");
+        assert_eq!(ui_val["data"], "ZmFrZS1qcGVn");
+
+        // 2. Mock CDP receives Page.screencastFrameAck(77) after ui_sink.send completed
+        let ack_sid = tokio::time::timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .expect("screencastFrameAck delivered")
+            .unwrap();
+        assert_eq!(ack_sid, 77);
+
+        // 3. Disallowed Navigate URLs are rejected locally with UI error (not sent to CDP)
+        ui_ws
+            .send(TgMsg::Text(
+                json!({ "type": "navigate", "url": "file:///etc/passwd" }).to_string(),
+            ))
+            .await
+            .unwrap();
+        let err_msg = tokio::time::timeout(Duration::from_secs(2), ui_ws.next())
+            .await
+            .expect("UI receives error for file:// navigate")
+            .unwrap()
+            .unwrap();
+        let err_val: serde_json::Value = match err_msg {
+            TgMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected error text, got {other:?}"),
+        };
+        assert_eq!(err_val["type"], "error");
+
+        // Safe Navigate URL is forwarded to CDP
+        ui_ws
+            .send(TgMsg::Text(
+                json!({ "type": "navigate", "url": "https://example.com" }).to_string(),
+            ))
+            .await
+            .unwrap();
+
+        // 4. Closing UI WS flushes Page.stopScreencast to CDP within 500ms
+        let _ = ui_ws.close(None).await;
+        drop(ui_ws);
+
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stop_rx)
+            .await
+            .expect("Page.stopScreencast must be flushed on UI disconnect")
+            .unwrap();
+        assert!(stopped);
+
+        let nav_urls = tokio::time::timeout(Duration::from_secs(2), nav_urls_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(nav_urls, vec!["https://example.com".to_string()]);
+
+        let _ = mock_cdp.await;
+        bridge_task.abort();
     }
 
-    // Stop screencast cleanly when the UI tab disconnects (browser stays alive for agent!)
-    send_cdp(&cdp_tx, &next_id, "Page.stopScreencast", json!({}));
-    cdp_reader.abort();
-    cdp_writer.abort();
-    ui_writer.abort();
+    #[tokio::test]
+    async fn cdp_socket_closes_ui_ws_immediately_when_mock_cdp_exits() {
+        let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_addr = cdp_listener.local_addr().unwrap();
+        let cdp_url = format!("ws://{cdp_addr}/devtools/page/crash");
+
+        let mock_cdp = tokio::spawn(async move {
+            let (tcp, _) = cdp_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Wait for initial Page.enable then immediately close/crash the CDP socket
+            let _ = ws.next().await;
+            let _ = ws.close(None).await;
+            drop(ws);
+        });
+
+        let (bridge_url, bridge_task) = spawn_bridge_server(cdp_url).await;
+        let (mut ui_ws, _) = tokio_tungstenite::connect_async(&bridge_url).await.unwrap();
+
+        // Client WS must observe Close or EOF immediately without hanging
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg_res) = ui_ws.next().await {
+                match msg_res {
+                    Ok(TgMsg::Close(_)) | Err(_) => return true,
+                    Ok(_) => continue,
+                }
+            }
+            true
+        })
+        .await
+        .expect("UI WebSocket must close promptly when CDP target exits");
+        assert!(closed);
+
+        let _ = mock_cdp.await;
+        bridge_task.abort();
+    }
 }
 

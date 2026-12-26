@@ -156,8 +156,14 @@ pub(crate) async fn dispatch_watch_folder_trigger(
     slot_key: &str,
     prompt: String,
     attachment: serde_json::Value,
+    correlation: CorrelationContext,
 ) {
-    let extra = json!({ "attachment": attachment });
+    let extra = json!({
+        "attachment": attachment,
+        "correlation_id": correlation.correlation_id,
+        "hop_count": correlation.hop_count,
+        "causation_event_id": correlation.causation_event_id,
+    });
     match launch_scheduled_mission(
         rt,
         agent_id,
@@ -193,7 +199,7 @@ pub(crate) async fn dispatch_watch_folder_trigger(
                     None,
                     Some(true),
                     "watch_folder",
-                    CorrelationContext::root(),
+                    correlation,
                     false,
                     vec![attachment],
                 )
@@ -286,20 +292,24 @@ pub(crate) fn spawn_watch_folder_trigger(
                             continue;
                         }
 
-                        let _ = runtime.bus.publish(BusEvent::new(
+                        let watch_corr = CorrelationContext::root();
+                        let watch_event = BusEvent::new(
                             format!("watch.{agent_id}"),
                             EventKind::InboxEventReceived,
                             None,
                             None,
                             None,
-                            CorrelationContext::root(),
+                            watch_corr.clone(),
                             json!({
                                 "path": abs_str,
                                 "filename": filename,
                                 "size_bytes": size_bytes,
                                 "idempotency_key": slot_key,
                             }),
-                        ));
+                        );
+                        let watch_event_id = watch_event.id.clone();
+                        let _ = runtime.bus.publish(watch_event);
+                        let child_corr = watch_corr.next_hop(&watch_event_id);
 
                         let preview_section = match read_utf8_preview(&file_path, 24_000) {
                             Some(text) if !text.trim().is_empty() => {
@@ -327,8 +337,15 @@ pub(crate) fn spawn_watch_folder_trigger(
                         let rt = runtime.clone();
                         let id = agent_id.clone();
                         tokio::spawn(async move {
-                            dispatch_watch_folder_trigger(&rt, &id, &slot_key, prompt, attachment)
-                                .await;
+                            dispatch_watch_folder_trigger(
+                                &rt,
+                                &id,
+                                &slot_key,
+                                prompt,
+                                attachment,
+                                child_corr,
+                            )
+                            .await;
                         });
                     }
                 }

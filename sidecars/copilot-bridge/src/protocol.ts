@@ -109,7 +109,8 @@ export interface HarnessToolsParams {
 export interface SessionSendParams {
   session_id?: string;
   thread_id?: string;
-  run_id?: string;
+  run_id?: string | null;
+  correlation_id?: string | null;
   model?: string;
   prompt?: string;
   attachments?: unknown[];
@@ -205,6 +206,7 @@ export interface TurnContext {
   sessionId: string;
   threadId?: string;
   runId?: string;
+  correlationId?: string | null;
   lastActivityAt: number;
 }
 
@@ -229,6 +231,7 @@ export interface ManagedSession {
   selectedAgent: string | null;
   providerHash: string;
   isByok: boolean;
+  lastActivityAt: number;
   state: ManagedSessionState;
 }
 
@@ -293,6 +296,54 @@ export function sendError(
 ): void {
   if (id === undefined) return;
   writeJsonLine({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+export interface DiagnosticLogMeta {
+  correlationId?: string | null;
+  runId?: string | null;
+  sessionId?: string | null;
+  requestId?: string | null;
+  method?: string | null;
+  detail?: string | null;
+}
+
+export function logSidecarDiagnostic(
+  level: "info" | "warn" | "error",
+  event: string,
+  meta: DiagnosticLogMeta = {}
+): void {
+  const parts = ["[copilot-bridge]", `level=${level}`, `event=${event}`];
+  if (meta.correlationId) parts.push(`correlation_id=${meta.correlationId}`);
+  if (meta.runId) parts.push(`run_id=${meta.runId}`);
+  if (meta.sessionId) parts.push(`session_id=${meta.sessionId}`);
+  if (meta.requestId) parts.push(`request_id=${meta.requestId}`);
+  if (meta.method) parts.push(`method=${meta.method}`);
+  if (meta.detail) parts.push(`detail=${JSON.stringify(meta.detail)}`);
+  process.stderr.write(`${parts.join(" ")}\n`);
+}
+
+export const MAX_APPROVED_PATH_TOOL_CALLS = 256;
+
+export class BoundedMap<K, V> extends Map<K, V> {
+  private readonly maxEntries: number;
+
+  constructor(maxEntries: number) {
+    super();
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+
+  override set(key: K, value: V): this {
+    if (this.has(key)) {
+      this.delete(key);
+    }
+    super.set(key, value);
+    while (this.size > this.maxEntries) {
+      const oldestKey = this.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.delete(oldestKey);
+    }
+    return this;
+  }
 }
 
 // ---------------------------------------------------------------------------

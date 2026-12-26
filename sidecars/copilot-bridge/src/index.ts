@@ -1,13 +1,16 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import * as readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import type { PermissionRequestResult } from "@github/copilot-sdk";
 import {
   disconnectAllManagedSessions,
   handleCopilotAuthStatus,
+  handleCopilotHealth,
   handleCopilotModels,
   handleCopilotQuota,
   handleHarnessTools,
-  resolveByokProvider,
   stopSharedClient,
 } from "./clientPool.js";
 import {
@@ -16,8 +19,8 @@ import {
 } from "./permissions.js";
 import {
   activeRequests,
-  activeSessions,
   cancelPendingForTarget,
+  logSidecarDiagnostic,
   pendingPermissions,
   pendingToolInvocations,
   pendingUserInputs,
@@ -43,45 +46,36 @@ import {
   handleSessionSend,
 } from "./sessions.js";
 
+function extractTraceMeta(req: RpcRequest): {
+  correlationId: string | null;
+  runId: string | null;
+  sessionId: string | null;
+} {
+  const params = req.params ?? {};
+  const rawCorr = params.correlation_id;
+  const rawRun = params.run_id;
+  const rawSession = params.session_id;
+  return {
+    correlationId:
+      typeof rawCorr === "string" && rawCorr.trim() ? rawCorr.trim() : null,
+    runId: typeof rawRun === "string" && rawRun.trim() ? rawRun.trim() : null,
+    sessionId:
+      typeof rawSession === "string" && rawSession.trim()
+        ? rawSession.trim()
+        : null,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // JSON-RPC Dispatcher
 // ---------------------------------------------------------------------------
 
-async function dispatchRpc(req: RpcRequest): Promise<void> {
+export async function dispatchRpc(req: RpcRequest): Promise<void> {
   const id = req.id;
+  const traceMeta = extractTraceMeta(req);
 
   if (req.method === "copilot.health") {
-    const envByok = resolveByokProvider();
-    sendResult(id, {
-      ok: true,
-      mock_mode: process.env.JARVIS_COPILOT_MOCK === "1",
-      model:
-        process.env.JARVIS_COPILOT_MODEL ||
-        (envByok ? "gemini-4-hydrogen" : "gpt-4.1"),
-      byok: envByok
-        ? {
-            enabled: true,
-            type: envByok.type ?? "openai",
-            wire_api: envByok.wireApi ?? "completions",
-            base_url: envByok.baseUrl,
-            has_key: Boolean(envByok.apiKey || envByok.bearerToken),
-          }
-        : { enabled: false },
-      capabilities: {
-        streaming: true,
-        tools: true,
-        vision_attachments: true,
-        cancellation: true,
-        concurrent_requests: true,
-        byok: true,
-        session_harness: true,
-        mcp: true,
-        permissions: true,
-        user_input: true,
-      },
-      active_requests: activeRequests.size,
-      active_sessions: activeSessions.size,
-    });
+    sendResult(id, handleCopilotHealth());
     return;
   }
 
@@ -91,6 +85,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, -32000, msg);
     }
     return;
@@ -102,6 +102,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, -32000, msg);
     }
     return;
@@ -113,6 +119,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, -32000, msg);
     }
     return;
@@ -126,6 +138,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, -32000, msg);
     }
     return;
@@ -142,6 +160,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isCancel = msg.toLowerCase().includes("cancel");
+      logSidecarDiagnostic(isCancel ? "warn" : "error", "rpc.session_send_error", {
+        ...traceMeta,
+        requestId: reqIdStr,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, isCancel ? -32800 : -32000, msg);
     }
     return;
@@ -155,6 +179,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, -32000, msg);
     }
     return;
@@ -168,6 +198,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, -32000, msg);
     }
     return;
@@ -181,6 +217,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
       sendResult(id, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, -32000, msg);
     }
     return;
@@ -289,6 +331,12 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isCancel = msg.toLowerCase().includes("cancel");
+      logSidecarDiagnostic(isCancel ? "warn" : "error", "rpc.error", {
+        ...traceMeta,
+        requestId: reqIdStr,
+        method: req.method,
+        detail: msg,
+      });
       sendError(id, isCancel ? -32800 : -32000, msg);
     }
     return;
@@ -298,6 +346,9 @@ async function dispatchRpc(req: RpcRequest): Promise<void> {
 }
 
 async function shutdown(): Promise<void> {
+  logSidecarDiagnostic("info", "sidecar.shutdown", {
+    detail: `active_requests=${activeRequests.size}`,
+  });
   cancelPendingForTarget({ all: true });
   for (const handle of activeRequests.values()) {
     try {
@@ -345,7 +396,22 @@ async function main(): Promise<void> {
   });
 }
 
-main().catch((err) => {
-  process.stderr.write(`Fatal copilot-bridge error: ${String(err)}\n`);
-  process.exit(1);
-});
+function isRunningAsMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return (
+      fs.realpathSync(path.resolve(entry)) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isRunningAsMainModule()) {
+  main().catch((err) => {
+    process.stderr.write(`Fatal copilot-bridge error: ${String(err)}\n`);
+    process.exit(1);
+  });
+}

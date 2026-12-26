@@ -2,7 +2,9 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,6 +15,70 @@ const PREFERRED_CDP_PORT_START: u16 = 9333;
 const PREFERRED_CDP_PORT_END: u16 = 9433;
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 840;
+pub const MAX_OPEN_TABS: usize = 20;
+
+/// Validates a browser navigation/tab URL, permitting only `http://`, `https://`,
+/// or `about:blank` (rejecting `file://`, `chrome://`, `javascript:`, `data:`, etc.).
+pub fn validate_browser_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok("about:blank".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(anyhow!("browser URL contains forbidden control characters"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let after_scheme = if lower.starts_with("https://") {
+            &trimmed[8..]
+        } else {
+            &trimmed[7..]
+        };
+        if after_scheme.trim().is_empty() || after_scheme.starts_with('/') {
+            return Err(anyhow!("browser URL `{trimmed}` is missing a host"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    Err(anyhow!(
+        "disallowed browser URL `{trimmed}`: only http://, https://, and about:blank are permitted"
+    ))
+}
+
+fn build_chromium_launch_args(
+    headed: bool,
+    port: u16,
+    profile_str: &str,
+    initial_urls: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::with_capacity(16 + initial_urls.len());
+    if !headed {
+        args.push("--headless=new".to_string());
+    }
+    args.push(format!("--remote-debugging-port={port}"));
+    args.push(format!("--user-data-dir={profile_str}"));
+    args.push(format!(
+        "--window-size={},{}",
+        DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT
+    ));
+    args.push("--no-first-run".to_string());
+    args.push("--no-default-browser-check".to_string());
+    args.push("--disable-blink-features=AutomationControlled".to_string());
+    args.push("--disable-background-timer-throttling".to_string());
+    args.push("--disable-backgrounding-occluded-windows".to_string());
+    args.push("--disable-renderer-backgrounding".to_string());
+
+    let valid_urls: Vec<String> = initial_urls
+        .iter()
+        .filter_map(|u| validate_browser_url(u).ok())
+        .filter(|u| !u.eq_ignore_ascii_case("about:blank"))
+        .collect();
+    if valid_urls.is_empty() {
+        args.push("about:blank".to_string());
+    } else {
+        args.extend(valid_urls);
+    }
+    args
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserActionSnapshot {
@@ -542,7 +608,7 @@ impl BrowserManager {
                 }
             }
 
-            self.kill_managed_child();
+            self.kill_managed_child_async().await;
 
             // Wait briefly for Chromium to release the CDP port and profile lock cleanly
             for _ in 0..30 {
@@ -599,7 +665,7 @@ impl BrowserManager {
         initial_urls: &[String],
     ) -> Result<()> {
         // Clean up any stale previously managed child before spawning a new one
-        self.kill_managed_child();
+        self.kill_managed_child_async().await;
 
         let bin = detect_chromium_binary().ok_or_else(|| {
             anyhow!(
@@ -638,30 +704,7 @@ impl BrowserManager {
             },
         };
 
-        let mut args: Vec<String> = Vec::with_capacity(16 + initial_urls.len());
-        if !headed {
-            args.push("--headless=new".to_string());
-        }
-        args.push(format!("--remote-debugging-port={port}"));
-        args.push("--remote-allow-origins=*".to_string());
-        args.push(format!("--user-data-dir={profile_str}"));
-        args.push(format!(
-            "--window-size={},{}",
-            DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT
-        ));
-        args.push("--no-first-run".to_string());
-        args.push("--no-default-browser-check".to_string());
-        args.push("--disable-blink-features=AutomationControlled".to_string());
-        args.push("--disable-background-timer-throttling".to_string());
-        args.push("--disable-backgrounding-occluded-windows".to_string());
-        args.push("--disable-renderer-backgrounding".to_string());
-        if initial_urls.is_empty() {
-            args.push("about:blank".to_string());
-        } else {
-            for url in initial_urls {
-                args.push(url.clone());
-            }
-        }
+        let args = build_chromium_launch_args(headed, port, &profile_str, initial_urls);
 
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
@@ -713,7 +756,7 @@ impl BrowserManager {
         }
 
         // Prevent zombie Chrome from holding a lock on data/chromium-profile
-        self.kill_managed_child();
+        self.kill_managed_child_async().await;
 
         Err(anyhow!(
             "Shared Chromium started but CDP port {} did not become ready in time",
@@ -721,34 +764,45 @@ impl BrowserManager {
         ))
     }
 
+    fn take_managed_child(&self) -> Option<Child> {
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.active_target_id = None;
+        guard.child.take()
+    }
+
+    fn kill_child_blocking(mut child: Child) {
+        let _pid = child.id();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &_pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     fn kill_managed_child(&self) {
-        let mut child_opt = {
-            let mut guard = self.inner.lock().expect("browser mutex poisoned");
-            guard.active_target_id = None;
-            guard.child.take()
-        };
-        if let Some(ref mut child) = child_opt {
-            let pid = child.id();
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.take_managed_child() {
+            Self::kill_child_blocking(child);
+        }
+    }
+
+    async fn kill_managed_child_async(&self) {
+        if let Some(child) = self.take_managed_child() {
+            let _ = tokio::task::spawn_blocking(move || Self::kill_child_blocking(child)).await;
         }
     }
 
     pub async fn stop(&self) -> Result<()> {
         let _guard = self.start_lock.lock().await;
-        self.kill_managed_child();
+        self.kill_managed_child_async().await;
         {
             let mut guard = self.inner.lock().expect("browser mutex poisoned");
             guard.headed = false;
@@ -759,8 +813,16 @@ impl BrowserManager {
     }
 
     pub async fn new_tab(&self, url: Option<&str>) -> Result<BrowserTabInfo> {
-        let target_url = url.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("about:blank");
-        let encoded: String = url_encode_query(target_url);
+        let target_url = validate_browser_url(url.unwrap_or("about:blank"))?;
+
+        let existing_tabs = self.list_tabs().await;
+        if existing_tabs.len() >= MAX_OPEN_TABS {
+            return Err(anyhow!(
+                "maximum open browser tabs ({MAX_OPEN_TABS}) reached; close an existing tab before opening a new one"
+            ));
+        }
+
+        let encoded: String = url_encode_query(&target_url);
         let endpoint = format!("{}/json/new?{}", self.cdp_endpoint(), encoded);
 
         // Newer Chrome requires PUT for /json/new; fall back to GET if needed
@@ -781,12 +843,12 @@ impl BrowserManager {
         let info = BrowserTabInfo {
             id: entry.id.clone(),
             title: if entry.title.trim().is_empty() {
-                target_url.to_string()
+                target_url.clone()
             } else {
                 entry.title
             },
             url: if entry.url.is_empty() {
-                target_url.to_string()
+                target_url
             } else {
                 entry.url
             },
@@ -1076,4 +1138,153 @@ pub fn detect_chromium_binary() -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
+
+    #[test]
+    fn validate_browser_url_allows_safe_schemes_and_rejects_dangerous_schemes() {
+        assert_eq!(validate_browser_url("").unwrap(), "about:blank");
+        assert_eq!(validate_browser_url("about:blank").unwrap(), "about:blank");
+        assert_eq!(
+            validate_browser_url("ABOUT:BLANK").unwrap(),
+            "about:blank"
+        );
+        assert_eq!(
+            validate_browser_url("https://example.com/path?q=1").unwrap(),
+            "https://example.com/path?q=1"
+        );
+        assert_eq!(
+            validate_browser_url("http://127.0.0.1:3000").unwrap(),
+            "http://127.0.0.1:3000"
+        );
+
+        for bad in [
+            "file:///etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "chrome://settings",
+            "chrome://extensions",
+            "javascript:alert(1)",
+            "JAVASCRIPT:void(0)",
+            "data:text/html,<script>alert(1)</script>",
+            "devtools://devtools/bundled/inspector.html",
+            "https://",
+            "http:///no-host",
+            "https://example.com/\r\nX-Injected: 1",
+        ] {
+            assert!(
+                validate_browser_url(bad).is_err(),
+                "expected URL `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn chromium_launch_args_omit_remote_allow_origins_wildcard() {
+        let args_headless = build_chromium_launch_args(
+            false,
+            9333,
+            "/tmp/profile",
+            &[
+                "https://example.com".to_string(),
+                "file:///etc/passwd".to_string(),
+                "javascript:alert(1)".to_string(),
+            ],
+        );
+        assert!(
+            !args_headless
+                .iter()
+                .any(|a| a.contains("--remote-allow-origins")),
+            "Chromium launch args must NOT include --remote-allow-origins=*, got: {:?}",
+            args_headless
+        );
+        assert!(args_headless.contains(&"--headless=new".to_string()));
+        assert!(args_headless.contains(&"--remote-debugging-port=9333".to_string()));
+        assert!(args_headless.contains(&"https://example.com".to_string()));
+        assert!(
+            !args_headless.iter().any(|a| a.starts_with("file://")),
+            "file:// URLs must be stripped from Chromium launch args"
+        );
+        assert!(
+            !args_headless.iter().any(|a| a.starts_with("javascript:")),
+            "javascript: URLs must be stripped from Chromium launch args"
+        );
+
+        let args_headed = build_chromium_launch_args(true, 9334, "/tmp/profile", &[]);
+        assert!(
+            !args_headed
+                .iter()
+                .any(|a| a.contains("--remote-allow-origins")),
+            "headed launch args must NOT include --remote-allow-origins=*"
+        );
+        assert!(!args_headed.contains(&"--headless=new".to_string()));
+        assert!(args_headed.contains(&"about:blank".to_string()));
+    }
+
+    #[tokio::test]
+    async fn new_tab_enforces_open_tab_cap_and_rejects_disallowed_urls() {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mock_tabs: Vec<serde_json::Value> = (0..MAX_OPEN_TABS)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("tab-{i}"),
+                    "type": "page",
+                    "title": format!("Tab {i}"),
+                    "url": format!("https://example.com/{i}"),
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-{i}")
+                })
+            })
+            .collect();
+        let list_body = serde_json::to_string(&mock_tabs).unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = list_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("jarvis-browser-cap-{}", uuid::Uuid::new_v4()));
+        let mgr = BrowserManager::new(dir.clone());
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.cdp_port = port;
+        }
+
+        // Disallowed URLs are rejected immediately
+        assert!(mgr.new_tab(Some("file:///etc/passwd")).await.is_err());
+        assert!(mgr.new_tab(Some("javascript:alert(1)")).await.is_err());
+        assert!(mgr.new_tab(Some("chrome://settings")).await.is_err());
+
+        // Valid URL rejected once MAX_OPEN_TABS (20) tabs are already open
+        let cap_err = mgr
+            .new_tab(Some("https://example.com/overflow"))
+            .await
+            .expect_err("21st tab must be rejected by MAX_OPEN_TABS cap");
+        assert!(
+            cap_err.to_string().contains(&MAX_OPEN_TABS.to_string()),
+            "unexpected cap error: {cap_err}"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

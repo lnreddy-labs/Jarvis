@@ -103,6 +103,8 @@ export type RealtimeToolActivityStatus = "running" | "completed" | "error";
 export interface RealtimeVoiceClientOptions {
   barCount?: number;
   baseUrl?: string;
+  /** Grace period (ms) before tearing down a transiently "disconnected" WebRTC PeerConnection. */
+  webrtcDisconnectGraceMs?: number;
   onStateChange?: (state: RealtimeVoiceState, detail?: string) => void;
   onTranscript?: (role: RealtimeTranscriptRole, text: string, final: boolean) => void;
   onToolActivity?: (
@@ -115,6 +117,7 @@ export interface RealtimeVoiceClientOptions {
 }
 
 const DEFAULT_BAR_COUNT = 16;
+const WEBRTC_DISCONNECTED_GRACE_MS = 4000;
 const GEMINI_INPUT_SAMPLE_RATE = 16000;
 const GEMINI_DEFAULT_OUTPUT_SAMPLE_RATE = 24000;
 const GEMINI_LOCAL_BARGE_IN_RMS = 0.085;
@@ -307,10 +310,12 @@ export class RealtimeVoiceClient {
   private dataChannel: RTCDataChannel | null = null;
   private remoteAudioEl: HTMLAudioElement | null = null;
   private assistantTranscriptBuf = "";
+  private webrtcDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Gemini Live WebSocket state
   private ws: WebSocket | null = null;
   private geminiSetupComplete = false;
+  private geminiSuppressPlaybackUntilTurnEnd = false;
   private captureAudioContext: AudioContext | null = null;
   private captureWorkletNode: AudioWorkletNode | null = null;
   private captureWorkletUrl: string | null = null;
@@ -415,6 +420,7 @@ export class RealtimeVoiceClient {
     }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.geminiSuppressPlaybackUntilTurnEnd = true;
       this.cancelGeminiPlayback();
       if (this.geminiAssistantTranscriptBuf.trim()) {
         this.options.onTranscript?.("assistant", this.geminiAssistantTranscriptBuf.trim(), true);
@@ -454,6 +460,7 @@ export class RealtimeVoiceClient {
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.geminiSetupComplete) {
       try {
+        this.geminiSuppressPlaybackUntilTurnEnd = false;
         this.ws.send(
           JSON.stringify({
             clientContent: {
@@ -480,9 +487,17 @@ export class RealtimeVoiceClient {
     this.assistantTranscriptBuf = "";
     this.geminiUserTranscriptBuf = "";
     this.geminiAssistantTranscriptBuf = "";
+    this.geminiSuppressPlaybackUntilTurnEnd = false;
     this.emitZeroLevels();
     if (!wasDisconnected) {
       this.setState("disconnected");
+    }
+  }
+
+  private clearWebRtcDisconnectTimer(): void {
+    if (this.webrtcDisconnectTimer !== null) {
+      globalThis.clearTimeout(this.webrtcDisconnectTimer);
+      this.webrtcDisconnectTimer = null;
     }
   }
 
@@ -529,14 +544,40 @@ export class RealtimeVoiceClient {
 
     pc.onconnectionstatechange = () => {
       if (this.connectGen !== gen) return;
+      if (pc.connectionState === "connected") {
+        this.clearWebRtcDisconnectTimer();
+        return;
+      }
       if (pc.connectionState === "failed") {
+        this.clearWebRtcDisconnectTimer();
         const msg = "OpenAI Realtime WebRTC connection failed.";
         this.cleanupResources();
         this.setState("error", msg);
         this.options.onError?.(msg);
-      } else if (pc.connectionState === "closed" || pc.connectionState === "disconnected") {
+      } else if (pc.connectionState === "closed") {
+        this.clearWebRtcDisconnectTimer();
         if (this.state !== "disconnected" && this.state !== "error") {
           this.disconnect();
+        }
+      } else if (pc.connectionState === "disconnected") {
+        if (
+          this.webrtcDisconnectTimer === null &&
+          this.state !== "disconnected" &&
+          this.state !== "error"
+        ) {
+          const graceMs = this.options.webrtcDisconnectGraceMs ?? WEBRTC_DISCONNECTED_GRACE_MS;
+          this.webrtcDisconnectTimer = globalThis.setTimeout(() => {
+            this.webrtcDisconnectTimer = null;
+            if (this.connectGen !== gen) return;
+            if (
+              this.peerConnection === pc &&
+              pc.connectionState === "disconnected" &&
+              this.state !== "disconnected" &&
+              this.state !== "error"
+            ) {
+              this.disconnect();
+            }
+          }, graceMs);
         }
       }
     };
@@ -826,6 +867,7 @@ export class RealtimeVoiceClient {
           ws.close();
           return;
         }
+        this.geminiSuppressPlaybackUntilTurnEnd = false;
         const modelPath = session.model.startsWith("models/")
           ? session.model
           : `models/${session.model}`;
@@ -946,6 +988,7 @@ export class RealtimeVoiceClient {
           this.consecutiveBargeInFrames += 1;
           if (this.consecutiveBargeInFrames >= GEMINI_LOCAL_BARGE_IN_FRAMES) {
             this.consecutiveBargeInFrames = 0;
+            this.geminiSuppressPlaybackUntilTurnEnd = true;
             this.cancelGeminiPlayback();
             if (this.activeTools === 0) {
               this.setState("listening");
@@ -1036,6 +1079,9 @@ export class RealtimeVoiceClient {
   }
 
   private enqueueGeminiPcmAudio(base64Pcm: string, mimeType?: string): void {
+    if (this.geminiSuppressPlaybackUntilTurnEnd) {
+      return;
+    }
     const ctx = this.playbackAudioContext;
     if (!ctx) return;
     if (ctx.state === "suspended") {
@@ -1130,6 +1176,7 @@ export class RealtimeVoiceClient {
     if (serverContent) {
       if (serverContent.interrupted) {
         this.cancelGeminiPlayback();
+        this.geminiSuppressPlaybackUntilTurnEnd = false;
         if (this.geminiAssistantTranscriptBuf.trim()) {
           this.options.onTranscript?.("assistant", this.geminiAssistantTranscriptBuf.trim(), true);
           this.geminiAssistantTranscriptBuf = "";
@@ -1192,6 +1239,7 @@ export class RealtimeVoiceClient {
       }
 
       if (serverContent.turnComplete) {
+        this.geminiSuppressPlaybackUntilTurnEnd = false;
         if (this.geminiUserTranscriptBuf.trim()) {
           this.options.onTranscript?.("user", this.geminiUserTranscriptBuf.trim(), true);
           this.geminiUserTranscriptBuf = "";
@@ -1443,6 +1491,8 @@ export class RealtimeVoiceClient {
   }
 
   private cleanupResources(): void {
+    this.clearWebRtcDisconnectTimer();
+
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -1483,6 +1533,7 @@ export class RealtimeVoiceClient {
 
     // Gemini Live WebSocket & PCM audio cleanup
     this.geminiSetupComplete = false;
+    this.geminiSuppressPlaybackUntilTurnEnd = false;
     if (this.ws) {
       try {
         this.ws.onopen = null;

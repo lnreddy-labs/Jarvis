@@ -23,6 +23,51 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, warn};
 
+/// Extracts the target resource identifier (URL, file path, MCP server, or shell command)
+/// from harness permission arguments so Stage 4 standing rule `resource_pattern` globs match.
+pub(crate) fn extract_harness_target_resource(tool_args: &Value) -> Option<String> {
+    const RESOURCE_KEYS: &[&str] = &[
+        "url",
+        "path",
+        "serverName",
+        "fullCommandText",
+        "fileName",
+        "command",
+    ];
+    for key in RESOURCE_KEYS {
+        if let Some(val) = tool_args
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+/// Awaits the harness event consumer up to `timeout`; on timeout, aborts and joins the task so
+/// a stalled consumer can never detach and append late DB writes onto a finalized run.
+pub(crate) async fn drain_or_abort_consumer(
+    mut handle: tokio::task::JoinHandle<()>,
+    timeout: Duration,
+    run_id: &str,
+) -> bool {
+    if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+        warn!(
+            run_id = %run_id,
+            timeout_ms = timeout.as_millis() as u64,
+            "Harness event consumer did not finish within drain window; aborting task"
+        );
+        handle.abort();
+        let _ = handle.await;
+        false
+    } else {
+        true
+    }
+}
+
 impl AgentRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_started_run(
@@ -355,6 +400,7 @@ impl AgentRuntime {
         let c_default_budget = guardrails.default_mission_budget.clone();
         let c_permit = permit.as_ref().map(|(p, _)| Arc::clone(p));
         let c_corr = correlation.clone();
+        let c_cancel_rx = cancel_rx.clone();
         let latest_task_complete: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
         let consumer_task_complete = Arc::clone(&latest_task_complete);
@@ -1171,12 +1217,7 @@ impl AgentRuntime {
                             arguments: tool_args.clone(),
                             category,
                             risk,
-                            target_resource: tool_args
-                                .get("url")
-                                .or_else(|| tool_args.get("path"))
-                                .or_else(|| tool_args.get("serverName"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string),
+                            target_resource: extract_harness_target_resource(&tool_args),
                             harness_reason: Some(reason.clone()),
                         };
 
@@ -1298,6 +1339,20 @@ impl AgentRuntime {
                                 category: p_cat,
                                 ..
                             } => {
+                                // Register wakeup handle BEFORE persisting to SQLite / publishing
+                                // `ApprovalRequested` so immediate concurrent `resolve_approval`
+                                // never misses the handle and falls into durable restart wakeup.
+                                if let Ok(mut g) = consumer_approvals.write() {
+                                    g.insert(
+                                        approval_id.clone(),
+                                        PendingHarnessApproval {
+                                            run_id: c_run_id.clone(),
+                                            thread_id: c_thread_id.clone(),
+                                            agent_id: c_agent_id.clone(),
+                                            wakeup: ApprovalWakeup::HarnessRpc,
+                                        },
+                                    );
+                                }
                                 match consumer_db.create_approval_full(
                                     &approval_id,
                                     &c_run_id,
@@ -1310,36 +1365,44 @@ impl AgentRuntime {
                                     Some(p_cat),
                                 ) {
                                     Ok(approval) => {
-                                        let step_num = consumer_steps.load(Ordering::Acquire);
-                                        let _ = consumer_db.update_run(
-                                            &c_run_id,
-                                            RunStatus::WaitingApproval,
-                                            step_num,
-                                            None,
-                                        );
-                                        if let Ok(mut g) = consumer_approvals.write() {
-                                            g.insert(
-                                                approval_id.clone(),
-                                                PendingHarnessApproval {
-                                                    run_id: c_run_id.clone(),
-                                                    thread_id: c_thread_id.clone(),
-                                                    agent_id: c_agent_id.clone(),
-                                                    wakeup: ApprovalWakeup::HarnessRpc,
-                                                },
+                                        let still_pending = consumer_approvals
+                                            .read()
+                                            .ok()
+                                            .is_some_and(|g| g.contains_key(&approval_id));
+                                        if still_pending {
+                                            let step_num = consumer_steps.load(Ordering::Acquire);
+                                            let _ = consumer_db.update_run(
+                                                &c_run_id,
+                                                RunStatus::WaitingApproval,
+                                                step_num,
+                                                None,
                                             );
-                                        }
-                                        // Park compute permit and suspend mission wall-clock after
-                                        // persisting the pending approval so watchdog DB sync sees it.
-                                        if let Some(ref p_lock) = c_permit {
-                                            p_lock.lock().await.park();
-                                        }
-                                        if let Some(ref mid) = c_mission_id {
-                                            consumer_runtime.budget_signals.emit(
-                                                mid,
-                                                BudgetSignal::RunPausedForHuman {
-                                                    run_id: c_run_id.clone(),
-                                                },
-                                            );
+                                            // Park compute permit and suspend mission wall-clock after
+                                            // persisting the pending approval so watchdog DB sync sees it.
+                                            if let Some(ref p_lock) = c_permit {
+                                                let mut guard = p_lock.lock().await;
+                                                let still_pending_now = consumer_approvals
+                                                    .read()
+                                                    .ok()
+                                                    .is_some_and(|g| g.contains_key(&approval_id));
+                                                if still_pending_now {
+                                                    guard.park();
+                                                }
+                                            }
+                                            if consumer_approvals
+                                                .read()
+                                                .ok()
+                                                .is_some_and(|g| g.contains_key(&approval_id))
+                                            {
+                                                if let Some(ref mid) = c_mission_id {
+                                                    consumer_runtime.budget_signals.emit(
+                                                        mid,
+                                                        BudgetSignal::RunPausedForHuman {
+                                                            run_id: c_run_id.clone(),
+                                                        },
+                                                    );
+                                                }
+                                            }
                                         }
                                         let _ = consumer_bus.publish(
                                             BusEvent::new(
@@ -1360,7 +1423,21 @@ impl AgentRuntime {
                                         );
                                     }
                                     Err(err) => {
-                                        error!(approval_id = %approval_id, %err, "Failed to persist harness approval request");
+                                        if let Ok(mut g) = consumer_approvals.write() {
+                                            g.remove(&approval_id);
+                                        }
+                                        error!(approval_id = %approval_id, %err, "Failed to persist harness approval request; denying permission to prevent sidecar hang");
+                                        let _ = consumer_runtime
+                                            .harness
+                                            .respond_permission(
+                                                &approval_id,
+                                                false,
+                                                "once",
+                                                Some(format!(
+                                                    "Failed to persist approval request: {err}"
+                                                )),
+                                            )
+                                            .await;
                                     }
                                 }
                             }
@@ -1461,10 +1538,19 @@ impl AgentRuntime {
                             mission_id: c_mission_id.clone(),
                             correlation: c_corr.clone(),
                         };
+                        let mut tool_cancel_rx = c_cancel_rx.clone();
                         tokio::spawn(async move {
-                            let (ok, result_text, err_msg) = rt
-                                .execute_harness_app_tool(&ctx, &tool_name, &arguments, step_num)
-                                .await;
+                            let (ok, result_text, err_msg) = tokio::select! {
+                                biased;
+                                cancel_reason = wait_canceled(&mut tool_cancel_rx) => {
+                                    let msg = format!(
+                                        "Tool `{tool_name}` aborted: {}",
+                                        cancel_reason.display_message()
+                                    );
+                                    (false, msg.clone(), Some(msg))
+                                }
+                                res = rt.execute_harness_app_tool(&ctx, &tool_name, &arguments, step_num) => res,
+                            };
                             if let Err(send_err) = rt
                                 .harness
                                 .respond_tool_invocation(&invocation_id, ok, result_text, err_msg)
@@ -1613,11 +1699,16 @@ impl AgentRuntime {
                     let _ = self.harness.cancel_session(&session_id, None).await;
                     Err(cancel_reason)
                 }
-                res = self.harness.send_turn(req, event_tx) => Ok(res),
+                res = self.harness.send_turn_with_correlation(
+                    req,
+                    event_tx,
+                    Some(&correlation.correlation_id),
+                ) => Ok(res),
             };
 
-        // Ensure all streamed events are flushed before posting final assistant message
-        let _ = tokio::time::timeout(Duration::from_secs(2), consumer_handle).await;
+        // Ensure all streamed events are flushed before posting final assistant message;
+        // abort and join on timeout so a stalled consumer can never append late DB writes.
+        drain_or_abort_consumer(consumer_handle, Duration::from_secs(2), &run.id).await;
         self.clear_pending_for_run(&run.id);
 
         let observed_cancel = cancel_rx.borrow().clone();

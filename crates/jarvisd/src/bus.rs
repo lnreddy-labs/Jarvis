@@ -1,9 +1,10 @@
 use crate::db::Database;
 use anyhow::{anyhow, Result};
 use jarvis_core::BusEvent;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 const DURABLE_CHANNEL_CAPACITY: usize = 2048;
 const EPHEMERAL_CHANNEL_CAPACITY: usize = 2048;
@@ -25,8 +26,8 @@ pub struct EventBus {
     durable_tx: broadcast::Sender<BusEvent>,
     ephemeral_tx: broadcast::Sender<BusEvent>,
     db: Arc<Database>,
-    max_hops: u8,
-    redact_secrets: bool,
+    max_hops: AtomicU8,
+    redact_secrets: AtomicBool,
 }
 
 impl EventBus {
@@ -42,9 +43,32 @@ impl EventBus {
             durable_tx,
             ephemeral_tx,
             db,
-            max_hops,
-            redact_secrets,
+            max_hops: AtomicU8::new(max_hops),
+            redact_secrets: AtomicBool::new(redact_secrets),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn max_hops(&self) -> u8 {
+        self.max_hops.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn redact_secrets(&self) -> bool {
+        self.redact_secrets.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_hops(&self, max_hops: u8) {
+        self.max_hops.store(max_hops, Ordering::Relaxed);
+    }
+
+    pub fn set_redact_secrets(&self, redact_secrets: bool) {
+        self.redact_secrets.store(redact_secrets, Ordering::Relaxed);
+    }
+
+    pub fn update_guardrails(&self, max_hops: u8, redact_secrets: bool) {
+        self.set_max_hops(max_hops);
+        self.set_redact_secrets(redact_secrets);
     }
 
     /// Subscribes to durable domain events only (never evicted by ephemeral streaming deltas).
@@ -91,35 +115,48 @@ impl EventBus {
 
 impl EventPublisher for EventBus {
     fn publish_ephemeral(&self, mut event: BusEvent) {
-        if self.redact_secrets {
+        if self.redact_secrets.load(Ordering::Relaxed) {
             event.payload = crate::redact::redact_json(&event.payload);
         }
         let _ = self.ephemeral_tx.send(event);
     }
 
     fn publish(&self, mut event: BusEvent) -> Result<()> {
-        if event.correlation.hop_count > self.max_hops {
+        let max_hops = self.max_hops.load(Ordering::Relaxed);
+        if event.correlation.hop_count > max_hops {
             warn!(
                 correlation_id = %event.correlation.correlation_id,
                 hop = event.correlation.hop_count,
-                max_hops = self.max_hops,
+                max_hops,
                 topic = %event.topic,
                 "Dropped event: exceeded max_event_hops loop guardrail"
             );
             return Err(anyhow!(
                 "event dropped: hop_count {} exceeds max_event_hops {}",
                 event.correlation.hop_count,
-                self.max_hops
+                max_hops
             ));
         }
 
-        if self.redact_secrets {
+        if self.redact_secrets.load(Ordering::Relaxed) {
             event.payload = crate::redact::redact_json(&event.payload);
         }
 
-        let seq = self.db.insert_event_with_hook(&mut event, |committed| {
+        let seq = match self.db.insert_event_with_hook(&mut event, |committed| {
             let _ = self.durable_tx.send(committed.clone());
-        })?;
+        }) {
+            Ok(seq) => seq,
+            Err(err) => {
+                error!(
+                    event_id = %event.id,
+                    topic = %event.topic,
+                    correlation_id = %event.correlation.correlation_id,
+                    error = %err,
+                    "Failed to persist durable bus event to SQLite"
+                );
+                return Err(err);
+            }
+        };
         info!(
             event_id = %event.id,
             seq,
@@ -410,6 +447,108 @@ mod tests {
         let desc = db.list_events(10).unwrap();
         let desc_seqs: Vec<Option<i64>> = desc.iter().map(|e| e.seq).collect();
         assert_eq!(desc_seqs, vec![Some(5), Some(4), Some(3), Some(2), Some(1)]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_toggle_redact_secrets_and_max_hops_takes_effect_immediately() {
+        let dir = std::env::temp_dir().join(format!("jarvis-bus-live-cfg-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = EventBus::with_redaction(Arc::clone(&db), 2, true);
+
+        let mut durable_rx = bus.subscribe_durable();
+        let mut ephemeral_rx = bus.subscribe_ephemeral();
+
+        // 1. Initially max_hops = 2 -> hop 3 is rejected
+        let mut hop3 = CorrelationContext::root();
+        hop3.hop_count = 3;
+        assert!(bus
+            .publish(BusEvent::new(
+                "hop.test.rejected",
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                hop3.clone(),
+                json!({ "ok": true }),
+            ))
+            .is_err());
+
+        // Live increase max_hops -> 4 takes effect immediately
+        bus.update_guardrails(4, true);
+        assert_eq!(bus.max_hops(), 4);
+        assert!(bus.redact_secrets());
+
+        bus.publish(BusEvent::new(
+            "hop.test.allowed",
+            EventKind::CustomTopic,
+            None,
+            None,
+            None,
+            hop3,
+            json!({ "token": "ghp_1234567890abcdefghijklmnopqrstuvwxyz" }),
+        ))
+        .expect("hop 3 should pass after live max_hops increase");
+
+        let ev_redacted = durable_rx.try_recv().unwrap();
+        assert_ne!(
+            ev_redacted.payload["token"].as_str(),
+            Some("ghp_1234567890abcdefghijklmnopqrstuvwxyz"),
+            "secret must be redacted while redact_secrets is true"
+        );
+
+        // Live toggle redact_secrets -> false takes effect immediately for both durable & ephemeral
+        bus.set_redact_secrets(false);
+        assert!(!bus.redact_secrets());
+
+        bus.publish(BusEvent::new(
+            "redact.off.durable",
+            EventKind::CustomTopic,
+            None,
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({ "token": "ghp_1234567890abcdefghijklmnopqrstuvwxyz" }),
+        ))
+        .unwrap();
+        let ev_raw = durable_rx.try_recv().unwrap();
+        assert_eq!(
+            ev_raw.payload["token"].as_str(),
+            Some("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
+        );
+
+        bus.publish_ephemeral(BusEvent::new(
+            "redact.off.ephemeral",
+            EventKind::MessageDelta,
+            None,
+            None,
+            None,
+            CorrelationContext::root(),
+            json!({ "token": "ghp_1234567890abcdefghijklmnopqrstuvwxyz" }),
+        ));
+        let eph_raw = ephemeral_rx.try_recv().unwrap();
+        assert_eq!(
+            eph_raw.payload["token"].as_str(),
+            Some("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
+        );
+
+        // Live lower max_hops -> 1 immediately rejects hop 2
+        bus.set_max_hops(1);
+        let mut hop2 = CorrelationContext::root();
+        hop2.hop_count = 2;
+        assert!(bus
+            .publish(BusEvent::new(
+                "hop.test.lowered",
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                hop2,
+                json!({}),
+            ))
+            .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

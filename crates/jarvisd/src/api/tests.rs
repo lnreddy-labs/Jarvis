@@ -2373,3 +2373,526 @@ async fn standing_rules_crud_and_live_guardrails_autonomy_settings() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn inbox_approval_decision_rejected_when_unconfigured_and_verified_with_secret() {
+    let (app, rt, dir) =
+        build_test_router_with_harness(None, Some(Arc::new(PendingStubHarness)));
+    rt.agents.write().unwrap().insert(
+        "jarvis".to_string(),
+        AgentDefinition {
+            meta: AgentFrontmatter {
+                id: "jarvis".to_string(),
+                name: "Jarvis".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Test orchestrator".to_string(),
+                enabled: true,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: Some(true),
+                max_steps: 5,
+                triggers: vec![TriggerSpec::Manual],
+                tools: Vec::new(),
+                mcp_servers: Vec::new(),
+                permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
+                archetype: None,
+                autonomy_tier: Some(AutonomyTier::Execute),
+                default_budget: None,
+                memory_scope: None,
+                tags: Vec::new(),
+                draft: false,
+                last_dry_run_at: None,
+                last_dry_run_passed: None,
+                personality: None,
+                voice: None,
+            },
+            instructions: "Test".to_string(),
+            source_path: dir.join("agents").join("jarvis").join("AGENT.md"),
+        },
+    );
+    let thread = rt.db.create_thread("jarvis", "Inbox auth thread").unwrap();
+    let run = rt
+        .db
+        .create_run("jarvis", &thread.id, "corr-inbox-auth", "manual")
+        .unwrap();
+    let approval = rt
+        .db
+        .create_approval_with_id(
+            "appr-inbox-1",
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "shell",
+            json!({ "command": "echo hi" }),
+            "Run command",
+        )
+        .unwrap();
+
+    // 1. Without inbox secret or API token configured, approval_decision MUST be rejected (403)
+    let unconfigured_decision = Request::builder()
+        .method(Method::POST)
+        .uri("/api/inbox/test")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "approval_id": approval.id,
+                "approval_decision": true,
+                "message": "approve"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(unconfigured_decision).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        rt.db.get_approval("appr-inbox-1").unwrap().unwrap().status,
+        jarvis_core::ApprovalStatus::Pending
+    );
+
+    // 2. Non-approval inbox events still work when unconfigured
+    let regular_inbox = Request::builder()
+        .method(Method::POST)
+        .uri("/api/inbox/test")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "event_type": "note",
+                "message": "Regular webhook event"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let reg_resp = app.clone().oneshot(regular_inbox).await.unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::ACCEPTED);
+
+    // 3. Configure inbox secret: wrong secret -> 401; matching secret -> 202 and resolves approval
+    rt.secrets
+        .set_secret(
+            &rt.cfg.security.inbox_secret_env,
+            "inbox-secret-xyz-987",
+            "security",
+            "Inbox test secret",
+        )
+        .unwrap();
+
+    let bad_secret = Request::builder()
+        .method(Method::POST)
+        .uri("/api/inbox/test")
+        .header("content-type", "application/json")
+        .header("x-jarvis-inbox-secret", "wrong-secret")
+        .body(Body::from(
+            json!({
+                "approval_id": "appr-inbox-1",
+                "approval_decision": true,
+                "message": "approve"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let bad_resp = app.clone().oneshot(bad_secret).await.unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let ok_secret = Request::builder()
+        .method(Method::POST)
+        .uri("/api/inbox/test")
+        .header("content-type", "application/json")
+        .header("x-jarvis-inbox-secret", "inbox-secret-xyz-987")
+        .body(Body::from(
+            json!({
+                "approval_id": "appr-inbox-1",
+                "approval_decision": true,
+                "message": "approve"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let ok_resp = app.clone().oneshot(ok_secret).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        rt.db.get_approval("appr-inbox-1").unwrap().unwrap().status,
+        jarvis_core::ApprovalStatus::Approved
+    );
+
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn health_reports_db_ok_secrets_healthy_and_503_on_db_failure() {
+    let (app, rt, dir) = build_test_router(None);
+
+    // 1. Healthy DB returns 200 OK with db_ok = true and secrets_healthy = true
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_str(&read_body_string(ok_resp).await).unwrap();
+    assert_eq!(ok_json["status"], "ok");
+    assert_eq!(ok_json["db_ok"], true);
+    assert_eq!(ok_json["secrets_healthy"], true);
+
+    // 2. Drop approvals table to simulate DB failure -> 503 Service Unavailable with status=degraded, db_ok=false
+    {
+        let conn = rusqlite::Connection::open(&rt.cfg.daemon.db_path).unwrap();
+        conn.execute("DROP TABLE approvals", []).unwrap();
+    }
+    let degraded_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(degraded_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let deg_json: serde_json::Value =
+        serde_json::from_str(&read_body_string(degraded_resp).await).unwrap();
+    assert_eq!(deg_json["status"], "degraded");
+    assert_eq!(deg_json["db_ok"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn metrics_aggregates_over_100_approvals_accurately_and_returns_500_on_db_error() {
+    let (app, rt, dir) = build_test_router(None);
+    let thread = rt.db.create_thread("jarvis", "Metrics thread").unwrap();
+    let run1 = rt
+        .db
+        .create_run("jarvis", &thread.id, "corr-m-1", "manual")
+        .unwrap();
+    rt.db
+        .update_run(&run1.id, RunStatus::Completed, 4, None)
+        .unwrap();
+    let run2 = rt
+        .db
+        .create_run_with_meta("jarvis", &thread.id, "corr-m-2", "manual", true, 0)
+        .unwrap();
+    rt.db
+        .update_run(&run2.id, RunStatus::Failed, 2, Some("boom".to_string()))
+        .unwrap();
+
+    // Seed 125 decided approvals (100 approved, 25 rejected) — exceeds old LIMIT 100 truncation!
+    for i in 0..125usize {
+        let appr_id = format!("appr-metric-{i}");
+        rt.db
+            .create_approval_with_id(
+                &appr_id,
+                &run1.id,
+                &thread.id,
+                "jarvis",
+                "shell",
+                json!({ "i": i }),
+                "metrics test",
+            )
+            .unwrap();
+        let approved = i < 100;
+        rt.db.decide_approval(&appr_id, approved, None).unwrap();
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let m: serde_json::Value = serde_json::from_str(&read_body_string(resp).await).unwrap();
+    assert_eq!(m["total_runs"], 2);
+    assert_eq!(m["completed"], 1);
+    assert_eq!(m["failed"], 1);
+    assert_eq!(m["dry_runs"], 1);
+    assert_eq!(m["decided_approvals"], 125);
+    assert_eq!(m["approval_rate_pct"], 80.0);
+    assert!(m["notification_deliveries_ok"].is_u64());
+    assert!(m["notification_deliveries_failed"].is_u64());
+
+    // Simulate DB error -> /api/metrics and /api/traces MUST return 500 (never silent empty 200)
+    {
+        let conn = rusqlite::Connection::open(&rt.cfg.daemon.db_path).unwrap();
+        conn.execute("DROP TABLE runs", []).unwrap();
+    }
+    let err_metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_metrics.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let err_traces = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/traces")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_traces.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn trace_detail_endpoint_returns_trace_b_events_even_after_350_trace_a_events() {
+    let (app, rt, dir) = build_test_router(None);
+
+    let corr_b = CorrelationContext {
+        correlation_id: "corr-trace-b".to_string(),
+        hop_count: 0,
+        causation_event_id: None,
+    };
+    for i in 0..3 {
+        rt.bus
+            .publish(BusEvent::new(
+                format!("trace.b.{i}"),
+                EventKind::CustomTopic,
+                Some("jarvis".to_string()),
+                None,
+                None,
+                corr_b.clone(),
+                json!({ "idx": i }),
+            ))
+            .unwrap();
+    }
+
+    let corr_a = CorrelationContext {
+        correlation_id: "corr-trace-a".to_string(),
+        hop_count: 0,
+        causation_event_id: None,
+    };
+    for i in 0..350 {
+        rt.bus
+            .publish(BusEvent::new(
+                format!("trace.a.{i}"),
+                EventKind::CustomTopic,
+                Some("jarvis".to_string()),
+                None,
+                None,
+                corr_a.clone(),
+                json!({ "idx": i }),
+            ))
+            .unwrap();
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/traces/corr-trace-b")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trace_b: serde_json::Value = serde_json::from_str(&read_body_string(resp).await).unwrap();
+    assert_eq!(trace_b["correlation_id"], "corr-trace-b");
+    let events = trace_b["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["topic"], "trace.b.0");
+    assert_eq!(events[1]["topic"], "trace.b.1");
+    assert_eq!(events[2]["topic"], "trace.b.2");
+
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/traces/corr-does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn list_events_paginates_with_after_seq_and_limit() {
+    let (app, rt, dir) = build_test_router(None);
+
+    for i in 1..=5 {
+        rt.bus
+            .publish(BusEvent::new(
+                format!("page.ev.{i}"),
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "n": i }),
+            ))
+            .unwrap();
+    }
+
+    // Page 1: after_seq=0&limit=2 -> first 2 events in ascending seq order
+    let p1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/events?after_seq=0&limit=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1_resp.status(), StatusCode::OK);
+    let p1: Vec<BusEvent> = serde_json::from_str(&read_body_string(p1_resp).await).unwrap();
+    assert_eq!(p1.len(), 2);
+    assert_eq!(p1[0].topic, "page.ev.1");
+    assert_eq!(p1[1].topic, "page.ev.2");
+    let seq2 = p1[1].seq.expect("seq populated");
+    assert!(p1[0].seq.unwrap() < seq2);
+
+    // Page 2: after_seq=seq2&limit=2 -> events 3 & 4
+    let p2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/events?after_seq={seq2}&limit=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2_resp.status(), StatusCode::OK);
+    let p2: Vec<BusEvent> = serde_json::from_str(&read_body_string(p2_resp).await).unwrap();
+    assert_eq!(p2.len(), 2);
+    assert_eq!(p2[0].topic, "page.ev.3");
+    assert_eq!(p2[1].topic, "page.ev.4");
+    let seq4 = p2[1].seq.expect("seq populated");
+
+    // Page 3: after_seq=seq4&limit=10 -> event 5
+    let p3_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/events?after_seq={seq4}&limit=10"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p3_resp.status(), StatusCode::OK);
+    let p3: Vec<BusEvent> = serde_json::from_str(&read_body_string(p3_resp).await).unwrap();
+    assert_eq!(p3.len(), 1);
+    assert_eq!(p3[0].topic, "page.ev.5");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn request_id_header_is_generated_and_echoed_on_api_responses() {
+    let (app, _rt, dir) = build_test_router(None);
+
+    // 1. Without X-Request-Id header -> generates and returns a UUID v4 X-Request-Id
+    let resp_gen = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_gen.status(), StatusCode::OK);
+    let generated_id = resp_gen
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-request-id header present");
+    assert!(
+        Uuid::parse_str(generated_id).is_ok(),
+        "expected generated UUID in x-request-id, got `{generated_id}`"
+    );
+
+    // 2. With client-supplied X-Request-Id -> echoes the exact ID back
+    let resp_echo = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .header("x-request-id", "client-req-42-xyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_echo.status(), StatusCode::OK);
+    assert_eq!(
+        resp_echo
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("client-req-42-xyz")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn has_run_for_agent_since_ignores_dry_runs_and_non_once_triggers() {
+    let (_app, rt, dir) = build_test_router(None);
+    let since = chrono::Utc::now() - chrono::Duration::seconds(60);
+    let thread = rt.db.create_thread("once-bot", "Once dedup").unwrap();
+
+    // Dry-run with trigger_source = "once" MUST NOT suppress real once trigger
+    rt.db
+        .create_run_with_meta("once-bot", &thread.id, "c-dry", "once", true, 0)
+        .unwrap();
+    assert!(!rt.db.has_run_for_agent_since("once-bot", since).unwrap());
+
+    // Real manual run MUST NOT suppress scheduled once trigger
+    rt.db
+        .create_run_with_meta("once-bot", &thread.id, "c-man", "manual", false, 0)
+        .unwrap();
+    assert!(!rt.db.has_run_for_agent_since("once-bot", since).unwrap());
+
+    // Real non-dry-run once trigger DOES satisfy has_run_for_agent_since
+    rt.db
+        .create_run_with_meta("once-bot", &thread.id, "c-once", "once", false, 0)
+        .unwrap();
+    assert!(rt.db.has_run_for_agent_since("once-bot", since).unwrap());
+
+    let _ = fs::remove_dir_all(&dir);
+}

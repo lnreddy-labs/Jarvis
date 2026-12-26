@@ -145,9 +145,13 @@ pub(crate) async fn wait_for_rpc_with_idle_watchdog<T>(
     }
 }
 
+const DEFAULT_HEALTH_PING_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const DEFAULT_RUST_IDLE_CUSHION_MS: u64 = 30_000;
+
 struct HarnessWorker {
-    _child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: PendingMap,
     request_streams: RequestStreamMap,
     session_streams: SessionStreamMap,
@@ -182,7 +186,7 @@ struct CancelSessionTurnGuard {
     rpc_id: String,
     session_id: String,
     armed: bool,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: PendingMap,
     request_streams: RequestStreamMap,
     session_streams: SessionStreamMap,
@@ -237,8 +241,10 @@ impl Drop for CancelSessionTurnGuard {
             if let Ok(mut line) = serde_json::to_string(&cancel_req) {
                 line.push('\n');
                 let mut guard = stdin.lock().await;
-                let _ = guard.write_all(line.as_bytes()).await;
-                let _ = guard.flush().await;
+                if let Some(ref mut writer) = *guard {
+                    let _ = writer.write_all(line.as_bytes()).await;
+                    let _ = writer.flush().await;
+                }
             }
         });
     }
@@ -251,6 +257,9 @@ pub struct CopilotSdkHarness {
     secrets: Arc<SecretStore>,
     worker: Mutex<Option<Arc<HarnessWorker>>>,
     cached_tools: RwLock<Option<Vec<HarnessToolSummary>>>,
+    health_ping_timeout: Duration,
+    shutdown_grace: Duration,
+    rust_idle_cushion_ms: u64,
 }
 
 impl CopilotSdkHarness {
@@ -260,7 +269,23 @@ impl CopilotSdkHarness {
             secrets,
             worker: Mutex::new(None),
             cached_tools: RwLock::new(None),
+            health_ping_timeout: DEFAULT_HEALTH_PING_TIMEOUT,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE_PERIOD,
+            rust_idle_cushion_ms: DEFAULT_RUST_IDLE_CUSHION_MS,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeouts_for_test(
+        mut self,
+        health_ping_timeout: Duration,
+        shutdown_grace: Duration,
+        rust_idle_cushion_ms: u64,
+    ) -> Self {
+        self.health_ping_timeout = health_ping_timeout;
+        self.shutdown_grace = shutdown_grace;
+        self.rust_idle_cushion_ms = rust_idle_cushion_ms;
+        self
     }
 
     fn current_cfg(&self) -> CopilotSidecarConfig {
@@ -567,8 +592,8 @@ impl CopilotSdkHarness {
         }
 
         let worker = Arc::new(HarnessWorker {
-            _child: child,
-            stdin: Arc::new(Mutex::new(stdin)),
+            child: Mutex::new(Some(child)),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
             pending,
             request_streams,
             session_streams,
@@ -581,6 +606,90 @@ impl CopilotSdkHarness {
         Ok(worker)
     }
 
+    async fn recycle_worker(&self, worker: &Arc<HarnessWorker>, graceful_wait: Option<Duration>) {
+        worker.alive.store(false, Ordering::Release);
+        {
+            let mut slot = self.worker.lock().await;
+            if slot.as_ref().is_some_and(|w| Arc::ptr_eq(w, worker)) {
+                *slot = None;
+            }
+        }
+        // Close stdin first so healthy/draining sidecars observe EOF cleanly.
+        {
+            let _ = worker.stdin.lock().await.take();
+        }
+        // Fail any remaining pending RPCs immediately instead of letting callers stall.
+        {
+            let mut pending = worker.pending.lock().await;
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err(anyhow!(
+                    "Copilot harness sidecar worker was recycled or shut down"
+                )));
+            }
+        }
+        let maybe_child = worker.child.lock().await.take();
+        if let Some(mut child) = maybe_child {
+            if let Some(grace) = graceful_wait {
+                match tokio::time::timeout(grace, child.wait()).await {
+                    Ok(Ok(_)) => return,
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "Error waiting for Copilot sidecar graceful exit");
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            grace_ms = grace.as_millis() as u64,
+                            "Copilot sidecar did not exit within grace window after stdin EOF; killing process"
+                        );
+                    }
+                }
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        }
+    }
+
+    /// Probes the sidecar with a short `copilot.health` RPC after a timeout.
+    /// Returns `true` if the sidecar is responsive; otherwise marks the worker dead,
+    /// clears/kills it so the next call spawns a fresh sidecar, and returns `false`.
+    async fn probe_or_recycle_worker(&self, worker: &Arc<HarnessWorker>) -> bool {
+        if !worker.is_alive() {
+            self.recycle_worker(worker, None).await;
+            return false;
+        }
+        match self
+            .call_rpc_raw(worker, "copilot.health", json!({}), self.health_ping_timeout)
+            .await
+        {
+            RawRpcOutcome::Ok(res) if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true) => {
+                true
+            }
+            RawRpcOutcome::Ok(other) => {
+                tracing::warn!(
+                    response = %other,
+                    "Copilot sidecar reported unhealthy status on copilot.health probe; recycling worker"
+                );
+                self.recycle_worker(worker, None).await;
+                false
+            }
+            RawRpcOutcome::TimedOut => {
+                tracing::warn!(
+                    timeout_ms = self.health_ping_timeout.as_millis() as u64,
+                    "Copilot sidecar timed out on copilot.health probe; recycling hung worker"
+                );
+                self.recycle_worker(worker, None).await;
+                false
+            }
+            RawRpcOutcome::Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Copilot sidecar failed copilot.health probe after RPC timeout; recycling hung worker"
+                );
+                self.recycle_worker(worker, None).await;
+                false
+            }
+        }
+    }
+
     async fn call_rpc(
         &self,
         worker: &Arc<HarnessWorker>,
@@ -588,6 +697,31 @@ impl CopilotSdkHarness {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        match self.call_rpc_raw(worker, method, params, timeout).await {
+            RawRpcOutcome::Ok(val) => Ok(val),
+            RawRpcOutcome::Err(err) => Err(err),
+            RawRpcOutcome::TimedOut => {
+                if method != "copilot.health" && !self.probe_or_recycle_worker(worker).await {
+                    return Err(anyhow!(
+                        "Copilot harness timed out after {}s on `{method}` and failed health check; worker recycled",
+                        timeout.as_secs()
+                    ));
+                }
+                Err(anyhow!(
+                    "Copilot harness timed out after {}s on `{method}`",
+                    timeout.as_secs()
+                ))
+            }
+        }
+    }
+
+    async fn call_rpc_raw(
+        &self,
+        worker: &Arc<HarnessWorker>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> RawRpcOutcome {
         let rpc_id = Uuid::new_v4().to_string();
         let request = json!({
             "jsonrpc": "2.0",
@@ -596,7 +730,10 @@ impl CopilotSdkHarness {
             "params": params,
         });
 
-        let mut line = serde_json::to_string(&request)?;
+        let mut line = match serde_json::to_string(&request) {
+            Ok(s) => s,
+            Err(err) => return RawRpcOutcome::Err(err.into()),
+        };
         line.push('\n');
 
         let (tx, rx) = oneshot::channel();
@@ -604,24 +741,35 @@ impl CopilotSdkHarness {
 
         {
             let mut stdin_guard = worker.stdin.lock().await;
-            if let Err(err) = stdin_guard.write_all(line.as_bytes()).await {
+            let Some(ref mut writer) = *stdin_guard else {
                 worker.pending.lock().await.remove(&rpc_id);
                 worker.alive.store(false, Ordering::Release);
-                return Err(anyhow!("failed writing `{method}` to Copilot harness: {err}"));
+                return RawRpcOutcome::Err(anyhow!(
+                    "Copilot harness stdin is closed; cannot send `{method}`"
+                ));
+            };
+            if let Err(err) = writer.write_all(line.as_bytes()).await {
+                worker.pending.lock().await.remove(&rpc_id);
+                worker.alive.store(false, Ordering::Release);
+                return RawRpcOutcome::Err(anyhow!(
+                    "failed writing `{method}` to Copilot harness: {err}"
+                ));
             }
-            if let Err(err) = stdin_guard.flush().await {
+            if let Err(err) = writer.flush().await {
                 worker.pending.lock().await.remove(&rpc_id);
                 worker.alive.store(false, Ordering::Release);
-                return Err(anyhow!("failed flushing Copilot harness stdin: {err}"));
+                return RawRpcOutcome::Err(anyhow!(
+                    "failed flushing Copilot harness stdin: {err}"
+                ));
             }
         }
 
         let frame = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(frame))) => frame,
-            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Ok(Err(err))) => return RawRpcOutcome::Err(err),
             Ok(Err(_)) => {
                 let tail = worker.stderr_summary();
-                return Err(anyhow!(
+                return RawRpcOutcome::Err(anyhow!(
                     "Copilot harness closed before replying to `{method}`{}",
                     if tail.is_empty() {
                         String::new()
@@ -632,10 +780,7 @@ impl CopilotSdkHarness {
             }
             Err(_) => {
                 worker.pending.lock().await.remove(&rpc_id);
-                return Err(anyhow!(
-                    "Copilot harness timed out after {}s on `{method}`",
-                    timeout.as_secs()
-                ));
+                return RawRpcOutcome::TimedOut;
             }
         };
 
@@ -646,14 +791,22 @@ impl CopilotSdkHarness {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| err.to_string());
             let redacted = crate::redact::redact_str(&msg);
-            return Err(anyhow!("Copilot harness `{method}` error: {redacted}"));
+            return RawRpcOutcome::Err(anyhow!("Copilot harness `{method}` error: {redacted}"));
         }
 
-        frame
-            .get("result")
-            .cloned()
-            .ok_or_else(|| anyhow!("missing `result` in Copilot harness `{method}` response"))
+        match frame.get("result").cloned() {
+            Some(result) => RawRpcOutcome::Ok(result),
+            None => RawRpcOutcome::Err(anyhow!(
+                "missing `result` in Copilot harness `{method}` response"
+            )),
+        }
     }
+}
+
+enum RawRpcOutcome {
+    Ok(Value),
+    TimedOut,
+    Err(anyhow::Error),
 }
 
 fn opt_nonempty_str(params: &Value, key: &str) -> Option<String> {
@@ -1066,6 +1219,15 @@ impl AgentHarness for CopilotSdkHarness {
         req: HarnessTurnRequest,
         event_tx: mpsc::UnboundedSender<HarnessEvent>,
     ) -> Result<HarnessTurnResult> {
+        self.send_turn_with_correlation(req, event_tx, None).await
+    }
+
+    async fn send_turn_with_correlation(
+        &self,
+        req: HarnessTurnRequest,
+        event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        correlation_id: Option<&str>,
+    ) -> Result<HarnessTurnResult> {
         let default_model = self.current_cfg().model;
         let model = req
             .model
@@ -1090,6 +1252,9 @@ impl AgentHarness for CopilotSdkHarness {
             "agent_mode": req.agent_mode,
             "timeout_ms": timeout_ms,
         });
+        if let Some(cid) = correlation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params["correlation_id"] = json!(cid);
+        }
         if let Some(idle_ms) = req.idle_timeout_ms {
             params["idle_timeout_ms"] = json!(idle_ms);
         }
@@ -1191,7 +1356,24 @@ impl AgentHarness for CopilotSdkHarness {
 
         {
             let mut stdin_guard = worker.stdin.lock().await;
-            if let Err(err) = stdin_guard.write_all(line.as_bytes()).await {
+            let Some(ref mut writer) = *stdin_guard else {
+                cancel_guard.disarm();
+                worker.pending.lock().await.remove(&rpc_id);
+                worker.request_streams.lock().await.remove(&rpc_id);
+                remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
+                    .await;
+                cleanup_turn_watchdog_state(
+                    &worker.turn_watchdogs,
+                    &worker.open_gate_requests,
+                    &rpc_id,
+                )
+                .await;
+                worker.alive.store(false, Ordering::Release);
+                return Err(anyhow!(
+                    "Copilot harness stdin is closed; cannot send session.send"
+                ));
+            };
+            if let Err(err) = writer.write_all(line.as_bytes()).await {
                 cancel_guard.disarm();
                 worker.pending.lock().await.remove(&rpc_id);
                 worker.request_streams.lock().await.remove(&rpc_id);
@@ -1214,7 +1396,7 @@ impl AgentHarness for CopilotSdkHarness {
                     }
                 ));
             }
-            if let Err(err) = stdin_guard.flush().await {
+            if let Err(err) = writer.flush().await {
                 cancel_guard.disarm();
                 worker.pending.lock().await.remove(&rpc_id);
                 worker.request_streams.lock().await.remove(&rpc_id);
@@ -1233,7 +1415,8 @@ impl AgentHarness for CopilotSdkHarness {
 
         // Rust-side approval-aware idle timeout gives the sidecar first shot (+30s cushion)
         // to abort cleanly while pausing completely whenever a human approval/clarification is open.
-        let rust_idle_timeout = Duration::from_millis(idle_timeout_ms.saturating_add(30_000));
+        let rust_idle_timeout =
+            Duration::from_millis(idle_timeout_ms.saturating_add(self.rust_idle_cushion_ms));
         let check_interval =
             Duration::from_millis((rust_idle_timeout.as_millis() as u64 / 4).clamp(10, 1_000));
         let parsed = match wait_for_rpc_with_idle_watchdog(
@@ -1292,7 +1475,7 @@ impl AgentHarness for CopilotSdkHarness {
                 ));
             }
             IdleWatchdogOutcome::TimedOut => {
-                // Leave cancel_guard armed so Drop sends session.cancel
+                worker.pending.lock().await.remove(&rpc_id);
                 worker.request_streams.lock().await.remove(&rpc_id);
                 remove_session_stream_if_rpc(&worker.session_streams, &req.session_id, &rpc_id)
                     .await;
@@ -1302,6 +1485,14 @@ impl AgentHarness for CopilotSdkHarness {
                     &rpc_id,
                 )
                 .await;
+                if !self.probe_or_recycle_worker(&worker).await {
+                    cancel_guard.disarm();
+                    return Err(anyhow!(
+                        "Copilot harness session timed out after {}s waiting for `{model}` and failed health check; worker recycled",
+                        rust_idle_timeout.as_secs()
+                    ));
+                }
+                // Sidecar responded to health probe: leave cancel_guard armed so Drop sends session.cancel
                 return Err(anyhow!(
                     "Copilot harness session timed out after {}s of inactivity waiting for `{model}`",
                     rust_idle_timeout.as_secs()
@@ -1513,6 +1704,13 @@ impl AgentHarness for CopilotSdkHarness {
             )
             .await?;
         Ok(())
+    }
+
+    async fn shutdown(&self) {
+        let maybe_worker = self.worker.lock().await.take();
+        if let Some(worker) = maybe_worker {
+            self.recycle_worker(&worker, Some(self.shutdown_grace)).await;
+        }
     }
 
     async fn copilot_auth_status(&self) -> Result<HarnessAuthStatus> {
@@ -1894,7 +2092,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("spawn dummy child");
-        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin")));
+        let stdin = Arc::new(Mutex::new(Some(child.stdin.take().expect("stdin"))));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let request_streams: RequestStreamMap = Arc::new(Mutex::new(HashMap::new()));
         let turn_watchdogs: TurnWatchdogMap = Arc::new(Mutex::new(HashMap::new()));
@@ -2002,5 +2200,157 @@ mod tests {
         assert!(!scrubbed.contains("super-secret-runtime-val-9999"));
         assert!(scrubbed.contains("sidecar crashed"));
         crate::redact::set_runtime_secrets(Vec::new());
+    }
+
+    fn dummy_turn_request(timeout_ms: u64) -> HarnessTurnRequest {
+        HarnessTurnRequest {
+            session_id: "sess-test".to_string(),
+            thread_id: "thread-test".to_string(),
+            run_id: "run-test".to_string(),
+            model: Some("test-model".to_string()),
+            prompt: "hello".to_string(),
+            attachments: Vec::new(),
+            system_instruction: None,
+            turn_context: None,
+            working_directory: None,
+            additional_directories: Vec::new(),
+            permission_mode: "allow-all".to_string(),
+            agent_mode: "interactive".to_string(),
+            mcp_servers: HashMap::new(),
+            custom_tools: Vec::new(),
+            custom_agents: Vec::new(),
+            selected_agent: None,
+            timeout_ms: Some(timeout_ms),
+            idle_timeout_ms: Some(timeout_ms),
+        }
+    }
+
+    #[tokio::test]
+    async fn hung_sidecar_fails_health_ping_and_recycles_for_next_request_with_correlation_id() {
+        let dir = std::env::temp_dir().join(format!("jarvis-copilot-recycle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(db, false));
+
+        // 1. Start with a hung sidecar: reads stdin forever, keeps stdout open, never responds to anything (including copilot.health).
+        let cfg = CopilotSidecarConfig {
+            mock_mode: true,
+            command: "node".to_string(),
+            args: vec![
+                "-e".to_string(),
+                "process.stdin.resume(); setInterval(() => {}, 10000);".to_string(),
+            ],
+            ..Default::default()
+        };
+        let live_cfg = Arc::new(StdRwLock::new(cfg));
+        let harness = CopilotSdkHarness::new(Arc::clone(&live_cfg), secrets).with_timeouts_for_test(
+            Duration::from_millis(150),
+            Duration::from_millis(200),
+            0,
+        );
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let err = harness
+            .send_turn(dummy_turn_request(120), ev_tx)
+            .await
+            .expect_err("hung sidecar turn must time out");
+        assert!(
+            err.to_string().contains("recycled"),
+            "expected recycled error message, got: {err}"
+        );
+        assert!(
+            harness.get_existing_worker().await.is_none(),
+            "hung worker must be cleared and marked dead after failed copilot.health probe"
+        );
+
+        // 2. Point config to a responsive echo sidecar that returns the received correlation_id.
+        {
+            let mut guard = live_cfg.write().unwrap();
+            guard.args = vec![
+                "-e".to_string(),
+                r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.method === 'session.send') {
+    const cid = (req.params && req.params.correlation_id) || 'missing';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: { session_id: req.params.session_id, content: 'corr=' + cid, already_committed: false, tool_executions: [] }
+    }) + '\n');
+  }
+});
+"#
+                .to_string(),
+            ];
+        }
+
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let res = harness
+            .send_turn_with_correlation(dummy_turn_request(2_000), ev_tx2, Some("corr-trace-42"))
+            .await
+            .expect("next request must transparently respawn healthy sidecar");
+        assert_eq!(res.content, "corr=corr-trace-42");
+
+        // 3. Graceful shutdown closes stdin so sidecar exits cleanly and clears worker slot.
+        harness.shutdown().await;
+        assert!(
+            harness.get_existing_worker().await.is_none(),
+            "worker slot must be empty after shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_stdin_gracefully_and_kills_stubborn_sidecar() {
+        let dir = std::env::temp_dir().join(format!("jarvis-copilot-shutdown-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(db, false));
+
+        // Stubborn sidecar that ignores stdin EOF; shutdown must kill it cleanly after grace window.
+        let cfg = CopilotSidecarConfig {
+            mock_mode: true,
+            command: "node".to_string(),
+            args: vec![
+                "-e".to_string(),
+                r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.method === 'copilot.health') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true } }) + '\n');
+  }
+});
+setInterval(() => {}, 10000);
+"#
+                .to_string(),
+            ],
+            ..Default::default()
+        };
+        let live_cfg = Arc::new(StdRwLock::new(cfg));
+        let harness = CopilotSdkHarness::new(live_cfg, secrets).with_timeouts_for_test(
+            Duration::from_millis(500),
+            Duration::from_millis(120),
+            0,
+        );
+
+        let worker = harness.get_or_spawn_worker().await.expect("spawn worker");
+        assert!(worker.is_alive());
+        let health = harness
+            .call_rpc(&worker, "copilot.health", json!({}), Duration::from_secs(2))
+            .await
+            .expect("health ping succeeds");
+        assert_eq!(health.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        tokio::time::timeout(Duration::from_secs(2), harness.shutdown())
+            .await
+            .expect("shutdown completes promptly even for stubborn sidecar");
+        assert!(!worker.is_alive(), "worker must be marked dead after shutdown");
+        assert!(harness.get_existing_worker().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

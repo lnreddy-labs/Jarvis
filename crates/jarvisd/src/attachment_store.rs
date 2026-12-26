@@ -15,6 +15,10 @@ use uuid::Uuid;
 
 /// Maximum decoded attachment payload size (20 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum cumulative attachment bytes stored per thread (100 MiB).
+pub const MAX_THREAD_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum cumulative attachment bytes stored globally across all threads (500 MiB).
+pub const MAX_GLOBAL_ATTACHMENT_BYTES: u64 = 500 * 1024 * 1024;
 /// HTTP body limit for base64 JSON upload payloads (~26.7 MiB base64 + JSON overhead).
 pub const UPLOAD_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const PREVIEW_MAX_CHARS: usize = 600;
@@ -590,8 +594,30 @@ fn cap_preview(raw: &str) -> String {
     }
 }
 
+fn dir_file_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_file_bytes(&path));
+        }
+    }
+    total
+}
+
 /// Persists decoded attachment bytes under `<root>/<thread_id>/<id>-<sanitized_name>`
-/// and returns a fully populated `AttachmentRecord`.
+/// and returns a fully populated `AttachmentRecord`, enforcing default per-thread and global quotas.
 #[allow(clippy::too_many_arguments)]
 pub fn save_attachment_bytes(
     root: &Path,
@@ -603,6 +629,36 @@ pub fn save_attachment_bytes(
     source: Option<String>,
     preview_text: Option<String>,
     line_count: Option<usize>,
+) -> Result<AttachmentRecord, AttachmentError> {
+    save_attachment_bytes_with_quotas(
+        root,
+        thread_id,
+        raw_name,
+        raw_mime,
+        bytes,
+        requested_kind,
+        source,
+        preview_text,
+        line_count,
+        MAX_THREAD_ATTACHMENT_BYTES,
+        MAX_GLOBAL_ATTACHMENT_BYTES,
+    )
+}
+
+/// Persists decoded attachment bytes while enforcing explicit per-thread and global disk byte caps.
+#[allow(clippy::too_many_arguments)]
+pub fn save_attachment_bytes_with_quotas(
+    root: &Path,
+    thread_id: &str,
+    raw_name: &str,
+    raw_mime: &str,
+    bytes: &[u8],
+    requested_kind: Option<&str>,
+    source: Option<String>,
+    preview_text: Option<String>,
+    line_count: Option<usize>,
+    max_thread_bytes: u64,
+    max_global_bytes: u64,
 ) -> Result<AttachmentRecord, AttachmentError> {
     if !is_safe_id(thread_id) {
         return Err(AttachmentError::BadRequest(
@@ -682,8 +738,24 @@ pub fn save_attachment_bytes(
         }
     };
 
-    let id = Uuid::new_v4().to_string();
+    let incoming_len = bytes.len() as u64;
     let thread_dir = root.join(thread_id);
+    let current_thread_bytes = dir_file_bytes(&thread_dir);
+    if current_thread_bytes.saturating_add(incoming_len) > max_thread_bytes {
+        return Err(AttachmentError::PayloadTooLarge(format!(
+            "thread attachment storage quota exceeded ({} + {} bytes > {} byte limit)",
+            current_thread_bytes, incoming_len, max_thread_bytes
+        )));
+    }
+    let current_global_bytes = dir_file_bytes(root);
+    if current_global_bytes.saturating_add(incoming_len) > max_global_bytes {
+        return Err(AttachmentError::PayloadTooLarge(format!(
+            "global attachment storage quota exceeded ({} + {} bytes > {} byte limit)",
+            current_global_bytes, incoming_len, max_global_bytes
+        )));
+    }
+
+    let id = Uuid::new_v4().to_string();
     fs::create_dir_all(&thread_dir).map_err(|err| {
         AttachmentError::Internal(format!("failed to create attachments directory: {err}"))
     })?;
@@ -1176,6 +1248,94 @@ mod tests {
         assert!(Path::new(disk_path).is_file());
         assert_eq!(harness_atts[0].kind, "file");
         assert_eq!(harness_atts[0].path.as_deref(), Some(disk_path));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_thread_and_global_quotas_reject_excess_writes() {
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-attachment-quota-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("attachments");
+
+        // Per-thread cap = 100 bytes, global cap = 150 bytes
+        let first = save_attachment_bytes_with_quotas(
+            &root,
+            "thread-a",
+            "part1.txt",
+            "text/plain",
+            &[b'a'; 60],
+            None,
+            None,
+            None,
+            None,
+            100,
+            150,
+        )
+        .expect("first 60B attachment within quota");
+        assert!(Path::new(first.path.as_deref().unwrap()).is_file());
+
+        // Second write of 50B into thread-a exceeds 100B per-thread quota (60 + 50 > 100)
+        let thread_err = save_attachment_bytes_with_quotas(
+            &root,
+            "thread-a",
+            "part2.txt",
+            "text/plain",
+            &[b'b'; 50],
+            None,
+            None,
+            None,
+            None,
+            100,
+            150,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(thread_err, AttachmentError::PayloadTooLarge(ref m) if m.contains("thread attachment")),
+            "expected per-thread PayloadTooLarge error, got {thread_err:?}"
+        );
+        // Ensure rejected write did not create a second file
+        let count_a = fs::read_dir(root.join("thread-a")).unwrap().count();
+        assert_eq!(count_a, 1);
+
+        // Writing 60B into thread-b succeeds (thread-b = 60 <= 100, global = 120 <= 150)
+        save_attachment_bytes_with_quotas(
+            &root,
+            "thread-b",
+            "other1.txt",
+            "text/plain",
+            &[b'c'; 60],
+            None,
+            None,
+            None,
+            None,
+            100,
+            150,
+        )
+        .expect("thread-b 60B within both thread and global quotas");
+
+        // Writing 40B into thread-b fits per-thread (100 <= 100) but exceeds global (160 > 150)
+        let global_err = save_attachment_bytes_with_quotas(
+            &root,
+            "thread-b",
+            "other2.txt",
+            "text/plain",
+            &[b'd'; 40],
+            None,
+            None,
+            None,
+            None,
+            100,
+            150,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(global_err, AttachmentError::PayloadTooLarge(ref m) if m.contains("global attachment")),
+            "expected global PayloadTooLarge error, got {global_err:?}"
+        );
+        let count_b = fs::read_dir(root.join("thread-b")).unwrap().count();
+        assert_eq!(count_b, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

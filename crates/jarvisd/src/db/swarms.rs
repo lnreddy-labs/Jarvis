@@ -74,6 +74,44 @@ impl Database {
         })
     }
 
+    pub fn list_active_swarms(&self) -> Result<Vec<SwarmRecord>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, goal, status, coordinator_thread_id, working_directory, created_at, updated_at, mission_id
+                 FROM swarms
+                 WHERE status = 'active'
+                 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_swarm)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            drop(stmt);
+            for swarm in &mut out {
+                swarm.workers = query_swarm_workers(conn, &swarm.id)?;
+                swarm.message_count = query_swarm_message_count(conn, &swarm.id)?;
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn recover_all_orphaned_swarm_workers(&self) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        self.with_writer(|conn| {
+            let changed = conn.execute(
+                "UPDATE swarm_workers
+                 SET status = 'error',
+                     active_run_id = NULL,
+                     last_summary = 'Interrupted by daemon restart — click Retry or mention @' || roster_name || ' to resume.',
+                     updated_at = ?1
+                 WHERE status IN ('working', 'blocked')",
+                params![now],
+            )?;
+            Ok(changed)
+        })
+    }
+
     pub fn get_swarm(&self, swarm_id: &str) -> Result<Option<SwarmRecord>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(

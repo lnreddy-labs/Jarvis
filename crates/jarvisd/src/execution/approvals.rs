@@ -1,19 +1,23 @@
 use crate::browser::ControlWaitOutcome;
 use crate::execution::derive_memory_slug;
-use crate::policy::{classify_app_tool, PolicyCallSource, PolicyEvalContext, PolicyRequest};
+use crate::policy::{
+    classify_app_tool_with_workspace, PolicyCallSource, PolicyEvalContext, PolicyRequest,
+    SINGLE_USE_APPROVAL_NOTE_PREFIX,
+};
 use crate::state::{
     AgentRuntime, AppToolApprovalDecision, AppToolCallContext, ApprovalWakeup, BudgetSignal,
     PendingHarnessApproval,
 };
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Result};
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use jarvis_core::{
     ActionCategory, ApprovalDecisionRequest, ApprovalRecord, BusEvent, ClarificationRecord,
-    ContinuitySignal, CorrelationContext, EventKind, PolicyDecision, RiskLevel, RunStatus,
+    ContinuitySignal, CorrelationContext, CreateStandingRuleRequest, EventKind, PolicyDecision,
+    RiskLevel, RunStatus,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -155,6 +159,34 @@ impl AgentRuntime {
         scope: &str,
         note: Option<String>,
     ) -> Result<ApprovalRecord> {
+        let req = ApprovalDecisionRequest {
+            approved,
+            note,
+            scope: Some(scope.to_string()),
+            grant_rule: None,
+        };
+        self.resolve_approval_decision(approval_id, &req).await
+    }
+
+    /// Resolve an approval using the full `ApprovalDecisionRequest` (persists standing rules
+    /// exactly once when `grant_rule.ttl_hours` or `scope == "standing"` is set, preserving
+    /// `ttl_hours` and `resource_pattern`).
+    pub async fn resolve_approval_decision(
+        self: &Arc<Self>,
+        approval_id: &str,
+        req: &ApprovalDecisionRequest,
+    ) -> Result<ApprovalRecord> {
+        let approved = req.approved;
+        let note = req.note.clone();
+        let harness_scope = req.resolved_scope();
+        let effective_scope = req
+            .scope
+            .as_deref()
+            .or_else(|| req.grant_rule.as_ref().and_then(|g| g.scope.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(harness_scope);
+
         let decided = self
             .db
             .decide_approval(approval_id, approved, note.clone())?
@@ -197,13 +229,13 @@ impl AgentRuntime {
             .with_mission_id(mission_id.clone()),
         );
 
-        let req = ApprovalDecisionRequest {
-            approved,
-            note: note.clone(),
-            scope: Some(scope.to_string()),
-            grant_rule: None,
-        };
-        let _ = self.policy.record_approval_grant(&decided, &req).await;
+        let created_standing_rule = self
+            .policy
+            .record_approval_grant(&decided, req)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
 
         // Fire-and-forget Continuity ingestion when the user provides a standing note or rule.
         if self.continuity_config().enabled {
@@ -211,7 +243,7 @@ impl AgentRuntime {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let is_standing = scope.eq_ignore_ascii_case("standing");
+            let is_standing = effective_scope.eq_ignore_ascii_case("standing");
             if clean_note.is_some() || is_standing {
                 let continuity = Arc::clone(&self.continuity);
                 let default_zone = self.continuity_config().default_zone;
@@ -225,7 +257,7 @@ impl AgentRuntime {
                     "approval_id": decided.id,
                     "tool_name": decided.tool_name,
                     "approved": approved,
-                    "scope": scope,
+                    "scope": effective_scope,
                     "standing": is_standing,
                     "explicit_human_feedback": true,
                 });
@@ -242,7 +274,7 @@ impl AgentRuntime {
                         "User {} `{}` (scope: {}): {}",
                         verdict.to_ascii_lowercase(),
                         decided.tool_name,
-                        scope,
+                        effective_scope,
                         n
                     ),
                     None => format!(
@@ -261,7 +293,7 @@ impl AgentRuntime {
                     mission_id: mission_id.clone(),
                     zone,
                     scope: scope_str,
-                    title: Some(format!("{verdict} `{}` ({scope})", decided.tool_name)),
+                    title: Some(format!("{verdict} `{}` ({effective_scope})", decided.tool_name)),
                     text,
                     metadata: meta,
                     occurred_at: Utc::now(),
@@ -298,7 +330,7 @@ impl AgentRuntime {
             match pending.wakeup {
                 ApprovalWakeup::HarnessRpc => {
                     self.harness
-                        .respond_permission(approval_id, approved, scope, note)
+                        .respond_permission(approval_id, approved, harness_scope, note)
                         .await?;
                 }
                 ApprovalWakeup::InProcessTool(tx) => {
@@ -320,6 +352,43 @@ impl AgentRuntime {
         // Durable restart-safe wakeup: if this approval's live RPC handle was lost across a
         // daemon restart, resume the persisted harness session by injecting the human's decision
         // as a follow-up turn.
+        if approved && effective_scope.eq_ignore_ascii_case("once") && !created_standing_rule {
+            // Record a short-TTL (5-minute) single-use scoped rule for `(agent_id, tool_name, target_resource)`
+            // so the restarted turn does not hit an infinite re-approval loop on the exact approved call.
+            let target_resource = crate::execution::harness_loop::extract_harness_target_resource(
+                &decided.tool_args,
+            )
+            .or_else(|| {
+                decided
+                    .tool_args
+                    .get("save_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            if let Err(err) = self.db.create_standing_rule(&CreateStandingRuleRequest {
+                agent_id: Some(decided.agent_id.clone()),
+                tool_pattern: decided.tool_name.clone(),
+                category: decided.category,
+                resource_pattern: target_resource,
+                max_risk: decided.risk.unwrap_or(RiskLevel::High),
+                enabled: true,
+                note: Some(format!(
+                    "{SINGLE_USE_APPROVAL_NOTE_PREFIX} Durable restart wakeup grant for approval {}",
+                    decided.id
+                )),
+                ttl_hours: None,
+                expires_at: Some(Utc::now() + ChronoDuration::minutes(5)),
+            }) {
+                warn!(
+                    approval_id = %decided.id,
+                    %err,
+                    "Failed to record short-TTL single-use grant for durable approval wakeup"
+                );
+            }
+        }
+
         if let Ok(Some(thread)) = self.db.get_thread(&decided.thread_id) {
             let agent = self.get_agent(&decided.agent_id)?;
             let note_suffix = note
@@ -331,7 +400,7 @@ impl AgentRuntime {
             let resume_prompt = if approved {
                 format!(
                     "Durable approval wakeup (approval `{}`): The user APPROVED the previously paused action `{}` (scope: `{}`).{} Resume and proceed cleanly with this approved decision.",
-                    decided.id, decided.tool_name, scope, note_suffix
+                    decided.id, decided.tool_name, effective_scope, note_suffix
                 )
             } else {
                 format!(
@@ -360,21 +429,6 @@ impl AgentRuntime {
             );
         }
 
-        Ok(decided)
-    }
-
-    /// Resolve an approval using the full `ApprovalDecisionRequest` (persists standing rules when
-    /// `grant_rule.ttl_hours` or `scope == "standing"` is set).
-    pub async fn resolve_approval_decision(
-        self: &Arc<Self>,
-        approval_id: &str,
-        req: &ApprovalDecisionRequest,
-    ) -> Result<ApprovalRecord> {
-        let scope = req.resolved_scope();
-        let decided = self
-            .resolve_approval(approval_id, req.approved, scope, req.note.clone())
-            .await?;
-        let _ = self.policy.record_approval_grant(&decided, req).await;
         Ok(decided)
     }
 
@@ -517,24 +571,25 @@ impl AgentRuntime {
                         | "jarvis_mission_add_deliverable"
                         | "jarvis_mission_complete"
                 );
-            let is_browser_screenshot_readonly = tool_name == "jarvis_browser_screenshot"
-                && arguments
+            let (category, risk, _outside_workspace) = if is_mission_self_report {
+                (ActionCategory::ControlPlaneRead, RiskLevel::Low, false)
+            } else {
+                classify_app_tool_with_workspace(tool_name, arguments, Path::new(&workdir_str))
+            };
+            let target_resource = match tool_name {
+                "jarvis_browser_open" => arguments
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                "jarvis_browser_screenshot" => arguments
                     .get("save_path")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .map(str::is_empty)
-                    .unwrap_or(true);
-            let (category, risk) = if tool_name == "jarvis_browser_open"
-                || tool_name == "jarvis_browser_request_handoff"
-                || tool_name == "jarvis_show_image"
-                || is_browser_screenshot_readonly
-                || is_mission_self_report
-            {
-                (ActionCategory::ControlPlaneRead, RiskLevel::Low)
-            } else if tool_name == "jarvis_browser_screenshot" {
-                (ActionCategory::WorkspaceWrite, RiskLevel::Low)
-            } else {
-                classify_app_tool(tool_name, arguments)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                _ => None,
             };
             let eval_ctx = PolicyEvalContext {
                 thread_id: ctx.thread_id.clone(),
@@ -567,7 +622,7 @@ impl AgentRuntime {
                 arguments: effective_args,
                 category,
                 risk,
-                target_resource: None,
+                target_resource,
                 harness_reason: None,
             };
 
@@ -605,6 +660,21 @@ impl AgentRuntime {
                     let approval_id = uuid::Uuid::new_v4().to_string();
                     let (tx, rx) = oneshot::channel::<AppToolApprovalDecision>();
 
+                    // Register the wakeup handle BEFORE persisting to SQLite or publishing on the
+                    // bus so an immediate concurrent `resolve_approval` can never miss the handle
+                    // and fall through to the durable restart wakeup path.
+                    if let Ok(mut g) = self.pending_harness_approvals.write() {
+                        g.insert(
+                            approval_id.clone(),
+                            PendingHarnessApproval {
+                                run_id: ctx.run_id.clone(),
+                                thread_id: ctx.thread_id.clone(),
+                                agent_id: ctx.agent_id.clone(),
+                                wakeup: ApprovalWakeup::InProcessTool(tx),
+                            },
+                        );
+                    }
+
                     let approval = match self.db.create_approval_full(
                         &approval_id,
                         &ctx.run_id,
@@ -618,6 +688,9 @@ impl AgentRuntime {
                     ) {
                         Ok(rec) => rec,
                         Err(err) => {
+                            if let Ok(mut g) = self.pending_harness_approvals.write() {
+                                g.remove(&approval_id);
+                            }
                             error!(
                                 approval_id = %approval_id,
                                 tool = %tool_name,
@@ -631,32 +704,42 @@ impl AgentRuntime {
                         }
                     };
 
-                    let _ = self.db.update_run(
-                        &ctx.run_id,
-                        RunStatus::WaitingApproval,
-                        step_num,
-                        None,
-                    );
-                    if let Ok(mut g) = self.pending_harness_approvals.write() {
-                        g.insert(
-                            approval_id.clone(),
-                            PendingHarnessApproval {
-                                run_id: ctx.run_id.clone(),
-                                thread_id: ctx.thread_id.clone(),
-                                agent_id: ctx.agent_id.clone(),
-                                wakeup: ApprovalWakeup::InProcessTool(tx),
-                            },
+                    if self
+                        .pending_harness_approvals
+                        .read()
+                        .ok()
+                        .is_some_and(|g| g.contains_key(&approval_id))
+                    {
+                        let _ = self.db.update_run(
+                            &ctx.run_id,
+                            RunStatus::WaitingApproval,
+                            step_num,
+                            None,
                         );
-                    }
-                    // Park compute permit and suspend mission wall-clock while waiting on human approval
-                    self.park_run_permit(&ctx.run_id).await;
-                    if let Some(ref mid) = ctx.mission_id {
-                        self.budget_signals.emit(
-                            mid,
-                            BudgetSignal::RunPausedForHuman {
-                                run_id: ctx.run_id.clone(),
-                            },
-                        );
+                        // Park compute permit and suspend mission wall-clock while waiting on human approval
+                        self.park_run_permit(&ctx.run_id).await;
+                        if !self
+                            .pending_harness_approvals
+                            .read()
+                            .ok()
+                            .is_some_and(|g| g.contains_key(&approval_id))
+                        {
+                            // Approval resolved concurrently while parking -> restore permit & Running status
+                            self.resume_run_permit(&ctx.run_id).await;
+                            let _ = self.db.update_run(
+                                &ctx.run_id,
+                                RunStatus::Running,
+                                step_num,
+                                None,
+                            );
+                        } else if let Some(ref mid) = ctx.mission_id {
+                            self.budget_signals.emit(
+                                mid,
+                                BudgetSignal::RunPausedForHuman {
+                                    run_id: ctx.run_id.clone(),
+                                },
+                            );
+                        }
                     }
                     let _ = self.bus.publish(
                         BusEvent::new(

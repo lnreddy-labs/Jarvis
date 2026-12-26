@@ -32,14 +32,19 @@ use tracing::{info, warn};
 struct SchedulerInner {
     runtime: Option<Weak<AgentRuntime>>,
     shutdown_rx: Option<watch::Receiver<bool>>,
-    generation_tx: Option<watch::Sender<bool>>,
+    active_handles: HashMap<String, (String /* fingerprint */, watch::Sender<bool>)>,
     generation_id: u64,
+}
+
+fn trigger_fingerprint(trigger: &TriggerSpec) -> String {
+    serde_json::to_string(trigger).unwrap_or_else(|_| format!("{trigger:?}"))
 }
 
 /// Live, dynamically-reconcilable scheduler for cron, interval, once, watch-folder, and event-bus triggers.
 /// Whenever automations or AGENT.md files are created, modified, toggled, or deleted,
-/// calling `reconcile()` tears down the previous generation's trigger tasks and spawns
-/// fresh tasks without restarting `jarvisd`.
+/// calling `reconcile()` diffs per-trigger fingerprints and only stops/respawns changed or
+/// removed triggers while preserving untouched agents' live timers, backoff, debounce, and
+/// EventBus subscriptions.
 pub struct SchedulerManager {
     inner: Mutex<SchedulerInner>,
     interval_next_runs: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
@@ -51,7 +56,7 @@ impl SchedulerManager {
             inner: Mutex::new(SchedulerInner {
                 runtime: None,
                 shutdown_rx: None,
-                generation_tx: None,
+                active_handles: HashMap::new(),
                 generation_id: 0,
             }),
             interval_next_runs: Arc::new(RwLock::new(HashMap::new())),
@@ -63,7 +68,7 @@ impl SchedulerManager {
         librarian::spawn_wiki_librarian_loop(runtime.clone(), shutdown_rx.clone());
         continuity::spawn_continuity_loop(Arc::clone(&runtime), shutdown_rx.clone());
         {
-            let mut guard = self.inner.lock().expect("scheduler mutex poisoned");
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.runtime = Some(Arc::downgrade(&runtime));
             guard.shutdown_rx = Some(shutdown_rx);
         }
@@ -71,11 +76,8 @@ impl SchedulerManager {
     }
 
     pub fn reconcile(&self) {
-        let (runtime, shutdown_rx, gen_rx, gen_id) = {
-            let mut guard = self.inner.lock().expect("scheduler mutex poisoned");
-            if let Some(prev_tx) = guard.generation_tx.take() {
-                let _ = prev_tx.send(true);
-            }
+        let (runtime, shutdown_rx) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rt_weak) = guard.runtime.as_ref() else {
                 return;
             };
@@ -85,96 +87,147 @@ impl SchedulerManager {
             let Some(shutdown_rx) = guard.shutdown_rx.clone() else {
                 return;
             };
-            guard.generation_id += 1;
-            let (gen_tx, gen_rx) = watch::channel(false);
-            guard.generation_tx = Some(gen_tx);
-            (rt, shutdown_rx, gen_rx, guard.generation_id)
+            (rt, shutdown_rx)
         };
 
-        if let Ok(mut next_map) = self.interval_next_runs.write() {
-            next_map.clear();
-        }
-
         let agents: Vec<AgentDefinition> = {
-            let guard = runtime.agents.read().expect("agents rwlock poisoned");
+            let guard = runtime.agents.read().unwrap_or_else(|e| e.into_inner());
             guard.values().cloned().collect()
         };
 
-        let mut active_triggers = 0usize;
+        let mut desired: HashMap<String, (String, String, TriggerSpec)> = HashMap::new();
         for agent in agents {
             if !agent.meta.enabled || agent.meta.archived || agent.meta.draft {
                 continue;
             }
             for (idx, trigger) in agent.meta.triggers.iter().enumerate() {
-                match trigger {
-                    TriggerSpec::Cron { expression } => {
-                        active_triggers += 1;
-                        cron_interval::spawn_cron_trigger(
-                            agent.meta.id.clone(),
-                            expression.clone(),
-                            runtime.clone(),
-                            shutdown_rx.clone(),
-                            gen_rx.clone(),
-                        );
+                if matches!(trigger, TriggerSpec::Manual) {
+                    continue;
+                }
+                let key = format!("{}:{}", agent.meta.id, idx);
+                let fp = trigger_fingerprint(trigger);
+                desired.insert(key, (fp, agent.meta.id.clone(), trigger.clone()));
+            }
+        }
+
+        let (gen_id, active_triggers, kept_triggers, stopped_count, to_spawn) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stopped_keys: Vec<String> = Vec::new();
+
+            let stale_keys: Vec<String> = guard
+                .active_handles
+                .iter()
+                .filter_map(|(key, (existing_fp, _))| match desired.get(key) {
+                    Some((desired_fp, _, _)) if desired_fp == existing_fp => None,
+                    _ => Some(key.clone()),
+                })
+                .collect();
+
+            for key in stale_keys {
+                if let Some((_, stop_tx)) = guard.active_handles.remove(&key) {
+                    let _ = stop_tx.send(true);
+                    stopped_keys.push(key);
+                }
+            }
+
+            if !stopped_keys.is_empty() {
+                if let Ok(mut next_map) = self.interval_next_runs.write() {
+                    for key in &stopped_keys {
+                        next_map.remove(key);
                     }
-                    TriggerSpec::Interval { every_secs } => {
-                        active_triggers += 1;
-                        let interval_secs = (*every_secs).max(15);
-                        let key = format!("{}:{}", agent.meta.id, idx);
-                        cron_interval::spawn_interval_trigger(
-                            agent.meta.id.clone(),
-                            key,
-                            interval_secs,
-                            runtime.clone(),
-                            self.interval_next_runs.clone(),
-                            shutdown_rx.clone(),
-                            gen_rx.clone(),
-                        );
-                    }
-                    TriggerSpec::Event { topic } => {
-                        active_triggers += 1;
-                        events::spawn_event_trigger(
-                            agent.meta.id.clone(),
-                            topic.clone(),
-                            runtime.clone(),
-                            shutdown_rx.clone(),
-                            gen_rx.clone(),
-                        );
-                    }
-                    TriggerSpec::WatchFolder {
+                }
+            }
+
+            let mut kept_triggers = 0usize;
+            let mut to_spawn: Vec<(String, String, TriggerSpec, watch::Receiver<bool>)> =
+                Vec::new();
+            for (key, (fp, agent_id, trigger)) in desired {
+                if guard.active_handles.contains_key(&key) {
+                    kept_triggers += 1;
+                    continue;
+                }
+                let (stop_tx, stop_rx) = watch::channel(false);
+                guard.active_handles.insert(key.clone(), (fp, stop_tx));
+                to_spawn.push((key, agent_id, trigger, stop_rx));
+            }
+
+            guard.generation_id += 1;
+            (
+                guard.generation_id,
+                guard.active_handles.len(),
+                kept_triggers,
+                stopped_keys.len(),
+                to_spawn,
+            )
+        };
+
+        let spawned_count = to_spawn.len();
+        for (key, agent_id, trigger, stop_rx) in to_spawn {
+            match trigger {
+                TriggerSpec::Cron { expression } => {
+                    cron_interval::spawn_cron_trigger(
+                        agent_id,
+                        expression,
+                        runtime.clone(),
+                        shutdown_rx.clone(),
+                        stop_rx,
+                    );
+                }
+                TriggerSpec::Interval { every_secs } => {
+                    let interval_secs = every_secs.max(15);
+                    cron_interval::spawn_interval_trigger(
+                        agent_id,
+                        key,
+                        interval_secs,
+                        runtime.clone(),
+                        self.interval_next_runs.clone(),
+                        shutdown_rx.clone(),
+                        stop_rx,
+                    );
+                }
+                TriggerSpec::Event { topic } => {
+                    events::spawn_event_trigger(
+                        agent_id,
+                        topic,
+                        runtime.clone(),
+                        shutdown_rx.clone(),
+                        stop_rx,
+                    );
+                }
+                TriggerSpec::WatchFolder {
+                    path,
+                    patterns,
+                    debounce_secs,
+                } => {
+                    watch_folder::spawn_watch_folder_trigger(
+                        agent_id,
                         path,
                         patterns,
                         debounce_secs,
-                    } => {
-                        active_triggers += 1;
-                        watch_folder::spawn_watch_folder_trigger(
-                            agent.meta.id.clone(),
-                            path.clone(),
-                            patterns.clone(),
-                            *debounce_secs,
-                            runtime.clone(),
-                            shutdown_rx.clone(),
-                            gen_rx.clone(),
-                        );
-                    }
-                    TriggerSpec::Once { run_at } => {
-                        active_triggers += 1;
-                        cron_interval::spawn_once_trigger(
-                            agent.meta.id.clone(),
-                            run_at.clone(),
-                            runtime.clone(),
-                            shutdown_rx.clone(),
-                            gen_rx.clone(),
-                        );
-                    }
-                    TriggerSpec::Manual => {}
+                        runtime.clone(),
+                        shutdown_rx.clone(),
+                        stop_rx,
+                    );
                 }
+                TriggerSpec::Once { run_at } => {
+                    cron_interval::spawn_once_trigger(
+                        agent_id,
+                        run_at,
+                        runtime.clone(),
+                        shutdown_rx.clone(),
+                        stop_rx,
+                    );
+                }
+                TriggerSpec::Manual => {}
             }
         }
 
         info!(
             generation = gen_id,
             active_triggers,
+            kept = kept_triggers,
+            spawned = spawned_count,
+            stopped = stopped_count,
             "Reconciled live automation scheduler"
         );
     }
@@ -359,55 +412,43 @@ pub fn watch_folder_idempotency_key(
 
 /// Atomically checks and records a deterministic scheduler idempotency key in SQLite.
 /// Returns `true` if this slot was newly claimed (caller should proceed), or `false` if it was
-/// already claimed within the TTL window (caller should skip to prevent duplicate firing).
+/// already claimed within the TTL window or if the DB check failed (fail-closed to prevent
+/// duplicate firing).
 pub(crate) fn claim_scheduler_slot(
     rt: &AgentRuntime,
     idempotency_key: &str,
     agent_id: &str,
     trigger_kind: &str,
 ) -> bool {
-    match rt.db.get_idempotency_record(idempotency_key) {
-        Ok(Some(existing)) => {
+    let ttl_secs = rt.guardrails_config().idempotency_ttl_secs;
+    match rt.db.try_claim_idempotency_key(
+        idempotency_key,
+        "scheduler_trigger",
+        "trigger_slot",
+        agent_id,
+        ttl_secs,
+    ) {
+        Ok(true) => true,
+        Ok(false) => {
             info!(
                 agent_id = %agent_id,
                 trigger = trigger_kind,
                 idempotency_key = %idempotency_key,
-                existing_resource_id = %existing.resource_id,
                 "Skipping duplicate scheduler trigger slot (idempotency hit)"
             );
-            return false;
+            false
         }
-        Ok(None) => {}
         Err(err) => {
             warn!(
                 agent_id = %agent_id,
                 trigger = trigger_kind,
                 idempotency_key = %idempotency_key,
                 %err,
-                "Failed to read idempotency ledger; continuing cautiously"
+                "Failed to atomically claim scheduler idempotency slot; failing closed"
             );
+            false
         }
     }
-
-    let ttl_secs = rt.guardrails_config().idempotency_ttl_secs;
-    if let Err(err) = rt.db.upsert_idempotency_record(
-        idempotency_key,
-        "scheduler_trigger",
-        "trigger_slot",
-        agent_id,
-        None,
-        None,
-        ttl_secs,
-    ) {
-        warn!(
-            agent_id = %agent_id,
-            trigger = trigger_kind,
-            idempotency_key = %idempotency_key,
-            %err,
-            "Failed to record scheduler idempotency slot"
-        );
-    }
-    true
 }
 
 /// Returns `true` when `create_mission` failed due to a policy/budget/idempotency guardrail,

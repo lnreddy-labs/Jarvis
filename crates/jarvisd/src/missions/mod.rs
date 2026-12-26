@@ -12,16 +12,18 @@ pub mod swarm;
 #[cfg(test)]
 mod tests;
 
-use crate::db::missions::{DeliverableListFilter, MissionListFilter, MissionRecoveryReport};
+use crate::db::missions::{DeliverableListFilter, MissionListFilter};
+#[cfg(test)]
+use crate::db::missions::MissionRecoveryReport;
 use crate::state::AgentRuntime;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
     BusEvent, CancelMissionRequest, CaptureToWikiResponse, CompleteMissionRequest,
-    CorrelationContext, CreateMissionDeliverableRequest, CreateMissionRequest,
-    CreateMissionResponse, EventKind, FailMissionRequest, MissionDeliverable,
-    MissionDetailResponse, MissionEventRecord, MissionRecord, PromoteThreadToMissionRequest,
-    ResumeMissionRequest, SaveDeliverableToWikiRequest, UpdateMissionBudgetRequest,
-    UpdateMissionDeliverableRequest, UpdateMissionRequest,
+    CreateMissionDeliverableRequest, CreateMissionRequest, CreateMissionResponse, EventKind,
+    FailMissionRequest, MissionDeliverable, MissionDetailResponse, MissionEventRecord,
+    MissionRecord, PromoteThreadToMissionRequest, ResumeMissionRequest,
+    SaveDeliverableToWikiRequest, UpdateMissionBudgetRequest, UpdateMissionDeliverableRequest,
+    UpdateMissionRequest,
 };
 use serde_json::json;
 use std::fs;
@@ -104,6 +106,11 @@ impl MissionService {
         mission_id: &str,
         req: UpdateMissionRequest,
     ) -> Result<Option<MissionRecord>> {
+        let prev_max_workers = self
+            .rt
+            .db
+            .get_mission(mission_id)?
+            .and_then(|m| m.budget.max_workers);
         let updated = self.rt.db.update_mission_fields(
             mission_id,
             req.title.as_deref(),
@@ -118,6 +125,11 @@ impl MissionService {
         )?;
         if let Some(ref m) = updated {
             lifecycle::emit_mission_updated(&self.rt, m, None, "Mission updated");
+            if m.budget.max_workers != prev_max_workers && m.status.is_active() {
+                if let Some(ref sid) = m.swarm_id {
+                    swarm::dispatch_next_waiting_worker(&self.rt, sid).await;
+                }
+            }
         }
         Ok(updated)
     }
@@ -145,6 +157,11 @@ impl MissionService {
         )?;
         if let Some(ref m) = updated {
             lifecycle::emit_mission_updated(&self.rt, m, None, "Mission budget updated");
+            if next_budget.max_workers != current.budget.max_workers && m.status.is_active() {
+                if let Some(ref sid) = m.swarm_id {
+                    swarm::dispatch_next_waiting_worker(&self.rt, sid).await;
+                }
+            }
         }
         Ok(updated)
     }
@@ -211,6 +228,7 @@ impl MissionService {
             &format!("Deliverable added: {}", deliverable.title),
             json!({ "deliverable_id": deliverable.id, "kind": deliverable.kind }),
         );
+        let corr = swarm::swarm_correlation_context(&self.rt, Some(mission_id));
         let _ = self.rt.bus.publish(
             BusEvent::new(
                 format!("mission.{mission_id}.deliverable"),
@@ -218,7 +236,7 @@ impl MissionService {
                 deliverable.agent_id.clone(),
                 deliverable.thread_id.clone(),
                 deliverable.run_id.clone(),
-                CorrelationContext::root(),
+                corr,
                 json!({ "mission_id": mission_id, "deliverable": deliverable }),
             )
             .with_mission_id(Some(mission_id.to_string())),
@@ -234,6 +252,7 @@ impl MissionService {
     ) -> Result<Option<MissionDeliverable>> {
         let updated = self.rt.db.update_mission_deliverable(deliverable_id, &req)?;
         if let Some(ref d) = updated {
+            let corr = swarm::swarm_correlation_context(&self.rt, Some(mission_id));
             let _ = self.rt.bus.publish(
                 BusEvent::new(
                     format!("mission.{mission_id}.deliverable"),
@@ -241,7 +260,7 @@ impl MissionService {
                     d.agent_id.clone(),
                     d.thread_id.clone(),
                     d.run_id.clone(),
-                    CorrelationContext::root(),
+                    corr,
                     json!({ "mission_id": mission_id, "deliverable": d }),
                 )
                 .with_mission_id(Some(mission_id.to_string())),
@@ -301,6 +320,7 @@ impl MissionService {
     }
 
     /// Deterministic daemon startup recovery sweep (`01-mission-schema.md` §4.4).
+    #[cfg(test)]
     pub fn recover_interrupted_on_boot(&self) -> Result<MissionRecoveryReport> {
         recovery::recover_interrupted_on_boot(&self.rt)
     }

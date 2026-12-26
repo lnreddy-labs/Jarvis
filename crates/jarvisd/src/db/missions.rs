@@ -203,56 +203,56 @@ impl Database {
 
     pub fn list_missions(&self, filter: &MissionListFilter) -> Result<Vec<MissionRecord>> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(MISSION_SELECT_ALL)?;
-            let rows = stmt.query_map([], row_to_mission)?;
+            let mut sql = String::from(MISSION_SELECT_BASE);
+            let mut conditions: Vec<String> = Vec::new();
+            let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+            if let Some(st) = filter.status {
+                bind_values.push(rusqlite::types::Value::Text(st.as_str().to_string()));
+                conditions.push(format!("status = ?{}", bind_values.len()));
+            } else if !filter.include_terminal {
+                conditions.push("status NOT IN ('completed', 'failed', 'canceled')".to_string());
+            }
+
+            if let Some(mode) = filter.mode {
+                bind_values.push(rusqlite::types::Value::Text(mode.as_str().to_string()));
+                conditions.push(format!("mode = ?{}", bind_values.len()));
+            }
+
+            if let Some(ref owner) = filter.owner_agent_id {
+                let trimmed = owner.trim();
+                bind_values.push(rusqlite::types::Value::Text(trimmed.to_string()));
+                conditions.push(format!("LOWER(owner_agent_id) = LOWER(?{})", bind_values.len()));
+            }
+
+            if let Some(src) = filter.source {
+                bind_values.push(rusqlite::types::Value::Text(src.as_str().to_string()));
+                conditions.push(format!("source = ?{}", bind_values.len()));
+            }
+
+            if !conditions.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&conditions.join(" AND "));
+            }
+
+            let sql_limit = filter.limit.map(|l| l.clamp(1, 500)).unwrap_or(500) as i64;
+            bind_values.push(rusqlite::types::Value::Integer(sql_limit));
+            sql.push_str(
+                " ORDER BY CASE
+                    WHEN status IN ('queued', 'running', 'waiting_approval', 'waiting_input') THEN 0
+                    WHEN status IN ('paused_budget', 'interrupted') THEN 1
+                    ELSE 2
+                  END ASC, updated_at DESC LIMIT ?",
+            );
+            sql.push_str(&bind_values.len().to_string());
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_values.iter()), row_to_mission)?;
             let mut out = Vec::new();
             for r in rows {
-                let rec = r?;
-                if let Some(st) = filter.status {
-                    if rec.status != st {
-                        continue;
-                    }
-                } else if !filter.include_terminal && rec.status.is_terminal() {
-                    continue;
-                }
-                if let Some(mode) = filter.mode {
-                    if rec.mode != mode {
-                        continue;
-                    }
-                }
-                if let Some(ref owner) = filter.owner_agent_id {
-                    if !rec.owner_agent_id.eq_ignore_ascii_case(owner.trim()) {
-                        continue;
-                    }
-                }
-                if let Some(src) = filter.source {
-                    if rec.source != src {
-                        continue;
-                    }
-                }
-                out.push(rec);
+                out.push(r?);
             }
             drop(stmt);
-
-            // Sort active/paused missions first, then by updated_at DESC
-            out.sort_by(|a, b| {
-                let rank = |s: MissionStatus| -> u8 {
-                    if s.is_active() {
-                        0
-                    } else if s.is_paused() {
-                        1
-                    } else {
-                        2
-                    }
-                };
-                rank(a.status)
-                    .cmp(&rank(b.status))
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-            });
-
-            if let Some(limit) = filter.limit {
-                out.truncate(limit.clamp(1, 500));
-            }
 
             for rec in &mut out {
                 hydrate_mission_counts(conn, rec)?;
@@ -503,7 +503,12 @@ impl Database {
         let now_str = Utc::now().to_rfc3339();
         self.with_writer(|conn| {
             conn.execute(
-                "UPDATE missions SET usage_json = ?1, elapsed_active_ms = ?2, updated_at = ?3 WHERE id = ?4",
+                "UPDATE missions
+                 SET usage_json = ?1,
+                     elapsed_active_ms = ?2,
+                     resumed_at = CASE WHEN status = 'running' THEN ?3 ELSE resumed_at END,
+                     updated_at = ?3
+                 WHERE id = ?4",
                 params![usage_json, usage.elapsed_active_ms as i64, now_str, mission_id],
             )?;
             Ok(())
@@ -1118,6 +1123,39 @@ impl Database {
         })
     }
 
+    /// Atomically deletes any expired record for `key` and inserts a fresh claim in a single
+    /// writer transaction, returning `Ok(true)` if this caller claimed the key or `Ok(false)` if
+    /// an unexpired record already exists.
+    pub fn try_claim_idempotency_key(
+        &self,
+        key: &str,
+        scope: &str,
+        resource_type: &str,
+        resource_id: &str,
+        ttl_secs: u64,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let expires = now + ChronoDuration::seconds(ttl_secs.max(60) as i64);
+        let expires_str = expires.to_rfc3339();
+        self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM idempotency_records WHERE key = ?1 AND expires_at <= ?2",
+                params![key, now_str],
+            )?;
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO idempotency_records (
+                    key, scope, resource_type, resource_id, request_hash, response_json, created_at, expires_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)",
+                params![key, scope, resource_type, resource_id, now_str, expires_str],
+            )?;
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+
     pub fn prune_expired_idempotency_records(&self) -> Result<usize> {
         let now_str = Utc::now().to_rfc3339();
         self.with_writer(|conn| {
@@ -1164,8 +1202,7 @@ impl Database {
                  SET status = 'expired',
                      decision_note = 'Daemon restarted before decision was received',
                      decided_at = ?1
-                 WHERE status = 'pending'
-                   AND run_id IN (SELECT id FROM runs WHERE status = 'interrupted')",
+                 WHERE status = 'pending'",
                 params![now_str],
             )?;
 
@@ -1174,20 +1211,36 @@ impl Database {
                  SET status = 'dismissed',
                      answer = 'Daemon restarted before input was received',
                      answered_at = ?1
-                 WHERE status = 'pending'
-                   AND run_id IN (SELECT id FROM runs WHERE status = 'interrupted')",
+                 WHERE status = 'pending'",
                 params![now_str],
             )?;
 
             // Sweep orphaned missions in running / waiting_approval / waiting_input -> interrupted
-            let orphaned: Vec<(String, String, i64, Option<String>, Option<String>)> = {
+            type OrphanedMissionRow = (
+                String,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+            );
+            let orphaned: Vec<OrphanedMissionRow> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, status, elapsed_active_ms, resumed_at, swarm_id
+                    "SELECT id, status, elapsed_active_ms, resumed_at, swarm_id, updated_at, usage_json
                      FROM missions
                      WHERE status IN ('running', 'waiting_approval', 'waiting_input')",
                 )?;
                 let rows = stmt.query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
                 })?;
                 let mut out = Vec::new();
                 for r in rows {
@@ -1197,23 +1250,42 @@ impl Database {
             };
 
             let mut ids = Vec::with_capacity(orphaned.len());
-            for (mid, prev_status, mut elapsed_ms, resumed_at_str, swarm_id) in orphaned {
+            for (
+                mid,
+                prev_status,
+                mut elapsed_ms,
+                resumed_at_str,
+                swarm_id,
+                updated_at_str,
+                usage_json_str,
+            ) in orphaned
+            {
                 if prev_status == "running" {
                     if let Some(ref r_str) = resumed_at_str {
-                        let delta = (now - parse_dt(r_str)).num_milliseconds().max(0);
+                        let last_active_at = parse_dt(&updated_at_str).min(now);
+                        let delta = (last_active_at - parse_dt(r_str))
+                            .num_milliseconds()
+                            .max(0);
                         elapsed_ms = elapsed_ms.saturating_add(delta);
                     }
                 }
+                let mut usage: MissionUsageSnapshot =
+                    serde_json::from_str(&usage_json_str).unwrap_or_default();
+                usage.elapsed_active_ms =
+                    usage.elapsed_active_ms.max(elapsed_ms.max(0) as u64);
+                let updated_usage_json =
+                    serde_json::to_string(&usage).unwrap_or(usage_json_str);
                 let pause_reason = format!("Daemon restarted while mission was {prev_status}");
                 tx.execute(
                     "UPDATE missions
                      SET status = 'interrupted',
                          elapsed_active_ms = ?1,
+                         usage_json = ?2,
                          resumed_at = NULL,
-                         pause_reason = ?2,
-                         updated_at = ?3
-                     WHERE id = ?4",
-                    params![elapsed_ms, pause_reason, now_str, mid],
+                         pause_reason = ?3,
+                         updated_at = ?4
+                     WHERE id = ?5",
+                    params![elapsed_ms, updated_usage_json, pause_reason, now_str, mid],
                 )?;
 
                 tx.execute(
@@ -1284,12 +1356,12 @@ const MISSION_SELECT_BY_ID: &str = "SELECT id, title, goal, mode, status, source
      metadata_json, created_at, updated_at, started_at, finished_at
      FROM missions WHERE id = ?1";
 
-const MISSION_SELECT_ALL: &str = "SELECT id, title, goal, mode, status, source, source_ref, idempotency_key,
+const MISSION_SELECT_BASE: &str = "SELECT id, title, goal, mode, status, source, source_ref, idempotency_key,
      owner_agent_id, coordinator_thread_id, swarm_id, working_directory, model,
      autonomy_tier, priority, budget_json, usage_json, elapsed_active_ms,
      resumed_at, pause_reason, budget_breach_json, summary, error, correlation_id,
      metadata_json, created_at, updated_at, started_at, finished_at
-     FROM missions ORDER BY updated_at DESC LIMIT 500";
+     FROM missions";
 
 const MISSION_STEP_SELECT_BY_ID: &str =
     "SELECT id, mission_id, step_index, step_kind, title, agent_id, archetype,
@@ -1315,9 +1387,9 @@ fn row_to_mission(row: &Row<'_>) -> rusqlite::Result<MissionRecord> {
 
     let budget: MissionBudget = serde_json::from_str(&budget_json).unwrap_or_default();
     let mut usage: MissionUsageSnapshot = serde_json::from_str(&usage_json).unwrap_or_default();
-    if usage.elapsed_active_ms == 0 && elapsed_active_ms > 0 {
-        usage.elapsed_active_ms = elapsed_active_ms as u64;
-    }
+    usage.elapsed_active_ms = usage
+        .elapsed_active_ms
+        .max(elapsed_active_ms.max(0) as u64);
 
     Ok(MissionRecord {
         id: row.get(0)?,
@@ -1466,4 +1538,340 @@ fn row_to_mission_event(row: &Row<'_>) -> rusqlite::Result<MissionEventRecord> {
         payload: serde_json::from_str(&payload_json).unwrap_or(Value::Object(Default::default())),
         created_at: parse_dt(&row.get::<_, String>(11)?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_db() -> (Database, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-db-missions-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("jarvis.db")).unwrap();
+        (db, dir)
+    }
+
+    fn sample_mission_params(
+        title: &str,
+        status: MissionStatus,
+        owner_agent_id: &str,
+        source: MissionSource,
+    ) -> NewMissionParams {
+        NewMissionParams {
+            title: title.to_string(),
+            goal: format!("Goal for {title}"),
+            mode: MissionMode::Single,
+            status,
+            source,
+            source_ref: None,
+            idempotency_key: None,
+            owner_agent_id: owner_agent_id.to_string(),
+            coordinator_thread_id: None,
+            swarm_id: None,
+            working_directory: None,
+            model: None,
+            autonomy_tier: AutonomyTier::Execute,
+            priority: "normal".to_string(),
+            budget: MissionBudget::default(),
+            correlation_id: Uuid::new_v4().to_string(),
+            metadata: json!({}),
+        }
+    }
+
+    #[test]
+    fn f3_9_list_missions_sql_where_finds_active_mission_behind_510_completed_missions() {
+        let (db, dir) = test_db();
+
+        // Create 1 older active automation mission
+        let active = db
+            .create_mission(sample_mission_params(
+                "Older Active Automation",
+                MissionStatus::Running,
+                "agent-alpha",
+                MissionSource::Automation,
+            ))
+            .unwrap();
+        let old_ts = (Utc::now() - ChronoDuration::hours(24)).to_rfc3339();
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE missions SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![old_ts, active.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Insert 510 newer completed missions directly inside one transaction for speed
+        let now_str = Utc::now().to_rfc3339();
+        let budget_json = serde_json::to_string(&MissionBudget::default()).unwrap();
+        let usage_json = serde_json::to_string(&MissionUsageSnapshot::default()).unwrap();
+        db.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            for i in 0..510 {
+                tx.execute(
+                    "INSERT INTO missions (
+                        id, title, goal, mode, status, source, owner_agent_id,
+                        autonomy_tier, priority, budget_json, usage_json, elapsed_active_ms,
+                        correlation_id, metadata_json, created_at, updated_at
+                     )
+                     VALUES (?1, ?2, ?3, 'single', 'completed', 'chat', 'jarvis',
+                             'execute', 'normal', ?4, ?5, 0, ?6, '{}', ?7, ?7)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        format!("Completed {i}"),
+                        format!("Completed goal {i}"),
+                        budget_json,
+                        usage_json,
+                        Uuid::new_v4().to_string(),
+                        now_str,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+
+        let active_list = db
+            .list_missions(&MissionListFilter {
+                include_terminal: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(active_list.len(), 1);
+        assert_eq!(active_list[0].id, active.id);
+
+        // Owner & source filters pushed into SQL also find it cleanly
+        let filtered = db
+            .list_missions(&MissionListFilter {
+                owner_agent_id: Some("AGENT-ALPHA".to_string()),
+                source: Some(MissionSource::Automation),
+                include_terminal: false,
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, active.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f3_5_try_claim_idempotency_key_is_atomic_and_reclaims_expired_rows() {
+        let (db, dir) = test_db();
+        let key = "sched:cron:jarvis:2026-12-26T10:00:00Z";
+
+        assert!(db
+            .try_claim_idempotency_key(key, "scheduler_trigger", "trigger_slot", "jarvis", 300)
+            .unwrap());
+        assert!(!db
+            .try_claim_idempotency_key(key, "scheduler_trigger", "trigger_slot", "jarvis", 300)
+            .unwrap());
+
+        // Expire the existing row and verify atomic cleanup + re-claim succeeds
+        let expired_ts = (Utc::now() - ChronoDuration::seconds(5)).to_rfc3339();
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE idempotency_records SET expires_at = ?1 WHERE key = ?2",
+                params![expired_ts, key],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(db
+            .try_claim_idempotency_key(key, "scheduler_trigger", "trigger_slot", "jarvis", 300)
+            .unwrap());
+        assert!(!db
+            .try_claim_idempotency_key(key, "scheduler_trigger", "trigger_slot", "jarvis", 300)
+            .unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f4_5_update_mission_usage_snapshot_advances_resumed_at_no_double_count() {
+        let (db, dir) = test_db();
+        let mission = db
+            .create_mission(sample_mission_params(
+                "Active Timing Mission",
+                MissionStatus::Running,
+                "jarvis",
+                MissionSource::Chat,
+            ))
+            .unwrap();
+
+        // Backdate resumed_at by 30 seconds
+        let resumed_30s_ago = (Utc::now() - ChronoDuration::seconds(30)).to_rfc3339();
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE missions SET elapsed_active_ms = 0, resumed_at = ?1 WHERE id = ?2",
+                params![resumed_30s_ago, mission.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let first = db.recompute_mission_usage(&mission.id).unwrap();
+        assert!(
+            first.elapsed_active_ms >= 29_000 && first.elapsed_active_ms < 35_000,
+            "expected ~30s elapsed, got {}ms",
+            first.elapsed_active_ms
+        );
+
+        // Persist snapshot -> must advance resumed_at so subsequent recompute doesn't double-count
+        db.update_mission_usage_snapshot(&mission.id, &first)
+            .unwrap();
+
+        let second = db.recompute_mission_usage(&mission.id).unwrap();
+        assert!(
+            second.elapsed_active_ms >= first.elapsed_active_ms
+                && second.elapsed_active_ms < first.elapsed_active_ms + 5_000,
+            "recompute after update_mission_usage_snapshot double-counted: first={}ms, second={}ms",
+            first.elapsed_active_ms,
+            second.elapsed_active_ms
+        );
+
+        // Transitioning Running -> Completed immediately afterwards must also NOT double-count
+        let (_, completed) = db
+            .transition_mission_status(
+                &mission.id,
+                MissionStatus::Completed,
+                Some(None),
+                None,
+                Some("done"),
+                None,
+            )
+            .unwrap();
+        assert!(
+            completed.usage.elapsed_active_ms >= first.elapsed_active_ms
+                && completed.usage.elapsed_active_ms < first.elapsed_active_ms + 5_000,
+            "transition_mission_status double-counted: first={}ms, final={}ms",
+            first.elapsed_active_ms,
+            completed.usage.elapsed_active_ms
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f4_5_and_f1_3_boot_recovery_excludes_crash_downtime_syncs_usage_and_expires_orphan_gates() {
+        let (db, dir) = test_db();
+        let now = Utc::now();
+
+        // 1. Mission that ran for 15s (after 5s already checkpointed), then daemon crashed for 2h.
+        let mission = db
+            .create_mission(sample_mission_params(
+                "Crashed Running Mission",
+                MissionStatus::Running,
+                "jarvis",
+                MissionSource::Chat,
+            ))
+            .unwrap();
+        let resumed_at = (now - ChronoDuration::hours(2) - ChronoDuration::seconds(15)).to_rfc3339();
+        let updated_at = (now - ChronoDuration::hours(2)).to_rfc3339();
+        let stale_usage_json = serde_json::to_string(&MissionUsageSnapshot {
+            elapsed_active_ms: 1_000,
+            ..Default::default()
+        })
+        .unwrap();
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE missions
+                 SET elapsed_active_ms = 5000,
+                     resumed_at = ?1,
+                     updated_at = ?2,
+                     usage_json = ?3
+                 WHERE id = ?4",
+                params![resumed_at, updated_at, stale_usage_json, mission.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 2. Pending approval & pending clarification attached to a FAILED run (not interrupted!)
+        let thread = db.create_thread("jarvis", "Gate Test Thread").unwrap();
+        let run = db
+            .create_run("jarvis", &thread.id, &Uuid::new_v4().to_string(), "chat")
+            .unwrap();
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE runs SET status = 'failed' WHERE id = ?1",
+                params![run.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let approval_id = Uuid::new_v4().to_string();
+        db.create_approval_full(
+            &approval_id,
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "shell",
+            json!({ "cmd": "ls" }),
+            "test pending approval on failed run",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let clar_id = Uuid::new_v4().to_string();
+        db.create_clarification(ClarificationRecord {
+            id: clar_id.clone(),
+            run_id: run.id.clone(),
+            thread_id: thread.id.clone(),
+            mission_id: None,
+            parent_thread_id: None,
+            parent_run_id: None,
+            correlation_id: run.correlation_id.clone(),
+            agent_id: "jarvis".to_string(),
+            agent_name: "Jarvis".to_string(),
+            question: "Proceed?".to_string(),
+            context: None,
+            options: vec!["Yes".to_string(), "No".to_string()],
+            remember_key: None,
+            status: "pending".to_string(),
+            answer: None,
+            remembered: false,
+            created_at: now,
+            answered_at: None,
+        })
+        .unwrap();
+
+        let report = db.recover_interrupted_execution_state().unwrap();
+        assert_eq!(report.expired_approvals, 1);
+        assert_eq!(report.dismissed_clarifications, 1);
+
+        let recovered_approval = db.get_approval(&approval_id).unwrap().unwrap();
+        assert_eq!(recovered_approval.status, ApprovalStatus::Expired);
+        let recovered_clar = db.get_clarification(&clar_id).unwrap().unwrap();
+        assert_eq!(recovered_clar.status, "dismissed");
+
+        let recovered_mission = db.get_mission(&mission.id).unwrap().unwrap();
+        assert_eq!(recovered_mission.status, MissionStatus::Interrupted);
+        // Must be 5_000 + 15_000 = 20_000ms (NOT ~7,220,000ms from 2h downtime!)
+        assert_eq!(recovered_mission.usage.elapsed_active_ms, 20_000);
+
+        // Verify raw usage_json in SQLite was also updated alongside elapsed_active_ms
+        let (col_elapsed, raw_usage_json): (i64, String) = db
+            .with_reader(|conn| {
+                let row = conn.query_row(
+                    "SELECT elapsed_active_ms, usage_json FROM missions WHERE id = ?1",
+                    params![mission.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok(row)
+            })
+            .unwrap();
+        assert_eq!(col_elapsed, 20_000);
+        let parsed_usage: MissionUsageSnapshot = serde_json::from_str(&raw_usage_json).unwrap();
+        assert_eq!(parsed_usage.elapsed_active_ms, 20_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

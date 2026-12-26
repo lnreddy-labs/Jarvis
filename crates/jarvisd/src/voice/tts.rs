@@ -1,3 +1,4 @@
+use super::realtime::record_voice_usage;
 use super::types::{
     azure_foundry_fallback_url, extract_azure_deployment_from_url, is_azure_openai_available,
     is_custom_openai_available, is_openai_voice_key_configured, non_empty_or,
@@ -5,18 +6,24 @@ use super::types::{
     sanitize_error_text, SpeakRequest, DEFAULT_CUSTOM_TTS_MODEL, DEFAULT_OPENAI_TTS_MODEL,
     DEFAULT_TTS_VOICE, FALLBACK_OPENAI_TTS_MODEL, MAX_TTS_TEXT_CHARS, TTS_REQUEST_TIMEOUT_SECS,
 };
+use crate::providers::{
+    read_response_bytes_capped, read_response_text_capped, send_with_retry,
+    DEFAULT_MAX_HTTP_RETRIES, MAX_AUDIO_RESPONSE_BYTES, MAX_JSON_RESPONSE_BYTES,
+};
 use crate::redact;
 use crate::state::AgentRuntime;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use axum::extract::State;
 use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use reqwest::Client;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
+
+/// Aggregate wall-clock deadline for `auto` TTS provider fallback loops.
+const TTS_AUTO_AGGREGATE_DEADLINE_SECS: u64 = 45;
 
 /// Sanitizes and redacts text for TTS synthesis, enforcing `MAX_TTS_TEXT_CHARS`.
 pub fn sanitize_tts_text(raw: &str) -> std::result::Result<String, String> {
@@ -123,10 +130,18 @@ pub fn build_azure_speech_url(
     ))
 }
 
+fn tts_attempt_timeout(remaining: Option<Duration>) -> Duration {
+    let max_per_req = Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS);
+    remaining
+        .map(|r| r.min(max_per_req).max(Duration::from_millis(100)))
+        .unwrap_or(max_per_req)
+}
+
 pub(super) async fn speak_text(
     State(rt): State<Arc<AgentRuntime>>,
     Json(req): Json<SpeakRequest>,
 ) -> impl IntoResponse {
+    let started = Instant::now();
     let clean_text = match sanitize_tts_text(&req.text) {
         Ok(t) => t,
         Err(msg) => {
@@ -255,12 +270,32 @@ pub(super) async fn speak_text(
         }
     };
 
+    let aggregate_secs = if requested == "auto" {
+        TTS_AUTO_AGGREGATE_DEADLINE_SECS
+    } else {
+        TTS_REQUEST_TIMEOUT_SECS
+    };
+    let deadline = started + Duration::from_secs(aggregate_secs);
+
     let mut errors: Vec<String> = Vec::new();
     for provider in providers_to_try {
+        if Instant::now() >= deadline {
+            errors.push(format!(
+                "aggregate TTS deadline ({aggregate_secs}s) exceeded before trying {provider}"
+            ));
+            break;
+        }
         let attempt = match provider {
             "openai" => {
-                synthesize_with_openai(&rt, &clean_text, &voice, speed, model_override.as_deref())
-                    .await
+                synthesize_with_openai(
+                    &rt,
+                    &clean_text,
+                    &voice,
+                    speed,
+                    model_override.as_deref(),
+                    deadline,
+                )
+                .await
             }
             "azure_openai" => {
                 synthesize_with_azure_openai(
@@ -269,6 +304,7 @@ pub(super) async fn speak_text(
                     &voice,
                     speed,
                     model_override.as_deref(),
+                    deadline,
                 )
                 .await
             }
@@ -279,6 +315,7 @@ pub(super) async fn speak_text(
                     &voice,
                     speed,
                     model_override.as_deref(),
+                    deadline,
                 )
                 .await
             }
@@ -286,7 +323,18 @@ pub(super) async fn speak_text(
         };
 
         match attempt {
-            Ok(audio_bytes) => {
+            Ok((audio_bytes, effective_model)) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let est_input_tokens = ((clean_text.chars().count() / 4).max(1)) as u64;
+                record_voice_usage(
+                    &rt,
+                    None,
+                    "voice_tts",
+                    &format!("voice:tts:{provider}:{effective_model}"),
+                    est_input_tokens,
+                    0,
+                    Some(duration_ms),
+                );
                 let mut headers = axum::http::HeaderMap::new();
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"));
                 headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -320,7 +368,8 @@ async fn synthesize_with_openai(
     voice: &str,
     speed: f32,
     model_override: Option<&str>,
-) -> Result<Vec<u8>> {
+    deadline: Instant,
+) -> Result<(Vec<u8>, String)> {
     let voice_cfg = rt.voice_config();
     let primary_env = non_empty_or(&voice_cfg.openai_api_key_env, "VOICE_OPENAI_API_KEY");
     let (_, api_key) = resolve_openai_voice_secret(rt, &voice_cfg).ok_or_else(|| {
@@ -332,11 +381,7 @@ async fn synthesize_with_openai(
     let base_url = non_empty_or(&voice_cfg.openai_base_url, "https://api.openai.com/v1");
     let endpoint = build_openai_speech_url(base_url)?;
     let primary_model = model_override.unwrap_or(DEFAULT_OPENAI_TTS_MODEL);
-
-    let client = Client::builder()
-        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for OpenAI TTS")?;
+    let client = rt.providers.http_client();
 
     let payload = json!({
         "model": primary_model,
@@ -346,32 +391,35 @@ async fn synthesize_with_openai(
         "speed": speed,
     });
 
-    let resp = client
-        .post(&endpoint)
-        .header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", api_key.trim()),
+    let auth_header = format!("Bearer {}", api_key.trim());
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        client
+            .post(&endpoint)
+            .timeout(tts_attempt_timeout(rem))
+            .header(reqwest::header::AUTHORIZATION, &auth_header)
+            .json(&payload)
+    })
+    .await
+    .map_err(|err| {
+        anyhow!(
+            "OpenAI TTS request failed: {}",
+            sanitize_error_text(&err.to_string())
         )
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "OpenAI TTS request failed: {}",
-                sanitize_error_text(&err.to_string())
-            )
-        })?;
+    })?;
 
     let mut status = resp.status();
     if status.is_success() {
-        let bytes = resp.bytes().await.context("failed to read OpenAI TTS audio")?;
+        let bytes =
+            read_response_bytes_capped(resp, MAX_AUDIO_RESPONSE_BYTES, "OpenAI TTS audio").await?;
         if bytes.is_empty() {
             return Err(anyhow!("OpenAI TTS returned empty audio"));
         }
-        return Ok(bytes.to_vec());
+        return Ok((bytes, primary_model.to_string()));
     }
 
-    let mut raw_err = resp.text().await.unwrap_or_default();
+    let mut raw_err = read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "OpenAI TTS error")
+        .await
+        .unwrap_or_default();
 
     // Graceful downgrade to `tts-1` if account/gateway does not yet enable `gpt-4o-mini-tts`.
     if model_override.is_none()
@@ -380,6 +428,7 @@ async fn synthesize_with_openai(
             status,
             reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
         )
+        && Instant::now() < deadline
     {
         let fallback_payload = json!({
             "model": FALLBACK_OPENAI_TTS_MODEL,
@@ -388,33 +437,40 @@ async fn synthesize_with_openai(
             "response_format": "mp3",
             "speed": speed,
         });
-        let fb_resp = client
-            .post(&endpoint)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {}", api_key.trim()),
+        let fb_resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+            client
+                .post(&endpoint)
+                .timeout(tts_attempt_timeout(rem))
+                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                .json(&fallback_payload)
+        })
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "OpenAI TTS fallback request failed: {}",
+                sanitize_error_text(&err.to_string())
             )
-            .json(&fallback_payload)
-            .send()
-            .await
-            .map_err(|err| {
-                anyhow!(
-                    "OpenAI TTS fallback request failed: {}",
-                    sanitize_error_text(&err.to_string())
-                )
-            })?;
+        })?;
         status = fb_resp.status();
         if status.is_success() {
-            let bytes = fb_resp
-                .bytes()
-                .await
-                .context("failed to read OpenAI TTS fallback audio")?;
+            let bytes = read_response_bytes_capped(
+                fb_resp,
+                MAX_AUDIO_RESPONSE_BYTES,
+                "OpenAI TTS fallback audio",
+            )
+            .await?;
             if bytes.is_empty() {
                 return Err(anyhow!("OpenAI TTS fallback returned empty audio"));
             }
-            return Ok(bytes.to_vec());
+            return Ok((bytes, FALLBACK_OPENAI_TTS_MODEL.to_string()));
         }
-        raw_err = fb_resp.text().await.unwrap_or_default();
+        raw_err = read_response_text_capped(
+            fb_resp,
+            MAX_JSON_RESPONSE_BYTES,
+            "OpenAI TTS fallback error",
+        )
+        .await
+        .unwrap_or_default();
     }
 
     Err(anyhow!(
@@ -429,7 +485,8 @@ async fn synthesize_with_azure_openai(
     voice: &str,
     speed: f32,
     model_override: Option<&str>,
-) -> Result<Vec<u8>> {
+    deadline: Instant,
+) -> Result<(Vec<u8>, String)> {
     let voice_cfg = rt.voice_config();
     let key_env = non_empty_or(&voice_cfg.azure_api_key_env, "VOICE_AZURE_OPENAI_API_KEY");
     let api_key = rt.secrets.get_non_placeholder(key_env).ok_or_else(|| {
@@ -462,67 +519,80 @@ async fn synthesize_with_azure_openai(
         "speed": speed,
     });
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for Azure OpenAI TTS")?;
-
+    let client = rt.providers.http_client();
     let mut attempted_url = endpoint.clone();
-    let resp = client
-        .post(&attempted_url)
-        .header("api-key", api_key.trim())
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "Azure OpenAI TTS request failed ({}): {}",
-                sanitize_error_text(&attempted_url),
-                sanitize_error_text(&err.to_string())
-            )
-        })?;
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        client
+            .post(&attempted_url)
+            .timeout(tts_attempt_timeout(rem))
+            .header("api-key", api_key.trim())
+            .json(&payload)
+    })
+    .await
+    .map_err(|err| {
+        anyhow!(
+            "Azure OpenAI TTS request failed ({}): {}",
+            sanitize_error_text(&attempted_url),
+            sanitize_error_text(&err.to_string())
+        )
+    })?;
 
     let mut status = resp.status();
     if status.is_success() {
-        let bytes = resp
-            .bytes()
-            .await
-            .context("failed to read Azure OpenAI TTS audio")?;
+        let bytes = read_response_bytes_capped(
+            resp,
+            MAX_AUDIO_RESPONSE_BYTES,
+            "Azure OpenAI TTS audio",
+        )
+        .await?;
         if bytes.is_empty() {
             return Err(anyhow!("Azure OpenAI TTS returned empty audio"));
         }
-        return Ok(bytes.to_vec());
+        return Ok((bytes, tts_deployment));
     }
 
-    let mut raw_err = resp.text().await.unwrap_or_default();
-    if status == reqwest::StatusCode::NOT_FOUND {
+    let mut raw_err =
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Azure OpenAI TTS error")
+            .await
+            .unwrap_or_default();
+    if status == reqwest::StatusCode::NOT_FOUND && Instant::now() < deadline {
         if let Some(fb_url) = fallback_url {
             attempted_url = fb_url;
-            let fb_resp = client
-                .post(&attempted_url)
-                .header("api-key", api_key.trim())
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|err| {
-                    anyhow!(
-                        "Azure OpenAI TTS fallback request failed ({}): {}",
-                        sanitize_error_text(&attempted_url),
-                        sanitize_error_text(&err.to_string())
-                    )
-                })?;
+            let fb_resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+                client
+                    .post(&attempted_url)
+                    .timeout(tts_attempt_timeout(rem))
+                    .header("api-key", api_key.trim())
+                    .json(&payload)
+            })
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "Azure OpenAI TTS fallback request failed ({}): {}",
+                    sanitize_error_text(&attempted_url),
+                    sanitize_error_text(&err.to_string())
+                )
+            })?;
             status = fb_resp.status();
             if status.is_success() {
-                let bytes = fb_resp
-                    .bytes()
-                    .await
-                    .context("failed to read Azure OpenAI TTS fallback audio")?;
+                let bytes = read_response_bytes_capped(
+                    fb_resp,
+                    MAX_AUDIO_RESPONSE_BYTES,
+                    "Azure OpenAI TTS fallback audio",
+                )
+                .await?;
                 if bytes.is_empty() {
                     return Err(anyhow!("Azure OpenAI TTS fallback returned empty audio"));
                 }
-                return Ok(bytes.to_vec());
+                return Ok((bytes, tts_deployment));
             }
-            raw_err = fb_resp.text().await.unwrap_or_default();
+            raw_err = read_response_text_capped(
+                fb_resp,
+                MAX_JSON_RESPONSE_BYTES,
+                "Azure OpenAI TTS fallback error",
+            )
+            .await
+            .unwrap_or_default();
         }
     }
 
@@ -539,7 +609,8 @@ async fn synthesize_with_custom_openai(
     voice: &str,
     speed: f32,
     model_override: Option<&str>,
-) -> Result<Vec<u8>> {
+    deadline: Instant,
+) -> Result<(Vec<u8>, String)> {
     let voice_cfg = rt.voice_config();
     let endpoint = build_openai_speech_url(&voice_cfg.custom_base_url)?;
     let key_env = voice_cfg.custom_api_key_env.trim();
@@ -558,20 +629,20 @@ async fn synthesize_with_custom_openai(
         "speed": speed,
     });
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for Custom OpenAI-Compatible TTS")?;
-
-    let mut req_builder = client.post(&endpoint).json(&payload);
-    if let Some(ref key) = api_key {
-        req_builder = req_builder.header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", key.trim()),
-        );
-    }
-
-    let resp = req_builder.send().await.map_err(|err| {
+    let client = rt.providers.http_client();
+    let auth_header = api_key.as_ref().map(|k| format!("Bearer {}", k.trim()));
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        let mut req_builder = client
+            .post(&endpoint)
+            .timeout(tts_attempt_timeout(rem))
+            .json(&payload);
+        if let Some(ref auth) = auth_header {
+            req_builder = req_builder.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        req_builder
+    })
+    .await
+    .map_err(|err| {
         anyhow!(
             "Custom Voice TTS request failed: {}",
             sanitize_error_text(&err.to_string())
@@ -580,17 +651,22 @@ async fn synthesize_with_custom_openai(
 
     let status = resp.status();
     if status.is_success() {
-        let bytes = resp
-            .bytes()
-            .await
-            .context("failed to read Custom Voice TTS audio")?;
+        let bytes = read_response_bytes_capped(
+            resp,
+            MAX_AUDIO_RESPONSE_BYTES,
+            "Custom Voice TTS audio",
+        )
+        .await?;
         if bytes.is_empty() {
             return Err(anyhow!("Custom Voice TTS returned empty audio"));
         }
-        return Ok(bytes.to_vec());
+        return Ok((bytes, model.to_string()));
     }
 
-    let raw_err = resp.text().await.unwrap_or_default();
+    let raw_err =
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Custom Voice TTS error")
+            .await
+            .unwrap_or_default();
     Err(anyhow!(
         "Custom Voice TTS API error ({status}): {}",
         sanitize_error_text(&raw_err)

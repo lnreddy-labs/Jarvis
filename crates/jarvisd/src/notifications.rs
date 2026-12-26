@@ -3,11 +3,13 @@ use crate::policy::{relay, PolicyEngine};
 use crate::relay_transport;
 use crate::secrets::SecretStore;
 use crate::teams_webhook;
-use chrono::{DateTime, Datelike, Local, Timelike, Weekday};
-use jarvis_core::{BusEvent, EventKind, NotificationsConfig};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Timelike, Utc, Weekday};
 pub use jarvis_core::build_action_url;
+use jarvis_core::{BusEvent, EventKind, NotificationsConfig};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -16,6 +18,91 @@ use tracing::{debug, info, warn};
 const MAX_BODY_CHARS: usize = 500;
 const SEEN_EVENT_CACHE_CAPACITY: usize = 512;
 const LAG_CATCHUP_BATCH_SIZE: usize = 256;
+const NOTIFICATION_CONSUMER_ID: &str = "notification_router";
+const CRASH_REPLAY_MAX_AGE_SECS: i64 = 3600;
+const ALERT_MAX_ATTEMPTS: usize = 3;
+const ALERT_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(15),
+];
+
+static DELIVERY_OK: AtomicU64 = AtomicU64::new(0);
+static DELIVERY_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative `(delivery_ok, delivery_failed)` external alert delivery counters.
+#[allow(dead_code)]
+pub fn delivery_counters() -> (u64, u64) {
+    (
+        DELIVERY_OK.load(Ordering::Relaxed),
+        DELIVERY_FAILED.load(Ordering::Relaxed),
+    )
+}
+
+/// Alias returning cumulative `(delivery_ok, delivery_failed)` alert delivery metrics.
+#[allow(dead_code)]
+pub fn notification_delivery_metrics() -> (u64, u64) {
+    delivery_counters()
+}
+
+/// Bounded exponential-backoff retry helper for outbound notification channels (Teams/Slack/Telegram).
+/// Retries up to `max_attempts` times using `backoffs`, incrementing `DELIVERY_OK` on success
+/// or `DELIVERY_FAILED` when all attempts fail.
+async fn dispatch_with_retry<T, F, Fut>(
+    channel: &'static str,
+    source_kind: &'static str,
+    max_attempts: usize,
+    backoffs: &[Duration],
+    mut op: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=attempts {
+        match op().await {
+            Ok(val) => {
+                DELIVERY_OK.fetch_add(1, Ordering::Relaxed);
+                return Ok(val);
+            }
+            Err(err) => {
+                if attempt < attempts {
+                    let delay = backoffs
+                        .get(attempt - 1)
+                        .copied()
+                        .or_else(|| backoffs.last().copied())
+                        .unwrap_or_default();
+                    warn!(
+                        channel,
+                        source_kind,
+                        attempt,
+                        max_attempts = attempts,
+                        retry_in_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "Outbound notification delivery failed; retrying"
+                    );
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    DELIVERY_FAILED.fetch_add(1, Ordering::Relaxed);
+    let err = last_err.unwrap_or_else(|| anyhow::anyhow!("notification delivery failed"));
+    warn!(
+        channel,
+        source_kind,
+        attempts,
+        error = %err,
+        "Outbound notification delivery failed after all retry attempts"
+    );
+    Err(err)
+}
 
 /// Bounded FIFO set tracking recently handled event IDs as a fallback when an event
 /// carries `seq: None` so lag catch-up never double-dispatches an already-seen event.
@@ -78,22 +165,41 @@ impl DedupCache {
         }
     }
 
+    /// Returns `true` if `key` was already dispatched within `window_secs` and should be
+    /// suppressed as a duplicate; otherwise records `now` and returns `false`.
+    pub fn should_suppress(&mut self, key: &DedupKey, window_secs: u64) -> bool {
+        self.should_suppress_at(key, window_secs, Instant::now())
+    }
+
+    pub fn should_suppress_at(&mut self, key: &DedupKey, window_secs: u64, now: Instant) -> bool {
+        !self.check_and_record_with_window(key.clone(), Duration::from_secs(window_secs), now)
+    }
+
     /// Returns `true` if the notification should be dispatched (not seen within
     /// the deduplication window), recording `now` for the key.
     /// Returns `false` if it should be suppressed as a duplicate.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn check_and_record(&mut self, key: DedupKey, now: Instant) -> bool {
-        if self.window.is_zero() {
+        self.check_and_record_with_window(key, self.window, now)
+    }
+
+    pub fn check_and_record_with_window(
+        &mut self,
+        key: DedupKey,
+        window: Duration,
+        now: Instant,
+    ) -> bool {
+        if window.is_zero() {
             return true;
         }
 
         if self.seen.len() > 256 {
-            let window = self.window;
             self.seen
                 .retain(|_, ts| now.saturating_duration_since(*ts) < window);
         }
 
         if let Some(last_seen) = self.seen.get(&key) {
-            if now.saturating_duration_since(*last_seen) < self.window {
+            if now.saturating_duration_since(*last_seen) < window {
                 return false;
             }
         }
@@ -103,8 +209,8 @@ impl DedupCache {
     }
 }
 
-/// Subscribes to the durable `EventBus` channel (with SQLite lag catch-up) and routes
-/// high-signal human-in-the-loop events (approvals, clarifications, SSO auth waits,
+/// Subscribes to the durable `EventBus` channel (with persistent SQLite cursor + lag catch-up)
+/// and routes high-signal human-in-the-loop events (approvals, clarifications, SSO auth waits,
 /// browser handoffs, task reminders, run failures, mission alerts) to the desktop UI
 /// (as ephemeral `NotificationDispatched` events) and external channels (Teams, Slack, Telegram).
 pub struct NotificationRouter;
@@ -121,12 +227,32 @@ impl NotificationRouter {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // Subscribe BEFORE reading `latest_event_seq` so no event committed in between can be missed.
+        // Subscribe BEFORE loading/seeding the persistent cursor so no event committed
+        // in between can be missed.
         let mut rx = bus.subscribe_durable();
-        let initial_seq = bus.db().latest_event_seq().unwrap_or(0);
+        let db = bus.db();
+        let saved_cursor = db
+            .get_event_consumer_cursor(NOTIFICATION_CONSUMER_ID)
+            .ok()
+            .flatten();
+        let (initial_seq, should_replay) = match saved_cursor {
+            Some(seq) => (seq, true),
+            None => {
+                let latest = db.latest_event_seq().unwrap_or(0);
+                if let Err(err) = db.upsert_event_consumer_cursor(NOTIFICATION_CONSUMER_ID, latest) {
+                    warn!(
+                        %err,
+                        latest,
+                        "Failed to seed initial NotificationRouter event consumer cursor"
+                    );
+                }
+                (latest, false)
+            }
+        };
         info!(
             enabled = initial.enabled,
             initial_seq,
+            replaying_from_cursor = should_replay,
             teams_env = %initial.teams_webhook_url_env,
             dedup_window_secs = initial.dedup_window_secs,
             weekdays_only = initial.weekdays_only,
@@ -139,6 +265,20 @@ impl NotificationRouter {
             let mut dedup = DedupCache::new(initial.dedup_window_secs);
             let mut seen_ids = SeenEventIds::default();
             let mut last_seq: i64 = initial_seq;
+
+            if should_replay {
+                Self::replay_after_cursor(
+                    &cfg,
+                    &bus,
+                    &secrets,
+                    &policy,
+                    &mut dedup,
+                    &mut seen_ids,
+                    &mut last_seq,
+                    &shutdown_rx,
+                    true,
+                );
+            }
 
             loop {
                 tokio::select! {
@@ -173,6 +313,16 @@ impl NotificationRouter {
                                 }
                                 if let Some(seq) = event.seq {
                                     last_seq = seq;
+                                    if let Err(err) = bus
+                                        .db()
+                                        .upsert_event_consumer_cursor(NOTIFICATION_CONSUMER_ID, last_seq)
+                                    {
+                                        warn!(
+                                            %err,
+                                            last_seq,
+                                            "Failed to persist NotificationRouter event consumer cursor"
+                                        );
+                                    }
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -181,57 +331,17 @@ impl NotificationRouter {
                                     last_seq,
                                     "NotificationRouter lagged behind durable EventBus; catching up forward from SQLite"
                                 );
-                                loop {
-                                    if *shutdown_rx.borrow() {
-                                        break;
-                                    }
-                                    match bus.db().list_events_after_seq(last_seq, LAG_CATCHUP_BATCH_SIZE) {
-                                        Ok(batch) => {
-                                            let count = batch.len();
-                                            if count == 0 {
-                                                break;
-                                            }
-                                            let prev_seq = last_seq;
-                                            let snapshot = cfg
-                                                .read()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .clone();
-                                            for event in batch {
-                                                if event.seq.is_some_and(|s| s <= last_seq) {
-                                                    continue;
-                                                }
-                                                if event.seq.is_none() && !seen_ids.record(&event.id) {
-                                                    continue;
-                                                }
-                                                if snapshot.enabled {
-                                                    Self::handle_event(
-                                                        &snapshot,
-                                                        &bus,
-                                                        &secrets,
-                                                        &policy,
-                                                        &mut dedup,
-                                                        &event,
-                                                    );
-                                                }
-                                                if let Some(seq) = event.seq {
-                                                    last_seq = seq;
-                                                }
-                                            }
-                                            if count < LAG_CATCHUP_BATCH_SIZE || last_seq <= prev_seq {
-                                                break;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            warn!(
-                                                %err,
-                                                skipped,
-                                                last_seq,
-                                                "Failed to catch up lagged NotificationRouter events from SQLite"
-                                            );
-                                            break;
-                                        }
-                                    }
-                                }
+                                Self::replay_after_cursor(
+                                    &cfg,
+                                    &bus,
+                                    &secrets,
+                                    &policy,
+                                    &mut dedup,
+                                    &mut seen_ids,
+                                    &mut last_seq,
+                                    &shutdown_rx,
+                                    false,
+                                );
                             }
                             Err(broadcast::error::RecvError::Closed) => {
                                 info!("EventBus closed; stopping NotificationRouter");
@@ -242,6 +352,94 @@ impl NotificationRouter {
                 }
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_after_cursor(
+        cfg: &Arc<RwLock<NotificationsConfig>>,
+        bus: &Arc<EventBus>,
+        secrets: &Arc<SecretStore>,
+        policy: &Arc<dyn PolicyEngine>,
+        dedup: &mut DedupCache,
+        seen_ids: &mut SeenEventIds,
+        last_seq: &mut i64,
+        shutdown_rx: &watch::Receiver<bool>,
+        skip_stale_alerts: bool,
+    ) {
+        let stale_cutoff = Utc::now() - ChronoDuration::seconds(CRASH_REPLAY_MAX_AGE_SECS);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match bus
+                .db()
+                .list_events_after_seq(*last_seq, LAG_CATCHUP_BATCH_SIZE)
+            {
+                Ok(batch) => {
+                    let count = batch.len();
+                    if count == 0 {
+                        break;
+                    }
+                    let prev_seq = *last_seq;
+                    let snapshot = cfg
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    for event in batch {
+                        if event.seq.is_some_and(|s| s <= *last_seq) {
+                            continue;
+                        }
+                        if event.seq.is_none() && !seen_ids.record(&event.id) {
+                            continue;
+                        }
+                        let is_stale = skip_stale_alerts && event.created_at < stale_cutoff;
+                        if is_stale {
+                            debug!(
+                                event_id = %event.id,
+                                seq = ?event.seq,
+                                created_at = %event.created_at,
+                                "Skipping stale event during NotificationRouter crash replay"
+                            );
+                        } else if snapshot.enabled {
+                            Self::handle_event(
+                                &snapshot,
+                                bus,
+                                secrets,
+                                policy,
+                                dedup,
+                                &event,
+                            );
+                        }
+                        if let Some(seq) = event.seq {
+                            *last_seq = seq;
+                        }
+                    }
+                    if *last_seq > prev_seq {
+                        if let Err(err) = bus
+                            .db()
+                            .upsert_event_consumer_cursor(NOTIFICATION_CONSUMER_ID, *last_seq)
+                        {
+                            warn!(
+                                %err,
+                                last_seq = *last_seq,
+                                "Failed to persist NotificationRouter cursor during replay"
+                            );
+                        }
+                    }
+                    if count < LAG_CATCHUP_BATCH_SIZE || *last_seq <= prev_seq {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        last_seq = *last_seq,
+                        "Failed to replay NotificationRouter events from SQLite"
+                    );
+                    break;
+                }
+            }
+        }
     }
 
     fn handle_event(
@@ -316,12 +514,13 @@ impl NotificationRouter {
             thread_id: event.thread_id.clone(),
             run_id: dedup_run_or_entity,
         };
-        if !dedup.check_and_record(dedup_key, Instant::now()) {
+        if dedup.should_suppress(&dedup_key, cfg.dedup_window_secs) {
             debug!(
                 source_kind = notification.source_kind,
                 agent_id = ?event.agent_id,
                 thread_id = ?event.thread_id,
                 run_id = ?event.run_id,
+                dedup_window_secs = cfg.dedup_window_secs,
                 "Suppressed duplicate notification within dedup window"
             );
             return;
@@ -422,23 +621,24 @@ impl NotificationRouter {
                 let source_kind = notification.source_kind;
                 let facts = notification.facts.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = teams_webhook::post_teams_notification_with_relay_actions(
-                        &webhook_url,
-                        &title,
-                        &body,
-                        severity,
-                        Some(&action_url),
-                        &facts,
-                        relay_actions.as_deref(),
+                    let _ = dispatch_with_retry(
+                        "teams",
+                        source_kind,
+                        ALERT_MAX_ATTEMPTS,
+                        &ALERT_RETRY_BACKOFFS,
+                        || {
+                            teams_webhook::post_teams_notification_with_relay_actions(
+                                &webhook_url,
+                                &title,
+                                &body,
+                                severity,
+                                Some(&action_url),
+                                &facts,
+                                relay_actions.as_deref(),
+                            )
+                        },
                     )
-                    .await
-                    {
-                        warn!(
-                            source_kind,
-                            error = %err,
-                            "Failed to post Microsoft Teams notification"
-                        );
-                    }
+                    .await;
                 });
             }
         }
@@ -477,23 +677,24 @@ impl NotificationRouter {
                 let source_kind = notification.source_kind;
                 let facts = notification.facts.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = relay_transport::post_slack_notification(
-                        &slack_url,
-                        &title,
-                        &body,
-                        severity,
-                        Some(&action_url),
-                        &facts,
-                        relay_actions.as_deref(),
+                    let _ = dispatch_with_retry(
+                        "slack",
+                        source_kind,
+                        ALERT_MAX_ATTEMPTS,
+                        &ALERT_RETRY_BACKOFFS,
+                        || {
+                            relay_transport::post_slack_notification(
+                                &slack_url,
+                                &title,
+                                &body,
+                                severity,
+                                Some(&action_url),
+                                &facts,
+                                relay_actions.as_deref(),
+                            )
+                        },
                     )
-                    .await
-                    {
-                        warn!(
-                            source_kind,
-                            error = %err,
-                            "Failed to post Slack notification"
-                        );
-                    }
+                    .await;
                 });
             }
         }
@@ -549,25 +750,26 @@ impl NotificationRouter {
                         let action_url = notification.action_url;
                         let source_kind = notification.source_kind;
                         tokio::spawn(async move {
-                            if let Err(err) = relay_transport::post_telegram_clarification_choices(
-                                &bot_token,
-                                &tg_chat_id,
-                                &tg_agent,
-                                &tg_question,
-                                tg_context.as_deref(),
-                                &options,
-                                recommended_index,
-                                &cl_id,
-                                Some(&action_url),
+                            let _ = dispatch_with_retry(
+                                "telegram",
+                                source_kind,
+                                ALERT_MAX_ATTEMPTS,
+                                &ALERT_RETRY_BACKOFFS,
+                                || {
+                                    relay_transport::post_telegram_clarification_choices(
+                                        &bot_token,
+                                        &tg_chat_id,
+                                        &tg_agent,
+                                        &tg_question,
+                                        tg_context.as_deref(),
+                                        &options,
+                                        recommended_index,
+                                        &cl_id,
+                                        Some(&action_url),
+                                    )
+                                },
                             )
-                            .await
-                            {
-                                warn!(
-                                    source_kind,
-                                    error = %err,
-                                    "Failed to post Telegram clarification choice notification"
-                                );
-                            }
+                            .await;
                         });
                         return;
                     }
@@ -601,22 +803,23 @@ impl NotificationRouter {
                     let action_url = notification.action_url;
                     let source_kind = notification.source_kind;
                     tokio::spawn(async move {
-                        if let Err(err) = relay_transport::post_telegram_browser_handoff_alert(
-                            &bot_token,
-                            &tg_chat_id,
-                            &reason,
-                            handoff_url.as_deref(),
-                            agent_name.as_deref(),
-                            Some(&action_url),
+                        let _ = dispatch_with_retry(
+                            "telegram",
+                            source_kind,
+                            ALERT_MAX_ATTEMPTS,
+                            &ALERT_RETRY_BACKOFFS,
+                            || {
+                                relay_transport::post_telegram_browser_handoff_alert(
+                                    &bot_token,
+                                    &tg_chat_id,
+                                    &reason,
+                                    handoff_url.as_deref(),
+                                    agent_name.as_deref(),
+                                    Some(&action_url),
+                                )
+                            },
                         )
-                        .await
-                        {
-                            warn!(
-                                source_kind,
-                                error = %err,
-                                "Failed to post Telegram browser handoff alert"
-                            );
-                        }
+                        .await;
                     });
                     return;
                 }
@@ -651,24 +854,25 @@ impl NotificationRouter {
                 let source_kind = notification.source_kind;
                 let facts = notification.facts;
                 tokio::spawn(async move {
-                    if let Err(err) = relay_transport::post_telegram_notification(
-                        &bot_token,
-                        &tg_chat_id,
-                        &title,
-                        &body,
-                        severity,
-                        Some(&action_url),
-                        &facts,
-                        callback_buttons.as_deref(),
+                    let _ = dispatch_with_retry(
+                        "telegram",
+                        source_kind,
+                        ALERT_MAX_ATTEMPTS,
+                        &ALERT_RETRY_BACKOFFS,
+                        || {
+                            relay_transport::post_telegram_notification(
+                                &bot_token,
+                                &tg_chat_id,
+                                &title,
+                                &body,
+                                severity,
+                                Some(&action_url),
+                                &facts,
+                                callback_buttons.as_deref(),
+                            )
+                        },
                     )
-                    .await
-                    {
-                        warn!(
-                            source_kind,
-                            error = %err,
-                            "Failed to post Telegram notification"
-                        );
-                    }
+                    .await;
                 });
             }
         }
@@ -1591,5 +1795,195 @@ mod tests {
         assert!(seen.set.len() <= SEEN_EVENT_CACHE_CAPACITY);
         // Evicted earliest ID can be recorded again without leaking memory
         assert!(seen.record("evt-1"));
+    }
+
+    #[test]
+    fn live_dedup_window_change_takes_effect_immediately() {
+        let mut cache = DedupCache::new(60);
+        let t0 = Instant::now();
+        let key = DedupKey {
+            kind: "agent_run_failed",
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-live".to_string()),
+            run_id: Some("r-live".to_string()),
+        };
+
+        // First event allowed (not suppressed) with 60s window
+        assert!(!cache.should_suppress_at(&key, 60, t0));
+        // Duplicate 15s later is suppressed under 60s window
+        assert!(cache.should_suppress_at(&key, 60, t0 + Duration::from_secs(15)));
+        // Live settings change lowers dedup_window_secs to 10s -> 15s later is now allowed!
+        assert!(!cache.should_suppress_at(&key, 10, t0 + Duration::from_secs(15)));
+        // Live settings change disables dedup (0s) -> immediate repeat is allowed!
+        assert!(!cache.should_suppress_at(&key, 0, t0 + Duration::from_secs(15)));
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_retry_succeeds_on_third_attempt_and_tracks_counters() {
+        let fast_backoffs = [
+            Duration::from_millis(2),
+            Duration::from_millis(4),
+            Duration::from_millis(8),
+        ];
+
+        let (ok_before, fail_before) = delivery_counters();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+        let res: anyhow::Result<&'static str> = dispatch_with_retry(
+            "teams",
+            "approval_requested",
+            ALERT_MAX_ATTEMPTS,
+            &fast_backoffs,
+            move || {
+                let c = Arc::clone(&attempts_clone);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        Err(anyhow::anyhow!("transient 503 on attempt {n}"))
+                    } else {
+                        Ok("delivered")
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(res.expect("3rd attempt succeeds"), "delivered");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let (ok_after, fail_after) = delivery_counters();
+        assert!(ok_after > ok_before);
+        assert_eq!(fail_after, fail_before);
+
+        // Exhausting all 3 attempts increments delivery_failed
+        let fail_attempts = Arc::new(AtomicU64::new(0));
+        let fail_clone = Arc::clone(&fail_attempts);
+        let err: anyhow::Result<()> = dispatch_with_retry(
+            "slack",
+            "agent_run_failed",
+            ALERT_MAX_ATTEMPTS,
+            &fast_backoffs,
+            move || {
+                let c = Arc::clone(&fail_clone);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow::anyhow!("permanent failure"))
+                }
+            },
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(fail_attempts.load(Ordering::SeqCst), 3);
+        let (_, fail_after_exhaust) = delivery_counters();
+        assert!(fail_after_exhaust > fail_after);
+    }
+
+    #[tokio::test]
+    async fn notification_router_replays_after_persisted_cursor_across_restart() {
+        use crate::db::Database;
+        use crate::mcp_store::McpStore;
+        use crate::policy::DefaultPolicyEngine;
+        use std::fs;
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("jarvis-notif-replay-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 4));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), false));
+        let policy: Arc<dyn PolicyEngine> = Arc::new(DefaultPolicyEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&mcp_store),
+        ));
+
+        // Seed event 1 (already processed before crash) and persist cursor = 1
+        let ev1 = BusEvent::new(
+            "approval.requested.old",
+            EventKind::ApprovalRequested,
+            Some("ops".to_string()),
+            Some("t-1".to_string()),
+            Some("r-1".to_string()),
+            CorrelationContext::root(),
+            json!({ "approval": { "id": "ap-1", "tool_name": "bash", "reason": "Before crash" } }),
+        );
+        let seq1 = db.insert_event(&ev1).unwrap();
+        assert_eq!(seq1, 1);
+        db.upsert_event_consumer_cursor(NOTIFICATION_CONSUMER_ID, seq1)
+            .unwrap();
+
+        // Seed event 2 (committed during downtime, fresh) and event 3 (committed during downtime, stale > 2h)
+        let ev2 = BusEvent::new(
+            "approval.requested.missed",
+            EventKind::ApprovalRequested,
+            Some("ops".to_string()),
+            Some("t-2".to_string()),
+            Some("r-2".to_string()),
+            CorrelationContext::root(),
+            json!({ "approval": { "id": "ap-2", "tool_name": "deploy", "reason": "Missed while down" } }),
+        );
+        assert_eq!(db.insert_event(&ev2).unwrap(), 2);
+
+        let mut ev3 = BusEvent::new(
+            "approval.requested.stale",
+            EventKind::ApprovalRequested,
+            Some("ops".to_string()),
+            Some("t-3".to_string()),
+            Some("r-3".to_string()),
+            CorrelationContext::root(),
+            json!({ "approval": { "id": "ap-3", "tool_name": "old_tool", "reason": "Stale 2h old alert" } }),
+        );
+        ev3.created_at = Utc::now() - ChronoDuration::hours(2);
+        assert_eq!(db.insert_event(&ev3).unwrap(), 3);
+
+        let mut eph_rx = bus.subscribe_ephemeral();
+        let cfg = Arc::new(RwLock::new(NotificationsConfig {
+            enabled: true,
+            weekdays_only: false,
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+            teams_webhook_url_env: String::new(),
+            slack_webhook_url_env: String::new(),
+            telegram_bot_token_env: String::new(),
+            telegram_chat_id: String::new(),
+            ..NotificationsConfig::default()
+        }));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        NotificationRouter::spawn(
+            Arc::clone(&cfg),
+            Arc::clone(&bus),
+            Arc::clone(&secrets),
+            Arc::clone(&policy),
+            shutdown_rx,
+        );
+
+        // Must replay ev2 (fresh missed event) and emit ephemeral NotificationDispatched
+        let replayed = tokio::time::timeout(Duration::from_secs(2), eph_rx.recv())
+            .await
+            .expect("replayed notification should arrive promptly")
+            .expect("ephemeral notification received");
+        assert_eq!(replayed.kind, EventKind::NotificationDispatched);
+        assert_eq!(replayed.thread_id.as_deref(), Some("t-2"));
+        assert!(replayed.payload["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Missed while down"));
+
+        // Allow cursor persistence to settle and confirm stale ev3 did NOT emit a notification
+        let no_stale = tokio::time::timeout(Duration::from_millis(120), eph_rx.recv()).await;
+        assert!(
+            no_stale.is_err(),
+            "stale >1h event should be skipped during crash replay"
+        );
+
+        // Persisted cursor advanced to 3
+        assert_eq!(
+            db.get_event_consumer_cursor(NOTIFICATION_CONSUMER_ID)
+                .unwrap(),
+            Some(3)
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

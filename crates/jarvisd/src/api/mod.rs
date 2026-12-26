@@ -82,7 +82,7 @@ pub fn validate_bind_auth_config(bind_addr: &str, api_token: Option<&str>) -> Re
 }
 
 /// Constant-time byte-slice equality check without early-exit short-circuiting.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let len_diff = a.len() ^ b.len();
     let max_len = a.len().max(b.len());
     let mut diff: u8 = 0;
@@ -245,6 +245,48 @@ async fn api_auth_middleware(
     }
 
     next.run(req).await
+}
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
+
+fn sanitize_request_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+async fn request_id_middleware(req: Request, next: Next) -> Response {
+    let req_id = req
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_request_id)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let span = tracing::info_span!(
+        "http_request",
+        request_id = %req_id,
+        method = %method,
+        path = %path
+    );
+    let mut resp = tracing::Instrument::instrument(next.run(req), span).await;
+    if let Ok(val) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static(REQUEST_ID_HEADER),
+            val,
+        );
+    }
+    resp
 }
 
 pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
@@ -551,6 +593,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
             "/api/traces/cleanup",
             post(activity::cleanup_orphaned_traces),
         )
+        .route(
+            "/api/traces/:correlation_id",
+            get(activity::get_trace_by_correlation),
+        )
         .route("/api/a2a/tasks", get(activity::list_a2a_tasks))
         .route("/api/a2a/agents", get(activity::list_a2a_agents))
         .route("/api/metrics", get(activity::get_metrics))
@@ -610,6 +656,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
             Arc::clone(&runtime),
             api_auth_middleware,
         ))
+        .layer(middleware::from_fn(request_id_middleware))
         .layer(cors)
         .with_state(runtime)
 }

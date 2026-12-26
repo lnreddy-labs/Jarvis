@@ -30,7 +30,7 @@ use jarvis_core::JarvisConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -55,6 +55,35 @@ enum Commands {
     },
 }
 
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("Ctrl+C received; shutting down jarvisd");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+                info!("SIGTERM received; shutting down jarvisd");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "Failed to install Unix SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Run {
@@ -65,16 +94,15 @@ fn main() -> Result<()> {
             rt.block_on(async move {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    info!("Ctrl+C received; shutting down jarvisd");
+                    wait_for_shutdown_signal().await;
                     let _ = shutdown_tx.send(true);
                 });
                 run_daemon(config, shutdown_rx).await
             })
         }
         Commands::Service { config } => {
-            windows_service::run_as_windows_service(move |shutdown_rx| {
-                run_daemon(config, shutdown_rx)
+            windows_service::run_as_windows_service(move |shutdown_rx, ready_tx| {
+                run_daemon_with_readiness(config, shutdown_rx, Some(ready_tx))
             })
         }
     }
@@ -82,7 +110,15 @@ fn main() -> Result<()> {
 
 pub async fn run_daemon(
     config_path: PathBuf,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    run_daemon_with_readiness(config_path, shutdown_rx, None).await
+}
+
+pub async fn run_daemon_with_readiness(
+    config_path: PathBuf,
+    shutdown_rx: watch::Receiver<bool>,
+    ready_tx: Option<oneshot::Sender<()>>,
 ) -> Result<()> {
     // Load raw config first so configured secret env var names are known BEFORE reading `.env`.
     let raw_cfg = JarvisConfig::load_raw(&config_path).unwrap_or_default();
@@ -184,7 +220,10 @@ pub async fn run_daemon(
             Arc::clone(&db),
             Arc::clone(&bus) as Arc<dyn continuity::ContinuityEventPublisher>,
             Arc::clone(&kb) as Arc<dyn continuity::ContinuityWikiPort>,
-            Arc::clone(&providers) as Arc<dyn continuity::ContinuityLlmPort>,
+            Arc::new(state::MeteredContinuityLlmAdapter::new(
+                Arc::clone(&providers),
+                Arc::clone(&db),
+            )) as Arc<dyn continuity::ContinuityLlmPort>,
             Arc::clone(&live_memory),
         ));
 
@@ -205,7 +244,8 @@ pub async fn run_daemon(
             kb,
             agents,
         )
-        .with_config_path(config_path),
+        .with_config_path(config_path)
+        .with_shutdown_rx(shutdown_rx.clone()),
     );
     runtime.register_tool_executor(Arc::new(app_tools::AppToolRegistry::new(Arc::clone(
         &runtime,
@@ -213,24 +253,14 @@ pub async fn run_daemon(
     let scheduler = Arc::new(scheduler::SchedulerManager::new());
     runtime.register_scheduler(Arc::clone(&scheduler) as Arc<dyn state::SchedulerPort>);
 
-    if let Ok(report) =
-        missions::MissionService::new(Arc::clone(&runtime)).recover_interrupted_on_boot()
-    {
-        if !report.recovered_missions.is_empty()
-            || report.recovered_runs > 0
-            || report.expired_approvals > 0
-            || report.dismissed_clarifications > 0
-        {
-            info!(
-                recovered_missions = report.recovered_missions.len(),
-                recovered_runs = report.recovered_runs,
-                expired_approvals = report.expired_approvals,
-                dismissed_clarifications = report.dismissed_clarifications,
-                "Recovered interrupted missions, runs, and zombie gates from previous daemon session"
-            );
-        }
-    }
+    // 1. Run deterministic DB boot recovery and orphaned swarm cleanup BEFORE starting
+    //    the scheduler so startup triggers never race with orphan recovery.
+    let recovery_report = missions::recovery::sweep_interrupted_state_on_boot(&runtime)
+        .context("failed to recover interrupted execution state on boot")?;
+    missions::swarm::recover_orphaned_swarms_on_startup(&runtime);
 
+    // 2. Spawn NotificationRouter BEFORE publishing `MissionRecovered` events so the
+    //    durable subscriber is attached and alerts are never missed on boot.
     notifications::NotificationRouter::spawn(
         Arc::clone(&runtime.live_notifications),
         bus,
@@ -238,27 +268,58 @@ pub async fn run_daemon(
         Arc::clone(&runtime.policy),
         shutdown_rx.clone(),
     );
+    missions::recovery::emit_recovery_events(&runtime, &recovery_report);
+
+    if !recovery_report.recovered_missions.is_empty()
+        || recovery_report.recovered_runs > 0
+        || recovery_report.expired_approvals > 0
+        || recovery_report.dismissed_clarifications > 0
+    {
+        info!(
+            recovered_missions = recovery_report.recovered_missions.len(),
+            recovered_runs = recovery_report.recovered_runs,
+            expired_approvals = recovery_report.expired_approvals,
+            dismissed_clarifications = recovery_report.dismissed_clarifications,
+            "Recovered interrupted missions, runs, and zombie gates from previous daemon session"
+        );
+    }
 
     api::relay::spawn_telegram_poller(Arc::clone(&runtime), shutdown_rx.clone());
 
     scheduler.start(Arc::clone(&runtime), shutdown_rx.clone());
 
-    missions::swarm::recover_orphaned_swarms_on_startup(&runtime);
     missions::swarm::spawn_swarm_watchdog(Arc::clone(&runtime), shutdown_rx.clone());
 
-    let app = api::build_router(runtime);
+    let app = api::build_router(Arc::clone(&runtime));
     let listener = TcpListener::bind(&cfg.daemon.bind_addr)
         .await
         .with_context(|| format!("failed to bind jarvisd to {}", cfg.daemon.bind_addr))?;
 
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
+
     info!(addr = %cfg.daemon.bind_addr, "jarvisd control plane listening");
 
-    axum::serve(listener, app)
+    let mut serve_shutdown_rx = shutdown_rx.clone();
+    let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.changed().await;
+            if *serve_shutdown_rx.borrow() {
+                return;
+            }
+            let _ = serve_shutdown_rx.changed().await;
         })
-        .await?;
+        .await;
 
+    info!("HTTP control plane drained; shutting down Jarvis runtime resources");
+    if tokio::time::timeout(std::time::Duration::from_secs(5), runtime.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("Graceful runtime shutdown exceeded 5s timeout");
+    }
+
+    serve_result?;
     Ok(())
 }
 

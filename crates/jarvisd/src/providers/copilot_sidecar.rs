@@ -2,8 +2,11 @@ use crate::harness::{
     is_local_byok, resolve_byok_credentials, AgentHarness, HarnessAttachment, HarnessAuthStatus,
     HarnessEvent, HarnessTurnRequest,
 };
+#[cfg(test)]
+use crate::providers::build_pooled_http_client;
 use crate::providers::{
-    ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolSpec,
+    read_response_text_capped, send_with_retry, ChatMessage, ModelProvider, ProviderMetadata,
+    ProviderResponse, ToolSpec, DEFAULT_MAX_HTTP_RETRIES, MAX_JSON_RESPONSE_BYTES,
 };
 use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
@@ -28,16 +31,29 @@ pub struct CopilotSidecarProvider {
 }
 
 impl CopilotSidecarProvider {
+    #[cfg(test)]
     pub fn new(
         cfg: Arc<RwLock<CopilotSidecarConfig>>,
         harness: Arc<dyn AgentHarness>,
         cached_native_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
         secrets: Arc<SecretStore>,
     ) -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("failed to build reqwest client");
+        Self::with_client(
+            cfg,
+            harness,
+            cached_native_auth,
+            secrets,
+            build_pooled_http_client(),
+        )
+    }
+
+    pub fn with_client(
+        cfg: Arc<RwLock<CopilotSidecarConfig>>,
+        harness: Arc<dyn AgentHarness>,
+        cached_native_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
+        secrets: Arc<SecretStore>,
+        http: Client,
+    ) -> Self {
         Self {
             cfg,
             http,
@@ -351,18 +367,19 @@ impl ModelProvider for CopilotSidecarProvider {
         }
 
         let endpoint = format!("{}/models", byok.base_url.trim_end_matches('/'));
-        let mut req = self.http.get(&endpoint).timeout(Duration::from_secs(6));
-        if let Some(token) = auth_token {
-            req = req.bearer_auth(token);
-        }
-
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("failed to fetch Copilot BYOK models from {endpoint}"))?;
+        let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, None, |_| {
+            let mut req = self.http.get(&endpoint).timeout(Duration::from_secs(6));
+            if let Some(ref token) = auth_token {
+                req = req.bearer_auth(token);
+            }
+            req
+        })
+        .await
+        .with_context(|| format!("failed to fetch Copilot BYOK models from {endpoint}"))?;
 
         let status = resp.status();
-        let raw_text = resp.text().await?;
+        let raw_text =
+            read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Copilot BYOK models").await?;
         if !status.is_success() {
             return Err(anyhow!(
                 "Copilot BYOK models API error ({status}): {raw_text}"
@@ -440,6 +457,8 @@ impl ModelProvider for CopilotSidecarProvider {
         }
 
         let session_id = format!("jarvis-oneshot-{}", Uuid::new_v4());
+        let cleanup_guard =
+            OneshotSessionCleanupGuard::new(Arc::clone(&self.harness), session_id.clone());
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let req_model = if model.trim().is_empty() {
             None
@@ -500,7 +519,7 @@ impl ModelProvider for CopilotSidecarProvider {
             }
         }
 
-        let _ = self.harness.delete_session(&session_id).await;
+        cleanup_guard.cleanup_now().await;
         let turn = res?;
 
         let content = if !turn.content.trim().is_empty() {
@@ -524,12 +543,54 @@ impl ModelProvider for CopilotSidecarProvider {
     }
 }
 
+/// Drop guard that ensures ephemeral `jarvis-oneshot-*` sidecar sessions are canceled
+/// and deleted even when `CopilotSidecarProvider::complete` is cancelled mid-flight.
+struct OneshotSessionCleanupGuard {
+    harness: Arc<dyn AgentHarness>,
+    session_id: String,
+    cleaned_up: bool,
+}
+
+impl OneshotSessionCleanupGuard {
+    fn new(harness: Arc<dyn AgentHarness>, session_id: String) -> Self {
+        Self {
+            harness,
+            session_id,
+            cleaned_up: false,
+        }
+    }
+
+    async fn cleanup_now(mut self) {
+        self.cleaned_up = true;
+        let _ = self.harness.delete_session(&self.session_id).await;
+    }
+}
+
+impl Drop for OneshotSessionCleanupGuard {
+    fn drop(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        let harness = Arc::clone(&self.harness);
+        let session_id = self.session_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = harness
+                    .cancel_session(&session_id, Some("oneshot future dropped"))
+                    .await;
+                let _ = harness.delete_session(&session_id).await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Database;
     use crate::harness::HarnessTurnResult;
     use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+    use std::sync::Mutex;
 
     struct CommittedEventHarness;
 
@@ -595,6 +656,64 @@ mod tests {
         }
     }
 
+    struct SlowTrackingHarness {
+        deleted_sessions: Arc<Mutex<Vec<String>>>,
+        notify_deleted: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for SlowTrackingHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            _req: HarnessTurnRequest,
+            _event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err(anyhow!("should have been cancelled"))
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, session_id: &str) -> Result<()> {
+            self.deleted_sessions
+                .lock()
+                .unwrap()
+                .push(session_id.to_string());
+            self.notify_deleted.notify_one();
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn complete_recovers_assistant_message_when_already_committed() {
         let dir = std::env::temp_dir().join(format!("jarvis-copilot-oneshot-{}", Uuid::new_v4()));
@@ -630,6 +749,57 @@ mod tests {
         let body = resp.content.expect("content should be recovered from AssistantMessage event");
         assert!(body.contains("id: test-bot"));
         assert!(body.contains("# Runbook"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn complete_drop_guard_cleans_up_oneshot_session_on_cancellation() {
+        let dir = std::env::temp_dir().join(format!("jarvis-copilot-drop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new_in_memory(db, true));
+        let deleted_sessions = Arc::new(Mutex::new(Vec::new()));
+        let notify_deleted = Arc::new(tokio::sync::Notify::new());
+
+        let provider = CopilotSidecarProvider::new(
+            Arc::new(RwLock::new(CopilotSidecarConfig::default())),
+            Arc::new(SlowTrackingHarness {
+                deleted_sessions: Arc::clone(&deleted_sessions),
+                notify_deleted: Arc::clone(&notify_deleted),
+            }),
+            Arc::new(RwLock::new(None)),
+            secrets,
+        );
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(30),
+            provider.complete(
+                None,
+                &[ChatMessage {
+                    role: "user".to_string(),
+                    content: "slow request".to_string(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                }],
+                &[],
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "expected timeout cancellation");
+
+        tokio::time::timeout(Duration::from_secs(2), notify_deleted.notified())
+            .await
+            .expect("drop guard should asynchronously delete jarvis-oneshot session");
+
+        let deleted = deleted_sessions.lock().unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert!(
+            deleted[0].starts_with("jarvis-oneshot-"),
+            "expected jarvis-oneshot-* session cleanup, got {}",
+            deleted[0]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

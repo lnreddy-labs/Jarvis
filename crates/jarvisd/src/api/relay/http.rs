@@ -26,6 +26,17 @@ pub(in crate::api) async fn get_approval_confirmation_page(
     Path(token): Path<String>,
 ) -> Response {
     let notif_cfg = rt.notifications_config();
+    if !notif_cfg.relay_enabled {
+        return html_response(
+            StatusCode::FORBIDDEN,
+            render_status_page(
+                "Relay Disabled",
+                "Remote approval relay is disabled",
+                "Remote approval callbacks are currently disabled in Jarvis settings.",
+                "#b54708",
+            ),
+        );
+    }
     let secret = rt.policy.resolve_relay_signing_secret(
         &rt.secrets,
         &notif_cfg.relay_signing_secret_env,
@@ -152,6 +163,24 @@ pub(in crate::api) async fn confirm_approval_relay(
 ) -> Response {
     let as_json = wants_json(&headers);
     let notif_cfg = rt.notifications_config();
+    if !notif_cfg.relay_enabled {
+        if as_json {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "remote approval relay is disabled" })),
+            )
+                .into_response();
+        }
+        return html_response(
+            StatusCode::FORBIDDEN,
+            render_status_page(
+                "Relay Disabled",
+                "Remote approval relay is disabled",
+                "Remote approval callbacks are currently disabled in Jarvis settings.",
+                "#b54708",
+            ),
+        );
+    }
     let secret = rt.policy.resolve_relay_signing_secret(
         &rt.secrets,
         &notif_cfg.relay_signing_secret_env,
@@ -262,8 +291,27 @@ pub(in crate::api) struct TelegramUpdate {
 }
 
 #[derive(Debug, Deserialize)]
+pub(in crate::api) struct TelegramWebhookUser {
+    id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(in crate::api) struct TelegramWebhookChat {
+    id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(in crate::api) struct TelegramWebhookMessage {
+    chat: TelegramWebhookChat,
+}
+
+#[derive(Debug, Deserialize)]
 pub(in crate::api) struct TelegramCallbackQuery {
     id: String,
+    #[serde(default)]
+    from: Option<TelegramWebhookUser>,
+    #[serde(default)]
+    message: Option<TelegramWebhookMessage>,
     #[serde(default)]
     data: Option<String>,
 }
@@ -274,6 +322,14 @@ pub(in crate::api) async fn telegram_webhook(
     Json(update): Json<TelegramUpdate>,
 ) -> Response {
     let notif_cfg = rt.notifications_config();
+    if !notif_cfg.relay_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "remote approval relay is disabled" })),
+        )
+            .into_response();
+    }
+
     let provided_secret = headers
         .get("x-telegram-bot-api-secret-token")
         .and_then(|v| v.to_str().ok())
@@ -294,6 +350,25 @@ pub(in crate::api) async fn telegram_webhook(
     let Some(cb) = update.callback_query else {
         return (StatusCode::OK, Json(json!({ "ok": true, "ignored": true }))).into_response();
     };
+
+    let msg_chat_id = cb.message.as_ref().map(|m| m.chat.id);
+    let from_user_id = cb.from.as_ref().map(|u| u.id);
+    if !relay_transport::is_authorized_telegram_chat(
+        &notif_cfg.telegram_chat_id,
+        msg_chat_id,
+        from_user_id,
+    ) {
+        warn!(
+            message_chat_id = ?msg_chat_id,
+            from_user_id = ?from_user_id,
+            "Rejected Telegram webhook callback from unauthorized chat"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "unauthorized Telegram chat" })),
+        )
+            .into_response();
+    }
 
     let Some(data) = cb.data.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return (

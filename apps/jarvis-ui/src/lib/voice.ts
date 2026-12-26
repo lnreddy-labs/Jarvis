@@ -11,6 +11,7 @@
  * - Spoken approval & mission voice command recognizers + mission event speech formatter
  */
 
+import { getDaemonBaseUrl, getDaemonConnection } from "./daemonConnection";
 import type {
   ApprovalRecord,
   BusEvent,
@@ -261,6 +262,10 @@ export function setVoiceAnnounceMissionsEnabled(enabled: boolean): void {
 // ---------------------------------------------------------------------------
 
 function getLocalApiToken(): string | null {
+  const profileToken = getDaemonConnection().apiToken.trim();
+  if (profileToken) {
+    return profileToken;
+  }
   try {
     if (typeof window === "undefined") return null;
     const raw = window.localStorage?.getItem("jarvis_api_token");
@@ -272,13 +277,7 @@ function getLocalApiToken(): string | null {
 }
 
 export function resolveVoiceApiBase(): string {
-  if (typeof window !== "undefined") {
-    const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
-    if (!isTauri) {
-      return window.location.origin;
-    }
-  }
-  return "http://127.0.0.1:4789";
+  return getDaemonBaseUrl();
 }
 
 function buildAuthHeaders(extra?: HeadersInit): Headers {

@@ -1466,3 +1466,414 @@ async fn refresh_snapshots_deletes_stale_snapshots_when_backing_memories_are_for
     assert!(!rendered.prompt_block.contains("FORGOTTEN_IDENTITY_TOKEN"));
     assert!(!rendered.prompt_block.contains("FORGOTTEN_PROJECT_TOKEN"));
 }
+
+#[test]
+fn clarification_signal_reads_memory_key_and_remember_metadata_f5_4() {
+    use crate::continuity::collector::normalize_signal;
+    use crate::continuity::extractor::extract_deterministic;
+
+    let signal = normalize_signal(
+        ContinuitySignal {
+            event_id: "evt-clar-f54".to_string(),
+            source_kind: "clarification_answer".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-clar".to_string()),
+            run_id: Some("r-clar".to_string()),
+            mission_id: None,
+            zone: ContextZone::Global,
+            scope: "global".to_string(),
+            title: Some("Preferred writing style".to_string()),
+            text: "Question: Preferred style?\nUser answer: Concise bullet points with code refs."
+                .to_string(),
+            metadata: json!({
+                "remember": true,
+                "memory_key": "user.style",
+            }),
+            occurred_at: Utc::now(),
+        },
+        "global",
+    );
+
+    let batch = extract_deterministic(&signal);
+    assert_eq!(batch.memories.len(), 1);
+    let cand = &batch.memories[0];
+    assert!(cand.pinned, "remember: true must set pinned = true");
+    assert_eq!(cand.category, MemoryCategory::Identity);
+    assert_eq!(cand.supersedes_hint.as_deref(), Some("user.style"));
+    assert!(cand.tags.iter().any(|t| t == "user.style"));
+
+    // Legacy fallback keys (`remembered` + `remember_key`) must continue to work as well
+    let legacy_signal = normalize_signal(
+        ContinuitySignal {
+            event_id: "evt-clar-legacy".to_string(),
+            source_kind: "clarification_answer".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: None,
+            run_id: None,
+            mission_id: None,
+            zone: ContextZone::Global,
+            scope: "global".to_string(),
+            title: Some("Deploy checklist".to_string()),
+            text: "Always run smoke tests after canary deploy.".to_string(),
+            metadata: json!({
+                "remembered": true,
+                "remember_key": "workflow.deploy",
+            }),
+            occurred_at: Utc::now(),
+        },
+        "global",
+    );
+    let legacy_batch = extract_deterministic(&legacy_signal);
+    assert_eq!(legacy_batch.memories.len(), 1);
+    assert!(legacy_batch.memories[0].pinned);
+    assert_eq!(legacy_batch.memories[0].category, MemoryCategory::Procedural);
+    assert_eq!(
+        legacy_batch.memories[0].supersedes_hint.as_deref(),
+        Some("workflow.deploy")
+    );
+}
+
+#[tokio::test]
+async fn remember_supersedes_same_title_active_memory_with_different_content_f5_6() {
+    let h = TestHarness::new("remember-supersede-f56");
+
+    let first = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Identity,
+            ContextZone::Global,
+            "global",
+            MemoryVisibility::Orchestrator,
+            "user.timezone",
+            "UTC",
+        ))
+        .await
+        .expect("remember UTC");
+
+    let second = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Identity,
+            ContextZone::Global,
+            "global",
+            MemoryVisibility::Orchestrator,
+            "user.timezone",
+            "PST",
+        ))
+        .await
+        .expect("remember PST");
+
+    assert_ne!(first.id, second.id);
+
+    let first_after = h
+        .db
+        .get_continuity_memory(&first.id)
+        .expect("get first")
+        .expect("first row preserved");
+    assert_eq!(first_after.status, MemoryStatus::Superseded);
+    assert_eq!(
+        first_after.superseded_by_id.as_deref(),
+        Some(second.id.as_str())
+    );
+
+    let active = h
+        .engine
+        .list_memories(&ContinuityQuery {
+            categories: vec![MemoryCategory::Identity],
+            statuses: vec![MemoryStatus::Active],
+            ..Default::default()
+        })
+        .await
+        .expect("list active");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, second.id);
+    assert_eq!(active[0].content, "PST");
+}
+
+#[tokio::test]
+async fn maintenance_decay_runs_once_per_24h_and_preserves_active_goals_f5_7() {
+    let h = TestHarness::new("decay-ratelimit-f57");
+
+    let mut semantic = base_upsert(
+        MemoryCategory::Semantic,
+        ContextZone::Enterprise,
+        "project:ops",
+        MemoryVisibility::Workforce,
+        "Staging cluster host",
+        "Staging API runs on staging-east-1.",
+    );
+    semantic.salience = Some(0.80);
+    let saved_sem = h.engine.remember(semantic).await.expect("remember semantic");
+
+    let mut goal = base_upsert(
+        MemoryCategory::Goal,
+        ContextZone::Enterprise,
+        "project:ops",
+        MemoryVisibility::Orchestrator,
+        "Rotate staging TLS certificates",
+        "Open loop to rotate TLS certs before month end.",
+    );
+    goal.subtype = "open_loop".to_string();
+    goal.salience = Some(0.80);
+    let saved_goal = h.engine.remember(goal).await.expect("remember goal");
+
+    // Backdate both memories by 25 hours so the semantic memory is eligible for 1 daily decay step,
+    // while the goal is below stale_loop_days (7d) and must remain untouched.
+    let aged_ts = Utc::now() - Duration::hours(25);
+    h.db.set_continuity_memory_updated_at_for_test(&saved_sem.id, aged_ts)
+        .expect("backdate semantic");
+    h.db.set_continuity_memory_updated_at_for_test(&saved_goal.id, aged_ts)
+        .expect("backdate goal");
+
+    // Run maintenance 5 times in rapid succession within the same day
+    let mut total_decayed = 0usize;
+    for i in 0..5 {
+        let report = h
+            .engine
+            .run_maintenance_tick(false)
+            .await
+            .expect("run maintenance tick");
+        total_decayed += report.decayed_count;
+        if i > 0 {
+            assert_eq!(
+                report.decayed_count, 0,
+                "tick #{i} within 24h must not re-run salience decay"
+            );
+        }
+    }
+    assert_eq!(total_decayed, 1);
+
+    let sem_after = h
+        .db
+        .get_continuity_memory(&saved_sem.id)
+        .expect("get sem")
+        .expect("sem exists");
+    let expected_salience = 0.80f32 * 0.96f32;
+    assert!(
+        (sem_after.salience - expected_salience).abs() < 1e-4,
+        "expected semantic salience to decay exactly once to {expected_salience}, got {}",
+        sem_after.salience
+    );
+
+    let goal_after = h
+        .db
+        .get_continuity_memory(&saved_goal.id)
+        .expect("get goal")
+        .expect("goal exists");
+    assert!(
+        (goal_after.salience - 0.80f32).abs() < 1e-4,
+        "active Goal salience must never decay; got {}",
+        goal_after.salience
+    );
+}
+
+#[tokio::test]
+async fn update_memory_invalidates_snapshots_for_old_and_new_zones_f5_7() {
+    use crate::continuity::summarizer::refresh_snapshots;
+    use jarvis_core::UpdateContinuityMemoryRequest;
+
+    let h = TestHarness::new("update-invalidation-f57");
+    let cfg = jarvis_core::ContinuityConfig {
+        llm_extraction_enabled: false,
+        ..Default::default()
+    };
+
+    let mem = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Semantic,
+            ContextZone::Enterprise,
+            "project:portal",
+            MemoryVisibility::Workforce,
+            "Portal cache TTL",
+            "Portal responses are cached for 60 seconds.",
+        ))
+        .await
+        .expect("remember");
+
+    let _personal_seed = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Semantic,
+            ContextZone::Personal,
+            "global",
+            MemoryVisibility::Orchestrator,
+            "Personal book list",
+            "Reading Designing Data-Intensive Applications.",
+        ))
+        .await
+        .expect("remember personal");
+
+    refresh_snapshots(&h.db, None, &cfg)
+        .await
+        .expect("refresh snapshots");
+
+    let ent_before = h
+        .db
+        .get_continuity_snapshot("work:active_state:enterprise")
+        .expect("get ent")
+        .expect("ent snapshot exists");
+    let pers_before = h
+        .db
+        .get_continuity_snapshot("work:active_state:personal")
+        .expect("get pers")
+        .expect("pers snapshot exists");
+    assert!(!ent_before.stale);
+    assert!(!pers_before.stale);
+
+    // Move memory from Enterprise -> Personal; BOTH Enterprise and Personal snapshots must become stale
+    h.engine
+        .update_memory(
+            &mem.id,
+            UpdateContinuityMemoryRequest {
+                zone: Some(ContextZone::Personal),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update zone");
+
+    let ent_after = h
+        .db
+        .get_continuity_snapshot("work:active_state:enterprise")
+        .expect("get ent after")
+        .expect("ent snapshot still exists");
+    let pers_after = h
+        .db
+        .get_continuity_snapshot("work:active_state:personal")
+        .expect("get pers after")
+        .expect("pers snapshot still exists");
+    assert!(
+        ent_after.stale,
+        "old zone snapshot must be marked stale when memory changes zone"
+    );
+    assert!(
+        pers_after.stale,
+        "new zone snapshot must be marked stale when memory changes zone"
+    );
+}
+
+#[test]
+fn agent_run_completed_ignores_assistant_prose_and_fenced_code_f5_8() {
+    use crate::continuity::collector::normalize_signal;
+    use crate::continuity::extractor::extract_deterministic;
+
+    let transcript = "\
+User: Can you explain how SQLite WAL mode works?
+```rust
+// TODO: never extract code block todos
+// I prefer tabs inside code blocks
+// Rule: always run fake_lint
+```
+
+Assistant: Sure! Here are some best practices:
+I prefer using WAL mode for concurrent readers.
+Always use parameterized queries and never use raw string interpolation.
+Rule: always run cargo test before merging.
+We need to follow up on vacuuming checkpoints and waiting on disk flush.
+```sql
+-- TODO: checkpoint WAL
+-- Preference: always use synchronous=NORMAL
+```";
+
+    let signal = normalize_signal(
+        ContinuitySignal {
+            event_id: "evt-run-f58".to_string(),
+            source_kind: "agent_run_completed".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-f58".to_string()),
+            run_id: Some("r-f58".to_string()),
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:jarvis".to_string(),
+            title: Some("SQLite WAL question".to_string()),
+            text: transcript.to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        },
+        "enterprise",
+    );
+
+    let batch = extract_deterministic(&signal);
+    assert!(
+        batch.memories.is_empty(),
+        "neutral User + cue-rich Assistant + fenced code must extract 0 memories, got: {:?}",
+        batch.memories
+    );
+
+    // Genuine user preference outside code blocks MUST still be extracted
+    let user_pref_signal = normalize_signal(
+        ContinuitySignal {
+            event_id: "evt-run-f58-user".to_string(),
+            source_kind: "agent_run_completed".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            thread_id: Some("t-f58".to_string()),
+            run_id: Some("r-f58-2".to_string()),
+            mission_id: None,
+            zone: ContextZone::Enterprise,
+            scope: "project:jarvis".to_string(),
+            title: None,
+            text: "User: I prefer concise bullet summaries.\n\nAssistant: Got it! Rule: always run lint before merging.".to_string(),
+            metadata: json!({}),
+            occurred_at: Utc::now(),
+        },
+        "enterprise",
+    );
+    let user_batch = extract_deterministic(&user_pref_signal);
+    assert_eq!(user_batch.memories.len(), 1);
+    assert_eq!(user_batch.memories[0].category, MemoryCategory::Identity);
+    assert!(user_batch.memories[0].content.contains("concise bullet summaries"));
+}
+
+#[tokio::test]
+async fn multiword_recall_scored_finds_superseded_and_resolved_memories_via_fts5_f5_9() {
+    let h = TestHarness::new("fts-historical-f59");
+
+    let old_dec = h
+        .engine
+        .remember(base_upsert(
+            MemoryCategory::Episodic,
+            ContextZone::Enterprise,
+            "project:billing",
+            MemoryVisibility::Workforce,
+            "Billing ledger database choice",
+            "Team initially selected PostgreSQL for the enterprise billing ledger storage backend.",
+        ))
+        .await
+        .expect("remember old");
+
+    let mut new_dec = base_upsert(
+        MemoryCategory::Episodic,
+        ContextZone::Enterprise,
+        "project:billing",
+        MemoryVisibility::Workforce,
+        "Billing ledger database choice",
+        "Team switched to SQLite WAL for the enterprise billing ledger storage backend.",
+    );
+    new_dec.supersedes_id = Some(old_dec.id.clone());
+    let _new_saved = h.engine.remember(new_dec).await.expect("remember new");
+
+    // Non-contiguous multi-word query ("PostgreSQL backend") must hit the Superseded row via FTS5
+    let hits = h
+        .engine
+        .recall(&ContinuityQuery {
+            query: Some("PostgreSQL backend".to_string()),
+            zones: vec![ContextZone::Enterprise],
+            statuses: vec![MemoryStatus::Superseded],
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .expect("recall superseded");
+
+    let hit = hits
+        .iter()
+        .find(|m| m.memory.id == old_dec.id)
+        .expect("superseded memory must be recalled via multi-word FTS5 query");
+    assert_eq!(hit.memory.status, MemoryStatus::Superseded);
+    assert!(
+        hit.fts_score > 0.0,
+        "historical recall should use FTS5 and produce fts_score > 0"
+    );
+}
+

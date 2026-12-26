@@ -492,6 +492,13 @@ impl AgentRuntime {
             );
 
         // Auto-title new/generic threads from the user's first message (instant + async LLM polish)
+        type PendingTitlePolish = (
+            Arc<dyn crate::providers::ModelProvider>,
+            Option<String>,
+            String,
+            String,
+        );
+        let mut pending_title_polish: Option<PendingTitlePolish> = None;
         if is_generic_thread_title(&thread.title)
             || (thread.agent_id == "jarvis" && thread.title.eq_ignore_ascii_case(&agent.meta.name))
         {
@@ -523,63 +530,13 @@ impl AgentRuntime {
                     json!({ "thread_title": instant_title }),
                 ));
 
-                // Background LLM smart title polish (uses fast direct HTTP provider if available)
+                // Queue background LLM smart title polish (spawned once run.id exists so
+                // usage_records FK + global usage summary accurately account for utility spend)
                 if content.trim().chars().count() >= 18 {
                     if let Some((provider, model_override)) = self.providers.resolve_fast_utility() {
-                        let rt = Arc::clone(self);
-                        let tid = thread_id.to_string();
-                        let aid = agent.meta.id.clone();
-                        let expected_title = instant_title;
                         let snippet: String = content.trim().chars().take(600).collect();
-                        let corr = correlation.clone();
-                        tokio::spawn(async move {
-                            let messages = vec![
-                                ChatMessage {
-                                    role: "system".to_string(),
-                                    content: "Generate a concise 3 to 6 word title for this chat thread based on the user's message. Output ONLY the plain title text with no quotes, markdown, or trailing punctuation.".to_string(),
-                                    images: Vec::new(),
-                                    tool_call_id: None,
-                                    name: None,
-                                },
-                                ChatMessage {
-                                    role: "user".to_string(),
-                                    content: snippet,
-                                    images: Vec::new(),
-                                    tool_call_id: None,
-                                    name: None,
-                                },
-                            ];
-                            if let Ok(resp) =
-                                provider.complete(model_override.as_deref(), &messages, &[]).await
-                            {
-                                if let Some(refined) = resp
-                                    .content
-                                    .as_deref()
-                                    .and_then(sanitize_llm_thread_title)
-                                {
-                                    // Respect manual user renames that happened in the meantime
-                                    let unchanged = rt
-                                        .db
-                                        .get_thread(&tid)
-                                        .ok()
-                                        .flatten()
-                                        .map(|t| t.title == expected_title)
-                                        .unwrap_or(false);
-                                    if unchanged && refined != expected_title {
-                                        let _ = rt.db.update_thread_title_preserve_time(&tid, &refined);
-                                        let _ = rt.bus.publish_ephemeral(BusEvent::new(
-                                            format!("thread.{tid}.updated"),
-                                            EventKind::CustomTopic,
-                                            Some(aid),
-                                            Some(tid),
-                                            None,
-                                            corr,
-                                            json!({ "thread_title": refined }),
-                                        ));
-                                    }
-                                }
-                            }
-                        });
+                        pending_title_polish =
+                            Some((provider, model_override, instant_title, snippet));
                     }
                 }
             }
@@ -604,8 +561,11 @@ impl AgentRuntime {
             json!({ "message": msg }),
         ));
 
+        let title_agent_id = agent.meta.id.clone();
+        let title_corr = correlation.clone();
+
         // Handle `/swarm <goal>`: create Mission-backed Swarm linked to this thread & launch tracked coordinator Plan run
-        if let Some(goal) = swarm_goal {
+        let run = if let Some(goal) = swarm_goal {
             let detail = crate::missions::swarm::create_swarm_with_source(
                 self,
                 CreateSwarmRequest {
@@ -621,7 +581,7 @@ impl AgentRuntime {
             .await?;
             let coord_prompt = crate::missions::swarm::build_coordinator_prompt(self, &detail.swarm);
             if let Some(ref mission_id) = detail.swarm.mission_id {
-                return crate::missions::lifecycle::launch_swarm_coordinator_turn(
+                crate::missions::lifecycle::launch_swarm_coordinator_turn(
                     self,
                     mission_id,
                     &detail.swarm.id,
@@ -633,36 +593,172 @@ impl AgentRuntime {
                     "swarm_command".to_string(),
                     correlation,
                     false,
-                );
+                )?
+            } else {
+                self.spawn_run(
+                    agent,
+                    thread,
+                    coord_prompt,
+                    harness_attachments,
+                    dry_run,
+                    "swarm_command".to_string(),
+                    correlation,
+                )?
             }
-            return self.spawn_run(
+        } else {
+            let harness_prompt = if let Some(clean_rest) = stripped_prompt {
+                clean_rest
+            } else if content.trim().is_empty() && !harness_attachments.is_empty() {
+                "Please inspect the attached file(s).".to_string()
+            } else {
+                content.to_string()
+            };
+
+            self.spawn_run(
                 agent,
                 thread,
-                coord_prompt,
+                harness_prompt,
                 harness_attachments,
                 dry_run,
-                "swarm_command".to_string(),
+                "user_reply".to_string(),
                 correlation,
-            );
-        }
-
-        let harness_prompt = if let Some(clean_rest) = stripped_prompt {
-            clean_rest
-        } else if content.trim().is_empty() && !harness_attachments.is_empty() {
-            "Please inspect the attached file(s).".to_string()
-        } else {
-            content.to_string()
+            )?
         };
 
-        self.spawn_run(
-            agent,
-            thread,
-            harness_prompt,
-            harness_attachments,
-            dry_run,
-            "user_reply".to_string(),
-            correlation,
-        )
+        if let Some((provider, model_override, expected_title, snippet)) = pending_title_polish {
+            let rt = Arc::clone(self);
+            let tid = thread_id.to_string();
+            let rid = run.id.clone();
+            tokio::spawn(async move {
+                rt.run_thread_title_polish(
+                    provider,
+                    model_override,
+                    tid,
+                    rid,
+                    title_agent_id,
+                    expected_title,
+                    snippet,
+                    title_corr,
+                )
+                .await;
+            });
+        }
+
+        Ok(run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_thread_title_polish(
+        &self,
+        provider: Arc<dyn crate::providers::ModelProvider>,
+        model_override: Option<String>,
+        tid: String,
+        run_id: String,
+        aid: String,
+        expected_title: String,
+        snippet: String,
+        corr: CorrelationContext,
+    ) {
+        let messages = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "Generate a concise 3 to 6 word title for this chat thread based on the user's message. Output ONLY the plain title text with no quotes, markdown, or trailing punctuation.".to_string(),
+                images: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: snippet,
+                images: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let started = std::time::Instant::now();
+        if let Ok(resp) = provider
+            .complete(model_override.as_deref(), &messages, &[])
+            .await
+        {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let input_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
+            let output_chars: usize = resp
+                .content
+                .as_deref()
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            let input_tokens = input_chars.div_ceil(4).max(1) as u64;
+            let output_tokens = if output_chars == 0 {
+                0
+            } else {
+                output_chars.div_ceil(4).max(1) as u64
+            };
+            let raw_model = if !resp.model.trim().is_empty() {
+                resp.model.trim()
+            } else {
+                model_override.as_deref().unwrap_or("unknown")
+            };
+            let model_label = if resp.provider_name.trim().is_empty() {
+                raw_model.to_string()
+            } else {
+                format!("{}:{raw_model}", resp.provider_name.trim())
+            };
+            let usage_input = crate::db::UsageRecordInput {
+                thread_id: tid.clone(),
+                run_id: run_id.clone(),
+                agent_id: "jarvis".to_string(),
+                subagent_id: None,
+                model: model_label,
+                is_byok: true,
+                interaction_type: Some("thread_title".to_string()),
+                initiator: Some("background_utility".to_string()),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                premium_cost: None,
+                nano_aiu: None,
+                ai_credits_status: None,
+                duration_ms: Some(duration_ms),
+                api_call_id: Some(uuid::Uuid::new_v4().to_string()),
+            };
+            if let Err(err) = self.db.insert_usage_record(&usage_input) {
+                warn!(
+                    thread_id = %tid,
+                    run_id = %run_id,
+                    %err,
+                    "Failed to record background thread title utility LLM usage"
+                );
+            }
+
+            if let Some(refined) = resp
+                .content
+                .as_deref()
+                .and_then(sanitize_llm_thread_title)
+            {
+                // Respect manual user renames that happened in the meantime
+                let unchanged = self
+                    .db
+                    .get_thread(&tid)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.title == expected_title)
+                    .unwrap_or(false);
+                if unchanged && refined != expected_title {
+                    let _ = self.db.update_thread_title_preserve_time(&tid, &refined);
+                    self.bus.publish_ephemeral(BusEvent::new(
+                        format!("thread.{tid}.updated"),
+                        EventKind::CustomTopic,
+                        Some(aid),
+                        Some(tid),
+                        None,
+                        corr,
+                        json!({ "thread_title": refined }),
+                    ));
+                }
+            }
+        }
     }
 
     pub async fn replay_run(

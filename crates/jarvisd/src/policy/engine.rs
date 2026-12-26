@@ -122,6 +122,16 @@ impl PolicyEngine for DefaultPolicyEngine {
                     };
                 }
             }
+        } else if req.tool_name == "jarvis_kb_ingest"
+            && subject.memory_scope.wiki_write_prefixes.is_empty()
+        {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "Agent `{}` is not permitted to ingest into the Knowledge Base (`wiki_write_prefixes` is empty)",
+                    subject.agent_id
+                ),
+                code: PolicyDenyCode::MemoryScopeViolation,
+            };
         }
 
         // Control-plane destructive & privilege-escalation invariants
@@ -134,10 +144,9 @@ impl PolicyEngine for DefaultPolicyEngine {
                 &req.tool_name,
                 &req.arguments,
             ) {
-                // In Observe tier, destructive/external mutations are denied rather than queued
-                if subject.autonomy_tier == AutonomyTier::Observe
-                    && !matches!(req.tool_name.as_str(), "jarvis_manage_mcp" | "jarvis_manage_thread")
-                {
+                // In Observe tier, ALL gated control-plane mutations (including jarvis_manage_mcp
+                // and jarvis_manage_thread) are hard-denied rather than queued for approval.
+                if subject.autonomy_tier == AutonomyTier::Observe {
                     return PolicyDecision::Deny {
                         reason: format!("Observe tier blocks `{}`: {reason}", req.tool_name),
                         code: PolicyDenyCode::ObserveTierViolation,
@@ -165,7 +174,9 @@ impl PolicyEngine for DefaultPolicyEngine {
                 *advisory_approved,
                 advisory_rationale.as_deref(),
             ),
-            PolicyCallSource::ControlPlaneAppTool => (false, false, None),
+            PolicyCallSource::ControlPlaneAppTool => {
+                (req.category == ActionCategory::HostWrite, false, None)
+            }
         };
         match req.category {
             ActionCategory::WorkspaceWrite | ActionCategory::HostWrite => {
@@ -211,8 +222,36 @@ impl PolicyEngine for DefaultPolicyEngine {
                             code: PolicyDenyCode::ExecutionScopeViolation,
                         };
                     }
-                    // Continue to Stage 3/4/5 or require approval if not explicitly auto-approved
-                    if !matches_tool_list(&subject.permissions.auto_approve_tools, &req.tool_name) {
+                    // Continue to Stage 3/4/5 if explicitly auto-approved, or honor an active
+                    // user-granted standing rule (unless overridden by `require_approval_tools`);
+                    // otherwise require human approval even for `Execute` tier.
+                    let explicitly_auto =
+                        matches_tool_list(&subject.permissions.auto_approve_tools, &req.tool_name);
+                    let explicitly_required = matches_tool_list(
+                        &subject.permissions.require_approval_tools,
+                        &req.tool_name,
+                    );
+                    if !explicitly_auto {
+                        if !explicitly_required {
+                            if let Some(rule) = find_matching_standing_rule(
+                                &self.db,
+                                &subject.agent_id,
+                                &req.tool_name,
+                                req.category,
+                                req.risk,
+                                req.target_resource.as_deref(),
+                            ) {
+                                return PolicyDecision::Allow {
+                                    source: PolicyAllowSource::StandingRule {
+                                        rule_id: rule.id.clone(),
+                                    },
+                                    audit_note: Some(format!(
+                                        "Matched standing rule `{}`",
+                                        rule.tool_pattern
+                                    )),
+                                };
+                            }
+                        }
                         return PolicyDecision::RequireApproval {
                             reason: req.harness_reason.clone().unwrap_or_else(|| {
                                 format!("Execute shell command via `{}` (sandbox-only agent)", req.tool_name)
@@ -455,6 +494,13 @@ impl PolicyEngine for DefaultPolicyEngine {
             .or_else(|| decision.grant_rule.as_ref().and_then(|g| g.scope.as_deref()))
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("standing"));
         let ttl_hours = decision.grant_rule.as_ref().and_then(|g| g.ttl_hours);
+        let resource_pattern = decision
+            .grant_rule
+            .as_ref()
+            .and_then(|g| g.resource_pattern.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         if !decision.approved || (!want_standing && ttl_hours.is_none()) {
             return Ok(None);
@@ -464,7 +510,7 @@ impl PolicyEngine for DefaultPolicyEngine {
             agent_id: Some(approval.agent_id.clone()),
             tool_pattern: approval.tool_name.clone(),
             category: approval.category,
-            resource_pattern: None,
+            resource_pattern,
             max_risk: approval.risk.unwrap_or(RiskLevel::Medium),
             enabled: true,
             note: decision
@@ -488,24 +534,58 @@ fn matches_tool_list(patterns: &[String], tool_name: &str) -> bool {
     })
 }
 
-fn extract_mcp_server_name(tool_name: &str, target_resource: Option<&str>) -> Option<String> {
+pub(crate) fn extract_mcp_server_name(
+    tool_name: &str,
+    target_resource: Option<&str>,
+) -> Option<String> {
     if let Some(res) = target_resource.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(rest) = res.strip_prefix("mcp:") {
-            return rest.split(':').next().map(str::to_string);
+            let server = rest
+                .split([':', '/'])
+                .next()
+                .map(str::trim)
+                .unwrap_or_default();
+            if !server.is_empty() {
+                return Some(server.to_string());
+            }
         }
     }
     if let Some(rest) = tool_name.strip_prefix("mcp:") {
-        return rest.split(':').next().map(str::to_string);
+        let server = rest
+            .split([':', '/'])
+            .next()
+            .map(str::trim)
+            .unwrap_or_default();
+        if !server.is_empty() {
+            return Some(server.to_string());
+        }
     }
     if let Some(rest) = tool_name.strip_prefix("mcp__") {
-        let server = rest.split("__").next().unwrap_or_default();
+        let server = rest.split("__").next().map(str::trim).unwrap_or_default();
         if !server.is_empty() {
             return Some(server.to_string());
         }
     }
     if let Some((prefix, _)) = tool_name.split_once("__") {
-        if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("mcp") {
-            return Some(prefix.to_string());
+        let server = prefix.trim();
+        if !server.is_empty() && !server.eq_ignore_ascii_case("mcp") {
+            return Some(server.to_string());
+        }
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp/") {
+        let server = rest.split('/').next().map(str::trim).unwrap_or_default();
+        if !server.is_empty() {
+            return Some(server.to_string());
+        }
+    }
+    if let Some((prefix, rest)) = tool_name.split_once('/') {
+        let server = prefix.trim();
+        if !server.is_empty()
+            && !rest.trim().is_empty()
+            && !server.eq_ignore_ascii_case("mcp")
+            && !server.contains(' ')
+        {
+            return Some(server.to_string());
         }
     }
     if let Some(res) = target_resource.map(str::trim).filter(|s| !s.is_empty()) {

@@ -41,6 +41,24 @@ import {
 
 export type { ThreadChatProps } from "./chat/types";
 
+export function validateVoiceSendReady(
+  thread: { id: string } | null | undefined,
+  isBusy: boolean,
+  spokenText: string
+): string {
+  if (!thread) {
+    throw new Error("No active thread is selected.");
+  }
+  if (isBusy) {
+    throw new Error("Jarvis is still responding to the previous turn.");
+  }
+  const text = spokenText.trim();
+  if (!text) {
+    throw new Error("Spoken message was empty.");
+  }
+  return text;
+}
+
 export const ThreadChat: React.FC<ThreadChatProps> = ({
   thread,
   messages,
@@ -337,9 +355,10 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
   const handleVoiceSendMessage = useCallback(
     async (spokenText: string) => {
-      if (!thread || isBusy) return;
-      const text = spokenText.trim();
-      if (!text) return;
+      const text = validateVoiceSendReady(thread, isBusy, spokenText);
+      if (!thread) {
+        throw new Error("No active thread is selected.");
+      }
       isNearBottomRef.current = true;
       const wasSwarmMode = swarmMode;
       const targetId = wasSwarmMode ? null : selectedTargetAgent?.id ?? undefined;

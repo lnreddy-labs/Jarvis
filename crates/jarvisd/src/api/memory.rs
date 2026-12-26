@@ -5,7 +5,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use jarvis_core::{
-    BusEvent, CaptureToWikiRequest, CaptureToWikiResponse, CorrelationContext, EventKind, RunRecord,
+    BusEvent, CaptureToWikiRequest, CaptureToWikiResponse, ContextZone, CorrelationContext,
+    EventKind, MemoryCategory, MemoryVisibility, RunRecord, UpsertContinuityMemory,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -94,6 +95,21 @@ pub(super) async fn list_memory(State(rt): State<Arc<AgentRuntime>>) -> impl Int
     }
 }
 
+fn infer_continuity_category_from_key(key: &str) -> (MemoryCategory, &'static str) {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.starts_with("user.") {
+        (MemoryCategory::Identity, "profile")
+    } else if lower.starts_with("pref.") {
+        (MemoryCategory::Identity, "preference")
+    } else if lower.starts_with("workflow.") {
+        (MemoryCategory::Procedural, "workflow")
+    } else if lower.starts_with("goal.") {
+        (MemoryCategory::Goal, "goal")
+    } else {
+        (MemoryCategory::Semantic, "fact")
+    }
+}
+
 pub(super) async fn save_memory(
     State(rt): State<Arc<AgentRuntime>>,
     Json(req): Json<SaveMemoryRequest>,
@@ -111,9 +127,78 @@ pub(super) async fn save_memory(
     } else {
         req.scope.trim()
     };
-    match rt.db.upsert_memory_record(scope, key, &req.value) {
+
+    let clean_key_owned = crate::continuity::collector::sanitize_text(key);
+    let clean_key = clean_key_owned.trim();
+    if clean_key.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "memory key is required" })),
+        )
+            .into_response();
+    }
+    let clean_value = crate::continuity::collector::sanitize_text(&req.value);
+
+    let scope_owned = scope.to_string();
+    let key_owned = clean_key.to_string();
+    let val_owned = clean_value.clone();
+    match rt
+        .db
+        .write_blocking(move |db| db.upsert_memory_record(&scope_owned, &key_owned, &val_owned))
+        .await
+    {
         Ok(record) => {
-            let _ = rt.kb.upsert_remembered_fact(scope, key, &req.value);
+            let is_specialist_scoped =
+                scope.starts_with("agent:") || scope.starts_with("mission:");
+            let mirrored = if is_specialist_scoped {
+                None
+            } else {
+                let _ = rt.kb.upsert_remembered_fact(scope, clean_key, &clean_value);
+                Some("wiki/preferences/remembered-facts.md")
+            };
+
+            let continuity_cfg = rt.continuity_config();
+            if continuity_cfg.enabled {
+                let (category, subtype) = infer_continuity_category_from_key(clean_key);
+                let zone = if is_specialist_scoped {
+                    ContextZone::Global
+                } else {
+                    ContextZone::from_str_loose(&continuity_cfg.default_zone)
+                };
+                let visibility = if is_specialist_scoped {
+                    Some(MemoryVisibility::SpecialistOnly)
+                } else {
+                    Some(MemoryVisibility::Orchestrator)
+                };
+                let _ = rt
+                    .continuity
+                    .remember(UpsertContinuityMemory {
+                        category,
+                        subtype: subtype.to_string(),
+                        zone,
+                        scope: scope.to_string(),
+                        visibility,
+                        title: clean_key.to_string(),
+                        content: clean_value,
+                        tags: vec![
+                            "legacy_memory_save".to_string(),
+                            format!("memory_key:{clean_key}"),
+                        ],
+                        structured: Some(json!({ "legacy_key": clean_key })),
+                        pinned: None,
+                        confidence: Some(0.9),
+                        salience: None,
+                        due_at: None,
+                        source_kind: Some("api_memory_save".to_string()),
+                        source_thread_id: None,
+                        source_run_id: None,
+                        source_mission_id: None,
+                        wiki_path: mirrored.map(str::to_string),
+                        supersedes_id: None,
+                    })
+                    .await;
+            }
+
             (StatusCode::OK, Json(json!(record))).into_response()
         }
         Err(err) => (
@@ -166,12 +251,27 @@ pub(super) async fn delete_memory(
     State(rt): State<Arc<AgentRuntime>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    let legacy_meta = rt.db.get_legacy_memory_scope_key(&id).ok().flatten();
     match rt.db.delete_memory(&id) {
-        Ok(deleted) => (
-            StatusCode::OK,
-            Json(json!({ "deleted": deleted, "id": id })),
-        )
-            .into_response(),
+        Ok(deleted) => {
+            if deleted {
+                if let Some((scope, key)) = legacy_meta {
+                    if let Ok(cids) = rt
+                        .db
+                        .find_active_continuity_memory_ids_for_key(Some(&scope), &key)
+                    {
+                        for cid in cids {
+                            let _ = rt.continuity.forget(&cid).await;
+                        }
+                    }
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "deleted": deleted, "id": id })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -568,3 +668,264 @@ pub(super) async fn kb_run_librarian(State(rt): State<Arc<AgentRuntime>>) -> imp
             .into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use axum::body::to_bytes;
+    use jarvis_core::{
+        ContinuityQuery, HarnessCapabilities, HarnessToolSummary, JarvisConfig, MemoryStatus,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+    use tokio::sync::mpsc;
+    use uuid::Uuid;
+
+    struct NoopHarness;
+
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: String::new(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_test_runtime() -> (PathBuf, Arc<AgentRuntime>) {
+        let dir = std::env::temp_dir().join(format!("jarvis-api-mem-f56-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("agents")).expect("create agents dir");
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.memory.continuity.enabled = true;
+        cfg.memory.continuity.llm_extraction_enabled = false;
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).expect("open db"));
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 3));
+        let mcp_store =
+            Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).expect("mcp store"));
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).expect("open kb"));
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db,
+            bus,
+            Arc::new(NoopHarness),
+            mcp_store,
+            kb,
+            Vec::new(),
+        ));
+        (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn api_memory_save_redacts_secrets_mirrors_continuity_and_delete_forgets_f5_6() {
+        let (dir, rt) = make_test_runtime();
+
+        // 1. POST /api/memory with embedded secret -> must redact across response, DB, KB, and Continuity
+        let secret_resp = save_memory(
+            State(Arc::clone(&rt)),
+            Json(SaveMemoryRequest {
+                scope: "global".to_string(),
+                key: "deploy.staging_note".to_string(),
+                value: "Run staging deploy using api_key=sk-proj-secret1234567890abcdef against east cluster."
+                    .to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(secret_resp.status(), StatusCode::OK);
+        let secret_body = to_bytes(secret_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read body");
+        let secret_json: serde_json::Value =
+            serde_json::from_slice(&secret_body).expect("parse json");
+        let saved_val = secret_json["value"].as_str().expect("value string");
+        assert!(
+            !saved_val.contains("sk-proj-secret1234567890abcdef"),
+            "POST /api/memory must redact secrets from stored value, got: {saved_val}"
+        );
+        assert!(saved_val.contains("[REDACTED]"));
+
+        let kb_page = rt
+            .kb
+            .read_page("wiki/preferences/remembered-facts.md")
+            .expect("read remembered-facts");
+        assert!(!kb_page.content.contains("sk-proj-secret1234567890abcdef"));
+        assert!(kb_page.content.contains("[REDACTED]"));
+
+        let cont_secret_mems = rt
+            .continuity
+            .list_memories(&ContinuityQuery {
+                statuses: vec![MemoryStatus::Active],
+                ..Default::default()
+            })
+            .await
+            .expect("list continuity");
+        assert!(cont_secret_mems
+            .iter()
+            .all(|m| !m.content.contains("sk-proj-secret1234567890abcdef")));
+        assert!(cont_secret_mems
+            .iter()
+            .any(|m| m.title == "deploy.staging_note" && m.content.contains("[REDACTED]")));
+
+        // 2. POST /api/memory save "UTC" -> update "PST" -> DELETE /api/memory/:id
+        let utc_resp = save_memory(
+            State(Arc::clone(&rt)),
+            Json(SaveMemoryRequest {
+                scope: "global".to_string(),
+                key: "user.timezone".to_string(),
+                value: "UTC".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(utc_resp.status(), StatusCode::OK);
+
+        let pst_resp = save_memory(
+            State(Arc::clone(&rt)),
+            Json(SaveMemoryRequest {
+                scope: "global".to_string(),
+                key: "user.timezone".to_string(),
+                value: "PST".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(pst_resp.status(), StatusCode::OK);
+        let pst_body = to_bytes(pst_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read pst body");
+        let pst_json: serde_json::Value =
+            serde_json::from_slice(&pst_body).expect("parse pst json");
+        let legacy_id = pst_json["id"].as_str().expect("legacy memory id").to_string();
+
+        let active_tz: Vec<_> = rt
+            .continuity
+            .list_memories(&ContinuityQuery {
+                statuses: vec![MemoryStatus::Active],
+                ..Default::default()
+            })
+            .await
+            .expect("list active tz")
+            .into_iter()
+            .filter(|m| m.title == "user.timezone")
+            .collect();
+        assert_eq!(active_tz.len(), 1);
+        assert_eq!(active_tz[0].content, "PST");
+
+        let sup_tz: Vec<_> = rt
+            .continuity
+            .list_memories(&ContinuityQuery {
+                statuses: vec![MemoryStatus::Superseded],
+                ..Default::default()
+            })
+            .await
+            .expect("list superseded tz")
+            .into_iter()
+            .filter(|m| m.title == "user.timezone")
+            .collect();
+        assert_eq!(sup_tz.len(), 1);
+        assert_eq!(sup_tz[0].content, "UTC");
+
+        let del_resp = delete_memory(State(Arc::clone(&rt)), Path(legacy_id))
+            .await
+            .into_response();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let recalled = rt
+            .continuity
+            .recall(&ContinuityQuery {
+                query: Some("user.timezone PST".to_string()),
+                statuses: vec![MemoryStatus::Active],
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("recall after api delete");
+        assert!(
+            recalled.iter().all(|s| s.memory.title != "user.timezone"),
+            "deleted memory must be absent from active Continuity recall"
+        );
+
+        drop(rt);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+

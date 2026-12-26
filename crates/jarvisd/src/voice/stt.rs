@@ -1,3 +1,4 @@
+use super::realtime::record_voice_usage;
 use super::types::{
     azure_foundry_fallback_url, build_azure_transcription_url, build_openai_transcription_url,
     extract_azure_deployment_from_url, format_azure_http_error, is_azure_openai_available,
@@ -6,6 +7,9 @@ use super::types::{
     AudioDecodeError, DecodedAudio, ResolvedWhisperCli, TempPathGuard, TranscribeRequest,
     TranscribeResponse, WhisperCliKind, GEMINI_TRANSCRIBE_PROMPT, MAX_AUDIO_BYTES,
     STT_REQUEST_TIMEOUT_SECS,
+};
+use crate::providers::{
+    read_response_text_capped, send_with_retry, DEFAULT_MAX_HTTP_RETRIES, MAX_JSON_RESPONSE_BYTES,
 };
 use crate::redact;
 use crate::state::AgentRuntime;
@@ -17,7 +21,6 @@ use axum::Json;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
 use jarvis_core::config::VoiceConfig;
-use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -26,6 +29,17 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tracing::warn;
 use uuid::Uuid;
+
+/// Aggregate wall-clock deadline for `auto` STT provider fallback loops.
+const STT_AUTO_AGGREGATE_DEADLINE_SECS: u64 = 75;
+
+struct SttSuccess {
+    text: String,
+    model: String,
+    billable: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+}
 
 pub(super) async fn transcribe_audio(
     State(rt): State<Arc<AgentRuntime>>,
@@ -108,30 +122,54 @@ pub(super) async fn transcribe_audio(
         }
     };
 
+    let aggregate_secs = if requested == "auto" {
+        STT_AUTO_AGGREGATE_DEADLINE_SECS
+    } else {
+        STT_REQUEST_TIMEOUT_SECS
+    };
+    let deadline = started + Duration::from_secs(aggregate_secs);
+
     let mut errors: Vec<String> = Vec::new();
     for provider in providers_to_try {
+        if Instant::now() >= deadline {
+            errors.push(format!(
+                "aggregate STT deadline ({aggregate_secs}s) exceeded before trying {provider}"
+            ));
+            break;
+        }
         let attempt = match provider {
             "azure_openai" => {
-                transcribe_with_azure_openai(&rt, &decoded, language.as_deref()).await
+                transcribe_with_azure_openai(&rt, &decoded, language.as_deref(), deadline).await
             }
             "local_whisper" => {
-                transcribe_with_local_whisper(&rt, &decoded, language.as_deref()).await
+                transcribe_with_local_whisper(&rt, &decoded, language.as_deref(), deadline).await
             }
-            "openai" => transcribe_with_openai(&rt, &decoded, language.as_deref()).await,
-            "gemini" => transcribe_with_gemini(&rt, &decoded, language.as_deref()).await,
+            "openai" => transcribe_with_openai(&rt, &decoded, language.as_deref(), deadline).await,
+            "gemini" => transcribe_with_gemini(&rt, &decoded, language.as_deref(), deadline).await,
             "custom_openai" => {
-                transcribe_with_custom_openai(&rt, &decoded, language.as_deref()).await
+                transcribe_with_custom_openai(&rt, &decoded, language.as_deref(), deadline).await
             }
             _ => continue,
         };
 
         match attempt {
-            Ok(text) => {
+            Ok(outcome) => {
                 let duration_ms = started.elapsed().as_millis() as u64;
+                if outcome.billable {
+                    record_voice_usage(
+                        &rt,
+                        None,
+                        "voice_stt",
+                        &format!("voice:stt:{provider}:{}", outcome.model),
+                        outcome.input_tokens,
+                        outcome.output_tokens,
+                        Some(duration_ms),
+                    );
+                }
                 return (
                     StatusCode::OK,
                     Json(TranscribeResponse {
-                        text,
+                        text: outcome.text,
                         provider: provider.to_string(),
                         duration_ms,
                     }),
@@ -420,11 +458,19 @@ pub(super) fn resolve_local_whisper(cfg: &VoiceConfig) -> Option<ResolvedWhisper
     None
 }
 
+fn stt_attempt_timeout(remaining: Option<Duration>) -> Duration {
+    let max_per_req = Duration::from_secs(STT_REQUEST_TIMEOUT_SECS);
+    remaining
+        .map(|r| r.min(max_per_req).max(Duration::from_millis(100)))
+        .unwrap_or(max_per_req)
+}
+
 async fn transcribe_with_local_whisper(
     rt: &AgentRuntime,
     audio: &DecodedAudio,
     language: Option<&str>,
-) -> Result<String> {
+    deadline: Instant,
+) -> Result<SttSuccess> {
     let voice_cfg = rt.voice_config();
     let resolved = resolve_local_whisper(&voice_cfg).ok_or_else(|| {
         anyhow!(
@@ -505,13 +551,12 @@ async fn transcribe_with_local_whisper(
         }
     }
 
-    let output = tokio::time::timeout(
-        Duration::from_secs(STT_REQUEST_TIMEOUT_SECS),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| anyhow!("local whisper timed out after {STT_REQUEST_TIMEOUT_SECS}s"))?
-    .with_context(|| format!("failed to execute {}", resolved.binary.display()))?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let wait_budget = stt_attempt_timeout(Some(remaining));
+    let output = tokio::time::timeout(wait_budget, cmd.output())
+        .await
+        .map_err(|_| anyhow!("local whisper timed out after {}s", wait_budget.as_secs()))?
+        .with_context(|| format!("failed to execute {}", resolved.binary.display()))?;
 
     let _keep_dir_alive = out_dir_guard;
 
@@ -535,7 +580,13 @@ async fn transcribe_with_local_whisper(
     };
 
     let transcript = clean_whisper_transcript(&raw_transcript);
-    Ok(transcript)
+    Ok(SttSuccess {
+        text: transcript,
+        model: "local_whisper".to_string(),
+        billable: false,
+        input_tokens: 0,
+        output_tokens: 0,
+    })
 }
 
 pub(super) fn clean_whisper_transcript(raw: &str) -> String {
@@ -612,7 +663,8 @@ async fn transcribe_with_azure_openai(
     rt: &AgentRuntime,
     audio: &DecodedAudio,
     language: Option<&str>,
-) -> Result<String> {
+    deadline: Instant,
+) -> Result<SttSuccess> {
     let voice_cfg = rt.voice_config();
     let endpoint = build_azure_transcription_url(
         &voice_cfg.azure_endpoint,
@@ -645,56 +697,76 @@ async fn transcribe_with_azure_openai(
     );
     let content_type = format!("multipart/form-data; boundary={boundary}");
     let fallback_url = azure_foundry_fallback_url(&endpoint);
-    let retry_body = fallback_url.as_ref().map(|_| body.clone());
-
-    let client = Client::builder()
-        .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for Azure OpenAI STT")?;
+    let client = rt.providers.http_client();
 
     let mut attempted_url = endpoint.clone();
-    let resp = client
-        .post(&attempted_url)
-        .header("api-key", api_key.trim())
-        .header(reqwest::header::CONTENT_TYPE, &content_type)
-        .body(body)
-        .send()
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "Azure OpenAI STT request failed ({}): {}",
-                sanitize_error_text(&attempted_url),
-                sanitize_error_text(&err.to_string())
-            )
-        })?;
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        client
+            .post(&attempted_url)
+            .timeout(stt_attempt_timeout(rem))
+            .header("api-key", api_key.trim())
+            .header(reqwest::header::CONTENT_TYPE, &content_type)
+            .body(body.clone())
+    })
+    .await
+    .map_err(|err| {
+        anyhow!(
+            "Azure OpenAI STT request failed ({}): {}",
+            sanitize_error_text(&attempted_url),
+            sanitize_error_text(&err.to_string())
+        )
+    })?;
 
     let mut status = resp.status();
-    let mut raw_text = resp.text().await.unwrap_or_default();
+    let mut raw_text = if status.is_success() {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Azure OpenAI STT").await?
+    } else {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Azure OpenAI STT error")
+            .await
+            .unwrap_or_default()
+    };
 
-    if status == reqwest::StatusCode::NOT_FOUND {
-        if let (Some(fb_url), Some(fb_body)) = (fallback_url, retry_body) {
+    if status == reqwest::StatusCode::NOT_FOUND && Instant::now() < deadline {
+        if let Some(fb_url) = fallback_url {
             warn!(
                 primary_url = %sanitize_error_text(&attempted_url),
                 fallback_url = %sanitize_error_text(&fb_url),
                 "Azure AI Foundry endpoint returned 404; retrying via cognitiveservices.azure.com"
             );
             attempted_url = fb_url;
-            let fb_resp = client
-                .post(&attempted_url)
-                .header("api-key", api_key.trim())
-                .header(reqwest::header::CONTENT_TYPE, &content_type)
-                .body(fb_body)
-                .send()
-                .await
-                .map_err(|err| {
-                    anyhow!(
-                        "Azure OpenAI STT request failed ({}): {}",
-                        sanitize_error_text(&attempted_url),
-                        sanitize_error_text(&err.to_string())
-                    )
-                })?;
+            let fb_resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+                client
+                    .post(&attempted_url)
+                    .timeout(stt_attempt_timeout(rem))
+                    .header("api-key", api_key.trim())
+                    .header(reqwest::header::CONTENT_TYPE, &content_type)
+                    .body(body.clone())
+            })
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "Azure OpenAI STT request failed ({}): {}",
+                    sanitize_error_text(&attempted_url),
+                    sanitize_error_text(&err.to_string())
+                )
+            })?;
             status = fb_resp.status();
-            raw_text = fb_resp.text().await.unwrap_or_default();
+            raw_text = if status.is_success() {
+                read_response_text_capped(
+                    fb_resp,
+                    MAX_JSON_RESPONSE_BYTES,
+                    "Azure OpenAI STT fallback",
+                )
+                .await?
+            } else {
+                read_response_text_capped(
+                    fb_resp,
+                    MAX_JSON_RESPONSE_BYTES,
+                    "Azure OpenAI STT fallback error",
+                )
+                .await
+                .unwrap_or_default()
+            };
         }
     }
 
@@ -706,20 +778,33 @@ async fn transcribe_with_azure_openai(
         )));
     }
 
-    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_text) {
-        if let Some(text) = parsed.get("text").and_then(|v| v.as_str()) {
-            return Ok(text.trim().to_string());
-        }
-    }
+    let text = serde_json::from_str::<Value>(&raw_text)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| raw_text.trim().to_string());
 
-    Ok(raw_text.trim().to_string())
+    let est_input = ((audio.bytes.len() / 1024).max(1)) as u64;
+    let est_output = text.split_whitespace().count() as u64;
+    Ok(SttSuccess {
+        text,
+        model: deployment_model,
+        billable: true,
+        input_tokens: est_input,
+        output_tokens: est_output,
+    })
 }
 
 async fn transcribe_with_custom_openai(
     rt: &AgentRuntime,
     audio: &DecodedAudio,
     language: Option<&str>,
-) -> Result<String> {
+    deadline: Instant,
+) -> Result<SttSuccess> {
     let voice_cfg = rt.voice_config();
     let endpoint = build_openai_transcription_url(&voice_cfg.custom_base_url)?;
 
@@ -741,24 +826,23 @@ async fn transcribe_with_custom_openai(
         model,
         language,
     );
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let auth_header = api_key.as_ref().map(|k| format!("Bearer {}", k.trim()));
+    let client = rt.providers.http_client();
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for Custom OpenAI-Compatible STT")?;
-
-    let mut req_builder = client.post(&endpoint).header(
-        reqwest::header::CONTENT_TYPE,
-        format!("multipart/form-data; boundary={boundary}"),
-    );
-    if let Some(ref key) = api_key {
-        req_builder = req_builder.header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", key.trim()),
-        );
-    }
-
-    let resp = req_builder.body(body).send().await.map_err(|err| {
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        let mut req_builder = client
+            .post(&endpoint)
+            .timeout(stt_attempt_timeout(rem))
+            .header(reqwest::header::CONTENT_TYPE, &content_type)
+            .body(body.clone());
+        if let Some(ref auth) = auth_header {
+            req_builder = req_builder.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        req_builder
+    })
+    .await
+    .map_err(|err| {
         anyhow!(
             "Custom Voice STT request failed: {}",
             sanitize_error_text(&err.to_string())
@@ -766,7 +850,13 @@ async fn transcribe_with_custom_openai(
     })?;
 
     let status = resp.status();
-    let raw_text = resp.text().await.unwrap_or_default();
+    let raw_text = if status.is_success() {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Custom Voice STT").await?
+    } else {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Custom Voice STT error")
+            .await
+            .unwrap_or_default()
+    };
     if !status.is_success() {
         return Err(anyhow!(
             "Custom Voice STT API error ({status}): {}",
@@ -774,20 +864,33 @@ async fn transcribe_with_custom_openai(
         ));
     }
 
-    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_text) {
-        if let Some(text) = parsed.get("text").and_then(|v| v.as_str()) {
-            return Ok(text.trim().to_string());
-        }
-    }
+    let text = serde_json::from_str::<Value>(&raw_text)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| raw_text.trim().to_string());
 
-    Ok(raw_text.trim().to_string())
+    let est_input = ((audio.bytes.len() / 1024).max(1)) as u64;
+    let est_output = text.split_whitespace().count() as u64;
+    Ok(SttSuccess {
+        text,
+        model: model.to_string(),
+        billable: true,
+        input_tokens: est_input,
+        output_tokens: est_output,
+    })
 }
 
 async fn transcribe_with_openai(
     rt: &AgentRuntime,
     audio: &DecodedAudio,
     language: Option<&str>,
-) -> Result<String> {
+    deadline: Instant,
+) -> Result<SttSuccess> {
     let voice_cfg = rt.voice_config();
     let primary_env = non_empty_or(&voice_cfg.openai_api_key_env, "VOICE_OPENAI_API_KEY");
     let (_, api_key) = resolve_openai_voice_secret(rt, &voice_cfg).ok_or_else(|| {
@@ -810,34 +913,34 @@ async fn transcribe_with_openai(
 
     let base_url = non_empty_or(&voice_cfg.openai_base_url, "https://api.openai.com/v1");
     let endpoint = build_openai_transcription_url(base_url)?;
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let auth_header = format!("Bearer {}", api_key.trim());
+    let client = rt.providers.http_client();
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for OpenAI STT")?;
-
-    let resp = client
-        .post(&endpoint)
-        .header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", api_key.trim()),
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        client
+            .post(&endpoint)
+            .timeout(stt_attempt_timeout(rem))
+            .header(reqwest::header::AUTHORIZATION, &auth_header)
+            .header(reqwest::header::CONTENT_TYPE, &content_type)
+            .body(body.clone())
+    })
+    .await
+    .map_err(|err| {
+        anyhow!(
+            "OpenAI STT request failed: {}",
+            sanitize_error_text(&err.to_string())
         )
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body)
-        .send()
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "OpenAI STT request failed: {}",
-                sanitize_error_text(&err.to_string())
-            )
-        })?;
+    })?;
 
     let status = resp.status();
-    let raw_text = resp.text().await.unwrap_or_default();
+    let raw_text = if status.is_success() {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "OpenAI STT").await?
+    } else {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "OpenAI STT error")
+            .await
+            .unwrap_or_default()
+    };
     if !status.is_success() {
         return Err(anyhow!(
             "OpenAI STT API error ({status}): {}",
@@ -845,20 +948,33 @@ async fn transcribe_with_openai(
         ));
     }
 
-    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_text) {
-        if let Some(text) = parsed.get("text").and_then(|v| v.as_str()) {
-            return Ok(text.trim().to_string());
-        }
-    }
+    let text = serde_json::from_str::<Value>(&raw_text)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| raw_text.trim().to_string());
 
-    Ok(raw_text.trim().to_string())
+    let est_input = ((audio.bytes.len() / 1024).max(1)) as u64;
+    let est_output = text.split_whitespace().count() as u64;
+    Ok(SttSuccess {
+        text,
+        model: model.to_string(),
+        billable: true,
+        input_tokens: est_input,
+        output_tokens: est_output,
+    })
 }
 
 async fn transcribe_with_gemini(
     rt: &AgentRuntime,
     audio: &DecodedAudio,
     language: Option<&str>,
-) -> Result<String> {
+    deadline: Instant,
+) -> Result<SttSuccess> {
     let voice_cfg = rt.voice_config();
     let primary_env = non_empty_or(&voice_cfg.gemini_api_key_env, "VOICE_GEMINI_API_KEY");
     let (_, api_key) = resolve_gemini_voice_secret(rt, &voice_cfg).ok_or_else(|| {
@@ -904,26 +1020,30 @@ async fn transcribe_with_gemini(
         }
     });
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(STT_REQUEST_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for Gemini STT")?;
-
-    let resp = client
-        .post(&endpoint)
-        .header("x-goog-api-key", api_key.trim())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "Gemini STT request failed: {}",
-                sanitize_error_text(&err.to_string())
-            )
-        })?;
+    let client = rt.providers.http_client();
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        client
+            .post(&endpoint)
+            .timeout(stt_attempt_timeout(rem))
+            .header("x-goog-api-key", api_key.trim())
+            .json(&body)
+    })
+    .await
+    .map_err(|err| {
+        anyhow!(
+            "Gemini STT request failed: {}",
+            sanitize_error_text(&err.to_string())
+        )
+    })?;
 
     let status = resp.status();
-    let raw_text = resp.text().await.unwrap_or_default();
+    let raw_text = if status.is_success() {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Gemini STT").await?
+    } else {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Gemini STT error")
+            .await
+            .unwrap_or_default()
+    };
     if !status.is_success() {
         return Err(anyhow!(
             "Gemini STT API error ({status}): {}",
@@ -950,5 +1070,21 @@ async fn transcribe_with_gemini(
         }
     }
 
-    Ok(chunks.join(" ").trim().to_string())
+    let text = chunks.join(" ").trim().to_string();
+    let input_tokens = parsed
+        .pointer("/usageMetadata/promptTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| ((audio.bytes.len() / 1024).max(1)) as u64);
+    let output_tokens = parsed
+        .pointer("/usageMetadata/candidatesTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| text.split_whitespace().count() as u64);
+
+    Ok(SttSuccess {
+        text,
+        model: model.to_string(),
+        billable: true,
+        input_tokens,
+        output_tokens,
+    })
 }

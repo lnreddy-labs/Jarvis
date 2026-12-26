@@ -215,41 +215,6 @@ pub(super) async fn create_mission(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let effective_key = header_key.or_else(|| {
-        req.idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
-
-    // Guard against idempotency-key payload conflict (409 Conflict per 01-mission-schema.md §4.1)
-    if let Some(key) = effective_key {
-        if let Ok(Some(existing)) = rt.db.find_mission_by_idempotency_key(key) {
-            let incoming_owner = req
-                .owner_agent_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("jarvis");
-            let goal_differs = existing.goal.trim() != req.goal.trim();
-            let mode_differs = existing.mode != req.mode;
-            let owner_differs = !existing.owner_agent_id.eq_ignore_ascii_case(incoming_owner);
-            if goal_differs || mode_differs || owner_differs {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "error": "idempotency_key_conflict",
-                        "message": format!(
-                            "Idempotency-Key `{key}` was already used with a different mission payload"
-                        ),
-                        "existing_mission_id": existing.id,
-                    })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
     let svc = MissionService::new(Arc::clone(&rt));
     match svc.create_mission(req, header_key).await {
         Ok(resp) => {

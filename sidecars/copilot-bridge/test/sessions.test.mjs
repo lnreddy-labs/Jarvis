@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
+  BoundedMap,
+  MAX_APPROVED_PATH_TOOL_CALLS,
   activeRequests,
   activeSessions,
   hasPendingHumanGateForRequest,
@@ -10,8 +12,12 @@ import {
   sessionInitPromises,
 } from "../dist/protocol.js";
 import {
+  IDLE_SESSION_TTL_MS,
+  MAX_RESIDENT_SESSIONS,
   SDK_UNBOUNDED_SEND_TIMEOUT_MS,
   composeEffectivePrompt,
+  configureSessionEvictionLimits,
+  evictIdleSessions,
   getOrCreateManagedSession,
   handleSessionSend,
 } from "../dist/sessions.js";
@@ -178,6 +184,7 @@ describe("copilot-bridge sessions P0-6 / P0-8 / P0-9", () => {
 
   afterEach(() => {
     process.stdout.write = originalStdoutWrite;
+    configureSessionEvictionLimits();
     activeSessions.clear();
     activeRequests.clear();
     sessionInitPromises.clear();
@@ -498,5 +505,182 @@ describe("copilot-bridge sessions P0-6 / P0-8 / P0-9", () => {
       "idle timeout must call session.abort()"
     );
     assert.equal(activeRequests.has(requestId), false, "activeRequests must be cleaned up");
+  });
+
+  it("P1-7: evicts oldest idle sessions beyond MAX_RESIDENT_SESSIONS while keeping activeSessions.size <= MAX_RESIDENT_SESSIONS", async () => {
+    const client = createFakeClient();
+    const total = MAX_RESIDENT_SESSIONS + 5;
+    const baseTime = Date.now() - 100_000;
+
+    for (let i = 0; i < total; i += 1) {
+      const managed = await getOrCreateManagedSession({
+        client,
+        sessionId: `sess-lru-${i}`,
+        model: "gpt-4.1",
+        workingDirectory: "/tmp/work",
+        additionalDirectories: undefined,
+        mcpServers: undefined,
+        customTools: undefined,
+        customAgents: undefined,
+        selectedAgent: null,
+        systemInstruction: "Static sys",
+        permissionMode: "manual",
+        agentMode: "interactive",
+        byokProvider: undefined,
+      });
+      // Assign monotonically increasing timestamps so oldest 5 are unambiguous
+      managed.lastActivityAt = baseTime + i * 100;
+    }
+
+    assert.equal(
+      activeSessions.size,
+      MAX_RESIDENT_SESSIONS,
+      `activeSessions.size must stay <= ${MAX_RESIDENT_SESSIONS}`
+    );
+
+    // Oldest 5 sessions (0..4) must have been disconnected and removed
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(
+        activeSessions.has(`sess-lru-${i}`),
+        false,
+        `oldest idle session sess-lru-${i} should be evicted`
+      );
+      assert.equal(
+        client.createdSessions[i].disconnectCalls,
+        1,
+        `evicted session sess-lru-${i} must have disconnect() called`
+      );
+    }
+
+    // Newest MAX_RESIDENT_SESSIONS (5..total-1) must remain resident and connected
+    for (let i = 5; i < total; i += 1) {
+      assert.equal(activeSessions.has(`sess-lru-${i}`), true);
+      assert.equal(client.createdSessions[i].disconnectCalls, 0);
+    }
+  });
+
+  it("P1-7: never evicts sessions with an active currentTurn during LRU or TTL eviction", async () => {
+    configureSessionEvictionLimits({ maxResidentSessions: 3, idleTtlMs: 60_000 });
+    const client = createFakeClient();
+    const now = Date.now();
+
+    const makeOpts = (sessionId) => ({
+      client,
+      sessionId,
+      model: "gpt-4.1",
+      workingDirectory: "/tmp/work",
+      additionalDirectories: undefined,
+      mcpServers: undefined,
+      customTools: undefined,
+      customAgents: undefined,
+      selectedAgent: null,
+      systemInstruction: "Static sys",
+      permissionMode: "manual",
+      agentMode: "interactive",
+      byokProvider: undefined,
+    });
+
+    const activeOldest = await getOrCreateManagedSession(makeOpts("sess-active-oldest"));
+    activeOldest.state.currentTurn = {
+      requestId: "req-active-1",
+      sessionId: "sess-active-oldest",
+      lastActivityAt: now,
+    };
+
+    const idleExpired = await getOrCreateManagedSession(makeOpts("sess-idle-expired"));
+    const idleMid = await getOrCreateManagedSession(makeOpts("sess-idle-mid"));
+
+    // Backdate timestamps after creation to test explicit TTL eviction sweep
+    activeOldest.lastActivityAt = now - IDLE_SESSION_TTL_MS - 10_000;
+    idleExpired.lastActivityAt = now - IDLE_SESSION_TTL_MS - 5_000;
+    idleMid.lastActivityAt = now - 10_000;
+
+    // Trigger TTL eviction explicitly
+    const ttlEvicted = await evictIdleSessions({ now, idleTtlMs: IDLE_SESSION_TTL_MS });
+    assert.deepEqual(ttlEvicted, ["sess-idle-expired"]);
+    assert.equal(activeSessions.has("sess-active-oldest"), true);
+    assert.equal(activeOldest.session.disconnectCalls, 0);
+    assert.equal(idleExpired.session.disconnectCalls, 1);
+
+    // Add 3 more idle sessions (cap is 3, activeOldest is busy -> only idle sessions get LRU evicted)
+    const idleA = await getOrCreateManagedSession(makeOpts("sess-idle-a"));
+    idleA.lastActivityAt = now - 5_000;
+    const idleB = await getOrCreateManagedSession(makeOpts("sess-idle-b"));
+    idleB.lastActivityAt = now - 2_000;
+    const idleC = await getOrCreateManagedSession(makeOpts("sess-idle-c"));
+    idleC.lastActivityAt = now - 1_000;
+
+    assert.equal(activeSessions.size, 3);
+    assert.equal(
+      activeSessions.has("sess-active-oldest"),
+      true,
+      "session with active currentTurn must NEVER be evicted by LRU"
+    );
+    assert.equal(activeOldest.session.disconnectCalls, 0);
+    assert.equal(activeSessions.has("sess-idle-mid"), false);
+    assert.equal(idleMid.session.disconnectCalls, 1);
+    assert.equal(activeSessions.has("sess-idle-a"), false);
+    assert.equal(idleA.session.disconnectCalls, 1);
+    assert.equal(activeSessions.has("sess-idle-b"), true);
+    assert.equal(activeSessions.has("sess-idle-c"), true);
+  });
+
+  it("P1-7: caps approvedPathToolCalls at 256 entries and clears it in handleSessionSend finally", async () => {
+    const bounded = new BoundedMap(MAX_APPROVED_PATH_TOOL_CALLS);
+    assert.equal(MAX_APPROVED_PATH_TOOL_CALLS, 256);
+    for (let i = 0; i < 300; i += 1) {
+      bounded.set(`call-${i}`, "once");
+    }
+    assert.equal(bounded.size, 256);
+    assert.equal(bounded.has("call-0"), false, "oldest entries beyond 256 must be evicted");
+    assert.equal(bounded.has("call-43"), false);
+    assert.equal(bounded.has("call-44"), true);
+    assert.equal(bounded.has("call-299"), true);
+
+    let observedTurnContext = null;
+    const client = createFakeClient({
+      sessionOptions: {
+        onSendAndWait: async (payload) => {
+          const managed = activeSessions.get("sess-approved-paths");
+          observedTurnContext = managed.state.currentTurn;
+          for (let i = 0; i < 270; i += 1) {
+            managed.state.approvedPathToolCalls.set(`tc-${i}`, "once");
+          }
+          assert.equal(
+            managed.state.approvedPathToolCalls.size,
+            256,
+            "approvedPathToolCalls must enforce 256-entry cap mid-turn"
+          );
+          return {
+            type: "assistant.message",
+            data: { messageId: "m-paths", content: `done:${payload.prompt}` },
+          };
+        },
+      },
+    });
+    const deps = { getClient: async () => ({ client }) };
+
+    await handleSessionSend(
+      "req-paths-1",
+      {
+        session_id: "sess-approved-paths",
+        run_id: "run-paths-1",
+        correlation_id: "corr-paths-1",
+        model: "gpt-4.1",
+        prompt: "check path approvals",
+      },
+      deps
+    );
+
+    assert.equal(observedTurnContext.runId, "run-paths-1");
+    assert.equal(observedTurnContext.correlationId, "corr-paths-1");
+
+    const managedAfter = activeSessions.get("sess-approved-paths");
+    assert.equal(managedAfter.state.currentTurn, null);
+    assert.equal(
+      managedAfter.state.approvedPathToolCalls.size,
+      0,
+      "approvedPathToolCalls must be cleared in finally at turn end"
+    );
   });
 });

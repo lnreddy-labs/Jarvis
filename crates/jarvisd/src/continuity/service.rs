@@ -25,7 +25,7 @@ use jarvis_core::{
     ResolvedContext, ScoredMemory, UpdateContinuityMemoryRequest, UpsertContinuityMemory,
 };
 use serde_json::json;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 pub struct DefaultContinuityEngine {
@@ -35,6 +35,7 @@ pub struct DefaultContinuityEngine {
     llm: Option<Arc<dyn ContinuityLlmPort>>,
     config: Arc<RwLock<MemoryConfig>>,
     last_maintenance_at: RwLock<Option<DateTime<Utc>>>,
+    last_decay_run_at: Mutex<Option<DateTime<Utc>>>,
 }
 
 impl DefaultContinuityEngine {
@@ -52,6 +53,7 @@ impl DefaultContinuityEngine {
             llm: Some(llm),
             config,
             last_maintenance_at: RwLock::new(None),
+            last_decay_run_at: Mutex::new(None),
         }
     }
 
@@ -69,6 +71,7 @@ impl DefaultContinuityEngine {
             llm: None,
             config,
             last_maintenance_at: RwLock::new(None),
+            last_decay_run_at: Mutex::new(None),
         }
     }
 
@@ -315,7 +318,7 @@ impl ContinuityPort for DefaultContinuityEngine {
 
         let explicit_supersedes = input.supersedes_id.clone();
 
-        // Dedup exact identical active memory when no explicit supersession is requested
+        // Dedup exact identical active memory or supersede same-title active memory when no explicit supersession is requested
         let saved = if explicit_supersedes.is_none() {
             if let Some(existing) = self.db.find_similar_active_memory(
                 input.category,
@@ -329,6 +332,20 @@ impl ContinuityPort for DefaultContinuityEngine {
                     self.db
                         .reinforce_continuity_memory(&existing.id, None, &input.tags, 0.05)?
                         .unwrap_or(existing)
+                } else if existing.title.eq_ignore_ascii_case(&input.title) {
+                    let created = self.db.insert_continuity_memory(&input)?;
+                    let _ = self
+                        .db
+                        .supersede_continuity_memory(&existing.id, &created.id)?;
+                    let _ = self.db.add_continuity_edge(
+                        "memory",
+                        &created.id,
+                        "supersedes",
+                        "memory",
+                        &existing.id,
+                        1.0,
+                    );
+                    created
                 } else {
                     self.db.insert_continuity_memory(&input)?
                 }
@@ -384,9 +401,24 @@ impl ContinuityPort for DefaultContinuityEngine {
         mut patch: UpdateContinuityMemoryRequest,
     ) -> Result<Option<ContinuityMemory>> {
         sanitize_memory_patch(&mut patch)?;
+        let previous = self.db.get_continuity_memory(id)?;
         let updated = self.db.update_continuity_memory(id, &patch)?;
         if let Some(ref mem) = updated {
-            let _ = self.db.mark_snapshots_stale(Some(mem.zone), None);
+            let zone_changed = previous.as_ref().is_some_and(|old| old.zone != mem.zone);
+            let touches_identity = mem.category == MemoryCategory::Identity
+                || previous
+                    .as_ref()
+                    .is_some_and(|old| old.category == MemoryCategory::Identity);
+            let touches_global = mem.zone == ContextZone::Global
+                || previous
+                    .as_ref()
+                    .is_some_and(|old| old.zone == ContextZone::Global);
+
+            if touches_identity || touches_global || zone_changed {
+                let _ = self.db.mark_snapshots_stale(None, None);
+            } else {
+                let _ = self.db.mark_snapshots_stale(Some(mem.zone), None);
+            }
             self.emit_bus_event(
                 "continuity.memory.updated",
                 EventKind::ContinuityMemoryUpdated,
@@ -409,8 +441,15 @@ impl ContinuityPort for DefaultContinuityEngine {
         let existing = self.db.get_continuity_memory(id)?;
         let deleted = self.db.delete_continuity_memory(id)?;
         if deleted {
-            let zone = existing.as_ref().map(|m| m.zone);
-            let _ = self.db.mark_snapshots_stale(zone, None);
+            let touches_global_or_identity = existing.as_ref().is_some_and(|m| {
+                m.category == MemoryCategory::Identity || m.zone == ContextZone::Global
+            });
+            if touches_global_or_identity {
+                let _ = self.db.mark_snapshots_stale(None, None);
+            } else {
+                let zone = existing.as_ref().map(|m| m.zone);
+                let _ = self.db.mark_snapshots_stale(zone, None);
+            }
             self.emit_bus_event(
                 "continuity.memory.updated",
                 EventKind::ContinuityMemoryUpdated,
@@ -691,9 +730,40 @@ impl ContinuityPort for DefaultContinuityEngine {
             });
         }
 
-        let (decayed_count, stale_loops_bumped) =
-            self.db
-                .apply_continuity_decay_batch(0.96, cfg.open_loop_stale_days, 0.15)?;
+        // Rate-limit salience decay + stale-loop bumping to at most once per 24 hours so
+        // frequent maintenance ticks (e.g. every 15 minutes) do not compound decay repeatedly.
+        let (should_run_decay, prev_decay_at) = {
+            let mut guard = self
+                .last_decay_run_at
+                .lock()
+                .map_err(|_| anyhow::anyhow!("last_decay_run_at mutex poisoned"))?;
+            let due = match *guard {
+                Some(last) => ran_at.signed_duration_since(last) >= chrono::Duration::hours(24),
+                None => true,
+            };
+            let prev = *guard;
+            if due {
+                *guard = Some(ran_at);
+            }
+            (due, prev)
+        };
+
+        let (decayed_count, stale_loops_bumped) = if should_run_decay {
+            match self
+                .db
+                .apply_continuity_decay_batch(0.96, cfg.open_loop_stale_days, 0.15)
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    if let Ok(mut guard) = self.last_decay_run_at.lock() {
+                        *guard = prev_decay_at;
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            (0, 0)
+        };
 
         let snapshots_refreshed =
             summarizer::refresh_snapshots(&self.db, self.llm.as_deref(), &cfg).await?;

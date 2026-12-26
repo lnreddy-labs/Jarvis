@@ -696,6 +696,7 @@ async fn worktree_diff_merge_and_live_model_switch_end_to_end() {
 fn recoverable_worker_error_classifier_matches_transient_and_rejects_permanent() {
     // Recoverable / transient errors
     assert!(is_recoverable_worker_error("Approval request timed out after 300s"));
+    assert!(is_recoverable_worker_error("Approval timed out waiting for operator"));
     assert!(is_recoverable_worker_error(
         "HTTP 429 Too Many Requests: rate limit exceeded"
     ));
@@ -707,7 +708,9 @@ fn recoverable_worker_error_classifier_matches_transient_and_rejects_permanent()
     assert!(is_recoverable_worker_error("Model is currently overloaded"));
     assert!(is_recoverable_worker_error("Gateway timeout (504)"));
 
-    // Non-recoverable errors
+    // Non-recoverable errors (including permanent approval rejections)
+    assert!(!is_recoverable_worker_error("Approval rejected by policy"));
+    assert!(!is_recoverable_worker_error("Approval denied by user"));
     assert!(!is_recoverable_worker_error("Invalid JSON schema in tool call"));
     assert!(!is_recoverable_worker_error("Permission denied: /etc/shadow"));
     assert!(!is_recoverable_worker_error("Compilation failed: missing semicolon"));
@@ -1419,3 +1422,1287 @@ async fn p0_12_swarm_terminal_propagation_delete_cleanup_and_standalone_mission_
     );
     let _ = std::fs::remove_dir_all(&dir_p2);
 }
+
+fn make_swarm_test_runtime(
+    tag: &str,
+    harness: Arc<dyn crate::harness::AgentHarness>,
+) -> (PathBuf, Arc<crate::db::Database>, Arc<AgentRuntime>) {
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use jarvis_core::JarvisConfig;
+
+    let dir = std::env::temp_dir().join(format!("jarvis-swarm-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+    let jarvis_dir = dir.join("agents").join("jarvis");
+    std::fs::create_dir_all(&jarvis_dir).unwrap();
+    std::fs::write(
+        jarvis_dir.join("AGENT.md"),
+        "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary assistant\nenabled: true\nautonomy_tier: execute\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let rt = Arc::new(AgentRuntime::new(
+        cfg,
+        db.clone(),
+        bus,
+        harness,
+        mcp_store,
+        kb,
+        agents,
+    ));
+    (dir, db, rt)
+}
+
+#[tokio::test]
+async fn f4_6_retry_worker_mid_flight_stale_watcher_never_clobbers_new_run() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct MidFlightRetryHarness {
+        worker_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for MidFlightRetryHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            // Only count worker turns (not coordinator wakeups)
+            if req.prompt.contains("[Internal Swarm Coordinator Wakeup") {
+                return Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "Coordinator acknowledged.".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                });
+            }
+            let n = self.worker_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Run-1 stays in-flight long enough for retry_worker to cancel it mid-flight
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "[done] Stale Run-1 output".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                })
+            } else {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "[done] Run-2 succeeded cleanly".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                })
+            }
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let harness: Arc<dyn AgentHarness> = Arc::new(MidFlightRetryHarness {
+        worker_calls: Arc::clone(&worker_calls),
+    });
+    let (dir, db, rt) = make_swarm_test_runtime("f46-midflight-retry", harness);
+
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Mid-flight Retry Test".to_string()),
+            goal: "Ensure stale watcher never clobbers retry run".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "coder".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Coder".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: Some("Start run-1".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Wait until run-1 is actively executing inside the harness
+    for _ in 0..80 {
+        if worker_calls.load(Ordering::SeqCst) >= 1 {
+            if let Some(w) = db.get_swarm_worker(&worker.id).unwrap() {
+                if w.status == "working" && w.active_run_id.is_some() {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let w_before = db.get_swarm_worker(&worker.id).unwrap().unwrap();
+    let run_1_id = w_before.active_run_id.clone().expect("run-1 active");
+
+    // Retry worker mid-flight -> cancels run-1 and launches run-2
+    let retried = retry_worker(
+        &rt,
+        &detail.swarm.id,
+        "coder",
+        Some("Finish cleanly via run-2"),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        retried.active_run_id.as_deref(),
+        Some(run_1_id.as_str()),
+        "retry_worker must replace run-1"
+    );
+
+    // Wait for run-2 to complete and settle
+    for _ in 0..100 {
+        if db.get_swarm_worker(&worker.id).unwrap().unwrap().status == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Give any stale watcher extra time to prove it does NOT clobber back to "stopped"
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let final_worker = db.get_swarm_worker(&worker.id).unwrap().unwrap();
+
+    assert_eq!(
+        final_worker.status, "done",
+        "stale canceled run-1 watcher must NEVER clobber run-2 to stopped"
+    );
+    assert!(
+        final_worker
+            .last_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("Run-2 succeeded cleanly"),
+        "expected run-2 summary, got {:?}",
+        final_worker.last_summary
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f4_6_paused_budget_swarm_rejects_retry_and_blocks_coordinator_wakeup() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{
+        BudgetBreachInfo, BudgetDimension, HarnessCapabilities, HarnessToolSummary, MissionStatus,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct CountingHarness {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for CountingHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "[done] ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let harness: Arc<dyn AgentHarness> = Arc::new(CountingHarness {
+        calls: Arc::clone(&calls),
+    });
+    let (dir, db, rt) = make_swarm_test_runtime("f46-paused-budget", harness);
+
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Budget Paused Swarm".to_string()),
+            goal: "Test paused_budget guard".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mid = detail.swarm.mission_id.clone().expect("linked mission");
+    let _worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "analyst".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Analyst".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Pause the parent mission for budget breach
+    let breach = BudgetBreachInfo {
+        dimension: BudgetDimension::WallClockSecs,
+        observed: 120.0,
+        limit: 60.0,
+        run_id: None,
+        triggered_at: Utc::now(),
+    };
+    db.transition_mission_status(
+        &mid,
+        MissionStatus::PausedBudget,
+        Some(Some("Budget exceeded")),
+        Some(Some(&breach)),
+        None,
+        None,
+    )
+    .unwrap();
+    db.update_swarm_status(&detail.swarm.id, "paused").unwrap();
+
+    // 1. retry_worker MUST be rejected with Err instructing caller to resume the mission
+    let retry_err = retry_worker(&rt, &detail.swarm.id, "analyst", None)
+        .await
+        .expect_err("PausedBudget swarm mission must reject retry_worker");
+    assert!(
+        retry_err.to_string().to_ascii_lowercase().contains("resume"),
+        "expected error instructing to resume mission, got: {retry_err}"
+    );
+
+    // 2. update_swarm_status("active") MUST also be rejected while parent mission is PausedBudget
+    let activate_err = update_swarm_status(&rt, &detail.swarm.id, "active")
+        .await
+        .expect_err("PausedBudget swarm mission must reject activating swarm");
+    assert!(
+        activate_err.to_string().to_ascii_lowercase().contains("resume"),
+        "expected error instructing to resume mission, got: {activate_err}"
+    );
+
+    // 3. Even if swarm DB status is forced active, run_coordinator_wakeup MUST NOT execute
+    db.update_swarm_status(&detail.swarm.id, "active").unwrap();
+    let _ = db
+        .post_swarm_message(&detail.swarm.id, "analyst", &["coordinator".into()], "@coordinator hello", "update")
+        .unwrap();
+    schedule_coordinator_wakeup(Arc::clone(&rt), detail.swarm.id.clone(), true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "run_coordinator_wakeup must NOT wake coordinator when parent mission is PausedBudget"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f4_7_empty_turn_2_after_done_turn_1_does_not_falsely_mark_done() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct TwoTurnHarness {
+        worker_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for TwoTurnHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            if req.prompt.contains("[Internal Swarm Coordinator Wakeup") {
+                return Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "Coordinator noted.".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                });
+            }
+            let n = self.worker_calls.fetch_add(1, Ordering::SeqCst);
+            let content = if n == 0 {
+                "[done] First slice complete".to_string()
+            } else {
+                // Empty Turn 2 output
+                String::new()
+            };
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content,
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let harness: Arc<dyn AgentHarness> = Arc::new(TwoTurnHarness {
+        worker_calls: Arc::clone(&worker_calls),
+    });
+    let (dir, db, rt) = make_swarm_test_runtime("f47-turn2-empty", harness);
+
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Turn 2 Empty Output".to_string()),
+            goal: "Verify Turn 2 does not read Turn 1 stale done".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "writer".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Writer".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: Some("Do slice 1".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Wait for Turn 1 to mark worker done
+    for _ in 0..80 {
+        if db.get_swarm_worker(&worker.id).unwrap().unwrap().status == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(db.get_swarm_worker(&worker.id).unwrap().unwrap().status, "done");
+
+    // Ensure Turn 2 `started_at` is strictly later than Turn 1's assistant message timestamp
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Trigger Turn 2 via board mention -> returns empty string ""
+    let _ = post_board_message(
+        &rt,
+        &detail.swarm.id,
+        "coordinator",
+        "@writer please do follow-up slice 2",
+        "user_steer",
+    )
+    .await
+    .unwrap();
+
+    // Wait for Turn 2 to finish
+    for _ in 0..80 {
+        if worker_calls.load(Ordering::SeqCst) >= 2 {
+            let w = db.get_swarm_worker(&worker.id).unwrap().unwrap();
+            if w.active_run_id.is_none() && w.status != "working" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let w_after = db.get_swarm_worker(&worker.id).unwrap().unwrap();
+    assert_eq!(
+        w_after.status, "waiting",
+        "Turn 2 with empty output must NOT inherit Turn 1's stale [done] status"
+    );
+    assert!(
+        !w_after
+            .last_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("First slice complete"),
+        "Turn 2 summary must not copy Turn 1's stale assistant reply: {:?}",
+        w_after.last_summary
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f4_7_stop_worker_and_update_budget_dispatch_queued_waiting_peers() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::missions::MissionService;
+    use async_trait::async_trait;
+    use jarvis_core::{
+        CreateMissionRequest, HarnessCapabilities, HarnessToolSummary, MissionBudget, MissionMode,
+        MissionSource, UpdateMissionBudgetRequest,
+    };
+    use tokio::sync::mpsc;
+
+    struct BlockingAlphaHarness;
+
+    #[async_trait]
+    impl AgentHarness for BlockingAlphaHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            if req.prompt.contains("worker `@alpha`") || req.prompt.contains("worker `@gamma`") {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "[done] finished slice".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let harness: Arc<dyn AgentHarness> = Arc::new(BlockingAlphaHarness);
+    let (dir, db, rt) = make_swarm_test_runtime("f47-queue-drain", harness);
+    let svc = MissionService::new(Arc::clone(&rt));
+
+    let mut budget = MissionBudget::quick();
+    budget.max_workers = Some(1);
+    let created = svc
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Max Workers 1 Queue".to_string()),
+                goal: "Test queued waiting worker dispatch".to_string(),
+                mode: MissionMode::Swarm,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: Some(dir.to_string_lossy().to_string()),
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: Some(budget),
+                workers: vec![
+                    AddSwarmWorkerRequest {
+                        roster_name: "alpha".to_string(),
+                        agent_id: Some("jarvis".to_string()),
+                        archetype: None,
+                        role: Some("Alpha".to_string()),
+                        model: None,
+                        workspace_mode: Some("inherit".to_string()),
+                        brief: Some("Hold slot 1".to_string()),
+                    },
+                    AddSwarmWorkerRequest {
+                        roster_name: "beta".to_string(),
+                        agent_id: Some("jarvis".to_string()),
+                        archetype: None,
+                        role: Some("Beta".to_string()),
+                        model: None,
+                        workspace_mode: Some("inherit".to_string()),
+                        brief: Some("Wait for slot 1".to_string()),
+                    },
+                ],
+                task_ids: Vec::new(),
+                auto_start: true,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let sid = created.mission.swarm_id.clone().expect("swarm id");
+
+    // Alpha holds the single slot; Beta must be queued in "waiting"
+    let alpha = db.find_swarm_worker(&sid, "alpha").unwrap().unwrap();
+    let beta = db.find_swarm_worker(&sid, "beta").unwrap().unwrap();
+    assert_eq!(alpha.status, "working");
+    assert_eq!(beta.status, "waiting");
+
+    // Stop alpha -> must automatically dispatch queued beta!
+    let _ = stop_worker(&rt, &sid, "alpha").await.unwrap();
+
+    let mut beta_status = String::new();
+    for _ in 0..80 {
+        beta_status = db.get_swarm_worker(&beta.id).unwrap().unwrap().status;
+        if beta_status == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        beta_status, "done",
+        "stopping a working worker under max_workers=1 must dispatch queued waiting peer"
+    );
+
+    // Part 2: Raising max_workers via update_budget also dispatches a queued waiting worker
+    let _gamma = add_worker(
+        &rt,
+        &sid,
+        AddSwarmWorkerRequest {
+            roster_name: "gamma".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Gamma".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: Some("Hold slot 1 again".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let delta = add_worker(
+        &rt,
+        &sid,
+        AddSwarmWorkerRequest {
+            roster_name: "delta".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Delta".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: Some("Queued until max_workers raised".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.get_swarm_worker(&delta.id).unwrap().unwrap().status, "waiting");
+
+    let _ = svc
+        .update_budget(
+            &created.mission.id,
+            UpdateMissionBudgetRequest {
+                max_workers: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut delta_status = String::new();
+    for _ in 0..80 {
+        delta_status = db.get_swarm_worker(&delta.id).unwrap().unwrap().status;
+        if delta_status == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        delta_status, "done",
+        "raising max_workers via update_budget must dispatch queued waiting worker"
+    );
+
+    let _ = stop_worker(&rt, &sid, "gamma").await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f4_7_overlapping_schedule_coordinator_wakeup_preserves_immediate_wakeup() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{
+        BusEvent, CorrelationContext, EventKind, HarnessCapabilities, HarnessToolSummary, RunStatus,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct CoordWakeHarness {
+        coord_wakes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for CoordWakeHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            if req.prompt.contains("[Internal Swarm Coordinator Wakeup") {
+                self.coord_wakes.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "Synthesized.".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let coord_wakes = Arc::new(AtomicUsize::new(0));
+    let harness: Arc<dyn AgentHarness> = Arc::new(CoordWakeHarness {
+        coord_wakes: Arc::clone(&coord_wakes),
+    });
+    let (dir, db, rt) = make_swarm_test_runtime("f47-overlap-wake", harness);
+
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Overlap Wakeup".to_string()),
+            goal: "Preserve immediate wakeup while lock is held".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+    let coord_tid = detail
+        .swarm
+        .coordinator_thread_id
+        .clone()
+        .expect("coordinator thread");
+    let worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "peer".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Peer".to_string()),
+            model: None,
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Post an unread message for coordinator and create an active coordinator run so Pass #1 blocks inside run_coordinator_wakeup
+    let _ = db
+        .post_swarm_message(
+            &detail.swarm.id,
+            "peer",
+            &["coordinator".to_string()],
+            "@coordinator update",
+            "update",
+        )
+        .unwrap();
+    let blocking_run = db
+        .create_run("jarvis", &coord_tid, "corr-block", "test")
+        .unwrap();
+
+    // Pass #1: non-immediate wakeup acquires coordinator_wake_locks and waits for `blocking_run`
+    schedule_coordinator_wakeup(Arc::clone(&rt), detail.swarm.id.clone(), false);
+    for _ in 0..60 {
+        if rt
+            .mission_coord
+            .coordinator_wake_locks
+            .lock()
+            .await
+            .contains(&detail.swarm.id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While Pass #1 holds the lock, mark peer as "working" (so Pass #1 with force_immediate=false
+    // will skip waking!) and schedule an overlapping immediate wakeup (`force_immediate = true`).
+    db.update_swarm_worker_state(&worker.id, Some("working"), Some(Some("live-peer-run")), None, None)
+        .unwrap();
+    schedule_coordinator_wakeup(Arc::clone(&rt), detail.swarm.id.clone(), true);
+    for _ in 0..60 {
+        if rt
+            .mission_coord
+            .coordinator_wake_pending
+            .lock()
+            .await
+            .get(&detail.swarm.id)
+            == Some(&true)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Complete blocking_run -> Pass #1 wakes, sees working_count==1 & force_immediate==false -> skips;
+    // then pending immediate wakeup MUST run Pass #2 with force_immediate==true and wake coordinator!
+    db.update_run(&blocking_run.id, RunStatus::Completed, 0, None)
+        .unwrap();
+    let _ = rt.bus.publish(BusEvent::new(
+        format!("thread.{coord_tid}.run"),
+        EventKind::AgentRunCompleted,
+        Some("jarvis".to_string()),
+        Some(coord_tid.clone()),
+        Some(blocking_run.id.clone()),
+        CorrelationContext::root(),
+        json!({}),
+    ));
+
+    for _ in 0..100 {
+        if coord_wakes.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        coord_wakes.load(Ordering::SeqCst),
+        1,
+        "overlapping schedule_coordinator_wakeup(true) must NOT be dropped while non-immediate wakeup holds lock"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f1_3_recover_orphaned_swarms_on_startup_handles_more_than_100_swarms_and_watchdog_prunes() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{
+        BusEvent, CorrelationContext, EventKind, HarnessCapabilities, HarnessToolSummary,
+    };
+    use std::collections::HashSet;
+    use tokio::sync::mpsc;
+
+    struct NoopHarness;
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let harness: Arc<dyn AgentHarness> = Arc::new(NoopHarness);
+    let (dir, db, rt) = make_swarm_test_runtime("f13-105-swarms", harness);
+
+    // Create 105 active swarms where the VERY OLDEST swarm (#0) has a stuck "working" worker
+    let oldest_swarm = db
+        .create_swarm("Oldest Swarm 0", "Goal 0", None, None)
+        .unwrap();
+    let oldest_thread = db
+        .create_thread("jarvis", "Oldest Worker Thread")
+        .unwrap();
+    let oldest_worker = db
+        .add_swarm_worker(
+            &oldest_swarm.id,
+            "oldest-worker",
+            "jarvis",
+            "Worker",
+            None,
+            "inherit",
+            None,
+            &oldest_thread.id,
+        )
+        .unwrap();
+    db.update_swarm_worker_state(
+        &oldest_worker.id,
+        Some("working"),
+        Some(Some("dead-run-oldest")),
+        None,
+        None,
+    )
+    .unwrap();
+
+    for i in 1..105 {
+        let _ = db
+            .create_swarm(&format!("Swarm {i}"), &format!("Goal {i}"), None, None)
+            .unwrap();
+    }
+
+    // Confirm list_swarms() truncates at 100 while list_active_swarms() returns all 105
+    assert_eq!(db.list_swarms().unwrap().len(), 100);
+    assert_eq!(db.list_active_swarms().unwrap().len(), 105);
+
+    // Startup orphan recovery must recover the oldest swarm's worker beyond LIMIT 100
+    recover_orphaned_swarms_on_startup(&rt);
+    let recovered = db.get_swarm_worker(&oldest_worker.id).unwrap().unwrap();
+    assert_eq!(recovered.status, "error");
+    assert_eq!(recovered.active_run_id, None);
+    assert!(recovered
+        .last_summary
+        .as_deref()
+        .unwrap_or("")
+        .contains("Interrupted by daemon restart"));
+
+    // Verify watchdog tick invokes prune_old_events (old event beyond 30d gets pruned)
+    let mut old_ev = BusEvent::new(
+        "test.old",
+        EventKind::CustomTopic,
+        None,
+        None,
+        None,
+        CorrelationContext::root(),
+        json!({}),
+    );
+    old_ev.created_at = Utc::now() - chrono::Duration::days(45);
+    db.insert_event(&old_ev).unwrap();
+    assert!(!db.list_events(10).unwrap().is_empty());
+
+    let mut alerted = HashSet::new();
+    run_swarm_watchdog_tick(&rt, &mut alerted).await;
+    assert!(
+        db.list_events(10)
+            .unwrap()
+            .into_iter()
+            .all(|e| e.id != old_ev.id),
+        "watchdog tick must invoke prune_old_events(30, 50_000)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f10_4_swarm_mission_shares_single_correlation_id_across_lifecycle_and_workers() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::missions::MissionService;
+    use async_trait::async_trait;
+    use jarvis_core::{
+        CreateMissionRequest, EventKind, HarnessCapabilities, HarnessToolSummary, MissionMode,
+        MissionSource,
+    };
+    use tokio::sync::mpsc;
+
+    struct DoneHarness;
+    #[async_trait]
+    impl AgentHarness for DoneHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "[done] Correlation trace complete".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let harness: Arc<dyn AgentHarness> = Arc::new(DoneHarness);
+    let (dir, db, rt) = make_swarm_test_runtime("f104-correlation", harness);
+    let svc = MissionService::new(Arc::clone(&rt));
+
+    let created = svc
+        .create_mission(
+            CreateMissionRequest {
+                title: Some("Correlated Swarm Mission".to_string()),
+                goal: "Verify unified trace correlation_id".to_string(),
+                mode: MissionMode::Swarm,
+                source: Some(MissionSource::Manual),
+                source_ref: None,
+                idempotency_key: None,
+                owner_agent_id: Some("jarvis".to_string()),
+                coordinator_thread_id: None,
+                working_directory: Some(dir.to_string_lossy().to_string()),
+                model: None,
+                autonomy_tier: None,
+                priority: None,
+                budget: None,
+                workers: vec![AddSwarmWorkerRequest {
+                    roster_name: "tracer".to_string(),
+                    agent_id: Some("jarvis".to_string()),
+                    archetype: None,
+                    role: Some("Tracer".to_string()),
+                    model: None,
+                    workspace_mode: Some("inherit".to_string()),
+                    brief: Some("Execute traced slice".to_string()),
+                }],
+                task_ids: Vec::new(),
+                auto_start: true,
+                metadata: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mission = created.mission;
+    let sid = mission.swarm_id.clone().expect("swarm id");
+    let worker = db.find_swarm_worker(&sid, "tracer").unwrap().unwrap();
+
+    // Wait for worker turn to complete
+    for _ in 0..80 {
+        if db.get_swarm_worker(&worker.id).unwrap().unwrap().status == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let trace_events = db
+        .list_events_by_correlation(&mission.correlation_id, 500)
+        .unwrap();
+    let has_kind = |k: EventKind| trace_events.iter().any(|e| e.kind == k);
+
+    assert!(
+        has_kind(EventKind::MissionCreated),
+        "MissionCreated must carry mission.correlation_id"
+    );
+    assert!(
+        has_kind(EventKind::SwarmCreated),
+        "SwarmCreated must carry mission.correlation_id"
+    );
+    assert!(
+        trace_events
+            .iter()
+            .any(|e| e.kind == EventKind::AgentRunStarted
+                && e.thread_id.as_deref() == Some(worker.thread_id.as_str())),
+        "worker AgentRunStarted must carry mission.correlation_id"
+    );
+    assert!(
+        has_kind(EventKind::SwarmWorkerUpdated),
+        "SwarmWorkerUpdated must carry mission.correlation_id"
+    );
+    assert!(
+        trace_events
+            .iter()
+            .any(|e| e.kind == EventKind::MissionStepUpdated
+                && e.payload
+                    .get("step")
+                    .and_then(|s| s.get("status"))
+                    .and_then(|s| s.as_str())
+                    == Some("completed")),
+        "terminal MissionStepUpdated must carry mission.correlation_id"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

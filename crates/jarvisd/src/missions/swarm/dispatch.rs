@@ -2,15 +2,14 @@
 //! watcher, transient error auto-retry, queued steers, and fair concurrency queue.
 
 use super::board::{has_queued_worker_mentions, post_board_message_internal};
-use super::truncate_summary;
+use super::{swarm_correlation_context, truncate_summary};
 use crate::missions::budget::{check_preflight_budget, evaluate_worker_cap};
 use crate::missions::lifecycle::{emit_mission_step_updated, spawn_mission_run};
 use crate::state::AgentRuntime;
 use anyhow::{anyhow, Result};
 use jarvis_core::{
-    BusEvent, ContextRequest, ContextZone, CorrelationContext, EventKind, InjectionProfile,
-    MemoryCategory, MemoryVisibility, MissionStatus, MissionStepStatus, RunStatus, SwarmRecord,
-    SwarmWorkerRecord,
+    BusEvent, ContextRequest, ContextZone, EventKind, InjectionProfile, MemoryCategory,
+    MemoryVisibility, MissionStatus, MissionStepStatus, RunStatus, SwarmRecord, SwarmWorkerRecord,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -19,6 +18,26 @@ use tracing::{info, warn};
 
 const MAX_QUEUED_CONTINUATIONS: u8 = 5;
 
+fn auto_retry_backoff_duration(worker_id: &str) -> Duration {
+    #[cfg(test)]
+    {
+        let _ = worker_id;
+        Duration::from_millis(25)
+    }
+    #[cfg(not(test))]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        let hash = worker_id
+            .bytes()
+            .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+        let jitter_ms = (nanos ^ hash) % 500;
+        Duration::from_millis(2000 + jitter_ms)
+    }
+}
+
 /// Returns `true` when a worker run failure looks transient/recoverable
 /// (e.g. approval timeout, rate limit, gateway 5xx, or dropped connection).
 pub fn is_recoverable_worker_error(err: &str) -> bool {
@@ -26,7 +45,8 @@ pub fn is_recoverable_worker_error(err: &str) -> bool {
     const PATTERNS: &[&str] = &[
         "timeout",
         "timed out",
-        "approval",
+        "approval request timed out",
+        "approval timed out",
         "rate limit",
         "429",
         "502",
@@ -62,7 +82,9 @@ pub fn should_wake_coordinator(
 }
 
 /// Schedules a non-blocking, single-flight reactive wakeup of the swarm coordinator on its
-/// linked main thread. Coalesces concurrent worker completions into one clean synthesis reply.
+/// linked main thread. Coalesces concurrent worker completions into one clean synthesis reply,
+/// preserving any overlapping wakeup via `coordinator_wake_pending` so immediate wakeups are
+/// never dropped.
 pub fn schedule_coordinator_wakeup(
     rt: Arc<AgentRuntime>,
     swarm_id: String,
@@ -72,14 +94,26 @@ pub fn schedule_coordinator_wakeup(
         {
             let mut locks = rt.mission_coord.coordinator_wake_locks.lock().await;
             if !locks.insert(swarm_id.clone()) {
+                let mut pending = rt.mission_coord.coordinator_wake_pending.lock().await;
+                let entry = pending.entry(swarm_id).or_insert(false);
+                *entry |= force_immediate;
                 return;
             }
         }
 
-        run_coordinator_wakeup(&rt, &swarm_id, force_immediate).await;
+        let mut next_force = force_immediate;
+        loop {
+            run_coordinator_wakeup(&rt, &swarm_id, next_force).await;
 
-        let mut locks = rt.mission_coord.coordinator_wake_locks.lock().await;
-        locks.remove(&swarm_id);
+            let mut locks = rt.mission_coord.coordinator_wake_locks.lock().await;
+            let mut pending = rt.mission_coord.coordinator_wake_pending.lock().await;
+            if let Some(pending_force) = pending.remove(&swarm_id) {
+                next_force = pending_force;
+            } else {
+                locks.remove(&swarm_id);
+                break;
+            }
+        }
     });
 }
 
@@ -93,6 +127,17 @@ async fn run_coordinator_wakeup(
     };
     if swarm.status != "active" {
         return;
+    }
+    if let Some(ref mid) = swarm.mission_id {
+        let Some(mission) = rt.db.get_mission(mid).ok().flatten() else {
+            return;
+        };
+        if !mission.status.is_active() {
+            return;
+        }
+        if check_preflight_budget(rt, mid).await.is_err() {
+            return;
+        }
     }
     let Some(coord_tid) = swarm
         .coordinator_thread_id
@@ -160,11 +205,22 @@ async fn run_coordinator_wakeup(
             }
         }
 
-        // Re-load fresh swarm state & re-check coalescing conditions after waiting
+        // Re-load fresh swarm state & re-check mission/budget + coalescing conditions after waiting
         let Some(refreshed) = rt.db.get_swarm(swarm_id).ok().flatten() else {
             return;
         };
         swarm = refreshed;
+        if let Some(ref mid) = swarm.mission_id {
+            let Some(mission) = rt.db.get_mission(mid).ok().flatten() else {
+                return;
+            };
+            if !mission.status.is_active() {
+                return;
+            }
+            if check_preflight_budget(rt, mid).await.is_err() {
+                return;
+            }
+        }
         working_count = swarm
             .workers
             .iter()
@@ -173,10 +229,13 @@ async fn run_coordinator_wakeup(
         latest_seq = rt.db.get_swarm_latest_seq(swarm_id).unwrap_or(0);
         coord_seen = rt.db.get_swarm_coordinator_seen_seq(swarm_id).unwrap_or(0);
 
-        if swarm.status != "active"
-            || (!force_immediate && working_count > 0)
-            || latest_seq <= coord_seen
-        {
+        if !should_wake_coordinator(
+            &swarm.status,
+            working_count,
+            latest_seq,
+            coord_seen,
+            force_immediate,
+        ) {
             return;
         }
     }
@@ -291,14 +350,9 @@ async fn run_coordinator_wakeup(
         "Waking swarm coordinator on main thread"
     );
 
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
     if let Err(err) = rt
-        .trigger_internal_continuation(
-            "jarvis",
-            &coord_tid,
-            wakeup_prompt,
-            "swarm_wakeup",
-            CorrelationContext::root(),
-        )
+        .trigger_internal_continuation("jarvis", &coord_tid, wakeup_prompt, "swarm_wakeup", corr)
         .await
     {
         warn!(
@@ -488,6 +542,7 @@ fn trigger_worker_turn_with_depth<'a>(
             worker.roster_name,
         );
 
+        let worker_corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
         let run = if let Some(ref mid) = swarm.mission_id {
             let agent = rt
                 .get_agent(&worker.agent_id)
@@ -505,7 +560,7 @@ fn trigger_worker_turn_with_depth<'a>(
                 turn_prompt,
                 false,
                 format!("swarm:{}", swarm.id),
-                CorrelationContext::root(),
+                worker_corr.clone(),
                 true,
             )?
         } else {
@@ -514,22 +569,24 @@ fn trigger_worker_turn_with_depth<'a>(
                 Some(turn_prompt),
                 Some(worker.thread_id.clone()),
                 &format!("swarm:{}", swarm.id),
-                CorrelationContext::root(),
+                worker_corr.clone(),
                 false,
                 Vec::new(),
             )
             .await?
         };
 
-        if let Some(ref sid_step) = linked_mission_step_id {
-            let _ = rt.db.update_mission_step(
+        if let (Some(ref mid), Some(ref sid_step)) = (&swarm.mission_id, &linked_mission_step_id) {
+            if let Ok(Some(running_step)) = rt.db.update_mission_step(
                 sid_step,
                 Some(MissionStepStatus::Running),
                 Some(&run.id),
                 0,
                 None,
                 None,
-            );
+            ) {
+                emit_mission_step_updated(rt, mid, &running_step, &worker_corr.correlation_id);
+            }
         }
 
         if let Ok(Some(updated)) = rt.db.update_swarm_worker_state(
@@ -539,15 +596,18 @@ fn trigger_worker_turn_with_depth<'a>(
             Some(max_seen_seq),
             None,
         ) {
-            let _ = rt.bus.publish(BusEvent::new(
-                format!("swarm.{}.worker", swarm.id),
-                EventKind::SwarmWorkerUpdated,
-                Some(updated.agent_id.clone()),
-                Some(updated.thread_id.clone()),
-                Some(run.id.clone()),
-                CorrelationContext::root(),
-                json!({ "swarm_id": swarm.id, "worker": updated }),
-            ));
+            let _ = rt.bus.publish(
+                BusEvent::new(
+                    format!("swarm.{}.worker", swarm.id),
+                    EventKind::SwarmWorkerUpdated,
+                    Some(updated.agent_id.clone()),
+                    Some(updated.thread_id.clone()),
+                    Some(run.id.clone()),
+                    worker_corr.clone(),
+                    json!({ "swarm_id": swarm.id, "worker": updated }),
+                )
+                .with_mission_id(swarm.mission_id.clone()),
+            );
         }
 
         // Spawn watcher task to observe run completion, update worker status, and sync board summary
@@ -570,20 +630,25 @@ fn trigger_worker_turn_with_depth<'a>(
                 if let Ok(Some(r)) = rt_watch.db.get_run(&run_id) {
                     if matches!(
                         r.status,
-                        RunStatus::Completed | RunStatus::Failed | RunStatus::Canceled
+                        RunStatus::Completed
+                            | RunStatus::Failed
+                            | RunStatus::Canceled
+                            | RunStatus::Interrupted
                     ) {
                         break r;
                     }
                     if matches!(r.status, RunStatus::WaitingApproval | RunStatus::WaitingInput) {
                         if !is_blocked {
-                            let is_stopped = rt_watch
+                            let is_active_for_run = rt_watch
                                 .db
                                 .get_swarm_worker(&worker_id)
                                 .ok()
                                 .flatten()
-                                .map(|w| w.status == "stopped")
-                                .unwrap_or(false);
-                            if !is_stopped {
+                                .is_some_and(|w| {
+                                    w.status != "stopped"
+                                        && w.active_run_id.as_deref() == Some(run_id.as_str())
+                                });
+                            if is_active_for_run {
                                 is_blocked = true;
                                 let is_approval = matches!(r.status, RunStatus::WaitingApproval);
                                 let blocked_summary = if is_approval {
@@ -598,15 +663,18 @@ fn trigger_worker_turn_with_depth<'a>(
                                     None,
                                     Some(Some(blocked_summary)),
                                 ) {
-                                    let _ = rt_watch.bus.publish(BusEvent::new(
-                                        format!("swarm.{swarm_id}.worker"),
-                                        EventKind::SwarmWorkerUpdated,
-                                        Some(updated.agent_id.clone()),
-                                        Some(updated.thread_id.clone()),
-                                        Some(run_id.clone()),
-                                        CorrelationContext::root(),
-                                        json!({ "swarm_id": swarm_id, "worker": updated }),
-                                    ));
+                                    let _ = rt_watch.bus.publish(
+                                        BusEvent::new(
+                                            format!("swarm.{swarm_id}.worker"),
+                                            EventKind::SwarmWorkerUpdated,
+                                            Some(updated.agent_id.clone()),
+                                            Some(updated.thread_id.clone()),
+                                            Some(run_id.clone()),
+                                            worker_corr.clone(),
+                                            json!({ "swarm_id": swarm_id, "worker": updated }),
+                                        )
+                                        .with_mission_id(mission_id_opt.clone()),
+                                    );
                                 }
                                 let notice = if is_approval {
                                     format!("[approval] @{roster_name} is paused waiting for approval")
@@ -627,14 +695,16 @@ fn trigger_worker_turn_with_depth<'a>(
                         }
                     } else if matches!(r.status, RunStatus::Running) && is_blocked {
                         is_blocked = false;
-                        let is_stopped = rt_watch
+                        let is_active_for_run = rt_watch
                             .db
                             .get_swarm_worker(&worker_id)
                             .ok()
                             .flatten()
-                            .map(|w| w.status == "stopped")
-                            .unwrap_or(false);
-                        if !is_stopped {
+                            .is_some_and(|w| {
+                                w.status != "stopped"
+                                    && w.active_run_id.as_deref() == Some(run_id.as_str())
+                            });
+                        if is_active_for_run {
                             if let Ok(Some(updated)) = rt_watch.db.update_swarm_worker_state(
                                 &worker_id,
                                 Some("working"),
@@ -642,15 +712,18 @@ fn trigger_worker_turn_with_depth<'a>(
                                 None,
                                 None,
                             ) {
-                                let _ = rt_watch.bus.publish(BusEvent::new(
-                                    format!("swarm.{swarm_id}.worker"),
-                                    EventKind::SwarmWorkerUpdated,
-                                    Some(updated.agent_id.clone()),
-                                    Some(updated.thread_id.clone()),
-                                    Some(run_id.clone()),
-                                    CorrelationContext::root(),
-                                    json!({ "swarm_id": swarm_id, "worker": updated }),
-                                ));
+                                let _ = rt_watch.bus.publish(
+                                    BusEvent::new(
+                                        format!("swarm.{swarm_id}.worker"),
+                                        EventKind::SwarmWorkerUpdated,
+                                        Some(updated.agent_id.clone()),
+                                        Some(updated.thread_id.clone()),
+                                        Some(run_id.clone()),
+                                        worker_corr.clone(),
+                                        json!({ "swarm_id": swarm_id, "worker": updated }),
+                                    )
+                                    .with_mission_id(mission_id_opt.clone()),
+                                );
                             }
                         }
                     }
@@ -691,6 +764,15 @@ fn trigger_worker_turn_with_depth<'a>(
                 return;
             };
 
+            // Guard against stale watchers: if a newer turn (`retry_worker`) or explicit stop
+            // already replaced/cleared `active_run_id`, never clobber the worker's current state.
+            if current_worker.active_run_id.as_deref() != Some(run_id.as_str()) {
+                if current_worker.status == "stopped" {
+                    dispatch_next_waiting_worker(&rt_watch, &swarm_id).await;
+                }
+                return;
+            }
+
             // Respect explicit stop_worker / stop_swarm calls while the turn was running
             if current_worker.status == "stopped" {
                 let _ = rt_watch.db.update_swarm_worker_state(
@@ -700,6 +782,7 @@ fn trigger_worker_turn_with_depth<'a>(
                     None,
                     None,
                 );
+                dispatch_next_waiting_worker(&rt_watch, &swarm_id).await;
                 return;
             }
 
@@ -735,6 +818,27 @@ fn trigger_worker_turn_with_depth<'a>(
                                 }
                             };
                             if allow_auto_retry {
+                                // Reset worker to `"waiting"` with no active run before backoff sleep.
+                                if let Ok(Some(reset_worker)) = rt_watch.db.update_swarm_worker_state(
+                                    &worker_id,
+                                    Some("waiting"),
+                                    Some(None),
+                                    None,
+                                    None,
+                                ) {
+                                    let _ = rt_watch.bus.publish(
+                                        BusEvent::new(
+                                            format!("swarm.{swarm_id}.worker"),
+                                            EventKind::SwarmWorkerUpdated,
+                                            Some(reset_worker.agent_id.clone()),
+                                            Some(reset_worker.thread_id.clone()),
+                                            None,
+                                            worker_corr.clone(),
+                                            json!({ "swarm_id": swarm_id, "worker": reset_worker }),
+                                        )
+                                        .with_mission_id(mission_id_opt.clone()),
+                                    );
+                                }
                                 let short_err = truncate_summary(&err_msg, 160);
                                 let recovery_note = format!(
                                     "[recovery] @{roster_name} failed ({short_err}) — automatically restarting worker (attempt 2/2)..."
@@ -749,18 +853,33 @@ fn trigger_worker_turn_with_depth<'a>(
                                     false,
                                 )
                                 .await;
-                                let latest_seq = rt_watch
-                                    .db
-                                    .get_swarm_latest_seq(&swarm_id)
-                                    .unwrap_or(seq_before_turn);
-                                if let Some(refreshed_worker) =
-                                    rt_watch.db.get_swarm_worker(&worker_id).ok().flatten()
+                                tokio::time::sleep(auto_retry_backoff_duration(&worker_id)).await;
+
+                                let still_active_mission = mission_id_opt
+                                    .as_deref()
+                                    .and_then(|mid| rt_watch.db.get_mission(mid).ok().flatten())
+                                    .map(|m| m.status.is_active())
+                                    .unwrap_or(true);
+                                let latest_swarm_after_backoff =
+                                    rt_watch.db.get_swarm(&swarm_id).ok().flatten();
+                                let refreshed_worker =
+                                    rt_watch.db.get_swarm_worker(&worker_id).ok().flatten();
+                                if let (Some(sw), Some(rw)) =
+                                    (latest_swarm_after_backoff, refreshed_worker)
                                 {
-                                    if refreshed_worker.status != "stopped" {
+                                    if rw.status != "waiting" {
+                                        // Worker was stopped or manually retried during backoff.
+                                        return;
+                                    }
+                                    if sw.status == "active" && still_active_mission {
+                                        let latest_seq = rt_watch
+                                            .db
+                                            .get_swarm_latest_seq(&swarm_id)
+                                            .unwrap_or(seq_before_turn);
                                         match trigger_worker_turn(
                                             &rt_watch,
-                                            &latest_swarm,
-                                            &refreshed_worker,
+                                            &sw,
+                                            &rw,
                                             latest_seq,
                                         )
                                         .await
@@ -783,16 +902,11 @@ fn trigger_worker_turn_with_depth<'a>(
                 }
             }
 
+            // Only inspect assistant replies written during THIS run so an empty Turn 2 never
+            // inherits a stale `"[done]"` from Turn 1.
             let latest_assistant_reply = rt_watch
-                .db
-                .list_messages(&thread_id, 200)
-                .ok()
-                .and_then(|msgs| {
-                    msgs.into_iter()
-                        .rev()
-                        .find(|m| m.role == "assistant")
-                        .map(|m| m.content)
-                })
+                .latest_assistant_message_since(&thread_id, Some(final_run.started_at))
+                .map(|m| m.content)
                 .unwrap_or_default();
 
             let worker_posts = rt_watch
@@ -832,6 +946,14 @@ fn trigger_worker_turn_with_depth<'a>(
                     ("error", truncate_summary(&err_msg, 360), "update")
                 }
                 RunStatus::Canceled => ("stopped", "Stopped by user.".to_string(), "update"),
+                RunStatus::Interrupted => (
+                    "error",
+                    final_run
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Worker turn interrupted.".to_string()),
+                    "update",
+                ),
                 _ => ("waiting", "Completed turn.".to_string(), "update"),
             };
 
@@ -849,7 +971,7 @@ fn trigger_worker_turn_with_depth<'a>(
                         Some(updated.agent_id.clone()),
                         Some(updated.thread_id.clone()),
                         Some(run_id.clone()),
-                        CorrelationContext::root(),
+                        worker_corr.clone(),
                         json!({ "swarm_id": swarm_id, "worker": updated }),
                     )
                     .with_mission_id(mission_id_opt.clone()),
@@ -857,41 +979,45 @@ fn trigger_worker_turn_with_depth<'a>(
             }
 
             // Sync linked MissionStep status & drain any queued worker waiting on per-mission max_workers cap
-            if let (Some(ref mid), Some(ref sid_step)) = (&mission_id_opt, &step_id_opt) {
-                let mission_is_budget_paused = rt_watch
-                    .db
-                    .get_mission(mid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.status == MissionStatus::PausedBudget);
-                let next_step_status = if mission_is_budget_paused {
-                    MissionStepStatus::PausedBudget
-                } else {
-                    match next_status {
-                        "done" => MissionStepStatus::Completed,
-                        "error" => MissionStepStatus::Failed,
-                        "stopped" => MissionStepStatus::Canceled,
-                        _ => MissionStepStatus::Pending,
-                    }
-                };
-                if let Ok(Some(updated_step)) = rt_watch.db.update_mission_step(
-                    sid_step,
-                    Some(next_step_status),
-                    None,
-                    0,
-                    Some(&summary_text),
-                    if next_status == "error" {
-                        Some(&summary_text)
+            if let Some(ref mid) = mission_id_opt {
+                if let Some(ref sid_step) = step_id_opt {
+                    let mission_is_budget_paused = rt_watch
+                        .db
+                        .get_mission(mid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.status == MissionStatus::PausedBudget);
+                    let next_step_status = if mission_is_budget_paused {
+                        MissionStepStatus::PausedBudget
+                    } else if final_run.status == RunStatus::Interrupted {
+                        MissionStepStatus::Interrupted
                     } else {
-                        None
-                    },
-                ) {
-                    emit_mission_step_updated(
-                        &rt_watch,
-                        mid,
-                        &updated_step,
-                        &CorrelationContext::root().correlation_id,
-                    );
+                        match next_status {
+                            "done" => MissionStepStatus::Completed,
+                            "error" => MissionStepStatus::Failed,
+                            "stopped" => MissionStepStatus::Canceled,
+                            _ => MissionStepStatus::Pending,
+                        }
+                    };
+                    if let Ok(Some(updated_step)) = rt_watch.db.update_mission_step(
+                        sid_step,
+                        Some(next_step_status),
+                        None,
+                        0,
+                        Some(&summary_text),
+                        if next_status == "error" {
+                            Some(&summary_text)
+                        } else {
+                            None
+                        },
+                    ) {
+                        emit_mission_step_updated(
+                            &rt_watch,
+                            mid,
+                            &updated_step,
+                            &worker_corr.correlation_id,
+                        );
+                    }
                 }
                 let _ = rt_watch.db.recompute_mission_usage(mid);
                 dispatch_next_waiting_worker(&rt_watch, &swarm_id).await;
@@ -995,9 +1121,9 @@ fn trigger_worker_turn_with_depth<'a>(
     })
 }
 
-/// Fairly dispatches the next `waiting` swarm worker with unread mentions whenever a peer
-/// finishes a turn and frees a per-mission `max_workers` slot (`01-mission-schema.md` §4.2).
-async fn dispatch_next_waiting_worker(rt: &Arc<AgentRuntime>, swarm_id: &str) {
+/// Fairly dispatches queued `waiting` swarm workers with unread mentions whenever a peer
+/// finishes/stops/recovers or `max_workers` is raised (`01-mission-schema.md` §4.2).
+pub(crate) async fn dispatch_next_waiting_worker(rt: &Arc<AgentRuntime>, swarm_id: &str) {
     let Some(swarm) = rt.db.get_swarm(swarm_id).ok().flatten() else {
         return;
     };
@@ -1016,7 +1142,7 @@ async fn dispatch_next_waiting_worker(rt: &Arc<AgentRuntime>, swarm_id: &str) {
 
     let guardrails = rt.guardrails_config();
     let workers = rt.db.list_swarm_workers(swarm_id).unwrap_or_default();
-    let active_working = workers.iter().filter(|w| w.status == "working").count() as u32;
+    let mut active_working = workers.iter().filter(|w| w.status == "working").count() as u32;
     let (_cap, at_cap) = evaluate_worker_cap(&mission.budget, &guardrails, active_working);
     if at_cap {
         return;
@@ -1027,13 +1153,20 @@ async fn dispatch_next_waiting_worker(rt: &Arc<AgentRuntime>, swarm_id: &str) {
         if worker.status != "waiting" || worker.last_seen_seq >= latest_seq {
             continue;
         }
+        let (_, now_at_cap) = evaluate_worker_cap(&mission.budget, &guardrails, active_working);
+        if now_at_cap {
+            break;
+        }
         let unread = rt
             .db
             .list_swarm_messages(swarm_id, Some(worker.last_seen_seq), 50)
             .unwrap_or_default();
-        if has_queued_worker_mentions(&unread, &worker.roster_name) {
-            let _ = trigger_worker_turn(rt, &swarm, &worker, latest_seq).await;
-            break;
+        if has_queued_worker_mentions(&unread, &worker.roster_name)
+            && trigger_worker_turn(rt, &swarm, &worker, latest_seq)
+                .await
+                .is_ok()
+        {
+            active_working += 1;
         }
     }
 }

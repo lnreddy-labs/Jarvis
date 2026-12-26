@@ -33,6 +33,63 @@ use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
+fn correlation_from_metadata(metadata: &serde_json::Value) -> Option<CorrelationContext> {
+    let correlation_id = metadata
+        .get("correlation_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let hop_count = metadata
+        .get("hop_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u8::MAX as u64) as u8)
+        .unwrap_or(0);
+    let causation_event_id = metadata
+        .get("causation_event_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(CorrelationContext {
+        correlation_id,
+        hop_count,
+        causation_event_id,
+    })
+}
+
+fn is_sqlite_unique_violation(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(rusqlite::Error::SqliteFailure(code, _)) = cause.downcast_ref::<rusqlite::Error>()
+        {
+            if code.code == rusqlite::ErrorCode::ConstraintViolation
+                && matches!(code.extended_code, 2067 | 1555)
+            {
+                return true;
+            }
+        }
+    }
+    err.to_string().contains("UNIQUE constraint failed")
+}
+
+fn prune_mission_coordination_state(
+    rt: &AgentRuntime,
+    mission_id: &str,
+    swarm_id: Option<&str>,
+) {
+    rt.mission_coord.prune_mission(mission_id);
+    if let Some(sid) = swarm_id {
+        let worker_ids: Vec<String> = rt
+            .db
+            .list_swarm_workers(sid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        rt.mission_coord.prune_swarm(sid, &worker_ids);
+    }
+}
+
 /// Spawns an execution run bound directly to `mission_id` and optional `mission_step_id`,
 /// registering `ActiveRunCancel.mission_id` so Stage 2 `MissionBudgetWatchdog` and
 /// `cancel_mission` can abort the live Copilot SDK session cleanly.
@@ -223,6 +280,7 @@ pub async fn create_mission(
         .or_else(|| Some(rt.current_default_working_directory()));
 
     // Reuse or create coordinator thread
+    let mut created_coordinator_thread_id: Option<String> = None;
     let coordinator_thread_id = match req
         .coordinator_thread_id
         .as_deref()
@@ -264,6 +322,7 @@ pub async fn create_mission(
                 working_directory.as_deref(),
                 &default_mcps,
             )?;
+            created_coordinator_thread_id = Some(created.id.clone());
             Some(created.id)
         }
     };
@@ -271,15 +330,33 @@ pub async fn create_mission(
     // For swarm mode, create the backing `swarms` row before `create_mission` so `create_mission`
     // atomically links BOTH `missions.swarm_id` and `swarms.mission_id`!
     let created_swarm_init = if req.mode == MissionMode::Swarm {
-        let swarm = rt.db.create_swarm(
+        let swarm = match rt.db.create_swarm(
             &title,
             &goal,
             coordinator_thread_id.as_deref(),
             working_directory.as_deref(),
-        )?;
-        let init_msg = rt
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref tid) = created_coordinator_thread_id {
+                    let _ = rt.db.delete_thread(tid);
+                }
+                return Err(err);
+            }
+        };
+        let init_msg = match rt
             .db
-            .post_swarm_message(&swarm.id, "user", &[], &goal, "brief")?;
+            .post_swarm_message(&swarm.id, "user", &[], &goal, "brief")
+        {
+            Ok(msg) => msg,
+            Err(err) => {
+                let _ = rt.db.delete_swarm(&swarm.id);
+                if let Some(ref tid) = created_coordinator_thread_id {
+                    let _ = rt.db.delete_thread(tid);
+                }
+                return Err(err);
+            }
+        };
         let _ = rt.db.set_swarm_coordinator_seen_seq(&swarm.id, init_msg.seq);
         Some((swarm, init_msg))
     } else {
@@ -287,30 +364,61 @@ pub async fn create_mission(
     };
     let swarm_id = created_swarm_init.as_ref().map(|(s, _)| s.id.clone());
 
-    let correlation = CorrelationContext::root();
+    let correlation = correlation_from_metadata(&req.metadata)
+        .unwrap_or_else(CorrelationContext::root);
     let effective_key = idempotency_new.as_ref().map(|(k, _)| k.clone());
 
     // Start in `Queued` first; if `auto_start` is true we transition cleanly `Queued -> Running`
     // after Stage 1 pre-flight passes (strictly respecting the state machine).
-    let mut mission = rt.db.create_mission(NewMissionParams {
+    let mut mission = match rt.db.create_mission(NewMissionParams {
         title,
         goal: goal.clone(),
         mode: req.mode,
         status: MissionStatus::Queued,
         source: req.source.unwrap_or(MissionSource::Chat),
-        source_ref: req.source_ref,
-        idempotency_key: effective_key,
+        source_ref: req.source_ref.clone(),
+        idempotency_key: effective_key.clone(),
         owner_agent_id: owner_agent_id.clone(),
         coordinator_thread_id: coordinator_thread_id.clone(),
         swarm_id,
         working_directory,
-        model: req.model,
+        model: req.model.clone(),
         autonomy_tier,
-        priority: req.priority.unwrap_or_else(|| "normal".to_string()),
+        priority: req.priority.clone().unwrap_or_else(|| "normal".to_string()),
         budget: resolved_budget,
         correlation_id: correlation.correlation_id.clone(),
-        metadata: req.metadata,
-    })?;
+        metadata: req.metadata.clone(),
+    }) {
+        Ok(m) => m,
+        Err(err) => {
+            // Clean up any backing swarm or coordinator thread created by this call before
+            // recovering from a concurrent idempotency race or surfacing the error.
+            if let Some((ref swarm, _)) = created_swarm_init {
+                let _ = rt.db.delete_swarm(&swarm.id);
+            }
+            if let Some(ref tid) = created_coordinator_thread_id {
+                let _ = rt.db.delete_thread(tid);
+            }
+            if effective_key.is_some() && is_sqlite_unique_violation(&err) {
+                match check_mission_idempotency(&rt.db, &rt.mission_coord, &req, idempotency_header)? {
+                    Some(MissionIdempotencyOutcome::Replay { mission }) => {
+                        return Ok(CreateMissionResponse {
+                            mission,
+                            deduplicated: true,
+                        });
+                    }
+                    Some(MissionIdempotencyOutcome::Conflict {
+                        key,
+                        existing_mission_id,
+                    }) => {
+                        return Err(format_conflict_error(&key, &existing_mission_id));
+                    }
+                    _ => {}
+                }
+            }
+            return Err(err);
+        }
+    };
 
     if let Some((mut swarm, init_msg)) = created_swarm_init {
         swarm.mission_id = Some(mission.id.clone());
@@ -646,6 +754,7 @@ async fn start_or_dispatch_mission(
                         json!({}),
                     );
                     emit_mission_updated(rt, &failed, Some(p), &msg);
+                    prune_mission_coordination_state(rt, &running.id, failed.swarm_id.as_deref());
                     return Ok(failed);
                 }
                 return Err(err);
@@ -725,11 +834,11 @@ async fn launch_single_mission_turn(
         )
     };
 
-    let correlation = CorrelationContext {
+    let correlation = correlation_from_metadata(&mission.metadata).unwrap_or(CorrelationContext {
         correlation_id: mission.correlation_id.clone(),
         hop_count: 0,
         causation_event_id: None,
-    };
+    });
 
     let run = spawn_mission_run(
         rt,
@@ -956,6 +1065,11 @@ async fn launch_single_mission_turn(
                             json!({}),
                         );
                         emit_mission_updated(&rt_watch, &completed, Some(prev), &summary);
+                        prune_mission_coordination_state(
+                            &rt_watch,
+                            &mission_id,
+                            completed.swarm_id.as_deref(),
+                        );
                     }
                 }
             }
@@ -996,6 +1110,11 @@ async fn launch_single_mission_turn(
                             json!({}),
                         );
                         emit_mission_updated(&rt_watch, &failed, Some(prev), &err_msg);
+                        prune_mission_coordination_state(
+                            &rt_watch,
+                            &mission_id,
+                            failed.swarm_id.as_deref(),
+                        );
                     }
                 }
             }
@@ -1041,6 +1160,11 @@ async fn launch_single_mission_turn(
                             json!({}),
                         );
                         emit_mission_updated(&rt_watch, &canceled, Some(prev), &note);
+                        prune_mission_coordination_state(
+                            &rt_watch,
+                            &mission_id,
+                            canceled.swarm_id.as_deref(),
+                        );
                     }
                 }
             }
@@ -1565,6 +1689,7 @@ pub async fn cancel_mission(
         json!({ "canceled_runs": canceled_runs.len() }),
     );
     emit_mission_updated(rt, &updated, Some(prev), &note);
+    prune_mission_coordination_state(rt, mission_id, updated.swarm_id.as_deref());
     info!(mission_id = %mission_id, canceled_runs = canceled_runs.len(), "Mission canceled");
     Ok(updated)
 }
@@ -1647,6 +1772,7 @@ pub async fn fail_mission(
         json!({}),
     );
     emit_mission_updated(rt, &updated, Some(prev), &reason);
+    prune_mission_coordination_state(rt, mission_id, updated.swarm_id.as_deref());
     Ok(updated)
 }
 
@@ -1735,6 +1861,7 @@ pub async fn complete_mission(
         json!({ "accept_partial": req.accept_partial }),
     );
     emit_mission_updated(rt, &updated, Some(prev), summary);
+    prune_mission_coordination_state(rt, mission_id, updated.swarm_id.as_deref());
     Ok(updated)
 }
 
@@ -1761,6 +1888,7 @@ pub async fn delete_mission(rt: &Arc<AgentRuntime>, mission_id: &str, force: boo
     }
     let deleted = rt.db.delete_mission(mission_id)?;
     if deleted {
+        prune_mission_coordination_state(rt, mission_id, existing.swarm_id.as_deref());
         if let Some(ref sid) = existing.swarm_id {
             if let Err(err) = Box::pin(mission_swarm::delete_swarm(rt, sid)).await {
                 warn!(
@@ -2198,9 +2326,7 @@ fn spawn_parent_brief_observer(rt: Arc<AgentRuntime>, mission_id: String) {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
-        if let Ok(mut observers) = rt.mission_coord.active_brief_observers.lock() {
-            observers.remove(&mission_id);
-        }
+        rt.mission_coord.prune_mission(&mission_id);
     });
 }
 

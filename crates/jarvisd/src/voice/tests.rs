@@ -1894,3 +1894,598 @@ async fn voc01_realtime_transcript_persists_message_and_publishes_message_posted
     crate::redact::set_runtime_secrets(Vec::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn realtime_session_auto_falls_back_from_failing_openai_to_gemini_and_records_usage() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use axum::routing::post;
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+
+    let openai_hits = Arc::new(AtomicUsize::new(0));
+    let stub = Router::new().route(
+        "/v1/realtime/sessions",
+        post({
+            let hits = Arc::clone(&openai_hits);
+            move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::BAD_REQUEST, "openai realtime unavailable")
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stub).await;
+    });
+
+    {
+        let mut vc = rt.live_voice.write().unwrap();
+        vc.openai_base_url = format!("http://{addr}/v1");
+        vc.stt_provider = "openai".to_string();
+    }
+
+    let openai_env = rt.voice_config().openai_api_key_env;
+    let gemini_env = rt.voice_config().gemini_api_key_env;
+    rt.secrets
+        .set_secret(&openai_env, "sk-voice-openai-fail-1234", "voice", "test")
+        .unwrap();
+    rt.secrets
+        .set_secret(&gemini_env, "AIzaVoiceGeminiFallback1234", "voice", "test")
+        .unwrap();
+
+    let before_usage = rt.db.get_global_usage("all", &HashMap::new()).unwrap();
+    let app = router().with_state(Arc::clone(&rt));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/session")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "provider": "auto" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(openai_hits.load(Ordering::SeqCst), 1);
+
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let session: RealtimeSessionResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(session.provider, "gemini");
+    assert_eq!(session.transport, "websocket");
+    assert_eq!(session.ws_url.as_deref(), Some(GEMINI_LIVE_WS_PROXY_PATH));
+
+    let after_usage = rt.db.get_global_usage("all", &HashMap::new()).unwrap();
+    assert_eq!(after_usage.summary.calls, before_usage.summary.calls + 1);
+
+    server.abort();
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn realtime_decide_approval_enforces_once_scope_and_blocks_high_critical_risk_over_voice() {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use jarvis_core::{ActionCategory, ApprovalStatus, RiskLevel};
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+    let thread = rt.db.create_thread("jarvis", "Voice approval test").unwrap();
+    let run = rt
+        .db
+        .create_run("jarvis", &thread.id, &Uuid::new_v4().to_string(), "chat")
+        .unwrap();
+
+    let low_id = Uuid::new_v4().to_string();
+    rt.db
+        .create_approval_full(
+            &low_id,
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "read_file",
+            json!({ "path": "README.md" }),
+            "Read README",
+            Some(RiskLevel::Low),
+            Some(ActionCategory::Read),
+        )
+        .unwrap();
+
+    let high_id = Uuid::new_v4().to_string();
+    rt.db
+        .create_approval_full(
+            &high_id,
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "powershell",
+            json!({ "command": "rm -rf build" }),
+            "Delete build folder",
+            Some(RiskLevel::High),
+            Some(ActionCategory::ShellExec),
+        )
+        .unwrap();
+
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. scope: "session" must be rejected with 403 Forbidden
+    let session_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "decide_approval",
+                        "arguments": {
+                            "approval_id": low_id,
+                            "approved": true,
+                            "scope": "session"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        rt.db.get_approval(&low_id).unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    // 2. High risk approval with approved: true must be rejected with 403 Forbidden
+    let high_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "decide_approval",
+                        "arguments": {
+                            "approval_id": high_id,
+                            "approved": true,
+                            "scope": "once"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(high_resp.status(), StatusCode::FORBIDDEN);
+    let high_body = high_resp.into_body().collect().await.unwrap().to_bytes();
+    let high_parsed: RealtimeVoiceToolCallResponse = serde_json::from_slice(&high_body).unwrap();
+    assert!(!high_parsed.ok);
+    assert!(high_parsed
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("UI or Telegram"));
+    assert_eq!(
+        rt.db.get_approval(&high_id).unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    // 3. Rejecting a High risk approval over voice (approved: false) is allowed (fail-closed)
+    let high_reject = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "decide_approval",
+                        "arguments": {
+                            "approval_id": high_id,
+                            "approved": false,
+                            "scope": "once"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(high_reject.status(), StatusCode::OK);
+    assert_eq!(
+        rt.db.get_approval(&high_id).unwrap().unwrap().status,
+        ApprovalStatus::Rejected
+    );
+
+    // 4. Approving a Low risk approval with scope: "once" succeeds
+    let low_ok = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "decide_approval",
+                        "arguments": {
+                            "approval_id": low_id,
+                            "approved": true,
+                            "scope": "once"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(low_ok.status(), StatusCode::OK);
+    assert_eq!(
+        rt.db.get_approval(&low_id).unwrap().unwrap().status,
+        ApprovalStatus::Approved
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn realtime_cancel_mission_obeys_policy_deny_and_create_mission_auto_start_false_speaks_created() {
+    use crate::bus::EventBus;
+    use crate::db::missions::NewMissionParams;
+    use crate::harness::copilot::CopilotSdkHarness;
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use jarvis_core::{EventKind, JarvisConfig};
+    use std::sync::RwLock as StdRwLock;
+    use tower::ServiceExt;
+
+    let dir = std::env::temp_dir().join(format!("jarvis-voice-pol-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+    cfg.providers.copilot.mock_mode = true;
+
+    let db = Arc::new(crate::db::Database::open(Path::new(&cfg.daemon.db_path)).unwrap());
+    let secrets = Arc::new(SecretStore::new_in_memory(Arc::clone(&db), true));
+    let bus = Arc::new(EventBus::with_redaction(Arc::clone(&db), 3, true));
+    let mcp_store = Arc::new(
+        McpStore::load_or_migrate(PathBuf::from(&cfg.daemon.mcp_config_path), &[])
+            .unwrap()
+            .with_secrets(Arc::clone(&secrets)),
+    );
+    let kb = Arc::new(KnowledgeBase::open(PathBuf::from(&cfg.daemon.knowledge_dir)).unwrap());
+    let live_copilot = Arc::new(StdRwLock::new(cfg.providers.copilot.clone()));
+    let harness: Arc<dyn crate::harness::AgentHarness> = Arc::new(CopilotSdkHarness::new(
+        Arc::clone(&live_copilot),
+        Arc::clone(&secrets),
+    ));
+
+    let perms = AgentPermissions {
+        denied_tools: vec!["jarvis_mission_cancel".to_string()],
+        ..Default::default()
+    };
+
+    let jarvis_agent = AgentDefinition {
+        meta: AgentFrontmatter {
+            id: "jarvis".to_string(),
+            name: "Jarvis".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Primary assistant".to_string(),
+            enabled: true,
+            provider: None,
+            model: None,
+            working_directory: None,
+            permission_mode: None,
+            agent_mode: None,
+            fresh_thread_per_run: None,
+            max_steps: 8,
+            triggers: vec![TriggerSpec::Manual],
+            mcp_servers: Vec::new(),
+            tools: Vec::new(),
+            permissions: perms,
+            archived: false,
+            archived_at: None,
+            archetype: None,
+            autonomy_tier: Some(AutonomyTier::Recommend),
+            default_budget: None,
+            memory_scope: None,
+            tags: Vec::new(),
+            draft: false,
+            last_dry_run_at: None,
+            last_dry_run_passed: None,
+            personality: None,
+            voice: None,
+        },
+        instructions: "You are Jarvis.".to_string(),
+        source_path: dir.join("AGENT.md"),
+    };
+
+    let rt = Arc::new(AgentRuntime::new_with_copilot_cfg(
+        cfg,
+        db,
+        bus,
+        harness,
+        live_copilot,
+        mcp_store,
+        secrets,
+        kb,
+        vec![jarvis_agent],
+    ));
+
+    let mut bus_rx = rt.bus.subscribe_durable();
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. create_mission(auto_start: false) speaks "Created mission ..." (NOT "Started mission ...")
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "create_mission",
+                        "arguments": {
+                            "title": "Audit Voice Pipeline",
+                            "goal": "Verify voice audit trail",
+                            "auto_start": false
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_bytes = create_resp.into_body().collect().await.unwrap().to_bytes();
+    let create_json: RealtimeVoiceToolCallResponse = serde_json::from_slice(&create_bytes).unwrap();
+    let spoken = create_json.spoken_summary.as_deref().unwrap_or("");
+    assert!(
+        spoken.starts_with("Created mission Audit Voice Pipeline"),
+        "expected 'Created mission ...' for auto_start=false, got: {spoken}"
+    );
+    assert!(!spoken.starts_with("Started mission"));
+
+    // Verify durable audit BusEvent was published with correlation ID for create_mission
+    let mut saw_create_audit = false;
+    while let Ok(evt) = bus_rx.try_recv() {
+        if evt.topic == "voice.realtime.tool.create_mission" {
+            assert_eq!(evt.kind, EventKind::ToolCallCompleted);
+            assert!(!evt.correlation.correlation_id.trim().is_empty());
+            assert_eq!(evt.payload.get("ok").and_then(|v| v.as_bool()), Some(true));
+            saw_create_audit = true;
+        }
+    }
+    assert!(saw_create_audit, "expected durable audit BusEvent for create_mission");
+
+    // 2. Seed a running mission and attempt cancel_mission -> denied by policy (403)
+    let mission = rt
+        .db
+        .create_mission(NewMissionParams {
+            title: "Protected Mission".to_string(),
+            goal: "Stay running".to_string(),
+            mode: MissionMode::Single,
+            status: MissionStatus::Running,
+            source: MissionSource::Manual,
+            source_ref: None,
+            idempotency_key: None,
+            owner_agent_id: "jarvis".to_string(),
+            coordinator_thread_id: None,
+            swarm_id: None,
+            working_directory: None,
+            model: None,
+            autonomy_tier: AutonomyTier::Recommend,
+            priority: "normal".to_string(),
+            budget: MissionBudget::standard(),
+            correlation_id: Uuid::new_v4().to_string(),
+            metadata: json!({}),
+        })
+        .unwrap();
+
+    let cancel_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/realtime/tool-call")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tool": "cancel_mission",
+                        "arguments": { "mission_id": mission.id }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        rt.db.get_mission(&mission.id).unwrap().unwrap().status,
+        MissionStatus::Running
+    );
+
+    let mut saw_deny_audit = false;
+    while let Ok(evt) = bus_rx.try_recv() {
+        if evt.topic == "voice.realtime.tool.cancel_mission" {
+            assert_eq!(evt.kind, EventKind::PolicyDecisionRecorded);
+            assert!(!evt.correlation.correlation_id.trim().is_empty());
+            assert_eq!(
+                evt.payload.get("policy_blocked").and_then(|v| v.as_bool()),
+                Some(true)
+            );
+            saw_deny_audit = true;
+        }
+    }
+    assert!(saw_deny_audit, "expected durable PolicyDecisionRecorded audit event for denied cancel_mission");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mocked_stt_and_tts_calls_increment_global_usage_and_retry_transients() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Method, Request};
+    use axum::routing::post;
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    let (dir, rt) = make_voice_test_runtime();
+
+    let stt_hits = Arc::new(AtomicUsize::new(0));
+    let tts_hits = Arc::new(AtomicUsize::new(0));
+    let stub = Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post({
+                let hits = Arc::clone(&stt_hits);
+                move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let mut h = HeaderMap::new();
+                            h.insert(header::RETRY_AFTER, "0".parse().unwrap());
+                            return (StatusCode::SERVICE_UNAVAILABLE, h, "retry me".to_string());
+                        }
+                        (
+                            StatusCode::OK,
+                            HeaderMap::new(),
+                            json!({ "text": "Hello from mocked STT" }).to_string(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/audio/speech",
+            post({
+                let hits = Arc::clone(&tts_hits);
+                move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let mut h = HeaderMap::new();
+                            h.insert(header::RETRY_AFTER, "0".parse().unwrap());
+                            return (StatusCode::TOO_MANY_REQUESTS, h, Body::from("slow down"));
+                        }
+                        (StatusCode::OK, HeaderMap::new(), Body::from(vec![0xFF, 0xFB, 0x90, 0x00]))
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stub).await;
+    });
+
+    {
+        let mut vc = rt.live_voice.write().unwrap();
+        vc.openai_base_url = format!("http://{addr}/v1");
+        vc.stt_provider = "openai".to_string();
+    }
+    let openai_env = rt.voice_config().openai_api_key_env;
+    rt.secrets
+        .set_secret(&openai_env, "sk-voice-usage-test-1234", "voice", "test")
+        .unwrap();
+
+    let u0 = rt.db.get_global_usage("all", &HashMap::new()).unwrap();
+    assert_eq!(u0.summary.calls, 0);
+
+    let app = router().with_state(Arc::clone(&rt));
+
+    // 1. Mocked STT call (retries once on 503 then succeeds -> increments usage)
+    let audio_b64 = BASE64_STANDARD.encode(b"fake-audio-payload-for-stt-test");
+    let stt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/transcribe")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "audio_base64": audio_b64,
+                        "mime_type": "audio/webm",
+                        "provider": "openai"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stt_resp.status(), StatusCode::OK);
+    let stt_bytes = stt_resp.into_body().collect().await.unwrap().to_bytes();
+    let stt_json: Value = serde_json::from_slice(&stt_bytes).unwrap();
+    assert_eq!(stt_json["text"], "Hello from mocked STT");
+    assert_eq!(stt_hits.load(Ordering::SeqCst), 2);
+
+    let u1 = rt.db.get_global_usage("all", &HashMap::new()).unwrap();
+    assert_eq!(u1.summary.calls, 1);
+
+    // 2. Mocked TTS call (retries once on 429 then succeeds -> increments usage again)
+    let tts_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/voice/speak")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "text": "Deployment succeeded cleanly.",
+                        "provider": "openai",
+                        "voice": "nova"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tts_resp.status(), StatusCode::OK);
+    assert_eq!(tts_hits.load(Ordering::SeqCst), 2);
+
+    let u2 = rt.db.get_global_usage("all", &HashMap::new()).unwrap();
+    assert_eq!(u2.summary.calls, 2);
+
+    server.abort();
+    crate::redact::set_runtime_secrets(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

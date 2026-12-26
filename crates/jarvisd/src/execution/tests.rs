@@ -1878,3 +1878,938 @@ use tokio::sync::{mpsc, watch};
         }
     }
 
+    #[tokio::test]
+    async fn p1_4_f6_5_full_command_text_matches_standing_rule_and_ttl_grant_creates_single_scoped_rule() {
+        // 1. Unit check: extract_harness_target_resource covers fullCommandText, fileName, command
+        assert_eq!(
+            crate::execution::harness_loop::extract_harness_target_resource(&json!({
+                "fullCommandText": "cargo test --workspace"
+            })),
+            Some("cargo test --workspace".to_string())
+        );
+        assert_eq!(
+            crate::execution::harness_loop::extract_harness_target_resource(&json!({
+                "fileName": "src/main.rs"
+            })),
+            Some("src/main.rs".to_string())
+        );
+        assert_eq!(
+            crate::execution::harness_loop::extract_harness_target_resource(&json!({
+                "command": "git status"
+            })),
+            Some("git status".to_string())
+        );
+
+        // 2. End-to-end: PermissionRequest with fullCommandText matches standing rule resource_pattern
+        struct PermCaptureHarness {
+            decisions: Arc<std::sync::Mutex<Vec<(String, bool, String)>>>,
+            responded: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl AgentHarness for PermCaptureHarness {
+            fn name(&self) -> &str {
+                "perm-capture"
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    filesystem: true,
+                    shell: true,
+                    mcp: true,
+                    subagents: true,
+                    streaming: true,
+                    approvals: true,
+                    clarifications: true,
+                    infinite_sessions: true,
+                }
+            }
+            async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+                Ok(Vec::new())
+            }
+            async fn send_turn(
+                &self,
+                req: HarnessTurnRequest,
+                event_tx: mpsc::UnboundedSender<HarnessEvent>,
+            ) -> Result<HarnessTurnResult> {
+                let _ = event_tx.send(HarnessEvent::PermissionRequest {
+                    approval_id: "appr-f65-cmd".to_string(),
+                    kind: "shell".to_string(),
+                    tool_name: "powershell".to_string(),
+                    tool_args: json!({ "fullCommandText": "cargo test --workspace" }),
+                    reason: "Run workspace tests".to_string(),
+                    outside_workspace: false,
+                    advisory_judge: None,
+                });
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.responded.notified(),
+                )
+                .await;
+                Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "done".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                })
+            }
+            async fn respond_permission(
+                &self,
+                approval_id: &str,
+                approved: bool,
+                scope: &str,
+                _: Option<String>,
+            ) -> Result<()> {
+                self.decisions.lock().unwrap().push((
+                    approval_id.to_string(),
+                    approved,
+                    scope.to_string(),
+                ));
+                self.responded.notify_one();
+                Ok(())
+            }
+            async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+                Ok(())
+            }
+            async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_session(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("jarvis-f65-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 32));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let responded = Arc::new(tokio::sync::Notify::new());
+        let harness: Arc<dyn AgentHarness> = Arc::new(PermCaptureHarness {
+            decisions: Arc::clone(&decisions),
+            responded: Arc::clone(&responded),
+        });
+        let jarvis = make_test_agent(&dir, "jarvis", Some(jarvis_core::AutonomyTier::Recommend), false);
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            Arc::clone(&db),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            vec![jarvis.clone()],
+        ));
+
+        let thread = db.create_thread("jarvis", "F6.5 Test").unwrap();
+        let run = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-f65", "test", false, 0)
+            .unwrap();
+
+        // 3. Approving via resolve_approval_decision with scope="standing" + grant_rule(ttl_hours=24, resource_pattern="cargo test*")
+        // creates EXACTLY ONE standing rule with non-null expires_at and scoped resource_pattern!
+        db.create_approval_full(
+            "appr-grant-1",
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "powershell",
+            json!({ "fullCommandText": "cargo test --workspace" }),
+            "Run cargo tests",
+            Some(jarvis_core::RiskLevel::High),
+            Some(jarvis_core::ActionCategory::ShellExec),
+        )
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        rt.pending_harness_approvals.write().unwrap().insert(
+            "appr-grant-1".to_string(),
+            crate::state::PendingHarnessApproval {
+                run_id: run.id.clone(),
+                thread_id: thread.id.clone(),
+                agent_id: "jarvis".to_string(),
+                wakeup: crate::state::ApprovalWakeup::InProcessTool(tx),
+            },
+        );
+
+        let decision_req = jarvis_core::ApprovalDecisionRequest {
+            approved: true,
+            note: Some("Allow cargo test for 24h".to_string()),
+            scope: Some("standing".to_string()),
+            grant_rule: Some(jarvis_core::protocol::ApprovalGrantRule {
+                scope: None,
+                ttl_hours: Some(24),
+                resource_pattern: Some("cargo test*".to_string()),
+            }),
+        };
+        rt.resolve_approval_decision("appr-grant-1", &decision_req)
+            .await
+            .expect("resolve_approval_decision succeeds");
+
+        let rules = db.list_standing_rules(Some("jarvis"), false).unwrap();
+        assert_eq!(
+            rules.len(),
+            1,
+            "must create EXACTLY 1 standing rule (zero permanent wildcard leak), got: {rules:?}"
+        );
+        assert!(
+            rules[0].expires_at.is_some(),
+            "standing rule must preserve non-null expires_at from ttl_hours=24"
+        );
+        assert_eq!(
+            rules[0].resource_pattern.as_deref(),
+            Some("cargo test*"),
+            "standing rule must preserve scoped resource_pattern"
+        );
+
+        // 4. Now execute a harness run sending fullCommandText: "cargo test --workspace" -> auto-approved by that exact standing rule!
+        let mut run2 = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-f65-2", "test", false, 0)
+            .unwrap();
+        let (_ctx, crx) = watch::channel::<Option<CancelReason>>(None);
+        rt.execute_harness_run(
+            &jarvis,
+            &thread,
+            &mut run2,
+            "run tests".to_string(),
+            Vec::new(),
+            false,
+            None,
+            CorrelationContext::root(),
+            crx,
+        )
+        .await;
+
+        let captured = decisions.lock().unwrap();
+        assert_eq!(captured.len(), 1, "expected auto-approve respond_permission");
+        assert_eq!(captured[0].0, "appr-f65-cmd");
+        assert!(
+            captured[0].1,
+            "fullCommandText should match standing rule resource_pattern 'cargo test*' and auto-approve"
+        );
+        assert!(
+            db.list_approvals(true).unwrap().is_empty(),
+            "auto-approved fullCommandText should not leave a pending approval"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_4_f6_8_immediate_bus_resolve_approval_no_race_and_db_failure_denies_permission() {
+        struct RaceTestHarness {
+            mode: Arc<std::sync::Mutex<&'static str>>,
+            db: Arc<Database>,
+            run_id_to_delete: Arc<std::sync::Mutex<Option<String>>>,
+            turn_count: Arc<std::sync::atomic::AtomicUsize>,
+            perm_decisions: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+            perm_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl AgentHarness for RaceTestHarness {
+            fn name(&self) -> &str {
+                "race-test"
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    filesystem: true,
+                    shell: true,
+                    mcp: true,
+                    subagents: true,
+                    streaming: true,
+                    approvals: true,
+                    clarifications: true,
+                    infinite_sessions: true,
+                }
+            }
+            async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+                Ok(Vec::new())
+            }
+            async fn send_turn(
+                &self,
+                req: HarnessTurnRequest,
+                event_tx: mpsc::UnboundedSender<HarnessEvent>,
+            ) -> Result<HarnessTurnResult> {
+                self.turn_count
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let mode = *self.mode.lock().unwrap();
+                if mode == "db_fail" {
+                    // Delete the run row so create_approval_full fails with SQLite FK violation
+                    if let Some(rid) = self.run_id_to_delete.lock().unwrap().take() {
+                        let _ = self.db.with_writer(|conn| {
+                            conn.execute("DELETE FROM runs WHERE id = ?1", rusqlite::params![rid])?;
+                            Ok(())
+                        });
+                    }
+                }
+                let appr_id = format!("appr-f68-{mode}");
+                let _ = event_tx.send(HarnessEvent::PermissionRequest {
+                    approval_id: appr_id,
+                    kind: "shell".to_string(),
+                    tool_name: "powershell".to_string(),
+                    tool_args: json!({ "command": "echo race" }),
+                    reason: "Run race command".to_string(),
+                    outside_workspace: false,
+                    advisory_judge: None,
+                });
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.perm_notify.notified(),
+                )
+                .await;
+                Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "done".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                })
+            }
+            async fn respond_permission(
+                &self,
+                approval_id: &str,
+                approved: bool,
+                _: &str,
+                _: Option<String>,
+            ) -> Result<()> {
+                self.perm_decisions
+                    .lock()
+                    .unwrap()
+                    .push((approval_id.to_string(), approved));
+                self.perm_notify.notify_one();
+                Ok(())
+            }
+            async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+                Ok(())
+            }
+            async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_session(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("jarvis-f68-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 64));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+
+        let mode = Arc::new(std::sync::Mutex::new("bus_race"));
+        let run_id_to_delete = Arc::new(std::sync::Mutex::new(None));
+        let turn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let perm_decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let perm_notify = Arc::new(tokio::sync::Notify::new());
+
+        let harness: Arc<dyn AgentHarness> = Arc::new(RaceTestHarness {
+            mode: Arc::clone(&mode),
+            db: Arc::clone(&db),
+            run_id_to_delete: Arc::clone(&run_id_to_delete),
+            turn_count: Arc::clone(&turn_count),
+            perm_decisions: Arc::clone(&perm_decisions),
+            perm_notify: Arc::clone(&perm_notify),
+        });
+        let jarvis = make_test_agent(&dir, "jarvis", Some(jarvis_core::AutonomyTier::Recommend), false);
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            Arc::clone(&db),
+            Arc::clone(&bus),
+            harness,
+            mcp_store,
+            kb,
+            vec![jarvis.clone()],
+        ));
+
+        // Part A: Subscribe to ApprovalRequested and resolve IMMEDIATELY on receipt
+        let (mut bus_rx, _ephemeral_rx) = bus.subscribe_all();
+        let rt_listener = Arc::clone(&rt);
+        let listener = tokio::spawn(async move {
+            while let Ok(ev) = bus_rx.recv().await {
+                if ev.kind == jarvis_core::EventKind::ApprovalRequested {
+                    if let Some(id) = ev.payload.pointer("/approval/id").and_then(|v| v.as_str()) {
+                        rt_listener
+                            .resolve_approval(id, true, "once", None)
+                            .await
+                            .expect("immediate bus resolve_approval must succeed");
+                        break;
+                    }
+                }
+            }
+        });
+
+        let thread = db.create_thread("jarvis", "Race Test").unwrap();
+        let mut run1 = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-f68-1", "test", false, 0)
+            .unwrap();
+        let (_tx1, rx1) = watch::channel::<Option<CancelReason>>(None);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.execute_harness_run(
+                &jarvis,
+                &thread,
+                &mut run1,
+                "immediate resolve".to_string(),
+                Vec::new(),
+                false,
+                None,
+                CorrelationContext::root(),
+                rx1,
+            ),
+        )
+        .await
+        .expect("run must complete cleanly without hanging");
+        listener.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(
+            turn_count.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "immediate bus resolve_approval must NOT spawn a duplicate durable-wakeup run"
+        );
+        {
+            let decs = perm_decisions.lock().unwrap();
+            assert_eq!(decs.len(), 1);
+            assert_eq!(decs[0], ("appr-f68-bus_race".to_string(), true));
+        }
+
+        // Part B: DB failure in create_approval_full must remove pending entry AND call respond_permission(false)
+        *mode.lock().unwrap() = "db_fail";
+        let mut run2 = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-f68-2", "test", false, 0)
+            .unwrap();
+        *run_id_to_delete.lock().unwrap() = Some(run2.id.clone());
+        let (_tx2, rx2) = watch::channel::<Option<CancelReason>>(None);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.execute_harness_run(
+                &jarvis,
+                &thread,
+                &mut run2,
+                "db failure".to_string(),
+                Vec::new(),
+                false,
+                None,
+                CorrelationContext::root(),
+                rx2,
+            ),
+        )
+        .await
+        .expect("run must not hang when create_approval_full fails");
+
+        let decs = perm_decisions.lock().unwrap();
+        assert_eq!(decs.len(), 2);
+        assert_eq!(
+            decs[1],
+            ("appr-f68-db_fail".to_string(), false),
+            "DB failure in create_approval_full must call respond_permission(false)"
+        );
+        assert!(
+            rt.pending_harness_approvals.read().unwrap().is_empty(),
+            "pending_harness_approvals must be cleaned up on create_approval_full failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_4_f6_8_durable_restart_once_wakeup_creates_short_ttl_single_use_rule() {
+        let dir = std::env::temp_dir().join(format!("jarvis-f68-durable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 32));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+        let jarvis = make_test_agent(&dir, "jarvis", Some(jarvis_core::AutonomyTier::Recommend), false);
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            Arc::clone(&db),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            vec![jarvis],
+        ));
+
+        let thread = db.create_thread("jarvis", "Durable Wakeup").unwrap();
+        let run = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-dur-1", "test", false, 0)
+            .unwrap();
+        // Persist pending approval WITHOUT inserting into pending_harness_approvals (simulates restart)
+        db.create_approval_full(
+            "appr-restarted-once",
+            &run.id,
+            &thread.id,
+            "jarvis",
+            "powershell",
+            json!({ "fullCommandText": "cargo check --workspace" }),
+            "Run cargo check",
+            Some(jarvis_core::RiskLevel::High),
+            Some(jarvis_core::ActionCategory::ShellExec),
+        )
+        .unwrap();
+
+        rt.resolve_approval("appr-restarted-once", true, "once", None)
+            .await
+            .expect("durable once approval succeeds");
+
+        let rules = db.list_standing_rules(Some("jarvis"), true).unwrap();
+        assert_eq!(
+            rules.len(),
+            1,
+            "durable once restart wakeup must create a 5-min single-use standing rule"
+        );
+        assert_eq!(rules[0].tool_pattern, "powershell");
+        assert_eq!(
+            rules[0].resource_pattern.as_deref(),
+            Some("cargo check --workspace")
+        );
+        let exp = rules[0].expires_at.expect("must have short TTL expires_at");
+        let delta_secs = (exp - chrono::Utc::now()).num_seconds();
+        assert!(
+            delta_secs > 0 && delta_secs <= 310,
+            "expected ~5 minute TTL, got {delta_secs}s"
+        );
+        assert!(rules[0]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .starts_with(crate::policy::SINGLE_USE_APPROVAL_NOTE_PREFIX));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_5_f6_7_execute_harness_app_tool_blocks_browser_open_offline_and_screenshot_escape() {
+        let dir = std::env::temp_dir().join(format!("jarvis-f67-exec-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 32));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+
+        let mut agent = make_test_agent(&dir, "offline-iso", Some(jarvis_core::AutonomyTier::Execute), false);
+        agent.meta.permissions = AgentPermissions {
+            filesystem: jarvis_core::FilesystemScope::IsolatedWrite,
+            network: jarvis_core::NetworkScope::None,
+            execution: jarvis_core::ExecutionMode::HostAllowed,
+            ..Default::default()
+        };
+
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            Arc::clone(&db),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            vec![agent],
+        ));
+        let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        rt.register_tool_executor(Arc::new(StubPolicyToolExecutor {
+            executed_count: Arc::clone(&exec_count),
+        }));
+
+        let thread = db
+            .create_thread_with_options(
+                "offline-iso",
+                "Browser Policy Test",
+                crate::db::CreateThreadOptions {
+                    working_directory: Some(ws.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+        let run = db
+            .create_run_with_meta("offline-iso", &thread.id, "corr-f67", "test", false, 0)
+            .unwrap();
+        let ctx = crate::execution::ports::AppToolCallContext {
+            agent_id: "offline-iso".to_string(),
+            thread_id: thread.id.clone(),
+            run_id: run.id.clone(),
+            mission_id: None,
+            correlation: CorrelationContext::root(),
+        };
+
+        // 1. jarvis_browser_open denied under NetworkScope::None
+        let (ok, msg, _) = rt
+            .execute_harness_app_tool(
+                &ctx,
+                "jarvis_browser_open",
+                &json!({ "url": "https://example.com" }),
+                1,
+            )
+            .await;
+        assert!(!ok, "jarvis_browser_open must be denied under NetworkScope::None");
+        assert!(msg.contains("NetworkScopeViolation"), "got: {msg}");
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // 2. jarvis_browser_screenshot with out-of-workspace save_path queues HostWrite/High approval
+        let rt_shot = Arc::clone(&rt);
+        let ctx_shot = ctx.clone();
+        let shot_task = tokio::spawn(async move {
+            rt_shot
+                .execute_harness_app_tool(
+                    &ctx_shot,
+                    "jarvis_browser_screenshot",
+                    &json!({ "save_path": "../escape.png" }),
+                    2,
+                )
+                .await
+        });
+
+        let mut pending_rec = None;
+        for _ in 0..40 {
+            if let Some(a) = db
+                .list_approvals(true)
+                .unwrap()
+                .into_iter()
+                .find(|a| a.tool_name == "jarvis_browser_screenshot")
+            {
+                pending_rec = Some(a);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let pending_rec = pending_rec.expect("out-of-workspace screenshot must queue approval");
+        assert_eq!(
+            pending_rec.category,
+            Some(jarvis_core::ActionCategory::HostWrite)
+        );
+        assert_eq!(pending_rec.risk, Some(jarvis_core::RiskLevel::High));
+        rt.resolve_approval(&pending_rec.id, false, "once", Some("no host writes".to_string()))
+            .await
+            .unwrap();
+        let (ok_shot, msg_shot, _) = shot_task.await.unwrap();
+        assert!(!ok_shot && msg_shot.contains("Rejected by user"));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p2_3_f8_7_slow_consumer_aborted_without_late_writes_and_cancel_aborts_in_flight_tool_invoke() {
+        // Part A: drain_or_abort_consumer aborts a stalled consumer before it can write late DB rows
+        let dir = std::env::temp_dir().join(format!("jarvis-f87-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let thread = db.create_thread("jarvis", "F8.7 Consumer Test").unwrap();
+        let db_late = Arc::clone(&db);
+        let tid_late = thread.id.clone();
+
+        let slow_handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = db_late.append_message(&tid_late, "assistant", "LATE WRITE", None, None);
+        });
+        let drained = crate::execution::harness_loop::drain_or_abort_consumer(
+            slow_handle,
+            std::time::Duration::from_millis(40),
+            "run-f87-slow",
+        )
+        .await;
+        assert!(!drained, "stalled consumer should time out and be aborted");
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert!(
+            db.list_messages(&thread.id, 50).unwrap().is_empty(),
+            "aborted consumer must produce zero late DB writes"
+        );
+
+        // Part B: Canceling a run aborts an in-flight ToolInvoke task promptly
+        struct HangingToolExecutor {
+            started: Arc<tokio::sync::Notify>,
+            completed: Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait]
+        impl crate::state::ToolExecutor for HangingToolExecutor {
+            fn specs_for_spec(
+                &self,
+                _: &crate::workforce::EffectiveCapabilitySpec,
+            ) -> Vec<crate::harness::HarnessCustomToolSpec> {
+                Vec::new()
+            }
+            async fn execute(
+                &self,
+                _: &crate::state::AppToolCallContext,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value> {
+                self.started.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                self.completed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        type ToolRespTx = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<(bool, String)>>>>;
+
+        struct ToolInvokeCancelHarness {
+            tool_resp_tx: ToolRespTx,
+        }
+        #[async_trait]
+        impl AgentHarness for ToolInvokeCancelHarness {
+            fn name(&self) -> &str {
+                "tool-cancel"
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    filesystem: true,
+                    shell: true,
+                    mcp: true,
+                    subagents: true,
+                    streaming: true,
+                    approvals: true,
+                    clarifications: true,
+                    infinite_sessions: true,
+                }
+            }
+            async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+                Ok(Vec::new())
+            }
+            async fn send_turn(
+                &self,
+                req: HarnessTurnRequest,
+                event_tx: mpsc::UnboundedSender<HarnessEvent>,
+            ) -> Result<HarnessTurnResult> {
+                let _ = event_tx.send(HarnessEvent::ToolInvoke {
+                    invocation_id: "inv-hang-1".to_string(),
+                    tool_name: "jarvis_list_tasks".to_string(),
+                    arguments: json!({}),
+                });
+                // Stay in-flight until canceled by caller
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(HarnessTurnResult {
+                    session_id: req.session_id,
+                    content: "unreachable".to_string(),
+                    reasoning_text: None,
+                    already_committed: false,
+                    tool_executions: Vec::new(),
+                })
+            }
+            async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+                Ok(())
+            }
+            async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_tool_invocation(
+                &self,
+                _: &str,
+                ok: bool,
+                result_text: String,
+                _: Option<String>,
+            ) -> Result<()> {
+                if let Some(tx) = self.tool_resp_tx.lock().unwrap().take() {
+                    let _ = tx.send((ok, result_text));
+                }
+                Ok(())
+            }
+            async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_session(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 32));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let tool_started = Arc::new(tokio::sync::Notify::new());
+        let tool_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tool_resp_tx, tool_resp_rx) = tokio::sync::oneshot::channel();
+        let harness: Arc<dyn AgentHarness> = Arc::new(ToolInvokeCancelHarness {
+            tool_resp_tx: Arc::new(std::sync::Mutex::new(Some(tool_resp_tx))),
+        });
+        let jarvis = make_test_agent(&dir, "jarvis", Some(jarvis_core::AutonomyTier::Execute), false);
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            Arc::clone(&db),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            vec![jarvis.clone()],
+        ));
+        rt.register_tool_executor(Arc::new(HangingToolExecutor {
+            started: Arc::clone(&tool_started),
+            completed: Arc::clone(&tool_completed),
+        }));
+
+        let mut run = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-f87-cancel", "test", false, 0)
+            .unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel::<Option<CancelReason>>(None);
+        let rt_run = Arc::clone(&rt);
+        let j_run = jarvis.clone();
+        let t_run = thread.clone();
+        let run_handle = tokio::spawn(async move {
+            rt_run
+                .execute_harness_run(
+                    &j_run,
+                    &t_run,
+                    &mut run,
+                    "invoke hanging tool".to_string(),
+                    Vec::new(),
+                    false,
+                    None,
+                    CorrelationContext::root(),
+                    cancel_rx,
+                )
+                .await;
+            run
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), tool_started.notified())
+            .await
+            .expect("hanging tool should start");
+
+        let cancel_started = std::time::Instant::now();
+        let _ = cancel_tx.send(Some(CancelReason::UserCanceled("Stop now".to_string())));
+
+        let (tool_ok, tool_msg) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), tool_resp_rx)
+                .await
+                .expect("in-flight ToolInvoke must abort promptly on run cancel")
+                .unwrap();
+        assert!(!tool_ok, "aborted ToolInvoke must return ok=false");
+        assert!(tool_msg.contains("aborted"), "got: {tool_msg}");
+        assert!(
+            cancel_started.elapsed() < std::time::Duration::from_secs(1),
+            "ToolInvoke abort took too long"
+        );
+        assert!(
+            !tool_completed.load(std::sync::atomic::Ordering::Acquire),
+            "hanging tool future must have been dropped before finishing"
+        );
+
+        let finished_run = tokio::time::timeout(std::time::Duration::from_secs(2), run_handle)
+            .await
+            .expect("canceled run should finish promptly")
+            .unwrap();
+        assert_eq!(finished_run.status, jarvis_core::RunStatus::Canceled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_14_f10_5_background_thread_title_polish_records_usage_for_jarvis() {
+        struct MockTitleProvider;
+        #[async_trait]
+        impl crate::providers::ModelProvider for MockTitleProvider {
+            fn name(&self) -> &str {
+                "openai"
+            }
+            fn metadata(&self) -> crate::providers::ProviderMetadata {
+                crate::providers::ProviderMetadata {
+                    id: "openai".to_string(),
+                    label: "OpenAI".to_string(),
+                    kind: "openai".to_string(),
+                    default_model: "gpt-4o-mini".to_string(),
+                    available_models: vec!["gpt-4o-mini".to_string()],
+                    configured: true,
+                    status_note: None,
+                }
+            }
+            async fn complete(
+                &self,
+                model_override: Option<&str>,
+                _messages: &[crate::providers::ChatMessage],
+                _tools: &[crate::providers::ToolSpec],
+            ) -> Result<crate::providers::ProviderResponse> {
+                Ok(crate::providers::ProviderResponse {
+                    content: Some("Quarterly Budget Planning".to_string()),
+                    tool_calls: Vec::new(),
+                    provider_name: "openai".to_string(),
+                    model: model_override.unwrap_or("gpt-4o-mini").to_string(),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("jarvis-f105-title-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 32));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let harness: Arc<dyn AgentHarness> = Arc::new(DummyHarness);
+        let jarvis = make_test_agent(&dir, "jarvis", None, false);
+        let rt = Arc::new(AgentRuntime::new(
+            JarvisConfig::default(),
+            Arc::clone(&db),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            vec![jarvis],
+        ));
+
+        let thread = db.create_thread("jarvis", "Help me plan our quarterly budget").unwrap();
+        let run = db
+            .create_run_with_meta("jarvis", &thread.id, "corr-f105", "user_reply", false, 0)
+            .unwrap();
+
+        rt.run_thread_title_polish(
+            Arc::new(MockTitleProvider),
+            Some("gpt-4o-mini".to_string()),
+            thread.id.clone(),
+            run.id.clone(),
+            "jarvis".to_string(),
+            thread.title.clone(),
+            "Help me plan our quarterly engineering budget and hiring roadmap.".to_string(),
+            CorrelationContext::root(),
+        )
+        .await;
+
+        let updated = db.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(updated.title, "Quarterly Budget Planning");
+
+        let global = db
+            .get_global_usage("all", &std::collections::HashMap::new())
+            .unwrap();
+        assert_eq!(global.summary.calls, 1);
+        assert!(global.summary.input_tokens > 0);
+        assert!(global.summary.output_tokens > 0);
+        assert!(
+            global
+                .by_agent
+                .iter()
+                .any(|a| a.agent_id == "jarvis" && a.calls == 1),
+            "background title LLM usage must be attributed to agent 'jarvis': {:?}",
+            global.by_agent
+        );
+        assert!(
+            global
+                .summary
+                .by_model
+                .iter()
+                .any(|m| m.model == "openai:gpt-4o-mini"),
+            "background title LLM usage must carry provider:model tag: {:?}",
+            global.summary.by_model
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+

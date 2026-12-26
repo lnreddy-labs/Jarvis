@@ -287,6 +287,17 @@ pub trait AgentHarness: Send + Sync {
         event_tx: mpsc::UnboundedSender<HarnessEvent>,
     ) -> Result<HarnessTurnResult>;
 
+    /// Sends a turn with an optional distributed-tracing `correlation_id` forwarded to the sidecar.
+    /// Defaults to delegating to `send_turn` for harnesses/mocks that do not propagate trace headers.
+    async fn send_turn_with_correlation(
+        &self,
+        req: HarnessTurnRequest,
+        event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        _correlation_id: Option<&str>,
+    ) -> Result<HarnessTurnResult> {
+        self.send_turn(req, event_tx).await
+    }
+
     async fn respond_permission(
         &self,
         approval_id: &str,
@@ -321,6 +332,9 @@ pub trait AgentHarness: Send + Sync {
     async fn cancel_session(&self, session_id: &str, request_id: Option<&str>) -> Result<()>;
 
     async fn delete_session(&self, session_id: &str) -> Result<()>;
+
+    /// Gracefully shuts down any underlying sidecar process or transport resources.
+    async fn shutdown(&self) {}
 
     async fn copilot_auth_status(&self) -> Result<HarnessAuthStatus> {
         Ok(HarnessAuthStatus {

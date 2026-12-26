@@ -878,6 +878,176 @@ pub(crate) async fn tool_ask_user_choices(
     }))
 }
 
+fn resolve_thread_workdir_and_fs_scope(
+    rt: &AgentRuntime,
+    ctx: &AppToolCallContext,
+) -> (std::path::PathBuf, jarvis_core::FilesystemScope) {
+    let thread_opt = rt.db.get_thread(&ctx.thread_id).ok().flatten();
+    let workdir_str = thread_opt
+        .as_ref()
+        .and_then(|t| t.working_directory.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| rt.current_default_working_directory());
+
+    let fs_scope = match (rt.get_agent(&ctx.agent_id), thread_opt.as_ref()) {
+        (Ok(agent), Some(thread)) => {
+            let mission_tier = thread
+                .mission_id
+                .as_deref()
+                .or(ctx.mission_id.as_deref())
+                .and_then(|mid| rt.db.get_mission(mid).ok().flatten())
+                .filter(|m| {
+                    !matches!(
+                        m.status,
+                        jarvis_core::MissionStatus::Completed
+                            | jarvis_core::MissionStatus::Failed
+                            | jarvis_core::MissionStatus::Canceled
+                    )
+                })
+                .map(|m| m.autonomy_tier);
+            let dry_run = rt
+                .db
+                .get_run(&ctx.run_id)
+                .ok()
+                .flatten()
+                .map(|r| r.dry_run)
+                .unwrap_or(false);
+            let (spec, _) = rt.resolve_capability_spec_for_thread(
+                &agent,
+                thread,
+                mission_tier,
+                &workdir_str,
+                dry_run,
+            );
+            spec.permissions.filesystem
+        }
+        // Fail closed when agent or thread cannot be resolved.
+        _ => jarvis_core::FilesystemScope::ReadOnly,
+    };
+
+    (std::path::PathBuf::from(workdir_str), fs_scope)
+}
+
+fn resolve_path_within_workspace(
+    target: &std::path::Path,
+    workdir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    let canon_root = std::fs::canonicalize(workdir).map_err(|err| {
+        anyhow!(
+            "workspace directory `{}` is not accessible: {err}",
+            workdir.display()
+        )
+    })?;
+
+    let mut cur = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        canon_root.clone()
+    };
+
+    for comp in target.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        cur = std::fs::canonicalize(&cur).map_err(|err| {
+                            anyhow!(
+                                "cannot resolve symlink `{}` inside workspace: {err}",
+                                cur.display()
+                            )
+                        })?;
+                    } else if cur.exists() {
+                        if let Ok(c) = std::fs::canonicalize(&cur) {
+                            cur = c;
+                        }
+                    }
+                }
+                cur.pop();
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        cur = std::fs::canonicalize(&cur).map_err(|err| {
+                            anyhow!(
+                                "unsafe dangling symlink `{}` rejected for workspace write: {err}",
+                                cur.display()
+                            )
+                        })?;
+                    } else if let Ok(c) = std::fs::canonicalize(&cur) {
+                        cur = c;
+                    }
+                }
+            }
+        }
+    }
+
+    if !cur.starts_with(&canon_root) {
+        return Err(anyhow!(
+            "path `{}` escapes workspace `{}`",
+            target.display(),
+            canon_root.display()
+        ));
+    }
+
+    Ok(cur)
+}
+
+fn validate_screenshot_save_path(
+    raw_save: &str,
+    workdir: &std::path::Path,
+    fs_scope: jarvis_core::FilesystemScope,
+) -> Result<std::path::PathBuf> {
+    let trimmed = raw_save.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(anyhow!("invalid `save_path`"));
+    }
+    let target = std::path::PathBuf::from(trimmed);
+    match fs_scope {
+        jarvis_core::FilesystemScope::ReadOnly => Err(anyhow!(
+            "saving screenshot to disk (`save_path`) is blocked when filesystem scope is read-only"
+        )),
+        jarvis_core::FilesystemScope::IsolatedWrite => {
+            resolve_path_within_workspace(&target, workdir)
+        }
+        jarvis_core::FilesystemScope::FullAccess => {
+            if target.is_absolute() {
+                Ok(target)
+            } else {
+                Ok(workdir.join(target))
+            }
+        }
+    }
+}
+
+fn validate_image_path_within_allowed_roots(
+    canon: &std::path::Path,
+    workdir: &std::path::Path,
+    thread_attachments_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    let in_workdir = std::fs::canonicalize(workdir)
+        .map(|canon_wd| canon.starts_with(&canon_wd))
+        .unwrap_or(false);
+    let in_thread_attachments = thread_attachments_dir
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .map(|canon_att| canon.starts_with(&canon_att))
+        .unwrap_or(false);
+    if !in_workdir && !in_thread_attachments {
+        return Err(anyhow!(
+            "image path `{}` is outside the thread workspace and thread attachment store",
+            canon.display()
+        ));
+    }
+    Ok(())
+}
+
 fn normalize_browser_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.contains("://") || trimmed.eq_ignore_ascii_case("about:blank") {
@@ -913,7 +1083,10 @@ pub(crate) async fn tool_browser_open(
 ) -> Result<Value> {
     let raw_url = opt_str(args, "url").map(str::to_string);
     let show_stage = opt_bool(args, "show_stage").unwrap_or(true);
-    let normalized_url = raw_url.map(|u| normalize_browser_url(&u));
+    let normalized_url = match raw_url {
+        Some(u) => Some(crate::browser::validate_browser_url(&normalize_browser_url(&u))?),
+        None => None,
+    };
 
     let initial_status = rt.browser.ensure_running().await?;
     let mut tab_id = initial_status.active_target_id.clone();
@@ -927,7 +1100,8 @@ pub(crate) async fn tool_browser_open(
         {
             let _ = rt.browser.activate_tab(&existing.id).await;
             tab_id = Some(existing.id.clone());
-        } else if let Ok(created) = rt.browser.new_tab(Some(target_url)).await {
+        } else {
+            let created = rt.browser.new_tab(Some(target_url)).await?;
             tab_id = Some(created.id);
         }
     }
@@ -977,7 +1151,10 @@ pub(crate) async fn tool_browser_screenshot(
     ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
-    let requested_url = opt_str(args, "url").map(normalize_browser_url);
+    let requested_url = match opt_str(args, "url") {
+        Some(u) => Some(crate::browser::validate_browser_url(&normalize_browser_url(u))?),
+        None => None,
+    };
     let mut tab_id = opt_str(args, "tab_id").map(str::to_string);
     let wait_ms = args
         .get("wait_ms")
@@ -987,6 +1164,14 @@ pub(crate) async fn tool_browser_screenshot(
     let full_page = opt_bool(args, "full_page").unwrap_or(false);
     let save_path = opt_str(args, "save_path").map(str::to_string);
     let show_stage = opt_bool(args, "show_stage").unwrap_or(true);
+
+    // Enforce workspace containment on `save_path` up front before touching the browser.
+    let validated_save_path = if let Some(ref raw_save) = save_path {
+        let (workdir, fs_scope) = resolve_thread_workdir_and_fs_scope(rt, ctx);
+        Some(validate_screenshot_save_path(raw_save, &workdir, fs_scope)?)
+    } else {
+        None
+    };
 
     // If a URL was provided, open or focus it first so we capture the right page cleanly.
     if let Some(ref target_url) = requested_url {
@@ -999,7 +1184,8 @@ pub(crate) async fn tool_browser_screenshot(
         {
             let _ = rt.browser.activate_tab(&existing.id).await;
             tab_id = Some(existing.id.clone());
-        } else if let Ok(created) = rt.browser.new_tab(Some(target_url)).await {
+        } else {
+            let created = rt.browser.new_tab(Some(target_url)).await?;
             tab_id = Some(created.id);
         }
         let post_open = rt.browser.status().await;
@@ -1030,21 +1216,7 @@ pub(crate) async fn tool_browser_screenshot(
 
     // Optionally save a copy to disk when the caller requested a specific path
     let mut saved_path_str: Option<String> = None;
-    if let Some(ref raw_save) = save_path {
-        let target = std::path::PathBuf::from(raw_save.trim());
-        let resolved = if target.is_absolute() {
-            target
-        } else {
-            let workdir = rt
-                .db
-                .get_thread(&ctx.thread_id)
-                .ok()
-                .flatten()
-                .and_then(|t| t.working_directory)
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| rt.current_default_working_directory());
-            std::path::PathBuf::from(workdir).join(target)
-        };
+    if let Some(resolved) = validated_save_path {
         if let Some(parent) = resolved.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1147,18 +1319,20 @@ pub(crate) fn tool_show_image(
         std::path::PathBuf::from(trimmed)
     };
 
+    let workdir = rt
+        .db
+        .get_thread(&ctx.thread_id)
+        .ok()
+        .flatten()
+        .and_then(|t| t.working_directory)
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| rt.current_default_working_directory());
+    let workdir_path = std::path::PathBuf::from(&workdir);
+
     let resolved = if parsed_path.is_absolute() {
         parsed_path
     } else {
-        let workdir = rt
-            .db
-            .get_thread(&ctx.thread_id)
-            .ok()
-            .flatten()
-            .and_then(|t| t.working_directory)
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| rt.current_default_working_directory());
-        std::path::PathBuf::from(workdir).join(parsed_path)
+        workdir_path.join(parsed_path)
     };
 
     let canon = std::fs::canonicalize(&resolved)
@@ -1166,6 +1340,16 @@ pub(crate) fn tool_show_image(
     if !canon.is_file() {
         return Err(anyhow!("`{}` is not a file", canon.display()));
     }
+
+    let thread_attachments_dir = crate::attachment_store::thread_attachments_dir_for_db(
+        &rt.cfg.daemon.db_path,
+        &ctx.thread_id,
+    );
+    validate_image_path_within_allowed_roots(
+        &canon,
+        &workdir_path,
+        thread_attachments_dir.as_deref(),
+    )?;
 
     let ext = canon
         .extension()
@@ -1243,7 +1427,10 @@ pub(crate) async fn tool_browser_request_handoff(
     let reason = opt_str(args, "reason")
         .ok_or_else(|| anyhow!("`reason` is required and cannot be empty"))?
         .to_string();
-    let requested_url = opt_str(args, "url").map(str::to_string);
+    let requested_url = match opt_str(args, "url") {
+        Some(u) => Some(crate::browser::validate_browser_url(&normalize_browser_url(u))?),
+        None => None,
+    };
     let wait_secs = args
         .get("wait_secs")
         .and_then(|v| v.as_u64())
@@ -1260,7 +1447,7 @@ pub(crate) async fn tool_browser_request_handoff(
         {
             let _ = rt.browser.activate_tab(&existing.id).await;
         } else {
-            let _ = rt.browser.new_tab(Some(target_url)).await;
+            rt.browser.new_tab(Some(target_url)).await?;
         }
     }
 
@@ -1842,4 +2029,166 @@ pub(crate) fn tool_list_pending_gates(rt: &Arc<AgentRuntime>, args: &Value) -> R
             clarifications.len()
         ),
     }))
+}
+
+#[cfg(test)]
+mod browser_containment_tests {
+    use super::*;
+    use jarvis_core::FilesystemScope;
+    use std::fs;
+
+    #[test]
+    fn screenshot_save_path_enforces_workspace_containment_by_fs_scope() {
+        let base = std::env::temp_dir().join(format!(
+            "jarvis-screenshot-contain-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let workdir = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // ReadOnly rejects ALL disk save_paths, even inside workspace
+        assert!(
+            validate_screenshot_save_path("shot.png", &workdir, FilesystemScope::ReadOnly)
+                .is_err()
+        );
+
+        // IsolatedWrite permits relative and absolute paths strictly inside workspace
+        let in_ws = validate_screenshot_save_path(
+            "nested/dir/shot.png",
+            &workdir,
+            FilesystemScope::IsolatedWrite,
+        )
+        .expect("in-workspace nested save_path allowed");
+        assert!(in_ws.starts_with(fs::canonicalize(&workdir).unwrap()));
+
+        let abs_in_ws = validate_screenshot_save_path(
+            &workdir.join("abs.png").to_string_lossy(),
+            &workdir,
+            FilesystemScope::IsolatedWrite,
+        )
+        .expect("absolute in-workspace save_path allowed");
+        assert!(abs_in_ws.starts_with(fs::canonicalize(&workdir).unwrap()));
+
+        // IsolatedWrite rejects traversal and outside absolute paths
+        assert!(validate_screenshot_save_path(
+            "../outside/escape.png",
+            &workdir,
+            FilesystemScope::IsolatedWrite,
+        )
+        .is_err());
+        assert!(validate_screenshot_save_path(
+            &outside.join("escape.png").to_string_lossy(),
+            &workdir,
+            FilesystemScope::IsolatedWrite,
+        )
+        .is_err());
+
+        // IsolatedWrite rejects symlink escape & dangling symlinks
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_out = workdir.join("link_out");
+            symlink(&outside, &link_out).unwrap();
+            assert!(validate_screenshot_save_path(
+                "link_out/evil.png",
+                &workdir,
+                FilesystemScope::IsolatedWrite,
+            )
+            .is_err());
+
+            let dangling = workdir.join("dangling.png");
+            symlink(outside.join("nonexistent.png"), &dangling).unwrap();
+            assert!(validate_screenshot_save_path(
+                "dangling.png",
+                &workdir,
+                FilesystemScope::IsolatedWrite,
+            )
+            .is_err());
+        }
+
+        // FullAccess allows explicit external path
+        let full = validate_screenshot_save_path(
+            &outside.join("ok.png").to_string_lossy(),
+            &workdir,
+            FilesystemScope::FullAccess,
+        )
+        .expect("FullAccess permits external save_path");
+        assert_eq!(full, outside.join("ok.png"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn show_image_enforces_workspace_or_thread_attachment_store_containment() {
+        let base = std::env::temp_dir().join(format!(
+            "jarvis-show-image-contain-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let workdir = base.join("workspace");
+        let thread_att = base.join("attachments").join("thread-1");
+        let other_thread_att = base.join("attachments").join("thread-2");
+        let outside = base.join("outside");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&thread_att).unwrap();
+        fs::create_dir_all(&other_thread_att).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let ws_img = workdir.join("chart.png");
+        let att_img = thread_att.join("shot.png");
+        let other_att_img = other_thread_att.join("secret.png");
+        let outside_img = outside.join("leak.png");
+        for p in [&ws_img, &att_img, &other_att_img, &outside_img] {
+            fs::write(p, [0x89, b'P', b'N', b'G']).unwrap();
+        }
+
+        // Allowed: inside workspace
+        validate_image_path_within_allowed_roots(
+            &fs::canonicalize(&ws_img).unwrap(),
+            &workdir,
+            Some(&thread_att),
+        )
+        .expect("workspace image allowed");
+
+        // Allowed: inside current thread's attachment store
+        validate_image_path_within_allowed_roots(
+            &fs::canonicalize(&att_img).unwrap(),
+            &workdir,
+            Some(&thread_att),
+        )
+        .expect("thread attachment image allowed");
+
+        // Rejected: outside workspace & attachment store
+        assert!(validate_image_path_within_allowed_roots(
+            &fs::canonicalize(&outside_img).unwrap(),
+            &workdir,
+            Some(&thread_att),
+        )
+        .is_err());
+
+        // Rejected: another thread's attachment store
+        assert!(validate_image_path_within_allowed_roots(
+            &fs::canonicalize(&other_att_img).unwrap(),
+            &workdir,
+            Some(&thread_att),
+        )
+        .is_err());
+
+        // Rejected: symlink inside workspace pointing outside
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let evil_link = workdir.join("evil.png");
+            symlink(&outside_img, &evil_link).unwrap();
+            assert!(validate_image_path_within_allowed_roots(
+                &fs::canonicalize(&evil_link).unwrap(),
+                &workdir,
+                Some(&thread_att),
+            )
+            .is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

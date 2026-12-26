@@ -1,5 +1,8 @@
+#[cfg(test)]
+use crate::providers::build_pooled_http_client;
 use crate::providers::{
-    ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolCallRequest, ToolSpec,
+    read_response_text_capped, send_with_retry, ChatMessage, ModelProvider, ProviderMetadata,
+    ProviderResponse, ToolCallRequest, ToolSpec, DEFAULT_MAX_HTTP_RETRIES, MAX_JSON_RESPONSE_BYTES,
 };
 use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
@@ -11,6 +14,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+const OPENAI_MODELS_TIMEOUT_SECS: u64 = 5;
+const OPENAI_COMPLETE_TIMEOUT_SECS: u64 = 90;
+
 /// Direct OpenAI-compatible HTTP provider.
 /// Works with OpenAI, Azure OpenAI, Gemini OpenAI-compat endpoints, and local Ollama.
 pub struct OpenAiCompatProvider {
@@ -21,11 +27,17 @@ pub struct OpenAiCompatProvider {
 }
 
 impl OpenAiCompatProvider {
+    #[cfg(test)]
     pub fn new(id: String, cfg: OpenAiCompatConfig, secrets: Arc<SecretStore>) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(90))
-            .build()
-            .expect("failed to build reqwest client");
+        Self::with_client(id, cfg, secrets, build_pooled_http_client())
+    }
+
+    pub fn with_client(
+        id: String,
+        cfg: OpenAiCompatConfig,
+        secrets: Arc<SecretStore>,
+        client: Client,
+    ) -> Self {
         Self {
             id,
             cfg,
@@ -142,18 +154,26 @@ impl ModelProvider for OpenAiCompatProvider {
         }
 
         let endpoint = format!("{}/models", self.cfg.base_url.trim_end_matches('/'));
-        let mut req = self.client.get(&endpoint).timeout(Duration::from_secs(5));
-        if !api_key.trim().is_empty() {
-            req = req.bearer_auth(api_key.trim());
-        }
-
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("failed to fetch {} models from {endpoint}", self.id))?;
+        let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, None, |_| {
+            let mut req = self
+                .client
+                .get(&endpoint)
+                .timeout(Duration::from_secs(OPENAI_MODELS_TIMEOUT_SECS));
+            if !api_key.trim().is_empty() {
+                req = req.bearer_auth(api_key.trim());
+            }
+            req
+        })
+        .await
+        .with_context(|| format!("failed to fetch {} models from {endpoint}", self.id))?;
 
         let status = resp.status();
-        let raw_text = resp.text().await?;
+        let raw_text = read_response_text_capped(
+            resp,
+            MAX_JSON_RESPONSE_BYTES,
+            &format!("{} models", self.id),
+        )
+        .await?;
         if !status.is_success() {
             return Err(anyhow!(
                 "{} models API error ({status}): {raw_text}",
@@ -276,18 +296,23 @@ impl ModelProvider for OpenAiCompatProvider {
             body["tools"] = json!(wire_tools);
         }
 
-        let mut req = self.client.post(&endpoint).json(&body);
-        if !api_key.trim().is_empty() {
-            req = req.bearer_auth(api_key);
-        }
-
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("failed to call {} endpoint {endpoint}", self.id))?;
+        let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, None, |_| {
+            let mut req = self
+                .client
+                .post(&endpoint)
+                .timeout(Duration::from_secs(OPENAI_COMPLETE_TIMEOUT_SECS))
+                .json(&body);
+            if !api_key.trim().is_empty() {
+                req = req.bearer_auth(api_key.trim());
+            }
+            req
+        })
+        .await
+        .with_context(|| format!("failed to call {} endpoint {endpoint}", self.id))?;
 
         let status = resp.status();
-        let raw_text = resp.text().await?;
+        let raw_text =
+            read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, &self.id).await?;
         if !status.is_success() {
             return Err(anyhow!("{} API error ({status}): {raw_text}", self.id));
         }

@@ -254,6 +254,19 @@ impl Database {
             .await
             .map_err(|err| anyhow::anyhow!("database blocking read task failed: {err}"))?
     }
+
+    /// Execute a write-oriented database operation on Tokio's blocking thread pool
+    /// so SQLite writer mutex acquisition and commits never block Tokio workers.
+    pub async fn write_blocking<F, T>(self: &Arc<Self>, f: F) -> Result<T>
+    where
+        F: FnOnce(&Database) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let db = Arc::clone(self);
+        tokio::task::spawn_blocking(move || f(&db))
+            .await
+            .map_err(|err| anyhow::anyhow!("database blocking write task failed: {err}"))?
+    }
 }
 
 pub(super) fn parse_dt(s: &str) -> DateTime<Utc> {
@@ -500,6 +513,68 @@ mod pool_tests {
             hits.iter().any(|(m, _)| m.id == saved.id),
             "FTS5 search via read_blocking must find inserted memory"
         );
+
+        drop(db);
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_blocking_does_not_starve_two_worker_runtime() {
+        let path = temp_pool_db_path("write-blocking");
+        let db = Arc::new(Database::open(&path).expect("open file-backed db"));
+
+        let caller_thread = thread::current().id();
+        let mut write_tasks = Vec::new();
+        for idx in 0..4usize {
+            let db_clone = Arc::clone(&db);
+            write_tasks.push(tokio::spawn(async move {
+                db_clone
+                    .write_blocking(move |db| {
+                        let tid = thread::current().id();
+                        // Hold the writer lock across a short blocking sleep to simulate slow SQLite commit
+                        db.with_writer(|conn| {
+                            thread::sleep(std::time::Duration::from_millis(60));
+                            conn.execute(
+                                "INSERT INTO memories (id, scope, key, value, updated_at)
+                                 VALUES (?1, 'global', ?2, 'ok', ?3)",
+                                params![
+                                    Uuid::new_v4().to_string(),
+                                    format!("wb_key_{idx}"),
+                                    Utc::now().to_rfc3339()
+                                ],
+                            )?;
+                            Ok(tid)
+                        })
+                    })
+                    .await
+                    .expect("write_blocking succeeds")
+            }));
+        }
+
+        // While all 4 blocking writers (> 2 worker threads) run concurrently, an async task
+        // on the 2-worker Tokio runtime must keep making prompt progress without starving.
+        let started = std::time::Instant::now();
+        let mut ticks = 0u32;
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            ticks += 1;
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(ticks, 5);
+        assert!(
+            elapsed < std::time::Duration::from_millis(180),
+            "2-worker Tokio runtime was starved during write_blocking (elapsed={elapsed:?})"
+        );
+
+        for task in write_tasks {
+            let blocking_tid = task.await.expect("write task joined");
+            assert_ne!(
+                blocking_tid, caller_thread,
+                "write_blocking must execute off the Tokio worker thread"
+            );
+        }
+
+        assert_eq!(db.count_memories().expect("count memories"), 4);
 
         drop(db);
         cleanup_db_files(&path);

@@ -665,6 +665,8 @@ pub(super) async fn update_settings(
         if let Ok(mut guard) = rt.live_redact_secrets.write() {
             *guard = redact;
         }
+        rt.bus
+            .update_guardrails(rt.guardrails_config().max_event_hops, redact);
     }
 
     if let Some(patch) = req.notifications {
@@ -879,8 +881,11 @@ pub(super) async fn update_settings(
                 next.budget_presets.insert(key, cleaned);
             }
         }
+        let max_event_hops = next.max_event_hops;
         // Applies live to both `live_guardrails` AND `rt.concurrency.set_limit(...)`.
         rt.update_live_guardrails(next);
+        rt.bus
+            .update_guardrails(max_event_hops, rt.redact_secrets_enabled());
     }
 
     if let Some(patch) = req.autonomy {

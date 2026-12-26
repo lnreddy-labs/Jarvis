@@ -4,13 +4,15 @@ pub mod relay;
 pub mod standing_rules;
 
 pub use control_plane::{
-    activate_specialist_lookup_id, classify_app_tool, classify_harness_permission,
+    activate_specialist_lookup_id, classify_app_tool_with_workspace, classify_harness_permission,
     enrich_activate_specialist_args,
 };
 #[cfg(test)]
-pub use control_plane::canonicalize_control_plane_tool_name;
+pub use control_plane::{canonicalize_control_plane_tool_name, classify_app_tool};
 pub use engine::DefaultPolicyEngine;
-pub use standing_rules::glob_matches;
+#[cfg(test)]
+pub(crate) use engine::extract_mcp_server_name;
+pub use standing_rules::{glob_matches, SINGLE_USE_APPROVAL_NOTE_PREFIX};
 
 use crate::secrets::SecretStore;
 use crate::workforce::EffectiveCapabilitySpec;
@@ -1179,6 +1181,475 @@ mod tests {
             engine.effective_harness_permission_mode(&assisted_isolated),
             "manual"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_4_f6_5_extract_mcp_server_name_splits_on_slash_and_enforces_disabled_mcp() {
+        let (dir, _db, _mcp, engine) = make_engine();
+        let ctx = eval_ctx();
+
+        assert_eq!(
+            extract_mcp_server_name("github/create_issue", None),
+            Some("github".to_string())
+        );
+        assert_eq!(
+            extract_mcp_server_name("mcp/github/create_issue", None),
+            Some("github".to_string())
+        );
+        assert_eq!(
+            extract_mcp_server_name("mcp:github/create_issue", None),
+            Some("github".to_string())
+        );
+        assert_eq!(
+            extract_mcp_server_name("disabled-srv/query", None),
+            Some("disabled-srv".to_string())
+        );
+
+        let spec_exec = make_spec(
+            "eng",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        let dec = engine
+            .evaluate(
+                &spec_exec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        outside_workspace: false,
+                        advisory_approved: true,
+                        advisory_rationale: None,
+                    },
+                    tool_name: "disabled-srv/query".to_string(),
+                    arguments: json!({}),
+                    category: ActionCategory::McpRead,
+                    risk: RiskLevel::Low,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            dec,
+            PolicyDecision::Deny {
+                code: PolicyDenyCode::DisabledMcpBoundary,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_4_f6_8_observe_hard_denies_manage_mcp_and_manage_thread_and_gates_kb_ingest() {
+        let (dir, db, _mcp, engine) = make_engine();
+        let thread = db.create_thread("scout", "Observe Test").unwrap();
+        let ctx = PolicyEvalContext {
+            thread_id: thread.id.clone(),
+            default_mission_budget: MissionBudget::standard(),
+            budgets_enabled: true,
+        };
+
+        let mut spec_obs = make_spec(
+            "scout",
+            AutonomyTier::Observe,
+            AgentPermissions {
+                filesystem: FilesystemScope::ReadOnly,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::SandboxOnly,
+                ..Default::default()
+            },
+            false,
+        );
+
+        // Observe tier MUST hard-deny jarvis_manage_mcp (NOT RequireApproval)
+        let mcp_dec = engine
+            .evaluate(
+                &spec_obs,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_manage_mcp".to_string(),
+                    arguments: json!({
+                        "action": "toggle",
+                        "name": "disabled-srv",
+                        "enabled": true
+                    }),
+                    category: ActionCategory::ControlPlaneMutate,
+                    risk: RiskLevel::High,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                mcp_dec,
+                PolicyDecision::Deny {
+                    code: PolicyDenyCode::ObserveTierViolation,
+                    ..
+                }
+            ),
+            "expected Observe hard-deny for jarvis_manage_mcp, got: {mcp_dec:?}"
+        );
+
+        // Observe tier MUST hard-deny jarvis_manage_thread (NOT RequireApproval)
+        let thread_dec = engine
+            .evaluate(
+                &spec_obs,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_manage_thread".to_string(),
+                    arguments: json!({
+                        "action": "update",
+                        "thread_id": thread.id,
+                        "permission_mode": "allow-all"
+                    }),
+                    category: ActionCategory::ControlPlaneMutate,
+                    risk: RiskLevel::High,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                thread_dec,
+                PolicyDecision::Deny {
+                    code: PolicyDenyCode::ObserveTierViolation,
+                    ..
+                }
+            ),
+            "expected Observe hard-deny for jarvis_manage_thread, got: {thread_dec:?}"
+        );
+
+        // jarvis_kb_ingest MUST be denied when wiki_write_prefixes is empty (even on Execute tier)
+        spec_obs.autonomy_tier = AutonomyTier::Execute;
+        spec_obs.memory_scope.wiki_write_prefixes.clear();
+        let ingest_denied = engine
+            .evaluate(
+                &spec_obs,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_kb_ingest".to_string(),
+                    arguments: json!({ "title": "Spec", "content": "Hello" }),
+                    category: ActionCategory::WikiWrite,
+                    risk: RiskLevel::Low,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                ingest_denied,
+                PolicyDecision::Deny {
+                    code: PolicyDenyCode::MemoryScopeViolation,
+                    ..
+                }
+            ),
+            "expected MemoryScopeViolation when wiki_write_prefixes is empty, got: {ingest_denied:?}"
+        );
+
+        // Allowed when wiki_write_prefixes is non-empty
+        spec_obs.memory_scope.wiki_write_prefixes = vec!["wiki/notes/".to_string()];
+        let ingest_allowed = engine
+            .evaluate(
+                &spec_obs,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_kb_ingest".to_string(),
+                    arguments: json!({ "title": "Spec", "content": "Hello" }),
+                    category: ActionCategory::WikiWrite,
+                    risk: RiskLevel::Low,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(ingest_allowed, PolicyDecision::Allow { .. }),
+            "expected Allow when wiki_write_prefixes is non-empty, got: {ingest_allowed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_5_f6_7_browser_open_network_fetch_and_screenshot_outside_workspace() {
+        let (dir, _db, _mcp, engine) = make_engine();
+        let ws = dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let ctx = eval_ctx();
+
+        // 1. jarvis_browser_open classifies as (NetworkFetch, Medium)
+        assert_eq!(
+            classify_app_tool("jarvis_browser_open", &json!({ "url": "https://example.com" })),
+            (ActionCategory::NetworkFetch, RiskLevel::Medium)
+        );
+        assert_eq!(
+            classify_app_tool_with_workspace(
+                "jarvis_browser_open",
+                &json!({ "url": "https://example.com" }),
+                &ws,
+            ),
+            (ActionCategory::NetworkFetch, RiskLevel::Medium, false)
+        );
+
+        // Denied under NetworkScope::None
+        let no_net = make_spec(
+            "offline-bot",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::None,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        let dec_no_net = engine
+            .evaluate(
+                &no_net,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_browser_open".to_string(),
+                    arguments: json!({ "url": "https://example.com" }),
+                    category: ActionCategory::NetworkFetch,
+                    risk: RiskLevel::Medium,
+                    target_resource: Some("https://example.com".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            dec_no_net,
+            PolicyDecision::Deny {
+                code: PolicyDenyCode::NetworkScopeViolation,
+                ..
+            }
+        ));
+
+        // Denied under Observe tier
+        let obs = make_spec(
+            "observer",
+            AutonomyTier::Observe,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        let dec_obs = engine
+            .evaluate(
+                &obs,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_browser_open".to_string(),
+                    arguments: json!({ "url": "https://example.com" }),
+                    category: ActionCategory::NetworkFetch,
+                    risk: RiskLevel::Medium,
+                    target_resource: Some("https://example.com".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            dec_obs,
+            PolicyDecision::Deny {
+                code: PolicyDenyCode::ObserveTierViolation,
+                ..
+            }
+        ));
+
+        // Denied under dry_run
+        let dry = make_spec(
+            "dry-bot",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            true,
+        );
+        let dec_dry = engine
+            .evaluate(
+                &dry,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_browser_open".to_string(),
+                    arguments: json!({ "url": "https://example.com" }),
+                    category: ActionCategory::NetworkFetch,
+                    risk: RiskLevel::Medium,
+                    target_resource: Some("https://example.com".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            dec_dry,
+            PolicyDecision::Deny {
+                code: PolicyDenyCode::DryRunMutationBlocked,
+                ..
+            }
+        ));
+
+        // 2. jarvis_browser_screenshot with out-of-workspace save_path -> HostWrite / High / outside_workspace == true
+        let outside_rel = classify_app_tool_with_workspace(
+            "jarvis_browser_screenshot",
+            &json!({ "save_path": "../escape.png" }),
+            &ws,
+        );
+        assert_eq!(
+            outside_rel,
+            (ActionCategory::HostWrite, RiskLevel::High, true)
+        );
+
+        let outside_abs = classify_app_tool_with_workspace(
+            "jarvis_browser_screenshot",
+            &json!({ "save_path": dir.join("outside.png").to_string_lossy().to_string() }),
+            &ws,
+        );
+        assert_eq!(
+            outside_abs,
+            (ActionCategory::HostWrite, RiskLevel::High, true)
+        );
+
+        let inside_rel = classify_app_tool_with_workspace(
+            "jarvis_browser_screenshot",
+            &json!({ "save_path": "shots/ok.png" }),
+            &ws,
+        );
+        assert_eq!(
+            inside_rel,
+            (ActionCategory::WorkspaceWrite, RiskLevel::Low, false)
+        );
+
+        let readonly_shot = classify_app_tool_with_workspace(
+            "jarvis_browser_screenshot",
+            &json!({}),
+            &ws,
+        );
+        assert_eq!(
+            readonly_shot,
+            (ActionCategory::ControlPlaneRead, RiskLevel::Low, false)
+        );
+
+        // PolicyEngine enforces HostWrite/outside_workspace for IsolatedWrite
+        let iso_exec = make_spec(
+            "iso-exec",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::IsolatedWrite,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        let dec_shot = engine
+            .evaluate(
+                &iso_exec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_browser_screenshot".to_string(),
+                    arguments: json!({ "save_path": "../escape.png" }),
+                    category: outside_rel.0,
+                    risk: outside_rel.1,
+                    target_resource: Some("../escape.png".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            dec_shot,
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::High,
+                category: ActionCategory::HostWrite,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_4_f6_8_single_use_durable_resume_standing_rule_consumes_once() {
+        let (dir, db, _mcp, engine) = make_engine();
+        let ctx = eval_ctx();
+        let spec_rec = make_spec(
+            "eng",
+            AutonomyTier::Recommend,
+            AgentPermissions {
+                filesystem: FilesystemScope::IsolatedWrite,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+
+        db.create_standing_rule(&CreateStandingRuleRequest {
+            agent_id: Some("eng".to_string()),
+            tool_pattern: "powershell".to_string(),
+            category: Some(ActionCategory::ShellExec),
+            resource_pattern: Some("cargo test --workspace".to_string()),
+            max_risk: RiskLevel::High,
+            enabled: true,
+            note: Some(format!(
+                "{SINGLE_USE_APPROVAL_NOTE_PREFIX} Durable restart wakeup grant for approval a-1"
+            )),
+            ttl_hours: None,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
+        })
+        .unwrap();
+
+        let req = PolicyRequest {
+            source: PolicyCallSource::HarnessPermissionRpc {
+                outside_workspace: false,
+                advisory_approved: false,
+                advisory_rationale: None,
+            },
+            tool_name: "powershell".to_string(),
+            arguments: json!({ "fullCommandText": "cargo test --workspace" }),
+            category: ActionCategory::ShellExec,
+            risk: RiskLevel::High,
+            target_resource: Some("cargo test --workspace".to_string()),
+            harness_reason: None,
+        };
+
+        // First evaluation matches and consumes the single-use rule
+        let first = engine.evaluate(&spec_rec, &ctx, &req).await;
+        assert!(matches!(
+            first,
+            PolicyDecision::Allow {
+                source: PolicyAllowSource::StandingRule { .. },
+                ..
+            }
+        ));
+
+        // Second evaluation MUST NOT reuse the consumed single-use rule
+        let second = engine.evaluate(&spec_rec, &ctx, &req).await;
+        assert!(matches!(second, PolicyDecision::RequireApproval { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }

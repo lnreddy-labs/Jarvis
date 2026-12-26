@@ -79,6 +79,26 @@ pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, Risk
         | "jarvis_mission_list"
         | "jarvis_mission_get" => (ActionCategory::ControlPlaneRead, RiskLevel::Low),
 
+        // Browser read/UI-only tools
+        "jarvis_browser_request_handoff" | "jarvis_show_image" => {
+            (ActionCategory::ControlPlaneRead, RiskLevel::Low)
+        }
+
+        // Browser navigation fetches external/local URLs -> NetworkFetch so NetworkScope::None,
+        // Observe tier, and dry_run block it.
+        "jarvis_browser_open" => (ActionCategory::NetworkFetch, RiskLevel::Medium),
+
+        // Browser screenshot: read-only when save_path is absent, WorkspaceWrite when saving locally
+        // (callers with a working_directory should prefer `classify_app_tool_with_workspace` so
+        // out-of-workspace `save_path` escalates to `HostWrite` / `RiskLevel::High`).
+        "jarvis_browser_screenshot" => {
+            if opt_str(args, "save_path").is_none() {
+                (ActionCategory::ControlPlaneRead, RiskLevel::Low)
+            } else {
+                (ActionCategory::WorkspaceWrite, RiskLevel::Low)
+            }
+        }
+
         // Destructive deletions
         "jarvis_delete_mcp"
         | "jarvis_delete_thread"
@@ -118,6 +138,102 @@ pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, Risk
 
         _ => (ActionCategory::ControlPlaneMutate, RiskLevel::Medium),
     }
+}
+
+/// Returns `true` when `raw_path` resolves outside `working_directory` (or is malformed / escapes
+/// via `..` or symlinks). Fails closed (`true`) when safety cannot be proven.
+pub fn is_path_outside_workspace(raw_path: &str, working_directory: &std::path::Path) -> bool {
+    use std::path::{Component, PathBuf};
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return true;
+    }
+
+    let root = normalize_workspace_root(working_directory);
+    let target = PathBuf::from(trimmed);
+    let mut cur = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        root.clone()
+    };
+
+    for comp in target.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        match std::fs::canonicalize(&cur) {
+                            Ok(c) => cur = c,
+                            Err(_) => return true,
+                        }
+                    } else if let Ok(c) = std::fs::canonicalize(&cur) {
+                        cur = c;
+                    }
+                }
+                cur.pop();
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        match std::fs::canonicalize(&cur) {
+                            Ok(c) => cur = c,
+                            Err(_) => return true,
+                        }
+                    } else if let Ok(c) = std::fs::canonicalize(&cur) {
+                        cur = c;
+                    }
+                }
+            }
+        }
+    }
+
+    !cur.starts_with(&root)
+}
+
+fn normalize_workspace_root(working_directory: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    if let Ok(canon) = std::fs::canonicalize(working_directory) {
+        return canon;
+    }
+    let mut out = PathBuf::new();
+    for comp in working_directory.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Workspace-aware classification of a `jarvis_*` control-plane tool into
+/// `(ActionCategory, RiskLevel, outside_workspace)`.
+pub fn classify_app_tool_with_workspace(
+    tool_name: &str,
+    args: &Value,
+    working_directory: &std::path::Path,
+) -> (ActionCategory, RiskLevel, bool) {
+    if canonicalize_control_plane_tool_name(tool_name) == "jarvis_browser_screenshot" {
+        if let Some(save_path) = opt_str(args, "save_path") {
+            if is_path_outside_workspace(save_path, working_directory) {
+                return (ActionCategory::HostWrite, RiskLevel::High, true);
+            }
+            return (ActionCategory::WorkspaceWrite, RiskLevel::Low, false);
+        }
+        return (ActionCategory::ControlPlaneRead, RiskLevel::Low, false);
+    }
+    let (cat, risk) = classify_app_tool(tool_name, args);
+    (cat, risk, false)
 }
 
 /// Classification of a Copilot SDK `HarnessEvent::PermissionRequest` into `(ActionCategory, RiskLevel)`.

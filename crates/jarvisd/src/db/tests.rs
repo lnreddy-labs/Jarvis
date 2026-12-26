@@ -1399,7 +1399,7 @@ use jarvis_core::agent::load_agents_from_dir;
             })
             .expect("query schema_migrations");
 
-        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded.len(), 4);
         assert_eq!(recorded[0].0, 1);
         assert_eq!(recorded[0].1, "001_initial_schema");
         assert!(
@@ -1420,6 +1420,13 @@ use jarvis_core::agent::load_agents_from_dir;
             DateTime::parse_from_rfc3339(&recorded[2].2).is_ok(),
             "v3 applied_at should be valid RFC3339: {}",
             recorded[2].2
+        );
+        assert_eq!(recorded[3].0, 4);
+        assert_eq!(recorded[3].1, "004_event_consumer_cursors");
+        assert!(
+            DateTime::parse_from_rfc3339(&recorded[3].2).is_ok(),
+            "v4 applied_at should be valid RFC3339: {}",
+            recorded[3].2
         );
 
         drop(db);
@@ -1451,7 +1458,7 @@ use jarvis_core::agent::load_agents_from_dir;
         };
 
         let first = read_migrations(&db);
-        assert_eq!(first.len(), 3);
+        assert_eq!(first.len(), 4);
         drop(db);
 
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -1505,6 +1512,7 @@ use jarvis_core::agent::load_agents_from_dir;
                 (1, "001_initial_schema".to_string()),
                 (2, "002_additive_baseline".to_string()),
                 (3, "003_events_monotonic_seq".to_string()),
+                (4, "004_event_consumer_cursors".to_string()),
             ]
         );
         let threads = upgraded.list_threads().expect("list preserved threads");
@@ -1561,7 +1569,7 @@ use jarvis_core::agent::load_agents_from_dir;
                 Ok(out)
             })
             .expect("query schema_migrations on upgraded v1 db");
-        assert_eq!(v1_versions, vec![1, 2, 3]);
+        assert_eq!(v1_versions, vec![1, 2, 3, 4]);
 
         // Verify v3 migration backfilled `events.seq` monotonically from `rowid` and next insert continues cleanly
         let backfilled = upgraded_v1
@@ -1600,4 +1608,225 @@ use jarvis_core::agent::load_agents_from_dir;
         let _ = fs::remove_file(&v1_legacy_path);
         let _ = fs::remove_file(format!("{}-wal", v1_legacy_path.display()));
         let _ = fs::remove_file(format!("{}-shm", v1_legacy_path.display()));
+    }
+
+    #[test]
+    fn failing_migration_rolls_back_atomically() {
+        use crate::db::migrations::{run_migrations_with, Migration};
+
+        let path = temp_db_path("migrations-rollback");
+        let conn = Connection::open(&path).expect("open raw sqlite db");
+
+        fn ok_v1(conn: &Connection) -> Result<()> {
+            conn.execute_batch("CREATE TABLE mig_ok (id INTEGER PRIMARY KEY);")?;
+            Ok(())
+        }
+
+        fn failing_v2(conn: &Connection) -> Result<()> {
+            conn.execute_batch(
+                "CREATE TABLE mig_partial (id INTEGER PRIMARY KEY);
+                 INSERT INTO mig_partial (id) VALUES (1);",
+            )?;
+            anyhow::bail!("simulated migration failure midway through v2")
+        }
+
+        let migrations = [
+            Migration {
+                version: 1,
+                name: "001_ok",
+                apply: ok_v1,
+            },
+            Migration {
+                version: 2,
+                name: "002_fail",
+                apply: failing_v2,
+            },
+        ];
+
+        let err = run_migrations_with(&conn, &migrations)
+            .expect_err("failing v2 migration must return an error");
+        assert!(
+            err.to_string().contains("002_fail"),
+            "unexpected error: {err}"
+        );
+
+        // v1 committed cleanly
+        let mig_ok_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'mig_ok'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check mig_ok");
+        assert_eq!(mig_ok_exists, 1);
+
+        // v2 DDL + DML + schema_migrations entry were all rolled back atomically
+        let mig_partial_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'mig_partial'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check mig_partial");
+        assert_eq!(
+            mig_partial_exists, 0,
+            "partial table from failed migration must be rolled back"
+        );
+
+        let recorded_versions: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .expect("prepare");
+            stmt.query_map([], |r| r.get(0))
+                .expect("query")
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .expect("collect")
+        };
+        assert_eq!(recorded_versions, vec![1]);
+
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn event_consumer_cursors_and_prune_old_events_preserve_unread_rows() {
+        let path = temp_db_path("events-prune-cursors");
+        let db = Database::open(&path).expect("open db");
+
+        assert_eq!(db.min_event_consumer_cursor().unwrap(), None);
+        assert_eq!(db.get_event_consumer_cursor("notif").unwrap(), None);
+
+        // Seed 6 old events (60 days ago) and 2 recent events (now)
+        let old_ts = Utc::now() - ChronoDuration::days(60);
+        let recent_ts = Utc::now();
+        for i in 1..=8 {
+            let mut ev = BusEvent::new(
+                format!("prune.ev.{i}"),
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                CorrelationContext::root(),
+                json!({ "idx": i }),
+            );
+            ev.created_at = if i <= 6 { old_ts } else { recent_ts };
+            let seq = db.insert_event(&ev).expect("insert event");
+            assert_eq!(seq, i);
+        }
+
+        // Two consumers: slow consumer at seq 2, fast consumer at seq 5 -> min cursor = 2
+        db.upsert_event_consumer_cursor("slow_consumer", 2).unwrap();
+        db.upsert_event_consumer_cursor("fast_consumer", 5).unwrap();
+        // Attempting to regress a cursor backward keeps the higher watermark
+        db.upsert_event_consumer_cursor("fast_consumer", 3).unwrap();
+        assert_eq!(db.get_event_consumer_cursor("fast_consumer").unwrap(), Some(5));
+        assert_eq!(db.min_event_consumer_cursor().unwrap(), Some(2));
+
+        // Prune events older than 30 days and cap to max 2 rows:
+        // rows 1..=2 are <= min_cursor (2) and old, so they get deleted;
+        // rows 3..=6 are old AND exceed max_rows=2, yet MUST be preserved because seq > 2!
+        let deleted = db.prune_old_events(30, 2).expect("prune with cursors");
+        assert_eq!(deleted, 2);
+
+        let remaining_seqs: Vec<i64> = db
+            .list_events_after_seq(0, 20)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.seq)
+            .collect();
+        assert_eq!(remaining_seqs, vec![3, 4, 5, 6, 7, 8]);
+
+        // Advance slow consumer to 5 -> min_cursor becomes 5, now rows 3..=5 can be pruned
+        db.upsert_event_consumer_cursor("slow_consumer", 5).unwrap();
+        assert_eq!(db.min_event_consumer_cursor().unwrap(), Some(5));
+        let deleted_second = db.prune_old_events(30, 2).expect("prune after cursor advance");
+        assert_eq!(deleted_second, 3);
+
+        let remaining_after: Vec<i64> = db
+            .list_events_after_seq(0, 20)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.seq)
+            .collect();
+        assert_eq!(remaining_after, vec![6, 7, 8]);
+
+        // Advance both cursors to 8 and prune with max_rows=2 -> seq 6 deleted, 7 & 8 kept
+        db.upsert_event_consumer_cursor("slow_consumer", 8).unwrap();
+        db.upsert_event_consumer_cursor("fast_consumer", 8).unwrap();
+        let deleted_third = db.prune_old_events(30, 2).expect("prune old seq 6");
+        assert_eq!(deleted_third, 1);
+        let remaining_final: Vec<i64> = db
+            .list_events_after_seq(0, 20)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.seq)
+            .collect();
+        assert_eq!(remaining_final, vec![7, 8]);
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn list_events_by_correlation_returns_ordered_chain() {
+        let path = temp_db_path("events-by-correlation");
+        let db = Database::open(&path).expect("open db");
+
+        let corr_a = CorrelationContext {
+            correlation_id: "corr-alpha".to_string(),
+            hop_count: 0,
+            causation_event_id: None,
+        };
+        let corr_b = CorrelationContext {
+            correlation_id: "corr-beta".to_string(),
+            hop_count: 0,
+            causation_event_id: None,
+        };
+
+        let t0 = Utc::now();
+        let specs = [
+            ("a.1", &corr_a, t0),
+            ("b.1", &corr_b, t0),
+            ("a.2", &corr_a, t0 - ChronoDuration::seconds(120)), // backdated clock skew
+            ("a.3", &corr_a, t0),
+        ];
+        for (topic, corr, ts) in specs {
+            let mut ev = BusEvent::new(
+                topic,
+                EventKind::CustomTopic,
+                None,
+                None,
+                None,
+                corr.clone(),
+                json!({}),
+            );
+            ev.created_at = ts;
+            db.insert_event(&ev).expect("insert event");
+        }
+
+        let chain_a = db
+            .list_events_by_correlation("corr-alpha", 10)
+            .expect("query corr-alpha");
+        let topics_a: Vec<&str> = chain_a.iter().map(|e| e.topic.as_str()).collect();
+        assert_eq!(topics_a, vec!["a.1", "a.2", "a.3"]);
+
+        let limited_a = db
+            .list_events_by_correlation("corr-alpha", 2)
+            .expect("query limited corr-alpha");
+        assert_eq!(limited_a.len(), 2);
+        assert_eq!(limited_a[0].topic, "a.1");
+        assert_eq!(limited_a[1].topic, "a.2");
+
+        let chain_b = db
+            .list_events_by_correlation("corr-beta", 10)
+            .expect("query corr-beta");
+        assert_eq!(chain_b.len(), 1);
+        assert_eq!(chain_b[0].topic, "b.1");
+
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
     }

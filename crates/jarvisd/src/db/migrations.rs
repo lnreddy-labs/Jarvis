@@ -6,10 +6,10 @@ use uuid::Uuid;
 
 const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
 
-struct Migration {
-    version: i64,
-    name: &'static str,
-    apply: fn(&Connection) -> Result<()>,
+pub(super) struct Migration {
+    pub(super) version: i64,
+    pub(super) name: &'static str,
+    pub(super) apply: fn(&Connection) -> Result<()>,
 }
 
 const MIGRATIONS: &[Migration] = &[
@@ -28,9 +28,18 @@ const MIGRATIONS: &[Migration] = &[
         name: "003_events_monotonic_seq",
         apply: apply_events_monotonic_seq,
     },
+    Migration {
+        version: 4,
+        name: "004_event_consumer_cursors",
+        apply: apply_event_consumer_cursors,
+    },
 ];
 
 pub(super) fn run_migrations(conn: &Connection) -> Result<()> {
+    run_migrations_with(conn, MIGRATIONS)
+}
+
+pub(super) fn run_migrations_with(conn: &Connection, migrations: &[Migration]) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -40,7 +49,7 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<()> {
     )
     .context("failed to initialize schema_migrations table")?;
 
-    for migration in MIGRATIONS {
+    for migration in migrations {
         let already_applied: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM schema_migrations WHERE version = ?1",
@@ -58,20 +67,34 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<()> {
             continue;
         }
 
-        (migration.apply)(conn).with_context(|| {
+        let tx = conn.unchecked_transaction().with_context(|| {
+            format!(
+                "failed to start transaction for schema migration v{} ({})",
+                migration.version, migration.name
+            )
+        })?;
+
+        (migration.apply)(&tx).with_context(|| {
             format!(
                 "failed to apply schema migration v{} ({})",
                 migration.version, migration.name
             )
         })?;
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             params![migration.version, migration.name, Utc::now().to_rfc3339()],
         )
         .with_context(|| {
             format!(
                 "failed to record schema migration v{} ({})",
+                migration.version, migration.name
+            )
+        })?;
+
+        tx.commit().with_context(|| {
+            format!(
+                "failed to commit schema migration v{} ({})",
                 migration.version, migration.name
             )
         })?;
@@ -750,6 +773,18 @@ fn apply_events_monotonic_seq(conn: &Connection) -> Result<()> {
          CREATE UNIQUE INDEX IF NOT EXISTS idx_events_seq ON events(seq);",
     )
     .context("failed to backfill events.seq and create idx_events_seq")?;
+    Ok(())
+}
+
+fn apply_event_consumer_cursors(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS event_consumer_cursors (
+            consumer_id TEXT PRIMARY KEY,
+            last_seq INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        );",
+    )
+    .context("failed to create event_consumer_cursors table")?;
     Ok(())
 }
 

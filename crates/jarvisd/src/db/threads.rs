@@ -31,53 +31,13 @@ impl Database {
         default_workdir: Option<&str>,
         default_mcp_servers: &[String],
     ) -> Result<ThreadRecord> {
-        let now = Utc::now();
-        let harness = opts
-            .harness
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "copilot".to_string());
-        let permission_mode = normalize_permission_mode(opts.permission_mode.as_deref());
-        let agent_mode = normalize_agent_mode(opts.agent_mode.as_deref());
-        let working_directory = opts
-            .working_directory
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                default_workdir
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-            })
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            });
-        let enabled_mcp_servers = opts
-            .enabled_mcp_servers
-            .unwrap_or_else(|| default_mcp_servers.to_vec());
-        let model = opts
-            .model
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let record = ThreadRecord {
-            id: Uuid::new_v4().to_string(),
-            agent_id: agent_id.to_string(),
-            title: title.to_string(),
-            status: "active".to_string(),
-            harness,
-            harness_session_id: None,
-            working_directory,
-            permission_mode,
-            agent_mode,
-            enabled_mcp_servers,
-            model,
-            mission_id: None,
-            created_at: now,
-            updated_at: now,
-        };
+        let record = build_new_thread_record(
+            agent_id,
+            title,
+            opts,
+            default_workdir,
+            default_mcp_servers,
+        );
         let mcp_json = serde_json::to_string(&record.enabled_mcp_servers)?;
         self.with_writer(|conn| {
             conn.execute(
@@ -131,30 +91,57 @@ impl Database {
         default_workdir: Option<&str>,
         default_mcp_servers: &[String],
     ) -> Result<ThreadRecord> {
-        if let Some(thread) = self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, agent_id, title, status, harness, harness_session_id,
-                        working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
-                        created_at, updated_at, mission_id
-                 FROM threads
-                 WHERE agent_id = ?1 AND status != 'deleted'
-                 ORDER BY updated_at DESC
-                 LIMIT 1",
+        self.with_writer(|conn| {
+            let existing = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, agent_id, title, status, harness, harness_session_id,
+                            working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                            created_at, updated_at, mission_id
+                     FROM threads
+                     WHERE agent_id = ?1 AND status != 'deleted'
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                )?;
+                stmt.query_row(params![agent_id], row_to_thread)
+                    .optional()?
+            };
+            if let Some(thread) = existing {
+                return Ok(thread);
+            }
+
+            let record = build_new_thread_record(
+                agent_id,
+                default_title,
+                CreateThreadOptions::default(),
+                default_workdir,
+                default_mcp_servers,
+            );
+            let mcp_json = serde_json::to_string(&record.enabled_mcp_servers)?;
+            conn.execute(
+                "INSERT INTO threads (
+                    id, agent_id, title, status, harness, harness_session_id,
+                    working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                    created_at, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    record.id,
+                    record.agent_id,
+                    record.title,
+                    record.status,
+                    record.harness,
+                    record.harness_session_id,
+                    record.working_directory,
+                    record.permission_mode,
+                    record.agent_mode,
+                    mcp_json,
+                    record.model,
+                    record.created_at.to_rfc3339(),
+                    record.updated_at.to_rfc3339(),
+                ],
             )?;
-            let existing = stmt
-                .query_row(params![agent_id], row_to_thread)
-                .optional()?;
-            Ok(existing)
-        })? {
-            return Ok(thread);
-        }
-        self.create_thread_with_options(
-            agent_id,
-            default_title,
-            CreateThreadOptions::default(),
-            default_workdir,
-            default_mcp_servers,
-        )
+            Ok(record)
+        })
     }
 
     /// Idempotently find or create the single canonical Jarvis Main Stream thread.
@@ -383,25 +370,35 @@ impl Database {
         if is_main_stream_thread_id(thread_id) {
             anyhow::bail!("The Jarvis Main Stream thread is permanent and cannot be deleted.");
         }
-        let existing = self.get_thread(thread_id)?;
-        if existing.is_none() {
-            return Ok(None);
-        }
         let now = Utc::now().to_rfc3339();
-        let changed = self.with_writer(|conn| {
-            conn.execute("DELETE FROM events WHERE thread_id = ?1", params![thread_id])?;
-            let changed = conn.execute(
+        self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            let existing = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, agent_id, title, status, harness, harness_session_id,
+                            working_directory, permission_mode, agent_mode, enabled_mcp_servers_json, model,
+                            created_at, updated_at, mission_id
+                     FROM threads WHERE id = ?1 AND status != 'deleted'",
+                )?;
+                stmt.query_row(params![thread_id], row_to_thread)
+                    .optional()?
+            };
+            let Some(record) = existing else {
+                return Ok(None);
+            };
+            tx.execute("DELETE FROM events WHERE thread_id = ?1", params![thread_id])?;
+            let changed = tx.execute(
                 "UPDATE threads
                  SET status = 'deleted', harness_session_id = NULL, updated_at = ?1
                  WHERE id = ?2 AND status != 'deleted'",
                 params![now, thread_id],
             )?;
-            Ok(changed)
-        })?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        Ok(existing)
+            tx.commit()?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(Some(record))
+        })
     }
 
     /// Thread id -> display title for every thread (all statuses). Soft-deleted threads are
@@ -524,7 +521,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         self.with_writer(|conn| {
             conn.execute(
-                "UPDATE threads SET harness_session_id = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE threads SET harness_session_id = ?1, updated_at = ?2 WHERE id = ?3 AND status != 'deleted'",
                 params![session_id, now, thread_id],
             )?;
             Ok(())
@@ -1008,3 +1005,164 @@ pub fn sanitize_llm_thread_title(raw: &str) -> Option<String> {
     }
     Some(normalized)
 }
+
+fn build_new_thread_record(
+    agent_id: &str,
+    title: &str,
+    opts: CreateThreadOptions,
+    default_workdir: Option<&str>,
+    default_mcp_servers: &[String],
+) -> ThreadRecord {
+    let now = Utc::now();
+    let harness = opts
+        .harness
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "copilot".to_string());
+    let permission_mode = normalize_permission_mode(opts.permission_mode.as_deref());
+    let agent_mode = normalize_agent_mode(opts.agent_mode.as_deref());
+    let working_directory = opts
+        .working_directory
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            default_workdir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        });
+    let enabled_mcp_servers = opts
+        .enabled_mcp_servers
+        .unwrap_or_else(|| default_mcp_servers.to_vec());
+    let model = opts
+        .model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    ThreadRecord {
+        id: Uuid::new_v4().to_string(),
+        agent_id: agent_id.to_string(),
+        title: title.to_string(),
+        status: "active".to_string(),
+        harness,
+        harness_session_id: None,
+        working_directory,
+        permission_mode,
+        agent_mode,
+        enabled_mcp_servers,
+        model,
+        mission_id: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+    use std::thread;
+
+    fn temp_threads_db(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("jarvis-threads-test-{label}-{}.db", Uuid::new_v4()))
+    }
+
+    fn cleanup_db(path: &Path) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn concurrent_get_or_create_default_thread_creates_exactly_one_thread() {
+        let path = temp_threads_db("concurrent-default");
+        let db = Arc::new(Database::open(&path).expect("open db"));
+
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let db_c = Arc::clone(&db);
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                db_c.get_or_create_default_thread_with_defaults(
+                    "jarvis",
+                    "Default Thread",
+                    Some("/tmp"),
+                    &[],
+                )
+                .expect("get_or_create_default_thread succeeds")
+                .id
+            }));
+        }
+
+        let ids: HashSet<String> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker joined"))
+            .collect();
+        assert_eq!(
+            ids.len(),
+            1,
+            "concurrent get_or_create_default_thread_with_defaults must create exactly 1 thread, got {:?}",
+            ids
+        );
+        let listed = db.list_threads().expect("list threads");
+        assert_eq!(listed.len(), 1);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn set_thread_harness_session_id_is_noop_on_deleted_thread() {
+        let path = temp_threads_db("deleted-session-guard");
+        let db = Database::open(&path).expect("open db");
+
+        let thread = db
+            .create_thread("jarvis", "Ephemeral Thread")
+            .expect("create thread");
+        db.set_thread_harness_session_id(&thread.id, Some("sess-initial"))
+            .expect("set initial session id");
+        assert_eq!(
+            db.get_thread(&thread.id)
+                .expect("get thread")
+                .expect("thread exists")
+                .harness_session_id
+                .as_deref(),
+            Some("sess-initial")
+        );
+
+        let deleted = db
+            .delete_thread(&thread.id)
+            .expect("delete thread")
+            .expect("returned deleted thread");
+        assert_eq!(deleted.harness_session_id.as_deref(), Some("sess-initial"));
+        assert!(db.get_thread(&thread.id).expect("get deleted").is_none());
+
+        // Attempting to attach a session ID after soft-delete must be a no-op
+        db.set_thread_harness_session_id(&thread.id, Some("sess-resurrected"))
+            .expect("set_thread_harness_session_id succeeds as no-op");
+
+        let audit_row = db
+            .get_thread_any_status(&thread.id)
+            .expect("get_thread_any_status")
+            .expect("soft-deleted row preserved");
+        assert_eq!(audit_row.status, "deleted");
+        assert_eq!(
+            audit_row.harness_session_id, None,
+            "deleted thread must never receive a new harness_session_id"
+        );
+
+        drop(db);
+        cleanup_db(&path);
+    }
+}
+

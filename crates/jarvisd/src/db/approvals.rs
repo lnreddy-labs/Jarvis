@@ -13,6 +13,12 @@ pub struct ApprovalRelayTokenRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalMetricsSummary {
+    pub approved: usize,
+    pub decided: usize,
+}
+
 const APPROVAL_SELECT: &str =
     "SELECT a.id, a.run_id, a.thread_id, r.mission_id, a.agent_id, a.tool_name, a.tool_args_json,
             a.reason, a.status, a.risk, a.category, a.decision_note, a.created_at, a.decided_at
@@ -195,6 +201,28 @@ impl Database {
                 |row| row.get(0),
             )?;
             Ok(count.max(0) as usize)
+        })
+    }
+
+    /// Aggregates approval status counts across ALL rows in `approvals` without pagination limits.
+    pub fn get_approval_metrics_summary(&self) -> Result<ApprovalMetricsSummary> {
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0)
+                 FROM approvals",
+                [],
+                |row| {
+                    let approved = row.get::<_, i64>(0)?.max(0) as usize;
+                    let rejected = row.get::<_, i64>(1)?.max(0) as usize;
+                    Ok(ApprovalMetricsSummary {
+                        approved,
+                        decided: approved.saturating_add(rejected),
+                    })
+                },
+            )
+            .map_err(Into::into)
         })
     }
 

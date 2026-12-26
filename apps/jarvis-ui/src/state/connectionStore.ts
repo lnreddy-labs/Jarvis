@@ -16,7 +16,38 @@ import type {
   HarnessStatusResponse,
   ProvidersStatusResponse,
 } from "../types/jarvis";
+import { activityStore } from "./activityStore";
+import { chatStore } from "./chatStore";
 import { createStore, useStore } from "./createStore";
+
+function clearStreamingBuffersOnDisconnect(): void {
+  chatStore.setState((prev) => {
+    if (
+      Object.keys(prev.streamingByThread).length === 0 &&
+      Object.keys(prev.reasoningByThread).length === 0
+    ) {
+      return prev;
+    }
+    return {
+      ...prev,
+      streamingByThread: {},
+      reasoningByThread: {},
+    };
+  });
+  activityStore.setState((prev) => {
+    if (
+      Object.keys(prev.subagentStreamingById).length === 0 &&
+      Object.keys(prev.subagentReasoningById).length === 0
+    ) {
+      return prev;
+    }
+    return {
+      ...prev,
+      subagentStreamingById: {},
+      subagentReasoningById: {},
+    };
+  });
+}
 
 export interface ConnectionState {
   connected: boolean;
@@ -87,6 +118,7 @@ async function applyAndReconnect(
   testResult: DaemonConnectionTestResult;
 }> {
   const nextUrl = getDaemonBaseUrl(saved);
+  const wasConnected = connectionStore.getState().connected;
 
   connectionStore.setState((prev) => ({
     ...prev,
@@ -104,6 +136,9 @@ async function applyAndReconnect(
     connectionRevision: prev.connectionRevision + 1,
     voiceRevision: prev.voiceRevision + 1,
   }));
+  if (wasConnected) {
+    clearStreamingBuffersOnDisconnect();
+  }
 
   // Tear down any open WebSockets bound to the previous daemon so auto-reconnect picks up the new URL/token.
   reconnectDaemonWebSockets();
@@ -120,10 +155,10 @@ async function applyAndReconnect(
       const { hydrateCriticalShell } = await import("./bootstrap");
       await hydrateCriticalShell();
     } else {
-      connectionStore.setState({ connected: false });
+      connectionActions.setConnected(false);
     }
   } catch (err) {
-    connectionStore.setState({ connected: false });
+    connectionActions.setConnected(false);
     testResult = {
       ok: false,
       reachable: false,
@@ -147,7 +182,11 @@ async function applyAndReconnect(
 
 export const connectionActions = {
   setConnected(connected: boolean) {
+    const wasConnected = connectionStore.getState().connected;
     connectionStore.setState({ connected });
+    if (wasConnected && !connected) {
+      clearStreamingBuffersOnDisconnect();
+    }
   },
 
   syncDaemonConnection() {
@@ -180,7 +219,7 @@ export const connectionActions = {
       });
       return true;
     } catch {
-      connectionStore.setState({ connected: false });
+      connectionActions.setConnected(false);
       return false;
     }
   },

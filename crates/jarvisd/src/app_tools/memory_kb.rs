@@ -238,20 +238,27 @@ pub(crate) async fn tool_memory_save(
     let default_scope = default_write_scope_for_ctx(rt, ctx);
     let scope = opt_str(args, "scope").unwrap_or(&default_scope);
 
-    let record = rt.db.upsert_memory_record(scope, key, value)?;
+    let clean_key = crate::continuity::collector::sanitize_text(key);
+    let clean_key = clean_key.trim();
+    if clean_key.is_empty() {
+        return Err(anyhow!("`key` is required"));
+    }
+    let clean_value = crate::continuity::collector::sanitize_text(value);
+
+    let record = rt.db.upsert_memory_record(scope, clean_key, &clean_value)?;
     // Mirror global/user/workspace memories into Layer 2 remembered-facts; keep specialist
     // Layer-3 operational keys (`agent:<id>`) isolated in SQLite without polluting user prefs.
     let mirrored = if scope.starts_with("agent:") || scope.starts_with("mission:") {
         None
     } else {
-        let _ = rt.kb.upsert_remembered_fact(scope, key, value);
+        let _ = rt.kb.upsert_remembered_fact(scope, clean_key, &clean_value);
         Some("wiki/preferences/remembered-facts.md")
     };
 
     // Best-effort mirror into Continuity Engine so legacy `jarvis_memory_save` calls feed Continuity.
     let continuity_cfg = rt.continuity_config();
     if continuity_cfg.enabled {
-        let (category, subtype) = infer_continuity_category_from_key(key);
+        let (category, subtype) = infer_continuity_category_from_key(clean_key);
         let is_specialist_scoped = scope.starts_with("agent:") || scope.starts_with("mission:");
         let zone = if is_specialist_scoped {
             ContextZone::Global
@@ -271,10 +278,13 @@ pub(crate) async fn tool_memory_save(
                 zone,
                 scope: scope.to_string(),
                 visibility,
-                title: key.to_string(),
-                content: value.to_string(),
-                tags: vec!["legacy_memory_save".to_string()],
-                structured: Some(json!({ "legacy_key": key })),
+                title: clean_key.to_string(),
+                content: clean_value,
+                tags: vec![
+                    "legacy_memory_save".to_string(),
+                    format!("memory_key:{clean_key}"),
+                ],
+                structured: Some(json!({ "legacy_key": clean_key })),
                 pinned: None,
                 confidence: Some(0.9),
                 salience: None,
@@ -294,7 +304,7 @@ pub(crate) async fn tool_memory_save(
         rt,
         ctx,
         "control_plane.memory_updated",
-        json!({ "scope": scope, "key": key }),
+        json!({ "scope": scope, "key": clean_key }),
     );
     Ok(json!({
         "saved": true,
@@ -302,7 +312,7 @@ pub(crate) async fn tool_memory_save(
         "scope": record.scope,
         "record": record,
         "mirrored_to": mirrored,
-        "summary": format!("Saved memory `{key}` ({scope})"),
+        "summary": format!("Saved memory `{clean_key}` ({scope})"),
     }))
 }
 
@@ -311,15 +321,45 @@ pub(crate) fn tool_memory_delete(
     ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
-    let deleted = if let Some(id) = opt_str(args, "id") {
-        rt.db.delete_memory(id)?
+    let (legacy_deleted, target_scope_key) = if let Some(id) = opt_str(args, "id") {
+        let meta = rt.db.get_legacy_memory_scope_key(id).ok().flatten();
+        let del = rt.db.delete_memory(id)?;
+        (del, meta)
     } else if let Some(key) = opt_str(args, "key") {
         let default_scope = default_write_scope_for_ctx(rt, ctx);
         let scope = opt_str(args, "scope").unwrap_or(&default_scope);
-        rt.db.delete_memory_by_key(scope, key)?
+        let del = rt.db.delete_memory_by_key(scope, key)?;
+        (del, Some((scope.to_string(), key.to_string())))
     } else {
         return Err(anyhow!("provide either `id` or `key` to delete a memory"));
     };
+
+    let mut continuity_deleted = 0usize;
+    if let Some((ref scope, ref key)) = target_scope_key {
+        if let Ok(ids) = rt
+            .db
+            .find_active_continuity_memory_ids_for_key(Some(scope), key)
+        {
+            for cid in ids {
+                let existing = rt.db.get_continuity_memory(&cid).ok().flatten();
+                if rt.db.delete_continuity_memory(&cid).unwrap_or(false) {
+                    continuity_deleted += 1;
+                    let broad = existing.as_ref().is_some_and(|m| {
+                        m.category == MemoryCategory::Identity || m.zone == ContextZone::Global
+                    });
+                    if broad {
+                        let _ = rt.db.mark_snapshots_stale(None, None);
+                    } else {
+                        let _ = rt
+                            .db
+                            .mark_snapshots_stale(existing.as_ref().map(|m| m.zone), None);
+                    }
+                }
+            }
+        }
+    }
+
+    let deleted = legacy_deleted || continuity_deleted > 0;
 
     if deleted {
         emit_ui_refresh(
@@ -332,6 +372,7 @@ pub(crate) fn tool_memory_delete(
 
     Ok(json!({
         "deleted": deleted,
+        "continuity_deleted": continuity_deleted,
         "summary": if deleted { "Deleted memory entry" } else { "Memory entry not found" },
     }))
 }
@@ -582,3 +623,213 @@ pub(crate) fn tool_kb_delete(
         "summary": format!("Deleted KB page `{path}`"),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::db::Database;
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use crate::mcp_store::McpStore;
+    use crate::wiki::KnowledgeBase;
+    use async_trait::async_trait;
+    use jarvis_core::{
+        ContinuityQuery, HarnessCapabilities, HarnessToolSummary, JarvisConfig, MemoryStatus,
+    };
+    use std::fs;
+    use tokio::sync::mpsc;
+    use uuid::Uuid;
+
+    struct NoopHarness;
+
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str {
+            "copilot"
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: String::new(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: &str,
+            _: bool,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(
+            &self,
+            _: &str,
+            _: String,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(
+            &self,
+            _: &str,
+            _: bool,
+            _: String,
+            _: Option<String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_test_runtime() -> (PathBuf, Arc<AgentRuntime>) {
+        let dir = std::env::temp_dir().join(format!("jarvis-mem-kb-f56-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("agents")).expect("create agents dir");
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.memory.continuity.enabled = true;
+        cfg.memory.continuity.llm_extraction_enabled = false;
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).expect("open db"));
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 3));
+        let mcp_store =
+            Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).expect("mcp store"));
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).expect("open kb"));
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db,
+            bus,
+            Arc::new(NoopHarness),
+            mcp_store,
+            kb,
+            Vec::new(),
+        ));
+        (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn tool_memory_save_update_supersedes_and_delete_forgets_continuity_f5_6() {
+        let (dir, rt) = make_test_runtime();
+        let ctx = AppToolCallContext {
+            agent_id: "jarvis".to_string(),
+            thread_id: "t-mem".to_string(),
+            run_id: "r-mem".to_string(),
+            mission_id: None,
+            correlation: jarvis_core::CorrelationContext::root(),
+        };
+
+        // 1. Save "UTC"
+        let _ = tool_memory_save(
+            &rt,
+            &ctx,
+            &json!({ "key": "user.timezone", "value": "UTC" }),
+        )
+        .await
+        .expect("save UTC");
+
+        // 2. Update same key to "PST"
+        let _ = tool_memory_save(
+            &rt,
+            &ctx,
+            &json!({ "key": "user.timezone", "value": "PST" }),
+        )
+        .await
+        .expect("update PST");
+
+        // Verify only "PST" is active and "UTC" is superseded
+        let active = rt
+            .continuity
+            .list_memories(&ContinuityQuery {
+                statuses: vec![MemoryStatus::Active],
+                ..Default::default()
+            })
+            .await
+            .expect("list active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].title, "user.timezone");
+        assert_eq!(active[0].content, "PST");
+        assert!(active[0]
+            .tags
+            .iter()
+            .any(|t| t == "memory_key:user.timezone"));
+
+        let superseded = rt
+            .continuity
+            .list_memories(&ContinuityQuery {
+                statuses: vec![MemoryStatus::Superseded],
+                ..Default::default()
+            })
+            .await
+            .expect("list superseded");
+        assert_eq!(superseded.len(), 1);
+        assert_eq!(superseded[0].content, "UTC");
+        assert_eq!(
+            superseded[0].superseded_by_id.as_deref(),
+            Some(active[0].id.as_str())
+        );
+
+        // 3. Delete by key -> active Continuity memory is forgotten and absent from recall
+        let del_res = tool_memory_delete(&rt, &ctx, &json!({ "key": "user.timezone" }))
+            .expect("delete memory");
+        assert_eq!(del_res["deleted"], json!(true));
+
+        let recalled = rt
+            .continuity
+            .recall(&ContinuityQuery {
+                query: Some("user.timezone PST UTC".to_string()),
+                statuses: vec![MemoryStatus::Active],
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("recall after delete");
+        assert!(
+            recalled.is_empty(),
+            "deleted memory must be absent from active Continuity recall, got: {:?}",
+            recalled
+        );
+
+        drop(rt);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+

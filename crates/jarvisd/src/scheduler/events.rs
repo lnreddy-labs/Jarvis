@@ -450,17 +450,81 @@ pub(crate) fn spawn_event_trigger(
     mut shutdown_rx: watch::Receiver<bool>,
     mut gen_rx: watch::Receiver<bool>,
 ) {
-    // Subscribe BEFORE reading `latest_event_seq` so no event committed in between can be missed.
+    // Subscribe BEFORE loading/seeding the persistent cursor so no event committed
+    // in between can be missed.
     let mut bus_rx = runtime.bus.subscribe_durable();
-    let initial_seq = runtime.db.latest_event_seq().unwrap_or(0);
+    let consumer_id = format!("scheduler_event:{agent_id}:{topic}");
+    let saved_cursor = runtime
+        .db
+        .get_event_consumer_cursor(&consumer_id)
+        .ok()
+        .flatten();
+    let (initial_seq, should_replay) = match saved_cursor {
+        Some(seq) => (seq, true),
+        None => {
+            let latest = runtime.db.latest_event_seq().unwrap_or(0);
+            if let Err(err) = runtime.db.upsert_event_consumer_cursor(&consumer_id, latest) {
+                warn!(
+                    agent_id = %agent_id,
+                    topic = %topic,
+                    %err,
+                    latest,
+                    "Failed to seed initial event trigger consumer cursor"
+                );
+            }
+            (latest, false)
+        }
+    };
     tokio::spawn(async move {
         info!(
             agent_id = %agent_id,
             topic = %topic,
             initial_seq,
+            replaying_from_cursor = should_replay,
             "Event bus subscription active"
         );
         let mut cursor = EventTriggerCursor::new(initial_seq);
+        if should_replay && !*shutdown_rx.borrow() && !*gen_rx.borrow() {
+            let prev_seq = cursor.last_seq();
+            match reconcile_lagged_events(&runtime.db, &topic, &mut cursor, |event| {
+                dispatch_matching_event(&runtime, &agent_id, event)
+            }) {
+                Ok(replayed) => {
+                    if cursor.last_seq() > prev_seq {
+                        if let Err(err) = runtime
+                            .db
+                            .upsert_event_consumer_cursor(&consumer_id, cursor.last_seq())
+                        {
+                            warn!(
+                                agent_id = %agent_id,
+                                topic = %topic,
+                                last_seq = cursor.last_seq(),
+                                %err,
+                                "Failed to persist event trigger cursor after startup replay"
+                            );
+                        }
+                    }
+                    if replayed > 0 {
+                        info!(
+                            agent_id = %agent_id,
+                            topic = %topic,
+                            replayed,
+                            last_seq = cursor.last_seq(),
+                            "Replayed missed durable events from persistent consumer cursor"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        agent_id = %agent_id,
+                        topic = %topic,
+                        last_seq = cursor.last_seq(),
+                        %err,
+                        "Event subscriber startup cursor replay failed"
+                    );
+                }
+            }
+        }
         loop {
             if *shutdown_rx.borrow() || *gen_rx.borrow() {
                 break;
@@ -472,12 +536,27 @@ pub(crate) fn spawn_event_trigger(
                             if event.seq.is_some_and(|s| s <= cursor.last_seq()) {
                                 continue;
                             }
+                            let prev_seq = cursor.last_seq();
                             let ev_seq = event.seq;
                             if !event_topic_matches(&topic, &event.topic) {
                                 cursor.advance_seq(ev_seq);
                             } else if ev_seq.is_some() || cursor.record_seen(&event) {
                                 dispatch_matching_event(&runtime, &agent_id, event);
                                 cursor.advance_seq(ev_seq);
+                            }
+                            if cursor.last_seq() > prev_seq {
+                                if let Err(err) = runtime
+                                    .db
+                                    .upsert_event_consumer_cursor(&consumer_id, cursor.last_seq())
+                                {
+                                    warn!(
+                                        agent_id = %agent_id,
+                                        topic = %topic,
+                                        last_seq = cursor.last_seq(),
+                                        %err,
+                                        "Failed to persist event trigger consumer cursor"
+                                    );
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -488,6 +567,7 @@ pub(crate) fn spawn_event_trigger(
                                 last_seq = cursor.last_seq(),
                                 "Event subscriber lagged; reconciling forward from SQLite outbox"
                             );
+                            let prev_seq = cursor.last_seq();
                             if let Err(err) = reconcile_lagged_events(
                                 &runtime.db,
                                 &topic,
@@ -502,6 +582,20 @@ pub(crate) fn spawn_event_trigger(
                                     %err,
                                     "Event subscriber SQLite outbox catch-up query failed"
                                 );
+                            }
+                            if cursor.last_seq() > prev_seq {
+                                if let Err(err) = runtime
+                                    .db
+                                    .upsert_event_consumer_cursor(&consumer_id, cursor.last_seq())
+                                {
+                                    warn!(
+                                        agent_id = %agent_id,
+                                        topic = %topic,
+                                        last_seq = cursor.last_seq(),
+                                        %err,
+                                        "Failed to persist event trigger cursor after lag catch-up"
+                                    );
+                                }
                             }
                         }
                         Err(_) => break,

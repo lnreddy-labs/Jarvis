@@ -7,8 +7,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use jarvis_core::{
-    ApprovalDecisionRequest, ApprovalStatus, BusEvent, CorrelationContext, CreateTasksRequest,
-    EventKind, EventRecipesResponse, RunRecord, RunStatus, TestEventRequest, TestEventResponse,
+    ApprovalDecisionRequest, BusEvent, CorrelationContext, CreateTasksRequest, EventKind,
+    EventRecipesResponse, RunRecord, RunStatus, TestEventRequest, TestEventResponse,
     TodayAutomationRunItem, TodayBriefingDigest, TodayBriefingResponse, TodayUpcomingItem,
     TodayWikiPulseItem, TriggerSpec, UpdateTaskRequest, WebhookRecipeItem,
 };
@@ -21,6 +21,14 @@ use std::sync::Arc;
 pub(super) struct ApprovalQuery {
     #[serde(default)]
     pending_only: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct EventsQuery {
+    #[serde(default)]
+    after_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,23 +148,8 @@ pub(super) async fn decide_approval(
     Path(approval_id): Path<String>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> impl IntoResponse {
-    let scope = req.resolved_scope().to_string();
-    let has_ttl_grant_rule = req.approved
-        && req.grant_rule.as_ref().is_some_and(|g| {
-            g.ttl_hours.is_some()
-                && !scope.eq_ignore_ascii_case("standing")
-                && !scope.eq_ignore_ascii_case("agent_tool")
-        });
-    match rt
-        .resolve_approval(&approval_id, req.approved, &scope, req.note.clone())
-        .await
-    {
-        Ok(record) => {
-            if has_ttl_grant_rule {
-                let _ = rt.policy.record_approval_grant(&record, &req).await;
-            }
-            (StatusCode::OK, Json(json!(record))).into_response()
-        }
+    match rt.resolve_approval_decision(&approval_id, &req).await {
+        Ok(record) => (StatusCode::OK, Json(json!(record))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -766,10 +759,143 @@ fn derive_trace_status(runs: &[RunRecord], events: &[BusEvent]) -> String {
     "completed".to_string()
 }
 
+fn build_correlation_trace(
+    correlation_id: String,
+    mut c_runs: Vec<RunRecord>,
+    mut c_events: Vec<BusEvent>,
+    thread_titles: &HashMap<String, String>,
+    agent_names: &HashMap<String, String>,
+) -> CorrelationTrace {
+    c_runs.sort_by_key(|r| r.started_at);
+    c_events.sort_by_key(|e| (e.seq.unwrap_or(i64::MAX), e.created_at));
+
+    let max_hop = c_runs
+        .iter()
+        .map(|r| r.hop_count)
+        .chain(c_events.iter().map(|e| e.correlation.hop_count))
+        .max()
+        .unwrap_or(0);
+
+    let started_dt = c_runs
+        .first()
+        .map(|r| r.started_at)
+        .into_iter()
+        .chain(c_events.first().map(|e| e.created_at))
+        .min();
+    let started_at = started_dt.map(|dt| dt.to_rfc3339()).unwrap_or_default();
+
+    let duration_ms = if !c_runs.is_empty() {
+        let start = c_runs.iter().map(|r| r.started_at).min();
+        let end = c_runs.iter().filter_map(|r| r.finished_at).max();
+        match (start, end) {
+            (Some(s), Some(e)) => Some((e - s).num_milliseconds().max(0) as u64),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let agent_id = c_runs
+        .first()
+        .map(|r| r.agent_id.clone())
+        .or_else(|| c_events.iter().find_map(|e| e.agent_id.clone()))
+        .unwrap_or_else(|| "system".to_string());
+    let agent_name = agent_names
+        .get(&agent_id)
+        .cloned()
+        .unwrap_or_else(|| agent_id.clone());
+
+    let mission_id = c_runs
+        .iter()
+        .find_map(|r| r.mission_id.clone())
+        .or_else(|| c_events.iter().find_map(|e| e.mission_id.clone()));
+
+    let thread_id = c_runs.first().map(|r| r.thread_id.clone()).or_else(|| {
+        c_events
+            .iter()
+            .find_map(|e| e.thread_id.clone())
+            .filter(|tid| thread_titles.contains_key(tid))
+    });
+
+    let title = if let Some(ref tid) = thread_id {
+        if let Some(t_title) = thread_titles.get(tid) {
+            if t_title.eq_ignore_ascii_case(&agent_name) {
+                format!(
+                    "{agent_name} · {}",
+                    c_runs
+                        .first()
+                        .map(|r| r.trigger_source.as_str())
+                        .unwrap_or("run")
+                )
+            } else {
+                t_title.clone()
+            }
+        } else {
+            derive_event_trace_title(&c_events, &agent_name)
+        }
+    } else if let Some(first_run) = c_runs.first() {
+        format!("{agent_name} · {}", first_run.trigger_source)
+    } else {
+        derive_event_trace_title(&c_events, &agent_name)
+    };
+
+    let status = derive_trace_status(&c_runs, &c_events);
+    let run_count = c_runs.len();
+    let has_runs = run_count > 0;
+    let dry_run = c_runs.iter().any(|r| r.dry_run);
+    let usage = merge_run_usages(&c_runs);
+
+    CorrelationTrace {
+        correlation_id,
+        mission_id,
+        title,
+        agent_id,
+        agent_name,
+        status,
+        has_runs,
+        dry_run,
+        thread_id,
+        duration_ms,
+        usage,
+        started_at,
+        max_hop,
+        run_count,
+        runs: c_runs,
+        events: c_events,
+    }
+}
+
 pub(super) async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
-    let runs = rt.db.list_runs(150).unwrap_or_default();
-    let events = rt.db.list_events(300).unwrap_or_default();
-    let thread_titles = rt.db.list_thread_titles_map().unwrap_or_default();
+    let runs = match rt.db.list_runs(150) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let events = match rt.db.list_events(300) {
+        Ok(e) => e,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let thread_titles = match rt.db.list_thread_titles_map() {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
     let agent_names: HashMap<String, String> = rt
         .list_agent_summaries()
         .into_iter()
@@ -802,114 +928,88 @@ pub(super) async fn list_traces(State(rt): State<Arc<AgentRuntime>>) -> impl Int
 
     let mut traces: Vec<CorrelationTrace> = grouped
         .into_iter()
-        .map(|(correlation_id, (mut c_runs, mut c_events))| {
-            c_runs.sort_by_key(|r| r.started_at);
-            c_events.sort_by_key(|e| e.created_at);
-
-            let max_hop = c_runs
-                .iter()
-                .map(|r| r.hop_count)
-                .chain(c_events.iter().map(|e| e.correlation.hop_count))
-                .max()
-                .unwrap_or(0);
-
-            let started_dt = c_runs
-                .first()
-                .map(|r| r.started_at)
-                .into_iter()
-                .chain(c_events.first().map(|e| e.created_at))
-                .min();
-            let started_at = started_dt.map(|dt| dt.to_rfc3339()).unwrap_or_default();
-
-            let duration_ms = if !c_runs.is_empty() {
-                let start = c_runs.iter().map(|r| r.started_at).min();
-                let end = c_runs.iter().filter_map(|r| r.finished_at).max();
-                match (start, end) {
-                    (Some(s), Some(e)) => Some((e - s).num_milliseconds().max(0) as u64),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            let agent_id = c_runs
-                .first()
-                .map(|r| r.agent_id.clone())
-                .or_else(|| c_events.iter().find_map(|e| e.agent_id.clone()))
-                .unwrap_or_else(|| "system".to_string());
-            let agent_name = agent_names
-                .get(&agent_id)
-                .cloned()
-                .unwrap_or_else(|| agent_id.clone());
-
-            let mission_id = c_runs
-                .iter()
-                .find_map(|r| r.mission_id.clone())
-                .or_else(|| c_events.iter().find_map(|e| e.mission_id.clone()));
-
-            let thread_id = c_runs
-                .first()
-                .map(|r| r.thread_id.clone())
-                .or_else(|| {
-                    c_events
-                        .iter()
-                        .find_map(|e| e.thread_id.clone())
-                        .filter(|tid| thread_titles.contains_key(tid))
-                });
-
-            let title = if let Some(ref tid) = thread_id {
-                if let Some(t_title) = thread_titles.get(tid) {
-                    if t_title.eq_ignore_ascii_case(&agent_name) {
-                        format!(
-                            "{agent_name} · {}",
-                            c_runs
-                                .first()
-                                .map(|r| r.trigger_source.as_str())
-                                .unwrap_or("run")
-                        )
-                    } else {
-                        t_title.clone()
-                    }
-                } else {
-                    derive_event_trace_title(&c_events, &agent_name)
-                }
-            } else if let Some(first_run) = c_runs.first() {
-                format!("{agent_name} · {}", first_run.trigger_source)
-            } else {
-                derive_event_trace_title(&c_events, &agent_name)
-            };
-
-            let status = derive_trace_status(&c_runs, &c_events);
-            let run_count = c_runs.len();
-            let has_runs = run_count > 0;
-            let dry_run = c_runs.iter().any(|r| r.dry_run);
-            let usage = merge_run_usages(&c_runs);
-
-            CorrelationTrace {
+        .map(|(correlation_id, (c_runs, c_events))| {
+            build_correlation_trace(
                 correlation_id,
-                mission_id,
-                title,
-                agent_id,
-                agent_name,
-                status,
-                has_runs,
-                dry_run,
-                thread_id,
-                duration_ms,
-                usage,
-                started_at,
-                max_hop,
-                run_count,
-                runs: c_runs,
-                events: c_events,
-            }
+                c_runs,
+                c_events,
+                &thread_titles,
+                &agent_names,
+            )
         })
         .collect();
 
     traces.sort_by(|a, b| b.started_at.cmp(&a.started_at));
     traces.truncate(60);
 
-    Json(traces)
+    (StatusCode::OK, Json(traces)).into_response()
+}
+
+pub(super) async fn get_trace_by_correlation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path(correlation_id): Path<String>,
+) -> impl IntoResponse {
+    let trimmed = correlation_id.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "correlation_id cannot be empty" })),
+        )
+            .into_response();
+    }
+
+    let events = match rt.db.list_events_by_correlation(trimmed, 500) {
+        Ok(e) => e,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let runs = match rt.db.list_runs_by_correlation(trimmed, 100) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if events.is_empty() && runs.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("trace `{trimmed}` not found") })),
+        )
+            .into_response();
+    }
+
+    let thread_titles = match rt.db.list_thread_titles_map() {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let agent_names: HashMap<String, String> = rt
+        .list_agent_summaries()
+        .into_iter()
+        .map(|a| (a.id, a.name))
+        .collect();
+
+    let trace = build_correlation_trace(
+        trimmed.to_string(),
+        runs,
+        events,
+        &thread_titles,
+        &agent_names,
+    );
+    (StatusCode::OK, Json(trace)).into_response()
 }
 
 fn merge_run_usages(runs: &[RunRecord]) -> Option<jarvis_core::UsageSummary> {
@@ -1186,105 +1286,84 @@ pub(super) async fn get_usage_quota(
 }
 
 pub(super) async fn get_metrics(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
-    let runs = rt.db.list_runs(500).unwrap_or_default();
-    let approvals = rt.db.list_approvals(false).unwrap_or_default();
+    let run_summary = match rt.db.get_run_metrics_summary() {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let approval_summary = match rt.db.get_approval_metrics_summary() {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let db_memories = match rt.db.count_memories() {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let active_standing_rules = match rt.db.list_standing_rules(None, true) {
+        Ok(v) => v.len(),
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
     let wiki_pages = rt.kb.overview().map(|o| o.stats.wiki_count).unwrap_or(0);
-    let semantic_memories = wiki_pages + rt.db.count_memories().unwrap_or(0);
-    let active_standing_rules = rt
-        .db
-        .list_standing_rules(None, true)
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let dry_runs = runs.iter().filter(|r| r.dry_run).count();
+    let semantic_memories = wiki_pages + db_memories;
+
     let agent_names: HashMap<String, String> = rt
         .list_agent_summaries()
         .into_iter()
         .map(|a| (a.id, a.name))
         .collect();
 
-    let total_runs = runs.len();
-    let mut completed = 0usize;
-    let mut failed = 0usize;
-    let mut waiting_approval = 0usize;
-    let mut total_duration_ms = 0i64;
-    let mut finished_count = 0usize;
-
-    let mut per_agent_acc: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
-
-    for run in &runs {
-        let entry = per_agent_acc
-            .entry(run.agent_id.clone())
-            .or_insert((0, 0, 0, 0));
-        entry.0 += 1;
-        entry.3 += run.steps_taken;
-
-        match run.status {
-            RunStatus::Completed => {
-                completed += 1;
-                entry.1 += 1;
-            }
-            RunStatus::Failed => {
-                failed += 1;
-                entry.2 += 1;
-            }
-            RunStatus::WaitingApproval => {
-                waiting_approval += 1;
-            }
-            _ => {}
-        }
-
-        if let Some(fin) = run.finished_at {
-            let ms = (fin - run.started_at).num_milliseconds().max(0);
-            total_duration_ms += ms;
-            finished_count += 1;
-        }
-    }
-
-    let avg_duration_ms = if finished_count > 0 {
-        (total_duration_ms as f64 / finished_count as f64).round() as u64
-    } else {
-        0
-    };
-
-    let mut approved_count = 0usize;
-    let mut decided_approvals = 0usize;
-    for app in &approvals {
-        match app.status {
-            ApprovalStatus::Approved => {
-                approved_count += 1;
-                decided_approvals += 1;
-            }
-            ApprovalStatus::Rejected => {
-                decided_approvals += 1;
-            }
-            _ => {}
-        }
-    }
-
-    let approval_rate_pct = if decided_approvals > 0 {
-        Some(((approved_count as f64 / decided_approvals as f64) * 1000.0).round() / 10.0)
+    let approval_rate_pct = if approval_summary.decided > 0 {
+        Some(
+            ((approval_summary.approved as f64 / approval_summary.decided as f64) * 1000.0)
+                .round()
+                / 10.0,
+        )
     } else {
         None
     };
 
-    let mut per_agent: Vec<_> = per_agent_acc
+    let mut per_agent: Vec<_> = run_summary
+        .per_agent
         .into_iter()
-        .map(|(agent_id, (total, comp, fail, total_steps))| {
-            let avg_steps = if total > 0 {
-                ((total_steps as f64 / total as f64) * 10.0).round() / 10.0
+        .map(|row| {
+            let avg_steps = if row.total_runs > 0 {
+                ((row.total_steps as f64 / row.total_runs as f64) * 10.0).round() / 10.0
             } else {
                 0.0
             };
             let name = agent_names
-                .get(&agent_id)
+                .get(&row.agent_id)
                 .cloned()
-                .unwrap_or_else(|| agent_id.clone());
+                .unwrap_or_else(|| row.agent_id.clone());
             json!({
-                "agent_id": agent_id,
+                "agent_id": row.agent_id,
                 "name": name,
-                "total_runs": total,
-                "completed": comp,
-                "failed": fail,
+                "total_runs": row.total_runs,
+                "completed": row.completed,
+                "failed": row.failed,
                 "avg_steps": avg_steps,
             })
         })
@@ -1295,23 +1374,43 @@ pub(super) async fn get_metrics(State(rt): State<Arc<AgentRuntime>>) -> impl Int
             .cmp(&a.get("total_runs").and_then(|v| v.as_u64()))
     });
 
-    Json(json!({
-        "total_runs": total_runs,
-        "completed": completed,
-        "failed": failed,
-        "waiting_approval": waiting_approval,
-        "dry_runs": dry_runs,
-        "avg_duration_ms": avg_duration_ms,
-        "approval_rate_pct": approval_rate_pct,
-        "decided_approvals": decided_approvals,
-        "semantic_memories": semantic_memories,
-        "active_standing_rules": active_standing_rules,
-        "per_agent": per_agent,
-    }))
+    let (notif_delivered, notif_failed) = crate::notifications::delivery_counters();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "total_runs": run_summary.total_runs,
+            "completed": run_summary.completed,
+            "failed": run_summary.failed,
+            "waiting_approval": run_summary.waiting_approval,
+            "dry_runs": run_summary.dry_runs,
+            "avg_duration_ms": run_summary.avg_duration_ms,
+            "approval_rate_pct": approval_rate_pct,
+            "decided_approvals": approval_summary.decided,
+            "semantic_memories": semantic_memories,
+            "active_standing_rules": active_standing_rules,
+            "notification_deliveries_ok": notif_delivered,
+            "notification_deliveries_failed": notif_failed,
+            "notifications": {
+                "delivered": notif_delivered,
+                "failed": notif_failed,
+            },
+            "per_agent": per_agent,
+        })),
+    )
+        .into_response()
 }
 
-pub(super) async fn list_events(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
-    match rt.db.list_events(100) {
+pub(super) async fn list_events(
+    State(rt): State<Arc<AgentRuntime>>,
+    Query(q): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let result = match q.after_seq {
+        Some(after_seq) => rt.db.list_events_after_seq(after_seq, limit),
+        None => rt.db.list_events(limit),
+    };
+    match result {
         Ok(events) => (StatusCode::OK, Json(json!(events))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,

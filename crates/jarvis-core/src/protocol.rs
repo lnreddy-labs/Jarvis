@@ -482,6 +482,8 @@ pub struct ApprovalGrantRule {
     pub scope: Option<String>,
     #[serde(default)]
     pub ttl_hours: Option<u64>,
+    #[serde(default)]
+    pub resource_pattern: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

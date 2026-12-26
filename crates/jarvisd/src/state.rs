@@ -169,9 +169,13 @@ pub trait SchedulerPort: Send + Sync {
 // Layer 3 Mission & Swarm Coordination State (replaces Layer 4 OnceLock globals)
 // ---------------------------------------------------------------------------
 
+const DEDUP_RATE_LIMIT_TTL: Duration = Duration::from_secs(300);
+const DEDUP_RATE_LIMIT_MAX_ENTRIES: usize = 512;
+
 #[derive(Default)]
 pub struct MissionCoordinationState {
     pub coordinator_wake_locks: tokio::sync::Mutex<HashSet<String>>,
+    pub coordinator_wake_pending: tokio::sync::Mutex<HashMap<String, bool>>,
     pub worker_auto_retries: Mutex<HashMap<String, u8>>,
     pub last_idempotency_prune: Mutex<Option<Instant>>,
     pub active_watchdogs: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -183,6 +187,43 @@ pub struct MissionCoordinationState {
 impl MissionCoordinationState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Removes per-mission coordination state on terminal mission transitions and bounds
+    /// `dedup_event_rate_limit` by age (5 minutes) and capacity (512 entries).
+    pub fn prune_mission(&self, mission_id: &str) {
+        if let Ok(mut briefed) = self.last_briefed_status.lock() {
+            briefed.remove(mission_id);
+        }
+        if let Ok(mut observers) = self.active_brief_observers.lock() {
+            observers.remove(mission_id);
+        }
+        if let Ok(mut dedup) = self.dedup_event_rate_limit.lock() {
+            let now = Instant::now();
+            dedup.retain(|_, ts| now.saturating_duration_since(*ts) < DEDUP_RATE_LIMIT_TTL);
+            if dedup.len() > DEDUP_RATE_LIMIT_MAX_ENTRIES {
+                let mut entries: Vec<(String, Instant)> =
+                    dedup.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                let excess = entries.len() - DEDUP_RATE_LIMIT_MAX_ENTRIES;
+                for (key, _) in entries.into_iter().take(excess) {
+                    dedup.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Removes per-swarm coalesced wakeups and per-worker auto-retry counters on terminal transitions.
+    pub fn prune_swarm(&self, swarm_id: &str, worker_ids: &[String]) {
+        if let Ok(mut pending) = self.coordinator_wake_pending.try_lock() {
+            pending.remove(swarm_id);
+        }
+        if !worker_ids.is_empty() {
+            let prefixes: Vec<String> = worker_ids.iter().map(|wid| format!("{wid}:")).collect();
+            if let Ok(mut retries) = self.worker_auto_retries.lock() {
+                retries.retain(|k, _| !prefixes.iter().any(|p| k.starts_with(p)));
+            }
+        }
     }
 }
 
@@ -503,6 +544,9 @@ pub struct AgentRuntime {
     pub live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
     pub live_copilot_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
     pub live_copilot_quota: RwLock<Option<(Instant, AccountQuotaResponse)>>,
+    pub config_save_lock: Mutex<()>,
+    pub shutdown_rx: watch::Receiver<bool>,
+    _default_shutdown_tx: Option<watch::Sender<bool>>,
     pub started_at: Instant,
 }
 
@@ -562,6 +606,7 @@ impl AgentRuntime {
         let live_voice = RwLock::new(cfg.voice.clone());
         let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
         let live_default_working_directory = RwLock::new(default_working_directory.clone());
+        let (default_shutdown_tx, shutdown_rx) = watch::channel(false);
 
         Self {
             cfg,
@@ -599,6 +644,9 @@ impl AgentRuntime {
             live_copilot,
             live_copilot_auth,
             live_copilot_quota: RwLock::new(None),
+            config_save_lock: Mutex::new(()),
+            shutdown_rx,
+            _default_shutdown_tx: Some(default_shutdown_tx),
             started_at: Instant::now(),
         }
     }
@@ -661,7 +709,10 @@ impl AgentRuntime {
             Arc::clone(&db),
             Arc::clone(&bus) as Arc<dyn ContinuityEventPublisher>,
             Arc::clone(&kb) as Arc<dyn ContinuityWikiPort>,
-            Arc::clone(&providers) as Arc<dyn ContinuityLlmPort>,
+            Arc::new(MeteredContinuityLlmAdapter::new(
+                Arc::clone(&providers),
+                Arc::clone(&db),
+            )) as Arc<dyn ContinuityLlmPort>,
             Arc::clone(&live_memory),
         ));
         Self::new_with_services(
@@ -685,6 +736,44 @@ impl AgentRuntime {
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = path;
         self
+    }
+
+    pub fn with_shutdown_rx(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = shutdown_rx;
+        self._default_shutdown_tx = None;
+        self
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
+    }
+
+    /// Graceful daemon teardown: cancels active runs and mission budget watchdogs,
+    /// shuts down the Copilot sidecar harness, stops the managed Chromium browser,
+    /// and truncates the SQLite WAL file.
+    pub async fn shutdown(&self) {
+        let cancel_reason = CancelReason::UserCanceled("Daemon shutting down.".to_string());
+        if let Ok(guard) = self.active_cancels.read() {
+            for entry in guard.values() {
+                let _ = entry.cancel_tx.send(Some(cancel_reason.clone()));
+            }
+        }
+
+        if let Ok(mut watchdogs) = self.mission_coord.active_watchdogs.lock() {
+            for (_, tx) in watchdogs.drain() {
+                let _ = tx.send(true);
+            }
+        }
+
+        self.harness.shutdown().await;
+        let _ = self.browser.stop().await;
+
+        if let Err(err) = self.db.with_writer(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
+        }) {
+            tracing::warn!(%err, "SQLite WAL checkpoint during daemon shutdown failed");
+        }
     }
 
     pub fn register_tool_executor(&self, executor: Arc<dyn ToolExecutor>) {
@@ -835,6 +924,10 @@ impl AgentRuntime {
     }
 
     pub fn persist_settings_to_toml(&self) -> Result<()> {
+        let _save_guard = self
+            .config_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut disk_cfg = if self.config_path.exists() {
             JarvisConfig::load_raw(&self.config_path).unwrap_or_else(|_| self.cfg.clone())
         } else {
@@ -1136,6 +1229,110 @@ impl ContinuityLlmPort for ProviderRegistry {
     }
 }
 
+/// Layer-3 adapter wrapping `ProviderRegistry` + `Database` so every background Continuity
+/// utility LLM extraction/summarization call is metered in `usage_records` (P1-14 / F10.5).
+pub struct MeteredContinuityLlmAdapter {
+    providers: Arc<ProviderRegistry>,
+    db: Arc<Database>,
+}
+
+impl MeteredContinuityLlmAdapter {
+    pub fn new(providers: Arc<ProviderRegistry>, db: Arc<Database>) -> Self {
+        Self { providers, db }
+    }
+}
+
+#[async_trait]
+impl ContinuityLlmPort for MeteredContinuityLlmAdapter {
+    fn is_available(&self) -> bool {
+        self.providers.resolve_fast_utility().is_some()
+    }
+
+    async fn complete_utility(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<Option<String>> {
+        let Some((provider, model_override)) = self.providers.resolve_fast_utility() else {
+            return Ok(None);
+        };
+        let messages = vec![
+            crate::providers::ChatMessage {
+                role: "system".to_string(),
+                content: system_prompt.to_string(),
+                images: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            },
+            crate::providers::ChatMessage {
+                role: "user".to_string(),
+                content: user_prompt.to_string(),
+                images: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let started = Instant::now();
+        let resp = provider
+            .complete(model_override.as_deref(), &messages, &[])
+            .await?;
+        let model_label = if !resp.model.trim().is_empty() {
+            format!("{}:{}", resp.provider_name, resp.model)
+        } else if let Some(m) = model_override.as_deref().filter(|m| !m.trim().is_empty()) {
+            format!("{}:{m}", provider.name())
+        } else {
+            format!("{}:utility", provider.name())
+        };
+        let input_tokens =
+            ((system_prompt.chars().count() + user_prompt.chars().count()).div_ceil(4) as u64)
+                .max(1);
+        let output_tokens = resp
+            .content
+            .as_deref()
+            .map(|c| (c.chars().count().div_ceil(4) as u64).max(1))
+            .unwrap_or(0);
+        if let Ok(thread) = self
+            .db
+            .get_or_create_default_thread_with_defaults("continuity", "Continuity Utility", None, &[])
+        {
+            let corr_id = uuid::Uuid::new_v4().to_string();
+            if let Ok(run) = self.db.create_run_with_meta(
+                "continuity",
+                &thread.id,
+                &corr_id,
+                "continuity_utility",
+                false,
+                0,
+            ) {
+                let _ = self
+                    .db
+                    .update_run(&run.id, jarvis_core::RunStatus::Completed, 1, None);
+                let _ = self.db.insert_usage_record(&crate::db::UsageRecordInput {
+                    thread_id: thread.id,
+                    run_id: run.id,
+                    agent_id: "continuity".to_string(),
+                    subagent_id: None,
+                    model: model_label,
+                    is_byok: true,
+                    interaction_type: Some("continuity_utility".to_string()),
+                    initiator: Some("continuity".to_string()),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 0,
+                    premium_cost: None,
+                    nano_aiu: None,
+                    ai_credits_status: None,
+                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                    api_call_id: Some(corr_id),
+                });
+            }
+        }
+        Ok(resp.content)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,5 +1434,318 @@ mod tests {
 
         reg.unregister_if_gen("m-42", gen2);
         assert!(rx2.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mission_coordination_state_prunes_mission_and_swarm_entries() {
+        let coord = MissionCoordinationState::new();
+
+        // Populate mission tracking maps + >512 dedup entries (including an expired one)
+        coord
+            .last_briefed_status
+            .lock()
+            .unwrap()
+            .insert("m-1".to_string(), MissionStatus::Running);
+        coord
+            .last_briefed_status
+            .lock()
+            .unwrap()
+            .insert("m-keep".to_string(), MissionStatus::Running);
+        coord
+            .active_brief_observers
+            .lock()
+            .unwrap()
+            .insert("m-1".to_string());
+        coord
+            .active_brief_observers
+            .lock()
+            .unwrap()
+            .insert("m-keep".to_string());
+        {
+            let mut dedup = coord.dedup_event_rate_limit.lock().unwrap();
+            let now = Instant::now();
+            // Add 520 fresh entries to verify cap at 512
+            for i in 0..520usize {
+                dedup.insert(format!("key-{i}"), now);
+            }
+        }
+
+        coord.prune_mission("m-1");
+        assert!(!coord.last_briefed_status.lock().unwrap().contains_key("m-1"));
+        assert!(coord
+            .last_briefed_status
+            .lock()
+            .unwrap()
+            .contains_key("m-keep"));
+        assert!(!coord
+            .active_brief_observers
+            .lock()
+            .unwrap()
+            .contains("m-1"));
+        assert!(coord
+            .active_brief_observers
+            .lock()
+            .unwrap()
+            .contains("m-keep"));
+        assert_eq!(
+            coord.dedup_event_rate_limit.lock().unwrap().len(),
+            DEDUP_RATE_LIMIT_MAX_ENTRIES
+        );
+
+        // Populate swarm pending wakeup + per-worker retry keys
+        coord
+            .coordinator_wake_pending
+            .lock()
+            .await
+            .insert("sw-1".to_string(), true);
+        coord
+            .coordinator_wake_pending
+            .lock()
+            .await
+            .insert("sw-keep".to_string(), false);
+        {
+            let mut retries = coord.worker_auto_retries.lock().unwrap();
+            retries.insert("w-1:turn-1".to_string(), 1);
+            retries.insert("w-2:turn-3".to_string(), 2);
+            retries.insert("w-other:turn-1".to_string(), 1);
+        }
+
+        coord.prune_swarm("sw-1", &["w-1".to_string(), "w-2".to_string()]);
+        assert!(!coord
+            .coordinator_wake_pending
+            .lock()
+            .await
+            .contains_key("sw-1"));
+        assert!(coord
+            .coordinator_wake_pending
+            .lock()
+            .await
+            .contains_key("sw-keep"));
+        let retries = coord.worker_auto_retries.lock().unwrap();
+        assert!(!retries.contains_key("w-1:turn-1"));
+        assert!(!retries.contains_key("w-2:turn-3"));
+        assert!(retries.contains_key("w-other:turn-1"));
+    }
+
+    struct ShutdownTrackingHarness {
+        shutdown_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for ShutdownTrackingHarness {
+        fn name(&self) -> &str {
+            "tracking"
+        }
+        fn capabilities(&self) -> jarvis_core::HarnessCapabilities {
+            jarvis_core::HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<jarvis_core::HarnessToolSummary>> {
+            Ok(Vec::new())
+        }
+        async fn send_turn(
+            &self,
+            req: crate::harness::HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<crate::harness::HarnessEvent>,
+        ) -> Result<crate::harness::HarnessTurnResult> {
+            Ok(crate::harness::HarnessTurnResult {
+                session_id: req.session_id,
+                content: String::new(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> {
+            Ok(())
+        }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_session(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn shutdown(&self) {
+            self.shutdown_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_settings_to_toml_serializes_concurrent_writes_and_shutdown_tears_down_cleanly() {
+        let dir = std::env::temp_dir().join(format!("jarvis-state-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(Arc::clone(&db), 8));
+        let mcp = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("kb")).unwrap());
+        let shutdown_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config_path = dir.join("jarvis.toml");
+
+        let rt = Arc::new(
+            AgentRuntime::new(
+                JarvisConfig::default(),
+                db,
+                bus,
+                Arc::new(ShutdownTrackingHarness {
+                    shutdown_called: Arc::clone(&shutdown_called),
+                }),
+                mcp,
+                kb,
+                Vec::new(),
+            )
+            .with_config_path(config_path.clone()),
+        );
+
+        // Concurrent persist_settings_to_toml calls must all succeed and leave valid TOML
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let rt_clone = Arc::clone(&rt);
+            handles.push(std::thread::spawn(move || {
+                rt_clone.persist_settings_to_toml()
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join").expect("persist_settings_to_toml ok");
+        }
+        assert!(
+            JarvisConfig::load_raw(&config_path).is_ok(),
+            "saved jarvis.toml must remain valid after concurrent writes"
+        );
+
+        // Register an active cancel + watchdog and verify AgentRuntime::shutdown() tears them down
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        rt.active_cancels.write().unwrap().insert(
+            "run-1".to_string(),
+            ActiveRunCancel {
+                thread_id: "t-1".to_string(),
+                mission_id: Some("m-1".to_string()),
+                session_id: None,
+                cancel_tx,
+            },
+        );
+        let (wd_tx, wd_rx) = watch::channel(false);
+        rt.mission_coord
+            .active_watchdogs
+            .lock()
+            .unwrap()
+            .insert("m-1".to_string(), wd_tx);
+
+        rt.shutdown().await;
+        assert!(cancel_rx.borrow().is_some(), "active run must be canceled on shutdown");
+        assert!(*wd_rx.borrow(), "active watchdog must be signaled on shutdown");
+        assert!(
+            shutdown_called.load(std::sync::atomic::Ordering::SeqCst),
+            "harness.shutdown() must be invoked on runtime shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn metered_continuity_llm_adapter_records_background_usage() {
+        use axum::{routing::post, Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "{\"memories\":[]}" }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 42,
+                        "completion_tokens": 17,
+                        "total_tokens": 59
+                    }
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-metered-continuity-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let mut cfg = JarvisConfig::default();
+        cfg.providers.openai_compat = jarvis_core::config::OpenAiCompatConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key_env: "TEST_CONTINUITY_KEY".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            ..Default::default()
+        };
+        let mut dotenv_secrets = HashMap::new();
+        dotenv_secrets.insert(
+            "TEST_CONTINUITY_KEY".to_string(),
+            "sk-test-continuity-12345".to_string(),
+        );
+        let secrets = Arc::new(SecretStore::open(
+            Arc::clone(&db),
+            &cfg,
+            dir.join(".env"),
+            dotenv_secrets,
+        ));
+        let live_copilot = Arc::new(RwLock::new(cfg.providers.copilot.clone()));
+        let live_copilot_auth = Arc::new(RwLock::new(None));
+        let harness: Arc<dyn AgentHarness> = Arc::new(
+            crate::harness::copilot::CopilotSdkHarness::new(
+                Arc::clone(&live_copilot),
+                Arc::clone(&secrets),
+            ),
+        );
+        let providers = Arc::new(ProviderRegistry::from_config(
+            &cfg.providers,
+            live_copilot,
+            live_copilot_auth,
+            harness,
+            secrets,
+        ));
+
+        let adapter = MeteredContinuityLlmAdapter::new(providers, Arc::clone(&db));
+        assert!(adapter.is_available());
+        let out = adapter
+            .complete_utility("Extract facts", "User likes Rust.")
+            .await
+            .expect("metered utility completion succeeds");
+        assert_eq!(out.as_deref(), Some("{\"memories\":[]}"));
+
+        let usage = db
+            .get_global_usage("all", &HashMap::new())
+            .expect("usage summary");
+        assert_eq!(usage.summary.calls, 1);
+        assert!(usage.summary.input_tokens > 0);
+        assert!(usage.summary.output_tokens > 0);
+        assert!(
+            usage.by_agent.iter().any(|a| a.agent_id == "continuity"),
+            "usage must be attributed to continuity agent: {:?}",
+            usage.by_agent
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

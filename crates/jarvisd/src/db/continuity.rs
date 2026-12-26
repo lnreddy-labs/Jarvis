@@ -490,6 +490,21 @@ impl Database {
         zones: &[ContextZone],
         limit: usize,
     ) -> Result<Vec<(ContinuityMemory, f32)>> {
+        self.fts_search_continuity_memories_with_statuses(
+            query_text,
+            zones,
+            &[MemoryStatus::Active],
+            limit,
+        )
+    }
+
+    pub fn fts_search_continuity_memories_with_statuses(
+        &self,
+        query_text: &str,
+        zones: &[ContextZone],
+        statuses: &[MemoryStatus],
+        limit: usize,
+    ) -> Result<Vec<(ContinuityMemory, f32)>> {
         let limit_clamped = limit.clamp(1, 200) as i64;
         let fts_query = sanitize_fts5_query(query_text);
         self.with_reader(|conn| {
@@ -499,10 +514,16 @@ impl Database {
                             bm25(continuity_memories_fts, 4.0, 2.0, 2.5, 1.0) AS rank
                      FROM continuity_memories_fts
                      JOIN continuity_memories m ON m.rowid = continuity_memories_fts.rowid
-                     WHERE continuity_memories_fts MATCH ?
-                       AND m.status = 'active'"
+                     WHERE continuity_memories_fts MATCH ?"
                 );
                 let mut values: Vec<SqlValue> = vec![SqlValue::Text(fts_query)];
+                if !statuses.is_empty() {
+                    let ph = vec!["?"; statuses.len()].join(", ");
+                    sql.push_str(&format!(" AND m.status IN ({ph})"));
+                    for st in statuses {
+                        values.push(SqlValue::Text(st.as_str().to_string()));
+                    }
+                }
                 if !zones.is_empty() {
                     let ph = vec!["?"; zones.len()].join(", ");
                     sql.push_str(&format!(" AND m.zone IN ({ph})"));
@@ -541,7 +562,77 @@ impl Database {
             }
 
             // Graceful LIKE fallback (used when sanitized FTS query is empty, FTS5 is unavailable, or no FTS hits)
-            like_search_continuity_memories_conn(conn, query_text, zones, limit_clamped)
+            like_search_continuity_memories_conn(conn, query_text, zones, statuses, limit_clamped)
+        })
+    }
+
+    /// Looks up `(scope, key)` for a legacy `memories` row by primary key `id`.
+    pub fn get_legacy_memory_scope_key(&self, id: &str) -> Result<Option<(String, String)>> {
+        self.with_reader(|conn| {
+            let res = conn
+                .query_row(
+                    "SELECT scope, key FROM memories WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            Ok(res)
+        })
+    }
+
+    /// Finds active Continuity memory IDs matching a legacy memory `key` by exact title
+    /// or `memory_key:<key>` tag (case-insensitive), optionally scoped to `scope`.
+    pub fn find_active_continuity_memory_ids_for_key(
+        &self,
+        scope: Option<&str>,
+        key: &str,
+    ) -> Result<Vec<String>> {
+        let key_trimmed = key.trim();
+        if key_trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_lower = key_trimmed.to_ascii_lowercase();
+        let tag_needle = format!("memory_key:{key_lower}");
+        let tag_like = format!("%{tag_needle}%");
+        let scope_lower = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        self.with_reader(|conn| {
+            let mut sql = String::from(
+                "SELECT id, title, tags_json
+                 FROM continuity_memories
+                 WHERE status = 'active'
+                   AND (LOWER(title) = ? OR LOWER(tags_text) LIKE ?)",
+            );
+            let mut values: Vec<SqlValue> = vec![
+                SqlValue::Text(key_lower.clone()),
+                SqlValue::Text(tag_like),
+            ];
+            if let Some(ref sc) = scope_lower {
+                sql.push_str(" AND LOWER(scope) = ?");
+                values.push(SqlValue::Text(sc.clone()));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (id, title, tags_json) = r?;
+                let title_match = title.trim().eq_ignore_ascii_case(key_trimmed);
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                let tag_match = tags.iter().any(|t| t.eq_ignore_ascii_case(&tag_needle));
+                if title_match || tag_match {
+                    out.push(id);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1445,6 +1536,7 @@ impl Database {
                  WHERE status = 'active'
                    AND pinned = 0
                    AND category != 'identity'
+                   AND category != 'goal'
                    AND salience > ?1
                    AND updated_at <= ?3
                    AND (last_accessed_at IS NULL OR last_accessed_at <= ?3)",
@@ -1635,11 +1727,20 @@ fn like_search_continuity_memories_conn(
     conn: &Connection,
     query_text: &str,
     zones: &[ContextZone],
+    statuses: &[MemoryStatus],
     limit_clamped: i64,
 ) -> Result<Vec<(ContinuityMemory, f32)>> {
     let trimmed = query_text.trim().to_ascii_lowercase();
-    let mut clauses: Vec<String> = vec!["status = 'active'".to_string()];
+    let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<SqlValue> = Vec::new();
+
+    if !statuses.is_empty() {
+        let ph = vec!["?"; statuses.len()].join(", ");
+        clauses.push(format!("status IN ({ph})"));
+        for st in statuses {
+            values.push(SqlValue::Text(st.as_str().to_string()));
+        }
+    }
 
     if !zones.is_empty() {
         let ph = vec!["?"; zones.len()].join(", ");
@@ -1652,7 +1753,7 @@ fn like_search_continuity_memories_conn(
     let tokens: Vec<String> = extract_search_tokens(&trimmed);
     if !tokens.is_empty() {
         let mut or_parts: Vec<String> = Vec::new();
-        for tok in tokens.iter().take(6) {
+        for tok in tokens.iter().take(16) {
             let pat = format!("%{tok}%");
             or_parts.push(
                 "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(tags_text) LIKE ? OR LOWER(scope) LIKE ?)"
@@ -1674,13 +1775,17 @@ fn like_search_continuity_memories_conn(
         }
     }
 
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
     let sql = format!(
         "SELECT {CONTINUITY_MEMORY_COLUMNS}
          FROM continuity_memories
-         WHERE {}
+         {where_sql}
          ORDER BY pinned DESC, salience DESC, updated_at DESC
-         LIMIT ?",
-        clauses.join(" AND ")
+         LIMIT ?"
     );
     values.push(SqlValue::Integer(limit_clamped));
 
@@ -1736,28 +1841,49 @@ pub(crate) fn sanitize_fts5_query(raw: &str) -> String {
     }
     tokens
         .into_iter()
-        .take(12)
+        .take(16)
         .map(|t| format!("\"{t}\"*"))
         .collect::<Vec<_>>()
         .join(" OR ")
 }
 
 fn extract_search_tokens(raw: &str) -> Vec<String> {
+    const MAX_TOKENS: usize = 16;
+    const HEAD_CAP: usize = 8;
+
+    let filtered: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|lower| lower.len() >= 2 && !is_stop_word(lower))
+        .collect();
+
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for part in raw.split(|c: char| !c.is_alphanumeric()) {
-        let lower = part.trim().to_ascii_lowercase();
-        if lower.len() < 2 {
-            continue;
-        }
-        if is_stop_word(&lower) {
-            continue;
-        }
-        if seen.insert(lower.clone()) {
-            out.push(lower);
+    let mut head = Vec::new();
+    for tok in &filtered {
+        if seen.insert(tok.clone()) {
+            head.push(tok.clone());
+            if head.len() >= HEAD_CAP {
+                break;
+            }
         }
     }
-    out
+
+    if filtered.len() <= HEAD_CAP {
+        return head;
+    }
+
+    let mut tail_rev = Vec::new();
+    for tok in filtered.iter().rev() {
+        if head.len() + tail_rev.len() >= MAX_TOKENS {
+            break;
+        }
+        if seen.insert(tok.clone()) {
+            tail_rev.push(tok.clone());
+        }
+    }
+    tail_rev.reverse();
+    head.extend(tail_rev);
+    head
 }
 
 fn is_stop_word(w: &str) -> bool {
@@ -1852,24 +1978,139 @@ fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
 }
 
 fn contains_term(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     if needle.len() >= 4 {
         return haystack.contains(needle);
     }
-    // For short terms (2-3 chars like "ai", "db", "ops"), require word boundaries
-    let bytes = haystack.as_bytes();
+    // For short terms (2-3 bytes like "ai", "db", "ops", "é", "中"), require word boundaries
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let abs = start + pos;
         let end = abs + needle.len();
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let left_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
         if start >= haystack.len() {
             break;
         }
     }
     false
+}
+
+#[cfg(test)]
+impl Database {
+    pub(crate) fn set_continuity_memory_updated_at_for_test(
+        &self,
+        id: &str,
+        updated_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let ts = updated_at.to_rfc3339();
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE continuity_memories SET updated_at = ?1, observed_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn find_entities_matching_text_handles_multibyte_utf8_aliases_without_panic() {
+        let db_path = std::env::temp_dir().join(format!(
+            "jarvis-db-cont-utf8-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Database::open(&db_path).expect("open temp db");
+
+        db.upsert_continuity_entity(
+            "accent-entity",
+            "topic",
+            "Accent Entity",
+            &["é".to_string()],
+            ContextZone::Global,
+            "global",
+            "Entity with 2-byte UTF-8 alias",
+        )
+        .expect("upsert accented entity");
+
+        db.upsert_continuity_entity(
+            "cjk-entity",
+            "topic",
+            "CJK Entity",
+            &["中".to_string()],
+            ContextZone::Global,
+            "global",
+            "Entity with 3-byte UTF-8 alias",
+        )
+        .expect("upsert cjk entity");
+
+        // Embedded inside alphanumeric runs -> must NOT panic and must NOT false-match
+        let embedded_accent = db
+            .find_entities_matching_text("caféa", &[], 10)
+            .expect("find accented embedded");
+        assert!(
+            embedded_accent.is_empty(),
+            "embedded 'é' in 'caféa' should not match word-bounded alias"
+        );
+
+        let embedded_cjk = db
+            .find_entities_matching_text("a中b", &[], 10)
+            .expect("find cjk embedded");
+        assert!(
+            embedded_cjk.is_empty(),
+            "embedded '中' in 'a中b' should not match word-bounded alias"
+        );
+
+        // Standalone word-bounded occurrences -> must match cleanly without panic
+        let bounded_accent = db
+            .find_entities_matching_text("caféa é test", &[], 10)
+            .expect("find accented bounded");
+        assert!(bounded_accent.iter().any(|e| e.slug == "accent-entity"));
+
+        let bounded_cjk = db
+            .find_entities_matching_text("a中b 中 test", &[], 10)
+            .expect("find cjk bounded");
+        assert!(bounded_cjk.iter().any(|e| e.slug == "cjk-entity"));
+
+        drop(db);
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn extract_search_tokens_preserves_head_and_tail_tokens_for_pasted_logs() {
+        let long_log = "2026-12-26 alpha01 beta02 gamma03 delta04 epsilon05 zeta06 eta07 theta08 \
+                        iota09 kappa10 lambda11 mu12 nu13 xi14 omicron15 pi16 rho17 sigma18 tau19 \
+                        upsilon20 phi21 chi22 psi23 omega24 \
+                        How do we calibrate the quantum flux capacitor?";
+
+        let tokens = extract_search_tokens(long_log);
+        assert!(tokens.len() <= 16, "tokens should be capped at 16");
+        assert!(tokens.contains(&"alpha01".to_string()), "head token preserved");
+        assert!(tokens.contains(&"quantum".to_string()), "tail token 'quantum' preserved");
+        assert!(tokens.contains(&"flux".to_string()), "tail token 'flux' preserved");
+        assert!(tokens.contains(&"capacitor".to_string()), "tail token 'capacitor' preserved");
+
+        let fts_q = sanitize_fts5_query(long_log);
+        assert!(fts_q.contains("\"quantum\"*"));
+        assert!(fts_q.contains("\"capacitor\"*"));
+    }
 }

@@ -228,6 +228,134 @@ pub(super) async fn process_telegram_clarification_callback(
     }
 }
 
+const TELEGRAM_POLLER_MEMORY_SCOPE: &str = "system";
+
+pub(super) fn telegram_offset_memory_key(token_sha256_hex: &str) -> String {
+    let prefix_len = token_sha256_hex.len().min(16);
+    format!("telegram_poller_offset:{}", &token_sha256_hex[..prefix_len])
+}
+
+pub(super) fn load_persisted_telegram_offset(
+    db: &crate::db::Database,
+    token_sha256_hex: &str,
+) -> Option<i64> {
+    let key = telegram_offset_memory_key(token_sha256_hex);
+    match db.search_memories(&key, Some(TELEGRAM_POLLER_MEMORY_SCOPE), 50) {
+        Ok(rows) => rows
+            .into_iter()
+            .find(|m| m.scope == TELEGRAM_POLLER_MEMORY_SCOPE && m.key == key)
+            .and_then(|m| m.value.trim().parse::<i64>().ok()),
+        Err(err) => {
+            warn!(
+                error = %err,
+                key = %key,
+                "Failed to load persisted Telegram poller offset"
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn persist_telegram_offset(
+    db: &crate::db::Database,
+    token_sha256_hex: &str,
+    next_offset: i64,
+) {
+    let key = telegram_offset_memory_key(token_sha256_hex);
+    if let Err(err) = db.upsert_memory_record(
+        TELEGRAM_POLLER_MEMORY_SCOPE,
+        &key,
+        &next_offset.to_string(),
+    ) {
+        warn!(
+            error = %err,
+            key = %key,
+            next_offset,
+            "Failed to persist Telegram poller offset"
+        );
+    }
+}
+
+/// Processes a batch of polled Telegram updates, skipping any update with `update_id < next_offset`
+/// and persisting `next_offset` in SQLite so daemon restarts do not replay handled updates.
+pub(super) async fn process_telegram_poll_updates(
+    rt: &Arc<AgentRuntime>,
+    client: &reqwest::Client,
+    token: &str,
+    token_fp: &str,
+    next_offset: &mut Option<i64>,
+    updates: Vec<relay_transport::TelegramPollUpdate>,
+) -> usize {
+    let mut processed = 0usize;
+    for upd in updates {
+        if next_offset.is_some_and(|persisted| upd.update_id < persisted) {
+            continue;
+        }
+        let candidate_offset = upd.update_id.saturating_add(1);
+        if let Some(cb) = upd.callback_query {
+            let chat_id = rt.notifications_config().telegram_chat_id;
+            let is_clarification = cb
+                .data
+                .as_deref()
+                .and_then(relay_transport::parse_telegram_clarification_callback)
+                .is_some();
+            if is_clarification {
+                let _ = process_telegram_clarification_callback(rt, client, token, &chat_id, &cb)
+                    .await;
+            } else {
+                let _ =
+                    process_telegram_poller_callback(rt, client, token, &chat_id, &cb).await;
+            }
+        }
+        if let Some(msg) = upd.message {
+            let chat_id = rt.notifications_config().telegram_chat_id;
+            let is_authorized = relay_transport::is_authorized_telegram_chat(
+                &chat_id,
+                Some(msg.chat.id),
+                msg.from.as_ref().map(|u| u.id),
+            );
+            let is_chat = is_authorized
+                && msg
+                    .text
+                    .as_deref()
+                    .and_then(relay_transport::parse_telegram_command)
+                    .is_some_and(|c| matches!(c, TelegramBotCommand::Chat(_)));
+            if is_chat {
+                // CRITICAL: Spawn Chat turns in the background so `getUpdates`
+                // never blocks and continues receiving 1-tap Approve/Reject taps!
+                let rt_bg = Arc::clone(rt);
+                let client_bg = client.clone();
+                let token_bg = token.to_string();
+                tokio::spawn(async move {
+                    match process_telegram_poller_message(
+                        &rt_bg,
+                        &client_bg,
+                        &token_bg,
+                        &chat_id,
+                        &msg,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome.log_debug(),
+                        Err(err) => {
+                            warn!(error = %err, "Telegram background chat turn failed");
+                        }
+                    }
+                });
+            } else if let Ok(outcome) =
+                process_telegram_poller_message(rt, client, token, &chat_id, &msg).await
+            {
+                outcome.log_debug();
+            }
+        }
+        let advanced = next_offset.map_or(candidate_offset, |cur| cur.max(candidate_offset));
+        *next_offset = Some(advanced);
+        persist_telegram_offset(&rt.db, token_fp, advanced);
+        processed += 1;
+    }
+    processed
+}
+
 /// Spawns the outbound Telegram `getUpdates` long-polling loop.
 /// Automatically activates whenever `notifications.enabled && notifications.relay_enabled`,
 /// `TELEGRAM_BOT_TOKEN` + `telegram_chat_id` are configured, and `public_callback_base_url`
@@ -270,6 +398,7 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
 
             let Some(token) = bot_token else {
                 if active_token_fingerprint.take().is_some() {
+                    next_offset = None;
                     info!("Telegram outbound long-polling paused (disabled, unconfigured, or webhook URL set)");
                 }
                 tokio::select! {
@@ -280,15 +409,17 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
 
             let token_fp = relay::token_sha256_hex(&token);
             if active_token_fingerprint.as_deref() != Some(token_fp.as_str()) {
+                next_offset = load_persisted_telegram_offset(&rt.db, &token_fp);
                 if let Err(err) = relay_transport::delete_telegram_webhook(&client, &token).await {
                     warn!(error = %err, "Telegram deleteWebhook before long-polling failed");
                 } else {
                     info!(
                         chat_id = %notif.telegram_chat_id.trim(),
+                        initial_offset = ?next_offset,
                         "Telegram two-way outbound long-polling started (zero public URL required)"
                     );
                 }
-                active_token_fingerprint = Some(token_fp);
+                active_token_fingerprint = Some(token_fp.clone());
                 backoff_secs = 2;
             }
 
@@ -301,83 +432,15 @@ pub fn spawn_telegram_poller(rt: Arc<AgentRuntime>, mut shutdown_rx: watch::Rece
             match poll_res {
                 Ok(updates) => {
                     backoff_secs = 2;
-                    for upd in updates {
-                        next_offset = Some(upd.update_id.saturating_add(1));
-                        if let Some(cb) = upd.callback_query {
-                            let chat_id = rt.notifications_config().telegram_chat_id;
-                            let is_clarification = cb
-                                .data
-                                .as_deref()
-                                .and_then(relay_transport::parse_telegram_clarification_callback)
-                                .is_some();
-                            if is_clarification {
-                                let _ = process_telegram_clarification_callback(
-                                    &rt,
-                                    &client,
-                                    &token,
-                                    &chat_id,
-                                    &cb,
-                                )
-                                .await;
-                            } else {
-                                let _ = process_telegram_poller_callback(
-                                    &rt,
-                                    &client,
-                                    &token,
-                                    &chat_id,
-                                    &cb,
-                                )
-                                .await;
-                            }
-                        }
-                        if let Some(msg) = upd.message {
-                            let chat_id = rt.notifications_config().telegram_chat_id;
-                            let is_authorized = relay_transport::is_authorized_telegram_chat(
-                                &chat_id,
-                                Some(msg.chat.id),
-                                msg.from.as_ref().map(|u| u.id),
-                            );
-                            let is_chat = is_authorized
-                                && msg
-                                    .text
-                                    .as_deref()
-                                    .and_then(relay_transport::parse_telegram_command)
-                                    .is_some_and(|c| matches!(c, TelegramBotCommand::Chat(_)));
-                            if is_chat {
-                                // CRITICAL: Spawn Chat turns in the background so `getUpdates`
-                                // never blocks and continues receiving 1-tap Approve/Reject taps!
-                                let rt_bg = Arc::clone(&rt);
-                                let client_bg = client.clone();
-                                let token_bg = token.clone();
-                                tokio::spawn(async move {
-                                    match process_telegram_poller_message(
-                                        &rt_bg,
-                                        &client_bg,
-                                        &token_bg,
-                                        &chat_id,
-                                        &msg,
-                                    )
-                                    .await
-                                    {
-                                        Ok(outcome) => outcome.log_debug(),
-                                        Err(err) => {
-                                            warn!(error = %err, "Telegram background chat turn failed");
-                                        }
-                                    }
-                                });
-                            } else if let Ok(outcome) = process_telegram_poller_message(
-                                &rt,
-                                &client,
-                                &token,
-                                &chat_id,
-                                &msg,
-                            )
-                            .await
-                            {
-                                outcome.log_debug();
-                            }
-                        }
-                    }
+                    let _ = process_telegram_poll_updates(
+                        &rt,
+                        &client,
+                        &token,
+                        &token_fp,
+                        &mut next_offset,
+                        updates,
+                    )
+                    .await;
                 }
                 Err(err) => {
                     warn!(

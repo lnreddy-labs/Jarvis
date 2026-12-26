@@ -2,6 +2,26 @@ use super::*;
 use rusqlite::{params, OptionalExtension, Row};
 use super::usage::{attach_run_usage, attach_subagent_usage};
 
+#[derive(Debug, Clone, Default)]
+pub struct AgentRunMetrics {
+    pub agent_id: String,
+    pub total_runs: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub total_steps: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunMetricsSummary {
+    pub total_runs: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub waiting_approval: usize,
+    pub dry_runs: usize,
+    pub avg_duration_ms: u64,
+    pub per_agent: Vec<AgentRunMetrics>,
+}
+
 impl Database {
     #[cfg(test)]
     pub fn create_run(
@@ -449,11 +469,106 @@ impl Database {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(1)
                  FROM runs
-                 WHERE agent_id = ?1 AND started_at >= ?2",
+                 WHERE agent_id = ?1
+                   AND started_at >= ?2
+                   AND dry_run = 0
+                   AND trigger_source = 'once'",
                 params![agent_id, since.to_rfc3339()],
                 |row| row.get(0),
             )?;
             Ok(count > 0)
+        })
+    }
+
+    pub fn list_runs_by_correlation(
+        &self,
+        correlation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, agent_id, thread_id, correlation_id, trigger_source, status, steps_taken, error, started_at, finished_at, dry_run, hop_count, mission_id, mission_step_id
+                 FROM runs
+                 WHERE correlation_id = ?1
+                   AND thread_id NOT IN (SELECT id FROM threads WHERE status = 'deleted')
+                 ORDER BY started_at ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![correlation_id, limit as i64], row_to_run)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            drop(stmt);
+            attach_run_usage(conn, &mut out)?;
+            Ok(out)
+        })
+    }
+
+    /// Aggregates run metrics across ALL non-deleted-thread runs using SQL grouping (no row limit).
+    pub fn get_run_metrics_summary(&self) -> Result<RunMetricsSummary> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    agent_id,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'waiting_approval' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN dry_run != 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN steps_taken > 0 THEN steps_taken ELSE 0 END), 0)
+                 FROM runs
+                 WHERE thread_id NOT IN (SELECT id FROM threads WHERE status = 'deleted')
+                 GROUP BY agent_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as usize,
+                    row.get::<_, i64>(2)?.max(0) as usize,
+                    row.get::<_, i64>(3)?.max(0) as usize,
+                    row.get::<_, i64>(4)?.max(0) as usize,
+                    row.get::<_, i64>(5)?.max(0) as usize,
+                    row.get::<_, i64>(6)?.max(0) as usize,
+                ))
+            })?;
+
+            let mut summary = RunMetricsSummary::default();
+            for r in rows {
+                let (agent_id, total, completed, failed, waiting_approval, dry_runs, total_steps) =
+                    r?;
+                summary.total_runs = summary.total_runs.saturating_add(total);
+                summary.completed = summary.completed.saturating_add(completed);
+                summary.failed = summary.failed.saturating_add(failed);
+                summary.waiting_approval =
+                    summary.waiting_approval.saturating_add(waiting_approval);
+                summary.dry_runs = summary.dry_runs.saturating_add(dry_runs);
+                summary.per_agent.push(AgentRunMetrics {
+                    agent_id,
+                    total_runs: total,
+                    completed,
+                    failed,
+                    total_steps,
+                });
+            }
+            drop(stmt);
+
+            let avg_ms: Option<f64> = conn.query_row(
+                "SELECT AVG(MAX(0.0, (julianday(finished_at) - julianday(started_at)) * 86400000.0))
+                 FROM runs
+                 WHERE thread_id NOT IN (SELECT id FROM threads WHERE status = 'deleted')
+                   AND finished_at IS NOT NULL
+                   AND julianday(finished_at) IS NOT NULL
+                   AND julianday(started_at) IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            summary.avg_duration_ms = avg_ms.map(|v| v.max(0.0).round() as u64).unwrap_or(0);
+
+            Ok(summary)
         })
     }
 

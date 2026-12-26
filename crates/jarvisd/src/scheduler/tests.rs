@@ -786,7 +786,9 @@ async fn scheduled_triggers_fire_exactly_once_and_upgrade_idempotency_record() {
     assert_eq!(pre.resource_type, "trigger_slot");
     assert_eq!(pre.scope, "scheduler_trigger");
 
-    cron_interval::dispatch_once_trigger(&rt, "jarvis", t0, &once_key).await;
+    cron_interval::dispatch_once_trigger(&rt, "jarvis", t0, &once_key)
+        .await
+        .unwrap();
     wait_for_turn_count(&harness, 1).await;
     assert_eq!(
         harness.count(),
@@ -802,7 +804,9 @@ async fn scheduled_triggers_fire_exactly_once_and_upgrade_idempotency_record() {
     assert!(db.get_mission(&post.resource_id).unwrap().is_some());
 
     // Re-dispatching the exact same slot_key deduplicates at MissionService and must NOT fire again
-    cron_interval::dispatch_once_trigger(&rt, "jarvis", t0, &once_key).await;
+    cron_interval::dispatch_once_trigger(&rt, "jarvis", t0, &once_key)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(harness.count(), 1, "replayed once slot must not fire again");
 
@@ -879,8 +883,15 @@ async fn scheduled_triggers_fire_exactly_once_and_upgrade_idempotency_record() {
         "size_bytes": 128,
         "source": "watch_folder",
     });
-    watch_folder::dispatch_watch_folder_trigger(&rt, "jarvis", &wf_key, wf_prompt, wf_attachment)
-        .await;
+    watch_folder::dispatch_watch_folder_trigger(
+        &rt,
+        "jarvis",
+        &wf_key,
+        wf_prompt,
+        wf_attachment,
+        CorrelationContext::root(),
+    )
+    .await;
     wait_for_turn_count(&harness, 5).await;
     assert_eq!(
         harness.count(),
@@ -898,5 +909,679 @@ async fn scheduled_triggers_fire_exactly_once_and_upgrade_idempotency_record() {
         "mission"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct ToggleableHarness {
+    fail_mode: Arc<std::sync::atomic::AtomicBool>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ToggleableHarness {
+    fn new(fail_initially: bool) -> Self {
+        Self {
+            fail_mode: Arc::new(std::sync::atomic::AtomicBool::new(fail_initially)),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AgentHarness for ToggleableHarness {
+    fn name(&self) -> &str {
+        "copilot"
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            filesystem: false,
+            shell: false,
+            mcp: false,
+            subagents: false,
+            streaming: false,
+            approvals: false,
+            clarifications: false,
+            infinite_sessions: false,
+        }
+    }
+    async fn list_builtin_tools(&self) -> anyhow::Result<Vec<HarnessToolSummary>> {
+        Ok(Vec::new())
+    }
+    async fn send_turn(
+        &self,
+        req: HarnessTurnRequest,
+        _tx: mpsc::UnboundedSender<HarnessEvent>,
+    ) -> anyhow::Result<HarnessTurnResult> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_mode.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("simulated provider failure"));
+        }
+        Ok(HarnessTurnResult {
+            session_id: req.session_id,
+            content: "recovered ok".to_string(),
+            reasoning_text: None,
+            already_committed: false,
+            tool_executions: Vec::new(),
+        })
+    }
+    async fn respond_permission(
+        &self,
+        _: &str,
+        _: bool,
+        _: &str,
+        _: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn configure_session(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn respond_tool_invocation(
+        &self,
+        _: &str,
+        _: bool,
+        _: String,
+        _: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn cancel_session(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete_session(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_test_runtime(
+    prefix: &str,
+    agent_files: &[(&str, &str)],
+    harness: Arc<dyn AgentHarness>,
+    mut mutate_cfg: impl FnMut(&mut JarvisConfig),
+) -> (PathBuf, Arc<Database>, Arc<AgentRuntime>) {
+    let dir = std::env::temp_dir().join(format!("jarvis-{prefix}-{}", uuid::Uuid::new_v4()));
+    for (agent_id, content) in agent_files {
+        let adir = dir.join("agents").join(agent_id);
+        fs::create_dir_all(&adir).unwrap();
+        fs::write(adir.join("AGENT.md"), content).unwrap();
+    }
+    let mut cfg = JarvisConfig::default();
+    cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+    cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+    cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+    cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+    cfg.scheduler.quiet_hours_start = None;
+    cfg.scheduler.quiet_hours_end = None;
+    cfg.scheduler.weekdays_only = false;
+    mutate_cfg(&mut cfg);
+
+    let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+    let bus = Arc::new(EventBus::new(db.clone(), 3));
+    let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+    let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+    let agents = jarvis_core::agent::load_agents_from_dir(&dir.join("agents")).unwrap();
+    let rt = Arc::new(AgentRuntime::new(
+        cfg, db.clone(), bus, harness, mcp_store, kb, agents,
+    ));
+    (dir, db, rt)
+}
+
+#[tokio::test]
+async fn f3_2_reconcile_modifying_agent_b_preserves_agent_a_interval_and_watch_debounce() {
+    let watch_dir =
+        std::env::temp_dir().join(format!("jarvis-f32-watch-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&watch_dir).unwrap();
+    let watch_path_str = watch_dir.to_string_lossy().replace('\\', "/");
+
+    let agent_a_md = format!(
+        "---\nid: agent-a\nname: Agent A\nversion: 1.0.0\ndescription: A\nenabled: true\ntriggers:\n  - type: interval\n    every_secs: 60\n  - type: watch-folder\n    path: \"{watch_path_str}\"\n    debounce_secs: 4\n---\n\n# Agent A\n"
+    );
+    let agent_b_md = "---\nid: agent-b\nname: Agent B\nversion: 1.0.0\ndescription: B\nenabled: true\ntriggers:\n  - type: interval\n    every_secs: 60\n---\n\n# Agent B\n";
+
+    let harness = Arc::new(CountingHarness::new());
+    let (dir, _db, rt) = build_test_runtime(
+        "f32-reconcile",
+        &[("agent-a", &agent_a_md), ("agent-b", agent_b_md)],
+        harness.clone(),
+        |_| {},
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let sched = SchedulerManager::new();
+    sched.start(rt.clone(), shutdown_rx);
+
+    // Wait for both interval tasks to register their initial next_run timestamps
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ready = {
+            let map = sched.interval_next_runs.read().unwrap();
+            map.contains_key("agent-a:0") && map.contains_key("agent-b:0")
+        };
+        if ready || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let next_a_before = sched
+        .interval_next_runs
+        .read()
+        .unwrap()
+        .get("agent-a:0")
+        .copied()
+        .expect("agent-a:0 registered");
+
+    // Drop a file into Agent A's watch folder and wait ~2.3s so it enters `pending` mid-debounce
+    fs::write(watch_dir.join("incoming.txt"), "hello mid-debounce").unwrap();
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(
+        harness.count(),
+        0,
+        "file should still be mid-debounce before reconcile"
+    );
+
+    // Modify Agent B's trigger (60s -> 180s) and reconcile()
+    {
+        let mut agents_guard = rt.agents.write().unwrap();
+        let agent_b = agents_guard.get_mut("agent-b").unwrap();
+        agent_b.meta.triggers = vec![TriggerSpec::Interval { every_secs: 180 }];
+    }
+    sched.reconcile();
+
+    // Agent A's live interval_next_runs timestamp must be preserved verbatim!
+    let next_a_after = sched
+        .interval_next_runs
+        .read()
+        .unwrap()
+        .get("agent-a:0")
+        .copied()
+        .expect("agent-a:0 must remain registered after modifying Agent B");
+    assert_eq!(
+        next_a_after, next_a_before,
+        "reconcile() after modifying Agent B must not reset Agent A's interval timer"
+    );
+
+    // Wait for Agent B's replacement task to write its new ~180s next_run
+    let b_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut b_updated = false;
+    while tokio::time::Instant::now() < b_deadline {
+        if let Some(next_b) = sched.interval_next_runs.read().unwrap().get("agent-b:0").copied() {
+            if (next_b - Utc::now()).num_seconds() > 120 {
+                b_updated = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(b_updated, "modified Agent B should reschedule with new 180s interval");
+
+    // Agent A's mid-debounce file MUST still fire (if watch task had been torn down & re-baselined,
+    // the new task would have treated incoming.txt as a pre-existing baseline file and skipped it!).
+    let wf_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < wf_deadline && harness.count() == 0 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        harness.count(),
+        1,
+        "Agent A mid-debounce watch-folder file must still fire after modifying Agent B"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(&watch_dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f3_3_cron_bounded_sleep_never_fires_early_and_recovers_missed_slot_within_grace() {
+    // 1. Bounded sleep chunk logic never returns None before target and caps chunks at <= 60s
+    let target = DateTime::parse_from_rfc3339("2026-12-26T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(
+        cron_interval::next_cron_sleep_chunk_ms(
+            target - ChronoDuration::minutes(5),
+            target,
+            cron_interval::CRON_MAX_SLEEP_CHUNK_MS,
+        ),
+        Some(60_000)
+    );
+    assert_eq!(
+        cron_interval::next_cron_sleep_chunk_ms(
+            target - ChronoDuration::milliseconds(350),
+            target,
+            cron_interval::CRON_MAX_SLEEP_CHUNK_MS,
+        ),
+        Some(350)
+    );
+    assert_eq!(
+        cron_interval::next_cron_sleep_chunk_ms(
+            target - ChronoDuration::milliseconds(1),
+            target,
+            cron_interval::CRON_MAX_SLEEP_CHUNK_MS,
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        cron_interval::next_cron_sleep_chunk_ms(
+            target,
+            target,
+            cron_interval::CRON_MAX_SLEEP_CHUNK_MS,
+        ),
+        None
+    );
+
+    // 2. Pure missed-slot recovery: recovers 2m-ago slot, skips 30m-ago slot, picks latest inside 15m
+    let grace = ChronoDuration::minutes(cron_interval::CRON_MISSED_SLOT_GRACE_MINS);
+    let hourly = parse_cron_schedule("0 9 * * *").unwrap();
+    let slot_0900 = DateTime::parse_from_rfc3339("2026-12-26T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(
+        cron_interval::latest_missed_cron_slot(
+            &hourly,
+            slot_0900 + ChronoDuration::minutes(2),
+            grace,
+        ),
+        Some(slot_0900)
+    );
+    assert_eq!(
+        cron_interval::latest_missed_cron_slot(
+            &hourly,
+            slot_0900 + ChronoDuration::minutes(30),
+            grace,
+        ),
+        None
+    );
+
+    let every_5m = parse_cron_schedule("*/5 * * * *").unwrap();
+    let t_0912 = DateTime::parse_from_rfc3339("2026-12-26T09:12:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let expected_0910 = DateTime::parse_from_rfc3339("2026-12-26T09:10:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(
+        cron_interval::latest_missed_cron_slot(&every_5m, t_0912, grace),
+        Some(expected_0910)
+    );
+
+    // 3. Live startup test: missed slot 2m ago fires once; missed slot 30m ago does NOT fire
+    let harness_recent = Arc::new(CountingHarness::new());
+    let (dir_r, _db_r, rt_r) = build_test_runtime(
+        "f33-cron-recent",
+        &[(
+            "jarvis",
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )],
+        harness_recent.clone(),
+        |_| {},
+    );
+    let two_mins_ago = Utc::now() - ChronoDuration::minutes(2);
+    let expr_2m_ago = format!(
+        "0 {} {} * * *",
+        two_mins_ago.format("%M"),
+        two_mins_ago.format("%H")
+    );
+    let (shutdown_tx_r, shutdown_rx_r) = watch::channel(false);
+    let (_gen_tx_r, gen_rx_r) = watch::channel(false);
+    cron_interval::spawn_cron_trigger(
+        "jarvis".to_string(),
+        expr_2m_ago,
+        rt_r.clone(),
+        shutdown_rx_r,
+        gen_rx_r,
+    );
+    wait_for_turn_count(&harness_recent, 1).await;
+    assert_eq!(
+        harness_recent.count(),
+        1,
+        "cron must recover missed slot 2m ago on startup"
+    );
+    let _ = shutdown_tx_r.send(true);
+    let _ = fs::remove_dir_all(&dir_r);
+
+    let harness_old = Arc::new(CountingHarness::new());
+    let (dir_o, _db_o, rt_o) = build_test_runtime(
+        "f33-cron-old",
+        &[(
+            "jarvis",
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )],
+        harness_old.clone(),
+        |_| {},
+    );
+    let thirty_mins_ago = Utc::now() - ChronoDuration::minutes(30);
+    let expr_30m_ago = format!(
+        "0 {} {} * * *",
+        thirty_mins_ago.format("%M"),
+        thirty_mins_ago.format("%H")
+    );
+    let (shutdown_tx_o, shutdown_rx_o) = watch::channel(false);
+    let (_gen_tx_o, gen_rx_o) = watch::channel(false);
+    cron_interval::spawn_cron_trigger(
+        "jarvis".to_string(),
+        expr_30m_ago,
+        rt_o.clone(),
+        shutdown_rx_o,
+        gen_rx_o,
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        harness_old.count(),
+        0,
+        "cron must skip missed slot 30m ago outside 15m grace window"
+    );
+    let _ = shutdown_tx_o.send(true);
+    let _ = fs::remove_dir_all(&dir_o);
+}
+
+#[tokio::test]
+async fn f3_4_interval_trigger_failing_harness_applies_backoff() {
+    let harness = Arc::new(ToggleableHarness::new(true));
+    let (dir, _db, rt) = build_test_runtime(
+        "f34-backoff",
+        &[(
+            "jarvis",
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )],
+        harness.clone(),
+        |cfg| {
+            cfg.scheduler.failure_backoff_base_secs = 30;
+            cfg.scheduler.failure_backoff_max_secs = 300;
+        },
+    );
+
+    let interval_next_runs = Arc::new(RwLock::new(HashMap::new()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_gen_tx, gen_rx) = watch::channel(false);
+    cron_interval::spawn_interval_trigger(
+        "jarvis".to_string(),
+        "jarvis:0".to_string(),
+        1, // 1s base interval so test completes rapidly
+        rt.clone(),
+        interval_next_runs.clone(),
+        shutdown_rx,
+        gen_rx,
+    );
+
+    // Wait for first failing turn to execute and backoff to be scheduled into interval_next_runs
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_backed_off_delay = false;
+    while tokio::time::Instant::now() < deadline {
+        if harness.count() >= 1 {
+            if let Some(next_at) = interval_next_runs.read().unwrap().get("jarvis:0").copied() {
+                if (next_at - Utc::now()).num_seconds() >= 20 {
+                    saw_backed_off_delay = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        harness.count() >= 1,
+        "interval trigger must have fired at least once"
+    );
+    assert!(
+        saw_backed_off_delay,
+        "failing interval run must increment consecutive_failures and add 30s backoff to next run"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f3_5_concurrent_claim_scheduler_slot_allows_exactly_one_winner_and_fails_closed() {
+    let (dir, db, rt) = build_test_runtime(
+        "f35-atomic",
+        &[(
+            "jarvis",
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )],
+        Arc::new(DummyHarness),
+        |_| {},
+    );
+
+    let key = "sched:cron:jarvis:2026-12-26T12:00:00Z".to_string();
+    let barrier = Arc::new(tokio::sync::Barrier::new(10));
+    let mut handles = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let rt_c = rt.clone();
+        let key_c = key.clone();
+        let b_c = barrier.clone();
+        handles.push(tokio::spawn(async move {
+            b_c.wait().await;
+            claim_scheduler_slot(&rt_c, &key_c, "jarvis", "cron")
+        }));
+    }
+
+    let mut winners = 0usize;
+    for h in handles {
+        if h.await.unwrap() {
+            winners += 1;
+        }
+    }
+    assert_eq!(
+        winners, 1,
+        "exactly 1 of 10 concurrent callers must win claim_scheduler_slot"
+    );
+
+    // Fail-closed on DB error: drop idempotency_records and verify claim_scheduler_slot returns false
+    db.with_writer(|conn| {
+        conn.execute("DROP TABLE idempotency_records", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        !claim_scheduler_slot(&rt, "sched:cron:jarvis:2026-12-26T13:00:00Z", "jarvis", "cron"),
+        "claim_scheduler_slot must fail closed (return false) on DB error"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f3_6_task_reminder_deferred_during_quiet_hours_and_fires_outside() {
+    let (dir, db, rt) = build_test_runtime(
+        "f36-reminders",
+        &[(
+            "jarvis",
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )],
+        Arc::new(DummyHarness),
+        |cfg| {
+            cfg.notifications.quiet_hours_start = Some(22);
+            cfg.notifications.quiet_hours_end = Some(7);
+            cfg.notifications.weekdays_only = false;
+        },
+    );
+
+    let now = Utc::now();
+    let task = db
+        .create_task(&jarvis_core::CreateTaskItem {
+            title: "Submit quarterly report".to_string(),
+            remind_at: Some((now - ChronoDuration::minutes(5)).to_rfc3339()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(task.reminded_at.is_none());
+
+    // Inside quiet hours (23:15 local): reminder MUST be deferred and remain unmarked
+    let quiet_local = local_dt(2026, 1, 5, 23);
+    let during_quiet = reminders::process_due_task_reminders(&rt, now, quiet_local);
+    assert_eq!(during_quiet, 0);
+    let after_quiet_tick = db.get_task(&task.id).unwrap().unwrap();
+    assert!(
+        after_quiet_tick.reminded_at.is_none(),
+        "task reminder must stay unmarked (reminded_at = None) during quiet hours"
+    );
+
+    // Outside quiet hours (09:15 local): reminder MUST fire and mark reminded_at
+    let active_local = local_dt(2026, 1, 5, 9);
+    let outside_quiet = reminders::process_due_task_reminders(&rt, now, active_local);
+    assert_eq!(outside_quiet, 1);
+    let after_active_tick = db.get_task(&task.id).unwrap().unwrap();
+    assert!(
+        after_active_tick.reminded_at.is_some(),
+        "task reminder must be marked reminded after firing outside quiet hours"
+    );
+    let events = db.list_events(20).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == EventKind::TaskReminderDue),
+        "TaskReminderDue BusEvent must be published outside quiet hours"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f3_7_once_trigger_dispatch_failure_does_not_archive_automation() {
+    let run_at = (Utc::now() - ChronoDuration::seconds(5)).to_rfc3339();
+    let one_shot_md = format!(
+        "---\nid: one-shot-fail\nname: One Shot Fail\nversion: 1.0.0\ndescription: Fails preflight\nenabled: true\ntriggers:\n  - type: once\n    run_at: \"{run_at}\"\n---\n\n# One Shot\n"
+    );
+    let (dir, _db, rt) = build_test_runtime(
+        "f37-once-fail",
+        &[("one-shot-fail", &one_shot_md)],
+        Arc::new(DummyHarness),
+        |cfg| {
+            // Force deterministic pre-flight budget guardrail rejection on dispatch
+            cfg.guardrails.budgets_enabled = true;
+            cfg.guardrails.default_mission_budget.max_tokens = Some(0);
+        },
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_gen_tx, gen_rx) = watch::channel(false);
+    cron_interval::spawn_once_trigger(
+        "one-shot-fail".to_string(),
+        run_at,
+        rt.clone(),
+        shutdown_rx,
+        gen_rx,
+    );
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let agent = rt.get_agent("one-shot-fail").unwrap();
+    assert!(
+        !agent.meta.archived,
+        "one-time automation must NOT be archived when trigger dispatch returns Err"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f3_8_librarian_persists_timestamps_in_system_memories_and_uses_60s_boot_delay() {
+    assert_eq!(librarian::LIBRARIAN_INITIAL_DELAY_SECS, 60);
+
+    let dir = std::env::temp_dir().join(format!("jarvis-f38-lib-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let db = Database::open(&dir.join("jarvis.db")).unwrap();
+
+    assert!(librarian::load_persisted_timestamp(&db, librarian::LIBRARIAN_LAST_RUN_KEY).is_none());
+    assert!(
+        librarian::load_persisted_timestamp(&db, librarian::LIBRARIAN_LAST_WIKI_SYNC_KEY).is_none()
+    );
+
+    let t_run = DateTime::parse_from_rfc3339("2026-12-26T04:15:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_sync = DateTime::parse_from_rfc3339("2026-12-26T04:16:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    librarian::persist_timestamp(&db, librarian::LIBRARIAN_LAST_RUN_KEY, t_run);
+    librarian::persist_timestamp(&db, librarian::LIBRARIAN_LAST_WIKI_SYNC_KEY, t_sync);
+
+    assert_eq!(
+        librarian::load_persisted_timestamp(&db, librarian::LIBRARIAN_LAST_RUN_KEY),
+        Some(t_run)
+    );
+    assert_eq!(
+        librarian::load_persisted_timestamp(&db, librarian::LIBRARIAN_LAST_WIKI_SYNC_KEY),
+        Some(t_sync)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn f10_4_watch_folder_event_and_spawned_run_share_correlation_with_hop_1() {
+    let watch_dir =
+        std::env::temp_dir().join(format!("jarvis-f104-watch-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&watch_dir).unwrap();
+
+    let harness = Arc::new(CountingHarness::new());
+    let (dir, db, rt) = build_test_runtime(
+        "f104-corr",
+        &[(
+            "jarvis",
+            "---\nid: jarvis\nname: Jarvis\nversion: 1.0.0\ndescription: Primary\nenabled: true\ntriggers:\n  - type: manual\n---\n\n# Jarvis\n",
+        )],
+        harness.clone(),
+        |_| {},
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_gen_tx, gen_rx) = watch::channel(false);
+    watch_folder::spawn_watch_folder_trigger(
+        "jarvis".to_string(),
+        watch_dir.to_string_lossy().to_string(),
+        vec!["*.txt".to_string()],
+        Some(2),
+        rt.clone(),
+        shutdown_rx,
+        gen_rx,
+    );
+
+    // Allow baseline scan to complete, then drop a matching file
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fs::write(watch_dir.join("signal.txt"), "correlation check").unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline && harness.count() == 0 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(harness.count(), 1, "watch-folder file should spawn one run");
+
+    let events = db.list_events(50).unwrap();
+    let watch_event = events
+        .iter()
+        .find(|e| e.topic == "watch.jarvis" && e.kind == EventKind::InboxEventReceived)
+        .expect("watch.jarvis InboxEventReceived event must be persisted");
+    assert_eq!(watch_event.correlation.hop_count, 0);
+
+    let runs = db.list_runs(20).unwrap();
+    let spawned_run = runs
+        .iter()
+        .find(|r| r.agent_id == "jarvis")
+        .expect("spawned watch-folder run must exist in DB");
+
+    assert_eq!(
+        spawned_run.correlation_id, watch_event.correlation.correlation_id,
+        "watch-folder trigger event and spawned run must share correlation_id"
+    );
+    assert_eq!(
+        spawned_run.hop_count, 1,
+        "spawned watch-folder run must have hop_count == 1"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(&watch_dir);
     let _ = fs::remove_dir_all(&dir);
 }

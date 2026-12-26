@@ -232,12 +232,12 @@ impl McpStore {
         for srv in &parsed {
             validate_server(srv)?;
         }
-        self.persist(&parsed)?;
         {
             let mut guard = self
                 .servers
                 .write()
                 .expect("mcp_store servers rwlock poisoned");
+            self.persist(&parsed)?;
             *guard = parsed.clone();
         }
         {
@@ -357,15 +357,28 @@ impl McpStore {
             }
         }
         let json_text = serialize_mcp_json(servers)?;
-        let tmp_path = self.config_path.with_extension("json.tmp");
-        fs::write(&tmp_path, &json_text).with_context(|| {
-            format!("failed to write temporary MCP config {}", tmp_path.display())
-        })?;
-        fs::rename(&tmp_path, &self.config_path).or_else(|_| {
+        let base_name = self
+            .config_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mcp.json");
+        let tmp_path = self
+            .config_path
+            .with_file_name(format!("{base_name}.{}.tmp", uuid::Uuid::new_v4()));
+        if let Err(err) = fs::write(&tmp_path, &json_text) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!("failed to write temporary MCP config {}", tmp_path.display())
+            });
+        }
+        if let Err(_rename_err) = fs::rename(&tmp_path, &self.config_path) {
             // Windows fallback if target exists and rename fails
-            fs::write(&self.config_path, &json_text)
-        })?;
-        let _ = fs::remove_file(&tmp_path);
+            let write_res = fs::write(&self.config_path, &json_text);
+            let _ = fs::remove_file(&tmp_path);
+            write_res.with_context(|| {
+                format!("failed to write MCP config {}", self.config_path.display())
+            })?;
+        }
         Ok(())
     }
 
@@ -918,7 +931,8 @@ async fn probe_stdio_mcp(
     }
 
     let mut cmd = build_stdio_command(&srv.command, &args);
-    cmd.stdin(Stdio::piped())
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1141,9 +1155,9 @@ async fn probe_http_mcp(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let body_text = resp.text().await.unwrap_or_default();
 
     if !status.is_success() {
+        let body_text = resp.text().await.unwrap_or_default();
         // Legacy SSE servers may only respond to GET on the SSE endpoint
         if srv.effective_transport() == "sse" && (status.as_u16() == 404 || status.as_u16() == 405) {
             let mut get_req = client.get(&url).header("Accept", "text/event-stream");
@@ -1159,7 +1173,7 @@ async fn probe_http_mcp(
         return Err(anyhow!("HTTP {status}: {excerpt}"));
     }
 
-    let init_val = extract_jsonrpc_value(&body_text);
+    let init_val = read_http_jsonrpc_response(resp, 1).await?;
     let server_name = init_val
         .as_ref()
         .and_then(|v| v.pointer("/result/serverInfo/name"))
@@ -1186,22 +1200,20 @@ async fn probe_http_mcp(
     let mut tools = Vec::new();
     if let Ok(list_resp) = list_req.json(&list_body).send().await {
         if list_resp.status().is_success() {
-            if let Ok(text) = list_resp.text().await {
-                if let Some(val) = extract_jsonrpc_value(&text) {
-                    if let Some(arr) = val.pointer("/result/tools").and_then(|v| v.as_array()) {
-                        for item in arr {
-                            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                                let desc = item
-                                    .get("description")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string();
-                                tools.push(McpToolInfo {
-                                    name: name.to_string(),
-                                    description: desc,
-                                });
-                            }
+            if let Ok(Some(val)) = read_http_jsonrpc_response(list_resp, 2).await {
+                if let Some(arr) = val.pointer("/result/tools").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                            let desc = item
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            tools.push(McpToolInfo {
+                                name: name.to_string(),
+                                description: desc,
+                            });
                         }
                     }
                 }
@@ -1210,6 +1222,100 @@ async fn probe_http_mcp(
     }
 
     Ok((server_name, server_version, tools))
+}
+
+fn is_sse_response(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false)
+}
+
+async fn read_http_jsonrpc_response(
+    resp: reqwest::Response,
+    expected_id: i64,
+) -> Result<Option<Value>> {
+    if is_sse_response(&resp) {
+        return read_sse_jsonrpc_response(resp, expected_id).await;
+    }
+    let body_text = resp.text().await.unwrap_or_default();
+    Ok(extract_jsonrpc_value(&body_text))
+}
+
+async fn read_sse_jsonrpc_response(
+    mut resp: reqwest::Response,
+    expected_id: i64,
+) -> Result<Option<Value>> {
+    const MAX_SSE_BYTES: usize = 2 * 1024 * 1024;
+    let mut raw_buf = String::new();
+    let mut total_bytes = 0usize;
+    let mut event_data_lines: Vec<String> = Vec::new();
+
+    let try_match_jsonrpc = |candidate: &str| -> Option<Value> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let val = serde_json::from_str::<Value>(trimmed).ok()?;
+        let id_matches = val.get("id").and_then(|v| v.as_i64()) == Some(expected_id);
+        let is_jsonrpc =
+            val.get("jsonrpc").is_some() || val.get("result").is_some() || val.get("error").is_some();
+        if id_matches && is_jsonrpc {
+            Some(val)
+        } else {
+            None
+        }
+    };
+
+    while let Some(chunk) = resp.chunk().await? {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > MAX_SSE_BYTES {
+            return Err(anyhow!(
+                "SSE MCP response exceeded {MAX_SSE_BYTES} byte limit"
+            ));
+        }
+        raw_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl_pos) = raw_buf.find('\n') {
+            let line = raw_buf[..nl_pos].trim_end_matches('\r').to_string();
+            raw_buf.drain(..=nl_pos);
+
+            if line.is_empty() {
+                if !event_data_lines.is_empty() {
+                    let combined = event_data_lines.join("\n");
+                    event_data_lines.clear();
+                    if let Some(val) = try_match_jsonrpc(&combined) {
+                        return Ok(Some(val));
+                    }
+                }
+                continue;
+            }
+
+            if let Some(data) = line.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if event_data_lines.is_empty() {
+                    if let Some(val) = try_match_jsonrpc(trimmed) {
+                        return Ok(Some(val));
+                    }
+                }
+                event_data_lines.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let tail = raw_buf.trim();
+    if let Some(data) = tail.strip_prefix("data:") {
+        event_data_lines.push(data.trim().to_string());
+    }
+    if !event_data_lines.is_empty() {
+        let combined = event_data_lines.join("\n");
+        if let Some(val) = try_match_jsonrpc(&combined) {
+            return Ok(Some(val));
+        }
+    }
+
+    Ok(None)
 }
 
 fn extract_jsonrpc_value(body: &str) -> Option<Value> {
@@ -1418,6 +1524,227 @@ mod tests {
         assert!(refs.contains(&("MCP_GITHUB_PAT".to_string(), "secure-mcp".to_string())));
 
         redact::set_runtime_secrets(Vec::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_probe_stdio_mcp_terminates_child_pid() {
+        let dir = std::env::temp_dir().join(format!("jarvis-mcp-kill-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+
+        let srv = McpServerConfig {
+            name: "slow-stdio".to_string(),
+            transport_type: Some("stdio".to_string()),
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo $$ > '{}'; exec sleep 60", pid_file.display()),
+            ],
+            url: None,
+            headers: HashMap::new(),
+            env: HashMap::new(),
+            cwd: None,
+            tools: Vec::new(),
+            timeout_ms: Some(30_000),
+            description: None,
+            category: None,
+            enabled: true,
+        };
+
+        let handle = tokio::spawn(async move { probe_stdio_mcp(&srv, None, None).await });
+
+        // Wait until the spawned child writes its PID
+        let mut child_pid: Option<u32> = None;
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    child_pid = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = child_pid.expect("child process wrote its PID");
+
+        // Abort/drop the probe future mid-flight
+        handle.abort();
+        let _ = handle.await;
+
+        // Verify the child process is terminated promptly (no longer running)
+        let mut terminated = false;
+        for _ in 0..100 {
+            let status = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let is_zombie = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| s.contains(") Z "))
+                .unwrap_or(true);
+            if matches!(status, Ok(st) if !st.success()) || is_zombie {
+                terminated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            terminated,
+            "child PID {pid} must be terminated when probe_stdio_mcp future is dropped"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_http_mcp_streams_sse_without_waiting_for_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Handle 2 POST requests: id=1 (initialize) and id=2 (tools/list).
+            // For each, emit chunked SSE `data:` payload and intentionally keep the
+            // HTTP stream open (never sending EOF) to verify streaming early-return.
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let sse_payload = if req_str.contains("\"tools/list\"") {
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping tool\"}]}}\n\n"
+                    } else {
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"sse-mcp\",\"version\":\"2.1\"}}}\n\n"
+                    };
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+                    let chunk = format!("{:X}\r\n{}\r\n", sse_payload.len(), sse_payload);
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(chunk.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    // Intentionally do NOT send terminating `0\r\n\r\n` chunk or close socket
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        let srv = McpServerConfig {
+            name: "sse-test".to_string(),
+            transport_type: Some("http".to_string()),
+            command: String::new(),
+            args: Vec::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: HashMap::new(),
+            env: HashMap::new(),
+            cwd: None,
+            tools: Vec::new(),
+            timeout_ms: Some(15_000),
+            description: None,
+            category: None,
+            enabled: true,
+        };
+
+        let started = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(4), probe_mcp_server(&srv, None))
+            .await
+            .expect("SSE probe must return promptly without waiting for EOF");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "SSE probe took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(res.status, "connected", "detail: {}", res.health_detail);
+        assert_eq!(res.server_name.as_deref(), Some("sse-mcp"));
+        assert_eq!(res.server_version.as_deref(), Some("2.1"));
+        assert_eq!(res.tools.len(), 1);
+        assert_eq!(res.tools[0].name, "ping");
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn concurrent_replace_from_raw_json_and_toggle_server_produces_valid_json() {
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-mcp-concurrent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp.json");
+
+        let seed = vec![McpServerConfig {
+            name: "alpha".to_string(),
+            transport_type: Some("http".to_string()),
+            command: String::new(),
+            args: Vec::new(),
+            url: Some("https://mcp.example.com/a".to_string()),
+            headers: HashMap::new(),
+            env: HashMap::new(),
+            cwd: None,
+            tools: Vec::new(),
+            timeout_ms: None,
+            description: None,
+            category: None,
+            enabled: true,
+        }];
+        let store = Arc::new(McpStore::load_or_migrate(path.clone(), &seed).unwrap());
+
+        let raw_a = r#"{
+            "mcpServers": {
+                "alpha": { "type": "http", "url": "https://mcp.example.com/a", "enabled": true },
+                "beta": { "type": "http", "url": "https://mcp.example.com/b", "enabled": true }
+            }
+        }"#;
+        let raw_b = r#"{
+            "mcpServers": {
+                "alpha": { "type": "http", "url": "https://mcp.example.com/a", "enabled": false }
+            }
+        }"#;
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for worker in 0..4usize {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..25 {
+                    if worker % 2 == 0 {
+                        let raw = if iter % 2 == 0 { raw_a } else { raw_b };
+                        s.replace_from_raw_json(raw)
+                            .expect("replace_from_raw_json must succeed without rename errors");
+                    } else {
+                        let _ = s
+                            .toggle_server("alpha", iter % 2 == 0)
+                            .expect("toggle_server must succeed without rename errors");
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker joined cleanly");
+        }
+
+        // Resulting file on disk must be valid JSON and match in-memory store
+        let on_disk = fs::read_to_string(&path).expect("read final mcp.json");
+        let parsed = parse_mcp_json(&on_disk).expect("final mcp.json must be valid JSON");
+        assert!(!parsed.is_empty());
+
+        // No stray `.tmp` files left behind
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "expected zero leftover .tmp files, found {:?}",
+            leftover_tmps
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

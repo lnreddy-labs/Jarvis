@@ -173,7 +173,16 @@ pub fn extract_deterministic(signal: &NormalizedSignal) -> ExtractionBatch {
     }
 
     // 2. Sentence/line-level rule-based extraction
-    let segments = split_into_segments(&signal.text);
+    // Strip fenced code blocks so code comments/examples are never scraped as memories.
+    // For `agent_run_completed`, only scan the `User:` segment so assistant prose never
+    // pollutes user preferences, procedural rules, or open loops.
+    let stripped_text = strip_fenced_code_blocks(&signal.text);
+    let cue_text = if source_lower == "agent_run_completed" {
+        extract_user_segment(&stripped_text)
+    } else {
+        stripped_text
+    };
+    let segments = split_into_segments(&cue_text);
     let mut seen_titles: HashSet<String> = batch
         .memories
         .iter()
@@ -603,18 +612,24 @@ fn merge_extraction_batches(base: &mut ExtractionBatch, extra: ExtractionBatch) 
 fn extract_clarification_signal(signal: &NormalizedSignal, batch: &mut ExtractionBatch) {
     let remember_key = signal
         .metadata
-        .get("remember_key")
+        .get("memory_key")
         .and_then(Value::as_str)
+        .or_else(|| signal.metadata.get("remember_key").and_then(Value::as_str))
+        .map(str::trim)
         .unwrap_or("");
-    let category = if remember_key.starts_with("user.") || remember_key.starts_with("pref.") {
-        MemoryCategory::Identity
-    } else if remember_key.starts_with("workflow.") || remember_key.starts_with("rule.") {
-        MemoryCategory::Procedural
-    } else if remember_key.starts_with("goal.") {
-        MemoryCategory::Goal
-    } else {
-        MemoryCategory::Semantic
-    };
+    let remember_key_lower = remember_key.to_ascii_lowercase();
+    let category =
+        if remember_key_lower.starts_with("user.") || remember_key_lower.starts_with("pref.") {
+            MemoryCategory::Identity
+        } else if remember_key_lower.starts_with("workflow.")
+            || remember_key_lower.starts_with("rule.")
+        {
+            MemoryCategory::Procedural
+        } else if remember_key_lower.starts_with("goal.") {
+            MemoryCategory::Goal
+        } else {
+            MemoryCategory::Semantic
+        };
     let title = signal
         .title
         .clone()
@@ -623,6 +638,12 @@ fn extract_clarification_signal(signal: &NormalizedSignal, batch: &mut Extractio
     if !remember_key.is_empty() {
         tags.push(remember_key.to_string());
     }
+    let pinned = signal
+        .metadata
+        .get("remember")
+        .and_then(Value::as_bool)
+        .or_else(|| signal.metadata.get("remembered").and_then(Value::as_bool))
+        .unwrap_or(false);
     batch.memories.push(ExtractedMemoryCandidate {
         category,
         subtype: "clarification".to_string(),
@@ -633,11 +654,7 @@ fn extract_clarification_signal(signal: &NormalizedSignal, batch: &mut Extractio
         salience: 0.88,
         visibility: Some(MemoryVisibility::Orchestrator),
         due_at: None,
-        pinned: signal
-            .metadata
-            .get("remembered")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        pinned,
         supersedes_hint: (!remember_key.is_empty()).then(|| remember_key.to_string()),
     });
 }
@@ -725,6 +742,67 @@ fn extract_task_signal(signal: &NormalizedSignal, batch: &mut ExtractionBatch) {
         pinned: false,
         supersedes_hint: None,
     });
+}
+
+/// Removes Markdown fenced code blocks (`` ```...``` ``) so code snippets and comments
+/// are never scraped as user preferences, procedural rules, or open loops.
+fn strip_fenced_code_blocks(text: &str) -> String {
+    if !text.contains("```") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = text[cursor..].find("```") {
+        let start = cursor + rel_start;
+        out.push_str(&text[cursor..start]);
+        let after_open = start + 3;
+        if let Some(rel_end) = text[after_open..].find("```") {
+            cursor = after_open + rel_end + 3;
+            out.push('\n');
+        } else {
+            // Unclosed fence (e.g. truncated turn output): drop trailing fenced code.
+            return out;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Extracts only the `User:` segment(s) from an `agent_run_completed` transcript so
+/// assistant prose is never misclassified as user preferences, rules, or open loops.
+fn extract_user_segment(text: &str) -> String {
+    let mut user_lines: Vec<&str> = Vec::new();
+    let mut in_user = false;
+    let mut saw_role_header = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("user:"))
+        {
+            saw_role_header = true;
+            in_user = true;
+            let rest = trimmed[5..].trim_start();
+            if !rest.is_empty() {
+                user_lines.push(rest);
+            }
+        } else if trimmed
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("assistant:"))
+        {
+            saw_role_header = true;
+            in_user = false;
+        } else if in_user {
+            user_lines.push(line);
+        }
+    }
+
+    if saw_role_header {
+        user_lines.join("\n")
+    } else {
+        text.to_string()
+    }
 }
 
 fn split_into_segments(text: &str) -> Vec<String> {

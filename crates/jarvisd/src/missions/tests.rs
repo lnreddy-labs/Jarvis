@@ -1251,3 +1251,91 @@ async fn mission_clarification_pauses_then_resumes_active_wall_clock_to_breach()
     );
     stop_mission_budget_watchdog(&rt, &mid);
 }
+
+#[tokio::test]
+async fn concurrent_create_mission_same_idempotency_key_deduplicates_without_leaks() {
+    let (harness, _) = TestHarness::instant("Done.");
+    let (_dir, rt) = make_runtime("concurrent-idempotency-f48", harness);
+    let svc = MissionService::new(Arc::clone(&rt));
+
+    let make_req = || CreateMissionRequest {
+        title: Some("Concurrent Swarm Mission".to_string()),
+        goal: "Verify atomic concurrent idempotency deduplication".to_string(),
+        mode: MissionMode::Swarm,
+        source: Some(MissionSource::Api),
+        source_ref: Some("concurrent-ref-1".to_string()),
+        idempotency_key: None,
+        owner_agent_id: Some("jarvis".to_string()),
+        coordinator_thread_id: None,
+        working_directory: None,
+        model: None,
+        autonomy_tier: None,
+        priority: None,
+        budget: None,
+        workers: Vec::new(),
+        task_ids: Vec::new(),
+        auto_start: false,
+        metadata: json!({}),
+    };
+
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let svc_c = svc.clone();
+        let req = make_req();
+        handles.push(tokio::spawn(async move {
+            svc_c
+                .create_mission(req, Some("idem-concurrent-key-5"))
+                .await
+        }));
+    }
+
+    let mut responses = Vec::with_capacity(5);
+    for h in handles {
+        let res = h
+            .await
+            .expect("join create_mission task")
+            .expect("concurrent create_mission must succeed cleanly without 400");
+        responses.push(res);
+    }
+
+    let created_count = responses.iter().filter(|r| !r.deduplicated).count();
+    let deduped_count = responses.iter().filter(|r| r.deduplicated).count();
+    assert_eq!(created_count, 1, "exactly one caller must create the mission");
+    assert_eq!(deduped_count, 4, "four concurrent callers must replay as deduplicated");
+
+    let canonical_id = &responses[0].mission.id;
+    let canonical_swarm_id = &responses[0].mission.swarm_id;
+    assert!(canonical_swarm_id.is_some());
+    for resp in &responses {
+        assert_eq!(&resp.mission.id, canonical_id);
+        assert_eq!(&resp.mission.swarm_id, canonical_swarm_id);
+    }
+
+    // Zero leaked threads, swarms, or duplicate missions in SQLite
+    let missions = rt
+        .db
+        .list_missions(&crate::db::missions::MissionListFilter {
+            include_terminal: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(missions.len(), 1, "expected exactly 1 mission row");
+
+    let threads = rt.db.list_threads().unwrap();
+    assert_eq!(threads.len(), 1, "expected exactly 1 coordinator thread row (zero leaks)");
+
+    let swarms = rt.db.list_swarms().unwrap();
+    assert_eq!(swarms.len(), 1, "expected exactly 1 swarm row (zero leaks)");
+
+    // Conflicting payload with same key still cleanly reports conflict and leaks nothing
+    let mut conflicting = make_req();
+    conflicting.goal = "Different conflicting goal".to_string();
+    let err = svc
+        .create_mission(conflicting, Some("idem-concurrent-key-5"))
+        .await
+        .expect_err("conflicting payload must fail");
+    assert!(err.to_string().contains("idempotency_key_conflict"));
+    assert_eq!(rt.db.list_threads().unwrap().len(), 1);
+    assert_eq!(rt.db.list_swarms().unwrap().len(), 1);
+}
+

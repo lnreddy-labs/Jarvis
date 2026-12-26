@@ -1,8 +1,10 @@
 use crate::state::AgentRuntime;
-use jarvis_core::{BusEvent, ContextZone, ContinuitySignal, EventKind, MissionRecord, MissionStatus};
+use jarvis_core::{
+    infer_scope_from_context, infer_zone_from_context, BusEvent, ContinuitySignal, EventKind,
+    MissionRecord, MissionStatus,
+};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -14,6 +16,7 @@ const MIN_EXCHANGE_CHARS: usize = 20;
 const MAX_SIGNAL_TEXT_CHARS: usize = 8_000;
 const RECENT_EVENT_ID_CAP: usize = 512;
 const LAG_CATCHUP_BATCH_SIZE: usize = 256;
+const CONTINUITY_CONSUMER_ID: &str = "continuity_collector";
 
 /// Tracks the continuity collector's monotonic `events.seq` cursor (with a bounded recent-ID
 /// fallback for unsequenced events) so SQLite outbox catch-up on broadcast lag replays every
@@ -91,6 +94,67 @@ impl ContinuityEventCursor {
     }
 }
 
+async fn replay_continuity_events_from_sqlite(
+    rt_bus: &AgentRuntime,
+    signal_tx: &mpsc::Sender<BusEvent>,
+    bus_shutdown: &mut watch::Receiver<bool>,
+    cursor: &mut ContinuityEventCursor,
+) -> bool {
+    loop {
+        if *bus_shutdown.borrow() {
+            return false;
+        }
+        match rt_bus
+            .db
+            .list_events_after_seq(cursor.last_seq(), LAG_CATCHUP_BATCH_SIZE)
+        {
+            Ok(batch) => {
+                let count = batch.len();
+                if count == 0 {
+                    return true;
+                }
+                let prev_seq = cursor.last_seq();
+                let mut stop = false;
+                for event in batch {
+                    if !cursor
+                        .forward_event(rt_bus, signal_tx, bus_shutdown, event)
+                        .await
+                    {
+                        stop = true;
+                        break;
+                    }
+                }
+                if cursor.last_seq() > prev_seq {
+                    if let Err(err) = rt_bus
+                        .db
+                        .upsert_event_consumer_cursor(CONTINUITY_CONSUMER_ID, cursor.last_seq())
+                    {
+                        warn!(
+                            %err,
+                            last_seq = cursor.last_seq(),
+                            "Failed to persist Continuity consumer cursor during replay"
+                        );
+                    }
+                }
+                if stop {
+                    return false;
+                }
+                if count < LAG_CATCHUP_BATCH_SIZE || cursor.last_seq() <= prev_seq {
+                    return true;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    last_seq = cursor.last_seq(),
+                    "Continuity SQLite outbox catch-up query failed"
+                );
+                return true;
+            }
+        }
+    }
+}
+
 /// Spawns the event-driven Continuity background pipeline and periodic maintenance ticker.
 pub(crate) fn spawn_continuity_loop(
     runtime: Arc<AgentRuntime>,
@@ -100,16 +164,54 @@ pub(crate) fn spawn_continuity_loop(
     let ingest_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INGESTS));
 
     // 1. Durable EventBus subscriber that filters domain events and forwards into a bounded queue,
-    //    reconciling forward by monotonic `seq` from SQLite if the broadcast channel lags.
+    //    persisting its monotonic `seq` cursor and reconciling forward from SQLite across restarts
+    //    or broadcast lag.
     {
         let rt_bus = Arc::clone(&runtime);
-        // Subscribe BEFORE reading `latest_event_seq` so no event committed in between can be missed.
+        // Subscribe BEFORE loading/seeding the persistent cursor so no event committed
+        // in between can be missed.
         let mut bus_rx = runtime.bus.subscribe_durable();
-        let initial_seq = runtime.db.latest_event_seq().unwrap_or(0);
+        let saved_cursor = runtime
+            .db
+            .get_event_consumer_cursor(CONTINUITY_CONSUMER_ID)
+            .ok()
+            .flatten();
+        let (initial_seq, should_replay) = match saved_cursor {
+            Some(seq) => (seq, true),
+            None => {
+                let latest = runtime.db.latest_event_seq().unwrap_or(0);
+                if let Err(err) = runtime
+                    .db
+                    .upsert_event_consumer_cursor(CONTINUITY_CONSUMER_ID, latest)
+                {
+                    warn!(
+                        %err,
+                        latest,
+                        "Failed to seed initial Continuity event consumer cursor"
+                    );
+                }
+                (latest, false)
+            }
+        };
         let mut bus_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            info!(initial_seq, "Continuity event-driven collector active");
+            info!(
+                initial_seq,
+                replaying_from_cursor = should_replay,
+                "Continuity event-driven collector active"
+            );
             let mut cursor = ContinuityEventCursor::new(initial_seq);
+            if should_replay
+                && !replay_continuity_events_from_sqlite(
+                    &rt_bus,
+                    &signal_tx,
+                    &mut bus_shutdown,
+                    &mut cursor,
+                )
+                .await
+            {
+                return;
+            }
             loop {
                 if *bus_shutdown.borrow() {
                     break;
@@ -118,11 +220,24 @@ pub(crate) fn spawn_continuity_loop(
                     recv = bus_rx.recv() => {
                         match recv {
                             Ok(event) => {
+                                let prev_seq = cursor.last_seq();
                                 if !cursor
                                     .forward_event(&rt_bus, &signal_tx, &mut bus_shutdown, event)
                                     .await
                                 {
                                     break;
+                                }
+                                if cursor.last_seq() > prev_seq {
+                                    if let Err(err) = rt_bus.db.upsert_event_consumer_cursor(
+                                        CONTINUITY_CONSUMER_ID,
+                                        cursor.last_seq(),
+                                    ) {
+                                        warn!(
+                                            %err,
+                                            last_seq = cursor.last_seq(),
+                                            "Failed to persist Continuity consumer cursor"
+                                        );
+                                    }
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -131,49 +246,14 @@ pub(crate) fn spawn_continuity_loop(
                                     last_seq = cursor.last_seq(),
                                     "Continuity durable EventBus subscriber lagged; reconciling forward from SQLite outbox"
                                 );
-                                let mut stop = false;
-                                loop {
-                                    if *bus_shutdown.borrow() {
-                                        stop = true;
-                                        break;
-                                    }
-                                    match rt_bus
-                                        .db
-                                        .list_events_after_seq(cursor.last_seq(), LAG_CATCHUP_BATCH_SIZE)
-                                    {
-                                        Ok(batch) => {
-                                            let count = batch.len();
-                                            if count == 0 {
-                                                break;
-                                            }
-                                            let prev_seq = cursor.last_seq();
-                                            for event in batch {
-                                                if !cursor
-                                                    .forward_event(&rt_bus, &signal_tx, &mut bus_shutdown, event)
-                                                    .await
-                                                {
-                                                    stop = true;
-                                                    break;
-                                                }
-                                            }
-                                            if stop
-                                                || count < LAG_CATCHUP_BATCH_SIZE
-                                                || cursor.last_seq() <= prev_seq
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            warn!(
-                                                %err,
-                                                last_seq = cursor.last_seq(),
-                                                "Continuity SQLite outbox catch-up query failed"
-                                            );
-                                            break;
-                                        }
-                                    }
-                                }
-                                if stop {
+                                if !replay_continuity_events_from_sqlite(
+                                    &rt_bus,
+                                    &signal_tx,
+                                    &mut bus_shutdown,
+                                    &mut cursor,
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
@@ -372,7 +452,12 @@ fn build_agent_run_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Continu
     let thread_mission_id = thread.as_ref().and_then(|t| t.mission_id.clone());
     let thread_title = thread.map(|t| t.title);
     let default_zone = rt.continuity_config().default_zone;
-    let (zone, scope) = infer_zone_and_scope(workdir.as_deref(), None, &default_zone);
+    let metadata = json!({
+        "topic": event.topic,
+        "working_directory": workdir,
+    });
+    let scope = infer_scope_from_context(workdir.as_deref(), &metadata);
+    let zone = infer_zone_from_context(workdir.as_deref(), Some(&scope), &default_zone);
 
     let mut parts = Vec::new();
     if !user_text.is_empty() {
@@ -394,10 +479,7 @@ fn build_agent_run_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Continu
         scope,
         title: thread_title,
         text,
-        metadata: json!({
-            "topic": event.topic,
-            "working_directory": workdir,
-        }),
+        metadata,
         occurred_at: event.created_at,
     })
 }
@@ -426,13 +508,20 @@ fn build_mission_updated_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<C
         .filter(|s| !s.is_empty());
 
     let default_zone = rt.continuity_config().default_zone;
-    let (zone, scope) = infer_zone_and_scope(
+    let status_label = mission.status.as_str();
+    let metadata = json!({
+        "topic": event.topic,
+        "mission_id": mission.id,
+        "status": status_label,
+        "mode": mission.mode.as_str(),
+    });
+    let scope = infer_scope_from_context(mission.working_directory.as_deref(), &metadata);
+    let zone = infer_zone_from_context(
         mission.working_directory.as_deref(),
-        None,
+        Some(&scope),
         &default_zone,
     );
 
-    let status_label = mission.status.as_str();
     let mut lines = vec![
         format!("Mission `{}` transitioned to `{status_label}`.", mission.title),
         format!("Goal: {}", truncate_chars(mission.goal.trim(), 1_500)),
@@ -472,12 +561,7 @@ fn build_mission_updated_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<C
         scope,
         title: Some(format!("Mission: {}", mission.title)),
         text: truncate_chars(&lines.join("\n"), MAX_SIGNAL_TEXT_CHARS),
-        metadata: json!({
-            "topic": event.topic,
-            "mission_id": mission.id,
-            "status": status_label,
-            "mode": mission.mode.as_str(),
-        }),
+        metadata,
         occurred_at: event.created_at,
     })
 }
@@ -521,7 +605,13 @@ fn build_deliverable_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Conti
         .and_then(|id| rt.db.get_mission(id).ok().flatten())
         .and_then(|m| m.working_directory);
     let default_zone = rt.continuity_config().default_zone;
-    let (zone, scope) = infer_zone_and_scope(workdir.as_deref(), None, &default_zone);
+    let metadata = json!({
+        "topic": event.topic,
+        "deliverable_kind": kind,
+        "file_path": file_path,
+    });
+    let scope = infer_scope_from_context(workdir.as_deref(), &metadata);
+    let zone = infer_zone_from_context(workdir.as_deref(), Some(&scope), &default_zone);
 
     let mut lines = vec![format!("Mission deliverable created ({kind}): {title}")];
     if let Some(s) = summary {
@@ -545,11 +635,7 @@ fn build_deliverable_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Conti
         scope,
         title: Some(title.to_string()),
         text: truncate_chars(&lines.join("\n"), MAX_SIGNAL_TEXT_CHARS),
-        metadata: json!({
-            "topic": event.topic,
-            "deliverable_kind": kind,
-            "file_path": file_path,
-        }),
+        metadata,
         occurred_at: event.created_at,
     })
 }
@@ -566,6 +652,9 @@ fn build_task_updated_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Cont
 
     let mut task_lines = Vec::new();
     let mut project_hint: Option<String> = None;
+    let mut primary_title: Option<String> = None;
+    let mut primary_status: Option<String> = None;
+    let mut primary_due_at: Option<String> = None;
 
     let mut push_task = |t: &serde_json::Value| {
         let Some(title) = t
@@ -581,7 +670,11 @@ fn build_task_updated_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Cont
             .get("priority")
             .and_then(|v| v.as_str())
             .unwrap_or("medium");
-        let due_at = t.get("due_at").and_then(|v| v.as_str());
+        let due_at = t
+            .get("due_at")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let project = t
             .get("project")
             .and_then(|v| v.as_str())
@@ -593,6 +686,11 @@ fn build_task_updated_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Cont
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        if primary_title.is_none() {
+            primary_title = Some(title.to_string());
+            primary_status = Some(status.to_string());
+            primary_due_at = due_at.map(str::to_string);
+        }
         if project_hint.is_none() {
             if let Some(p) = project {
                 project_hint = Some(p.to_string());
@@ -627,10 +725,15 @@ fn build_task_updated_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Cont
     }
 
     let default_zone = rt.continuity_config().default_zone;
-    let scope_override = project_hint
-        .as_deref()
-        .map(|p| format!("project:{}", slugify_scope(p)));
-    let (zone, scope) = infer_zone_and_scope(None, scope_override.as_deref(), &default_zone);
+    let metadata = json!({
+        "topic": event.topic,
+        "action": action,
+        "project": project_hint,
+        "status": primary_status,
+        "due_at": primary_due_at,
+    });
+    let scope = infer_scope_from_context(None, &metadata);
+    let zone = infer_zone_from_context(None, Some(&scope), &default_zone);
 
     Some(ContinuitySignal {
         event_id: event.id.clone(),
@@ -641,16 +744,12 @@ fn build_task_updated_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<Cont
         mission_id: event.mission_id.clone(),
         zone,
         scope,
-        title: Some(format!("Task {action}")),
+        title: primary_title.or_else(|| Some(format!("Task {action}"))),
         text: truncate_chars(
             &format!("Task update ({action}):\n{}", task_lines.join("\n")),
             MAX_SIGNAL_TEXT_CHARS,
         ),
-        metadata: json!({
-            "topic": event.topic,
-            "action": action,
-            "project": project_hint,
-        }),
+        metadata,
         occurred_at: event.created_at,
     })
 }
@@ -690,7 +789,9 @@ fn build_inbox_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<ContinuityS
     }
 
     let default_zone = rt.continuity_config().default_zone;
-    let (zone, scope) = infer_zone_and_scope(None, Some(&format!("inbox:{source}")), &default_zone);
+    let scope_hint = json!({ "scope": format!("inbox:{source}") });
+    let scope = infer_scope_from_context(None, &scope_hint);
+    let zone = infer_zone_from_context(None, Some(&scope), &default_zone);
 
     let mut text = format!("External inbox event from `{source}` ({})", event.topic);
     if let Some(ref t) = title {
@@ -715,73 +816,6 @@ fn build_inbox_signal(rt: &AgentRuntime, event: &BusEvent) -> Option<ContinuityS
         }),
         occurred_at: event.created_at,
     })
-}
-
-fn infer_zone_and_scope(
-    working_directory: Option<&str>,
-    explicit_scope: Option<&str>,
-    default_zone: &str,
-) -> (ContextZone, String) {
-    let scope = if let Some(s) = explicit_scope.map(str::trim).filter(|s| !s.is_empty()) {
-        s.to_string()
-    } else if let Some(dir) = working_directory.map(str::trim).filter(|s| !s.is_empty()) {
-        let base = Path::new(dir)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(slugify_scope)
-            .filter(|s| !s.is_empty());
-        match base {
-            Some(slug) => format!("project:{slug}"),
-            None => "global".to_string(),
-        }
-    } else {
-        "global".to_string()
-    };
-
-    let combined = format!(
-        "{} {}",
-        working_directory.unwrap_or(""),
-        scope
-    )
-    .to_ascii_lowercase();
-
-    let zone = if combined.contains("enterprise")
-        || combined.contains("corp")
-        || combined.contains("\\work\\")
-        || combined.contains("/work/")
-        || combined.contains("company")
-        || combined.contains("client")
-    {
-        ContextZone::Enterprise
-    } else if combined.contains("personal")
-        || combined.contains("\\home\\")
-        || combined.contains("/home/")
-        || combined.contains("private")
-    {
-        ContextZone::Personal
-    } else {
-        ContextZone::from_str_loose(default_zone)
-    };
-
-    (zone, scope)
-}
-
-fn slugify_scope(input: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in input.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if (ch == '-' || ch == '_' || ch == '.' || ch.is_whitespace())
-            && !out.is_empty()
-            && !prev_dash
-        {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_matches('-').to_string()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -958,6 +992,139 @@ mod tests {
         let (_shutdown_tx2, mut shutdown_rx2) = watch::channel(false);
         assert!(cursor.forward_event(&rt, &signal_tx, &mut shutdown_rx2, ev2).await);
         assert_eq!(cursor.last_seq(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_home_path_with_global_default_zone_stays_global() {
+        use crate::db::CreateThreadOptions;
+        use jarvis_core::ContextZone;
+
+        let dir = std::env::temp_dir().join(format!("jarvis-cont-zone-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("agents")).unwrap();
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.memory.continuity.enabled = true;
+        cfg.memory.continuity.default_zone = "global".to_string();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db.clone(),
+            bus,
+            Arc::new(NoopHarness),
+            mcp_store,
+            kb,
+            Vec::new(),
+        ));
+
+        let thread = db
+            .create_thread_with_options(
+                "jarvis",
+                "Linux project chat",
+                CreateThreadOptions {
+                    working_directory: Some("/home/alice/my-project".to_string()),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+        db.append_message(
+            &thread.id,
+            "user",
+            "Please check the build configuration for my-project.",
+            None,
+            None,
+        )
+        .unwrap();
+        db.append_message(
+            &thread.id,
+            "assistant",
+            "Build configuration verified and ready to ship.",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let ev = BusEvent::new(
+            "agent.jarvis.completed",
+            EventKind::AgentRunCompleted,
+            Some("jarvis".to_string()),
+            Some(thread.id.clone()),
+            None,
+            CorrelationContext::root(),
+            json!({}),
+        );
+        let signal = build_agent_run_signal(&rt, &ev).expect("signal built");
+        assert_eq!(
+            signal.zone,
+            ContextZone::Global,
+            "Linux /home/alice/my-project with default_zone=global must NOT be misclassified as Personal"
+        );
+        assert_eq!(signal.scope, "project:my-project");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_task_updated_signal_preserves_title_status_and_due_at() {
+        let dir = std::env::temp_dir().join(format!("jarvis-cont-task-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("agents")).unwrap();
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+        cfg.memory.continuity.enabled = true;
+        cfg.memory.continuity.default_zone = "global".to_string();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db,
+            bus,
+            Arc::new(NoopHarness),
+            mcp_store,
+            kb,
+            Vec::new(),
+        ));
+
+        let due = "2026-12-31T17:00:00Z";
+        let ev = BusEvent::new(
+            "task.42.updated",
+            EventKind::TaskUpdated,
+            Some("jarvis".to_string()),
+            Some("t-42".to_string()),
+            None,
+            CorrelationContext::root(),
+            json!({
+                "action": "updated",
+                "task": {
+                    "id": "task-42",
+                    "title": "Submit Q4 Architecture Review",
+                    "status": "done",
+                    "priority": "high",
+                    "due_at": due,
+                    "project": "Jarvis Core"
+                }
+            }),
+        );
+        let signal = build_task_updated_signal(&rt, &ev).expect("task signal built");
+        assert_eq!(signal.title.as_deref(), Some("Submit Q4 Architecture Review"));
+        assert_eq!(signal.metadata["status"].as_str(), Some("done"));
+        assert_eq!(signal.metadata["due_at"].as_str(), Some(due));
+        assert_eq!(signal.scope, "project:jarvis-core");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,9 +1,10 @@
 //! Swarm shared message board persistence, `@mention` parsing, and wake routing.
 
 use super::dispatch::{schedule_coordinator_wakeup, trigger_worker_turn};
+use super::swarm_correlation_context;
 use crate::state::AgentRuntime;
 use anyhow::{anyhow, Result};
-use jarvis_core::{BusEvent, CorrelationContext, EventKind, SwarmMessageRecord};
+use jarvis_core::{BusEvent, EventKind, SwarmMessageRecord};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -159,15 +160,19 @@ pub(super) async fn post_board_message_internal(
         }
     }
 
-    let _ = rt.bus.publish(BusEvent::new(
-        format!("swarm.{swarm_id}.message"),
-        EventKind::SwarmMessagePosted,
-        None,
-        swarm.coordinator_thread_id.clone(),
-        None,
-        CorrelationContext::root(),
-        json!({ "swarm_id": swarm_id, "message": msg }),
-    ));
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            format!("swarm.{swarm_id}.message"),
+            EventKind::SwarmMessagePosted,
+            None,
+            swarm.coordinator_thread_id.clone(),
+            None,
+            corr.clone(),
+            json!({ "swarm_id": swarm_id, "message": msg }),
+        )
+        .with_mission_id(swarm.mission_id.clone()),
+    );
 
     // Wake mentioned workers (or all non-stopped workers on @all) when swarm is active
     if trigger_worker_wakes && swarm.status == "active" && !mentions.is_empty() {
@@ -194,15 +199,18 @@ pub(super) async fn post_board_message_internal(
                     None,
                     None,
                 ) {
-                    let _ = rt.bus.publish(BusEvent::new(
-                        format!("swarm.{swarm_id}.worker"),
-                        EventKind::SwarmWorkerUpdated,
-                        Some(revived.agent_id.clone()),
-                        Some(revived.thread_id.clone()),
-                        None,
-                        CorrelationContext::root(),
-                        json!({ "swarm_id": swarm_id, "worker": revived }),
-                    ));
+                    let _ = rt.bus.publish(
+                        BusEvent::new(
+                            format!("swarm.{swarm_id}.worker"),
+                            EventKind::SwarmWorkerUpdated,
+                            Some(revived.agent_id.clone()),
+                            Some(revived.thread_id.clone()),
+                            None,
+                            corr.clone(),
+                            json!({ "swarm_id": swarm_id, "worker": revived }),
+                        )
+                        .with_mission_id(swarm.mission_id.clone()),
+                    );
                     worker = revived;
                 }
             }

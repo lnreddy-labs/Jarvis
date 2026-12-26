@@ -78,7 +78,12 @@ async fn upload_attachment(
         ));
     }
 
-    match rt.db.get_thread(&thread_id) {
+    let tid_lookup = thread_id.clone();
+    match rt
+        .db
+        .read_blocking(move |db| db.get_thread(&tid_lookup))
+        .await
+    {
         Ok(Some(_)) => {}
         Ok(None) => {
             return attachment_error_response(AttachmentError::NotFound(format!(
@@ -90,39 +95,44 @@ async fn upload_attachment(
         }
     }
 
-    let (parsed_mime, bytes) = if req.data_base64.is_some() || req.data_url.is_some() {
-        match parse_data_url_or_base64(req.data_base64.as_deref(), req.data_url.as_deref()) {
-            Ok(v) => v,
-            Err(err) => return attachment_error_response(err),
-        }
-    } else if let Some(text) = req.text.as_deref() {
-        (Some("text/plain".to_string()), text.as_bytes().to_vec())
-    } else {
-        return attachment_error_response(AttachmentError::BadRequest(
-            "attachment upload requires `data_base64` (or `text` for pasted_text)".to_string(),
-        ));
-    };
-
-    let effective_mime = if !req.mime_type.trim().is_empty() {
-        req.mime_type.clone()
-    } else {
-        parsed_mime.unwrap_or_default()
-    };
-
     let root = attachments_root_for_db(&rt.cfg.daemon.db_path);
-    match save_attachment_bytes(
-        &root,
-        &thread_id,
-        &req.name,
-        &effective_mime,
-        &bytes,
-        req.kind.as_deref(),
-        req.source,
-        req.preview_text,
-        req.line_count,
-    ) {
-        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
-        Err(err) => attachment_error_response(err),
+    let save_res = tokio::task::spawn_blocking(move || -> Result<_, AttachmentError> {
+        let (parsed_mime, bytes) = if req.data_base64.is_some() || req.data_url.is_some() {
+            parse_data_url_or_base64(req.data_base64.as_deref(), req.data_url.as_deref())?
+        } else if let Some(text) = req.text.as_deref() {
+            (Some("text/plain".to_string()), text.as_bytes().to_vec())
+        } else {
+            return Err(AttachmentError::BadRequest(
+                "attachment upload requires `data_base64` (or `text` for pasted_text)".to_string(),
+            ));
+        };
+
+        let effective_mime = if !req.mime_type.trim().is_empty() {
+            req.mime_type.clone()
+        } else {
+            parsed_mime.unwrap_or_default()
+        };
+
+        save_attachment_bytes(
+            &root,
+            &thread_id,
+            &req.name,
+            &effective_mime,
+            &bytes,
+            req.kind.as_deref(),
+            req.source,
+            req.preview_text,
+            req.line_count,
+        )
+    })
+    .await;
+
+    match save_res {
+        Ok(Ok(record)) => (StatusCode::CREATED, Json(record)).into_response(),
+        Ok(Err(err)) => attachment_error_response(err),
+        Err(err) => attachment_error_response(AttachmentError::Internal(format!(
+            "attachment upload worker task failed: {err}"
+        ))),
     }
 }
 
@@ -131,14 +141,25 @@ async fn download_attachment(
     Path((thread_id, attachment_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let root = attachments_root_for_db(&rt.cfg.daemon.db_path);
-    let (file_path, file_name) = match resolve_attachment_file(&root, &thread_id, &attachment_id) {
-        Ok(Some(found)) => found,
-        Ok(None) => {
+    let aid_for_err = attachment_id.clone();
+    let resolve_res = tokio::task::spawn_blocking(move || {
+        resolve_attachment_file(&root, &thread_id, &attachment_id)
+    })
+    .await;
+
+    let (file_path, file_name) = match resolve_res {
+        Ok(Ok(Some(found))) => found,
+        Ok(Ok(None)) => {
             return attachment_error_response(AttachmentError::NotFound(format!(
-                "attachment `{attachment_id}` not found"
+                "attachment `{aid_for_err}` not found"
             )));
         }
-        Err(err) => return attachment_error_response(err),
+        Ok(Err(err)) => return attachment_error_response(err),
+        Err(err) => {
+            return attachment_error_response(AttachmentError::Internal(format!(
+                "attachment resolve worker task failed: {err}"
+            )));
+        }
     };
 
     let bytes = match tokio::fs::read(&file_path).await {
@@ -387,6 +408,41 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, AttachmentError::PayloadTooLarge(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_when_per_thread_quota_exceeded() {
+        let (app, rt, dir) = build_test_app();
+        let thread = rt.db.create_thread("jarvis", "Quota Test").unwrap();
+        let root = attachments_root_for_db(&rt.cfg.daemon.db_path);
+        let thread_dir = root.join(&thread.id);
+        fs::create_dir_all(&thread_dir).unwrap();
+
+        // Pre-fill the thread directory to the exact per-thread quota using a sparse file
+        let filler = fs::File::create(thread_dir.join("existing-quota-filler.bin")).unwrap();
+        filler
+            .set_len(crate::attachment_store::MAX_THREAD_ATTACHMENT_BYTES)
+            .unwrap();
+        drop(filler);
+
+        let upload_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/threads/{}/attachments", thread.id))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "overflow.txt",
+                    "mime_type": "text/plain",
+                    "data_base64": BASE64_STANDARD.encode(b"over quota")
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let resp = app.clone().oneshot(upload_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         let _ = fs::remove_dir_all(&dir);
     }

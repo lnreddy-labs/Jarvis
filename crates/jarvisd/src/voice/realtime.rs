@@ -9,7 +9,10 @@ use super::types::{
 };
 use crate::db::missions::MissionListFilter;
 use crate::missions::MissionService;
-use crate::policy::PolicyEvalContext;
+use crate::policy::{PolicyCallSource, PolicyEvalContext, PolicyRequest};
+use crate::providers::{
+    read_response_text_capped, send_with_retry, DEFAULT_MAX_HTTP_RETRIES, MAX_JSON_RESPONSE_BYTES,
+};
 use crate::state::AgentRuntime;
 use crate::workforce::resolve_for_agent;
 use anyhow::{anyhow, Context, Result};
@@ -21,19 +24,20 @@ use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use jarvis_core::config::VoiceConfig;
 use jarvis_core::{
-    AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest, AutonomyTier,
-    BusEvent, CancelMissionRequest, ContextRequest, ContextZone, ContinuitySignal,
+    ActionCategory, AgentDefinition, AgentFrontmatter, AgentPermissions, ApprovalDecisionRequest,
+    AutonomyTier, BusEvent, CancelMissionRequest, ContextRequest, ContextZone, ContinuitySignal,
     CorrelationContext, CreateMissionRequest, EventKind, InjectionProfile, MemoryCategory,
-    MemoryVisibility, MissionBudget, MissionMode, MissionSource, MissionStatus,
-    ResumeMissionRequest, TriggerSpec,
+    MemoryVisibility, MissionBudget, MissionMode, MissionSource, MissionStatus, PolicyDecision,
+    ResumeMissionRequest, RiskLevel, RunStatus, TriggerSpec,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
+use uuid::Uuid;
 
 /// Authenticated local daemon WebSocket proxy path for Gemini Live (`SEC-01`).
 pub const GEMINI_LIVE_WS_PROXY_PATH: &str = "/ws/voice/realtime/gemini";
@@ -562,7 +566,81 @@ pub(super) async fn build_realtime_voice_instructions(
     sections.join("\n\n")
 }
 
+/// Records a billable voice operation (STT, TTS, Realtime session creation) into `usage_records`.
+pub(super) fn record_voice_usage(
+    rt: &AgentRuntime,
+    thread_id: Option<&str>,
+    interaction_type: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    duration_ms: Option<u64>,
+) {
+    let resolved_thread = thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tid| rt.db.get_thread(tid).ok().flatten())
+        .or_else(|| {
+            rt.db
+                .get_or_create_main_stream_thread(
+                    Some(&rt.current_default_working_directory()),
+                    &rt.default_enabled_mcp_names(),
+                )
+                .ok()
+        });
+    let Some(thread) = resolved_thread else {
+        warn!(
+            interaction_type,
+            model, "failed to resolve thread for voice usage metering"
+        );
+        return;
+    };
+    let corr_id = Uuid::new_v4().to_string();
+    let run = match rt.db.create_run_with_meta(
+        &thread.agent_id,
+        &thread.id,
+        &corr_id,
+        interaction_type,
+        false,
+        0,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(
+                %err,
+                interaction_type, model, "failed to create run for voice usage metering"
+            );
+            return;
+        }
+    };
+    let _ = rt.db.update_run(&run.id, RunStatus::Completed, 1, None);
+    let input = crate::db::UsageRecordInput {
+        thread_id: thread.id,
+        run_id: run.id,
+        agent_id: thread.agent_id,
+        subagent_id: None,
+        model: model.to_string(),
+        is_byok: true,
+        interaction_type: Some(interaction_type.to_string()),
+        initiator: Some("voice".to_string()),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        premium_cost: None,
+        nano_aiu: None,
+        ai_credits_status: None,
+        duration_ms,
+        api_call_id: Some(corr_id),
+    };
+    if let Err(err) = rt.db.insert_usage_record(&input) {
+        warn!(%err, interaction_type, model, "failed to persist voice usage record");
+    }
+}
+
 async fn mint_openai_realtime_session(
+    client: &Client,
     voice_cfg: &VoiceConfig,
     api_key: &str,
     model: &str,
@@ -590,29 +668,38 @@ async fn mint_openai_realtime_session(
         }
     });
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(REALTIME_SESSION_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for OpenAI Realtime session")?;
-
-    let resp = client
-        .post(&sessions_url)
-        .header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", api_key.trim()),
+    let auth_header = format!("Bearer {}", api_key.trim());
+    let deadline = Instant::now() + Duration::from_secs(REALTIME_SESSION_TIMEOUT_SECS);
+    let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, Some(deadline), |rem| {
+        let timeout = rem
+            .map(|r| r.min(Duration::from_secs(REALTIME_SESSION_TIMEOUT_SECS)).max(Duration::from_millis(100)))
+            .unwrap_or_else(|| Duration::from_secs(REALTIME_SESSION_TIMEOUT_SECS));
+        client
+            .post(&sessions_url)
+            .timeout(timeout)
+            .header(reqwest::header::AUTHORIZATION, &auth_header)
+            .json(&payload)
+    })
+    .await
+    .map_err(|err| {
+        anyhow!(
+            "OpenAI Realtime session request failed: {}",
+            sanitize_error_text(&err.to_string())
         )
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "OpenAI Realtime session request failed: {}",
-                sanitize_error_text(&err.to_string())
-            )
-        })?;
+    })?;
 
     let status = resp.status();
-    let raw_text = resp.text().await.unwrap_or_default();
+    let raw_text = if status.is_success() {
+        read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "OpenAI Realtime session").await?
+    } else {
+        read_response_text_capped(
+            resp,
+            MAX_JSON_RESPONSE_BYTES,
+            "OpenAI Realtime session error",
+        )
+        .await
+        .unwrap_or_default()
+    };
     if !status.is_success() {
         return Err(anyhow!(
             "OpenAI Realtime session API error ({status}): {}",
@@ -836,6 +923,7 @@ pub(super) async fn create_realtime_session(
     State(rt): State<Arc<AgentRuntime>>,
     Json(req): Json<RealtimeSessionRequest>,
 ) -> impl IntoResponse {
+    let started = Instant::now();
     let voice_cfg = rt.voice_config();
     let requested = req
         .provider
@@ -848,9 +936,9 @@ pub(super) async fn create_realtime_session(
     let openai_secret = resolve_realtime_openai_secret(&rt, &voice_cfg);
     let gemini_secret = resolve_realtime_gemini_secret(&rt, &voice_cfg);
 
-    let chosen: (&'static str, String) = match requested.as_str() {
+    let candidates: Vec<(&'static str, String)> = match requested.as_str() {
         "openai" => match openai_secret {
-            Some((_, key)) => ("openai", key),
+            Some((_, key)) => vec![("openai", key)],
             None => {
                 return realtime_unavailable_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -859,7 +947,7 @@ pub(super) async fn create_realtime_session(
             }
         },
         "gemini" => match gemini_secret {
-            Some((_, key)) => ("gemini", key),
+            Some((_, key)) => vec![("gemini", key)],
             None => {
                 return realtime_unavailable_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -869,27 +957,29 @@ pub(super) async fn create_realtime_session(
         },
         "auto" => {
             let prefer_gemini = voice_cfg.stt_provider.trim().eq_ignore_ascii_case("gemini");
+            let mut list = Vec::new();
             if prefer_gemini {
                 if let Some((_, key)) = gemini_secret {
-                    ("gemini", key)
-                } else if let Some((_, key)) = openai_secret {
-                    ("openai", key)
-                } else {
-                    return realtime_unavailable_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "No live realtime voice provider is configured (checked VOICE_OPENAI_API_KEY / JARVIS_OPENAI_API_KEY and VOICE_GEMINI_API_KEY / GEMINI_API_KEY). Falling back to Turn-Based Voice.",
-                    );
+                    list.push(("gemini", key));
                 }
-            } else if let Some((_, key)) = openai_secret {
-                ("openai", key)
-            } else if let Some((_, key)) = gemini_secret {
-                ("gemini", key)
+                if let Some((_, key)) = openai_secret {
+                    list.push(("openai", key));
+                }
             } else {
+                if let Some((_, key)) = openai_secret {
+                    list.push(("openai", key));
+                }
+                if let Some((_, key)) = gemini_secret {
+                    list.push(("gemini", key));
+                }
+            }
+            if list.is_empty() {
                 return realtime_unavailable_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "No live realtime voice provider is configured (checked VOICE_OPENAI_API_KEY / JARVIS_OPENAI_API_KEY and VOICE_GEMINI_API_KEY / GEMINI_API_KEY). Falling back to Turn-Based Voice.",
                 );
             }
+            list
         }
         other => {
             return realtime_unavailable_response(
@@ -916,32 +1006,79 @@ pub(super) async fn create_realtime_session(
         .filter(|s| !s.is_empty())
         .or(jarvis_preferred_voice.as_deref());
 
-    match chosen {
-        ("openai", api_key) => {
-            let model = sanitize_realtime_model(req.model.as_deref(), DEFAULT_OPENAI_REALTIME_MODEL);
-            let voice = sanitize_openai_realtime_voice(requested_voice);
-            match mint_openai_realtime_session(&voice_cfg, &api_key, &model, &voice, instructions)
+    let mut errors: Vec<String> = Vec::new();
+    for (idx, (provider, api_key)) in candidates.into_iter().enumerate() {
+        // Only apply an explicit model override to the first candidate if provider matches;
+        // when falling back in `auto` mode from OpenAI to Gemini, use the fallback's default model.
+        let model_override = if idx == 0 {
+            req.model.as_deref()
+        } else {
+            None
+        };
+        match provider {
+            "openai" => {
+                let model = sanitize_realtime_model(model_override, DEFAULT_OPENAI_REALTIME_MODEL);
+                let voice = sanitize_openai_realtime_voice(requested_voice);
+                match mint_openai_realtime_session(
+                    rt.providers.http_client(),
+                    &voice_cfg,
+                    &api_key,
+                    &model,
+                    &voice,
+                    instructions.clone(),
+                )
                 .await
-            {
-                Ok(session) => (StatusCode::OK, headers, Json(session)).into_response(),
-                Err(err) => {
-                    let safe = sanitize_error_text(&err.to_string());
-                    warn!(provider = "openai", error = %safe, "Failed to mint OpenAI Realtime session");
-                    realtime_unavailable_response(StatusCode::BAD_GATEWAY, safe)
+                {
+                    Ok(session) => {
+                        let duration_ms = started.elapsed().as_millis() as u64;
+                        record_voice_usage(
+                            &rt,
+                            req.thread_id.as_deref(),
+                            "voice_realtime",
+                            &format!("voice:realtime:openai:{model}"),
+                            0,
+                            0,
+                            Some(duration_ms),
+                        );
+                        return (StatusCode::OK, headers, Json(session)).into_response();
+                    }
+                    Err(err) => {
+                        let safe = sanitize_error_text(&err.to_string());
+                        warn!(
+                            provider = "openai",
+                            error = %safe,
+                            "Failed to mint OpenAI Realtime session"
+                        );
+                        errors.push(format!("openai: {safe}"));
+                    }
                 }
             }
+            "gemini" => {
+                let model = sanitize_realtime_model(model_override, DEFAULT_GEMINI_LIVE_MODEL);
+                let voice = sanitize_gemini_live_voice(requested_voice);
+                let session = build_gemini_live_session(&model, &voice, instructions.clone());
+                let duration_ms = started.elapsed().as_millis() as u64;
+                record_voice_usage(
+                    &rt,
+                    req.thread_id.as_deref(),
+                    "voice_realtime",
+                    &format!("voice:realtime:gemini:{model}"),
+                    0,
+                    0,
+                    Some(duration_ms),
+                );
+                return (StatusCode::OK, headers, Json(session)).into_response();
+            }
+            _ => continue,
         }
-        ("gemini", _api_key) => {
-            let model = sanitize_realtime_model(req.model.as_deref(), DEFAULT_GEMINI_LIVE_MODEL);
-            let voice = sanitize_gemini_live_voice(requested_voice);
-            let session = build_gemini_live_session(&model, &voice, instructions);
-            (StatusCode::OK, headers, Json(session)).into_response()
-        }
-        _ => realtime_unavailable_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No live realtime voice provider is configured.",
-        ),
     }
+
+    let combined = if errors.is_empty() {
+        "No live realtime voice provider is configured.".to_string()
+    } else {
+        sanitize_error_text(&errors.join(" | "))
+    };
+    realtime_unavailable_response(StatusCode::BAD_GATEWAY, combined)
 }
 
 /// Persists a finalized Realtime Voice turn (`POST /api/voice/realtime/transcript`),
@@ -1193,21 +1330,76 @@ fn opt_arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_voice_tool_audit(
+    rt: &AgentRuntime,
+    correlation: &CorrelationContext,
+    tool: &str,
+    ok: bool,
+    status: StatusCode,
+    policy_blocked: bool,
+    mission_id: Option<String>,
+    detail: Option<&str>,
+) {
+    let safe_tool = if tool.trim().is_empty() {
+        "unknown"
+    } else {
+        tool.trim()
+    };
+    let kind = if policy_blocked {
+        EventKind::PolicyDecisionRecorded
+    } else {
+        EventKind::ToolCallCompleted
+    };
+    let event = BusEvent::new(
+        format!("voice.realtime.tool.{safe_tool}"),
+        kind,
+        Some("jarvis".to_string()),
+        None,
+        None,
+        correlation.clone(),
+        json!({
+            "source": "voice_realtime_bridge",
+            "tool": safe_tool,
+            "ok": ok,
+            "status_code": status.as_u16(),
+            "policy_blocked": policy_blocked,
+            "detail": detail.map(sanitize_error_text),
+        }),
+    )
+    .with_mission_id(mission_id);
+    if let Err(err) = rt.bus.publish(event) {
+        warn!(%err, tool = safe_tool, "failed to publish realtime voice tool audit event");
+    }
+}
+
 pub(super) async fn realtime_tool_call(
     State(rt): State<Arc<AgentRuntime>>,
     Json(req): Json<RealtimeVoiceToolCallRequest>,
 ) -> impl IntoResponse {
+    let correlation = CorrelationContext::root();
     let tool = req.tool.trim().to_ascii_lowercase();
     if !ALLOWED_REALTIME_VOICE_TOOLS.contains(&tool.as_str()) {
+        let err_msg = format!(
+            "Tool `{}` is not permitted on the realtime voice bridge. Only scoped Mission and Gate control tools are allowed.",
+            req.tool
+        );
+        emit_voice_tool_audit(
+            &rt,
+            &correlation,
+            &tool,
+            false,
+            StatusCode::FORBIDDEN,
+            true,
+            None,
+            Some(&err_msg),
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
                 "ok": false,
                 "tool": req.tool,
-                "error": format!(
-                    "Tool `{}` is not permitted on the realtime voice bridge. Only scoped Mission and Gate control tools are allowed.",
-                    req.tool
-                ),
+                "error": err_msg,
                 "allowed_tools": ALLOWED_REALTIME_VOICE_TOOLS,
             })),
         )
@@ -1224,6 +1416,16 @@ pub(super) async fn realtime_tool_call(
         "mission_briefing" => match build_mission_voice_briefing(&rt) {
             Ok(briefing) => {
                 let spoken = briefing.spoken_summary.clone();
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    true,
+                    StatusCode::OK,
+                    false,
+                    None,
+                    Some(&spoken),
+                );
                 (
                     StatusCode::OK,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1236,17 +1438,30 @@ pub(super) async fn realtime_tool_call(
                 )
                     .into_response()
             }
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(RealtimeVoiceToolCallResponse {
-                    ok: false,
-                    tool,
-                    spoken_summary: None,
-                    result: None,
-                    error: Some(sanitize_error_text(&err.to_string())),
-                }),
-            )
-                .into_response(),
+            Err(err) => {
+                let safe = sanitize_error_text(&err.to_string());
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    false,
+                    None,
+                    Some(&safe),
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some(safe),
+                    }),
+                )
+                    .into_response()
+            }
         },
 
         "list_missions" => {
@@ -1293,6 +1508,16 @@ pub(super) async fn realtime_tool_call(
                             .collect();
                         format!("Found {} missions: {}.", missions.len(), names.join(", "))
                     };
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        true,
+                        StatusCode::OK,
+                        false,
+                        None,
+                        Some(&spoken),
+                    );
                     (
                         StatusCode::OK,
                         Json(RealtimeVoiceToolCallResponse {
@@ -1305,22 +1530,46 @@ pub(super) async fn realtime_tool_call(
                     )
                         .into_response()
                 }
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(RealtimeVoiceToolCallResponse {
-                        ok: false,
-                        tool,
-                        spoken_summary: None,
-                        result: None,
-                        error: Some(sanitize_error_text(&err.to_string())),
-                    }),
-                )
-                    .into_response(),
+                Err(err) => {
+                    let safe = sanitize_error_text(&err.to_string());
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        false,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        false,
+                        None,
+                        Some(&safe),
+                    );
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: false,
+                            tool,
+                            spoken_summary: None,
+                            result: None,
+                            error: Some(safe),
+                        }),
+                    )
+                        .into_response()
+                }
             }
         }
 
         "create_mission" => {
             let Some(goal) = opt_arg_str(&args, &["goal", "prompt", "description"]) else {
+                let err_msg = "`goal` is required to create a mission".to_string();
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    None,
+                    Some(&err_msg),
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1328,7 +1577,7 @@ pub(super) async fn realtime_tool_call(
                         tool,
                         spoken_summary: None,
                         result: None,
-                        error: Some("`goal` is required to create a mission".to_string()),
+                        error: Some(err_msg),
                     }),
                 )
                     .into_response();
@@ -1346,6 +1595,17 @@ pub(super) async fn realtime_tool_call(
                 "jarvis_mission_create",
                 &args,
             ) {
+                let err_msg = format!("Blocked by PolicyEngine: {reason}");
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::FORBIDDEN,
+                    true,
+                    None,
+                    Some(&err_msg),
+                );
                 return (
                     StatusCode::FORBIDDEN,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1355,7 +1615,7 @@ pub(super) async fn realtime_tool_call(
                             "That mission requests elevated permissions or budget and needs confirmation in the Jarvis UI.".to_string(),
                         ),
                         result: None,
-                        error: Some(format!("Blocked by PolicyEngine: {reason}")),
+                        error: Some(err_msg),
                     }),
                 )
                     .into_response();
@@ -1398,9 +1658,20 @@ pub(super) async fn realtime_tool_call(
             let svc = MissionService::new(Arc::clone(&rt));
             match svc.create_mission(create_req, None).await {
                 Ok(resp) => {
+                    let verb = if auto_start { "Started" } else { "Created" };
                     let spoken = format!(
-                        "Started mission {}.",
+                        "{verb} mission {}.",
                         clip_spoken_label(&resp.mission.title, 60)
+                    );
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        true,
+                        StatusCode::CREATED,
+                        false,
+                        Some(resp.mission.id.clone()),
+                        Some(&spoken),
                     );
                     (
                         StatusCode::CREATED,
@@ -1414,22 +1685,46 @@ pub(super) async fn realtime_tool_call(
                     )
                         .into_response()
                 }
-                Err(err) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(RealtimeVoiceToolCallResponse {
-                        ok: false,
-                        tool,
-                        spoken_summary: None,
-                        result: None,
-                        error: Some(sanitize_error_text(&err.to_string())),
-                    }),
-                )
-                    .into_response(),
+                Err(err) => {
+                    let safe = sanitize_error_text(&err.to_string());
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        false,
+                        StatusCode::BAD_REQUEST,
+                        false,
+                        None,
+                        Some(&safe),
+                    );
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: false,
+                            tool,
+                            spoken_summary: None,
+                            result: None,
+                            error: Some(safe),
+                        }),
+                    )
+                        .into_response()
+                }
             }
         }
 
         "resume_mission" => {
             let Some(mission_id) = opt_arg_str(&args, &["mission_id", "id"]) else {
+                let err_msg = "`mission_id` is required to resume a mission".to_string();
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    None,
+                    Some(&err_msg),
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1437,7 +1732,7 @@ pub(super) async fn realtime_tool_call(
                         tool,
                         spoken_summary: None,
                         result: None,
-                        error: Some("`mission_id` is required to resume a mission".to_string()),
+                        error: Some(err_msg),
                     }),
                 )
                     .into_response();
@@ -1450,6 +1745,17 @@ pub(super) async fn realtime_tool_call(
                 "jarvis_mission_resume",
                 &args,
             ) {
+                let err_msg = format!("Blocked by PolicyEngine: {reason}");
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::FORBIDDEN,
+                    true,
+                    Some(mission_id.to_string()),
+                    Some(&err_msg),
+                );
                 return (
                     StatusCode::FORBIDDEN,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1459,7 +1765,7 @@ pub(super) async fn realtime_tool_call(
                             "Resuming a budget-paused mission or raising its budget cap requires confirmation in the Jarvis UI.".to_string(),
                         ),
                         result: None,
-                        error: Some(format!("Blocked by PolicyEngine: {reason}")),
+                        error: Some(err_msg),
                     }),
                 )
                     .into_response();
@@ -1480,6 +1786,16 @@ pub(super) async fn realtime_tool_call(
                     let spoken = format!(
                         "Resumed mission {}.",
                         clip_spoken_label(&mission.title, 60)
+                    );
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        true,
+                        StatusCode::OK,
+                        false,
+                        Some(mission.id.clone()),
+                        Some(&spoken),
                     );
                     (
                         StatusCode::OK,
@@ -1504,6 +1820,16 @@ pub(super) async fn realtime_tool_call(
                     } else {
                         StatusCode::BAD_REQUEST
                     };
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        false,
+                        status,
+                        false,
+                        Some(mission_id.to_string()),
+                        Some(&msg),
+                    );
                     (
                         status,
                         Json(RealtimeVoiceToolCallResponse {
@@ -1521,6 +1847,17 @@ pub(super) async fn realtime_tool_call(
 
         "cancel_mission" => {
             let Some(mission_id) = opt_arg_str(&args, &["mission_id", "id"]) else {
+                let err_msg = "`mission_id` is required to cancel a mission".to_string();
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    None,
+                    Some(&err_msg),
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1528,11 +1865,89 @@ pub(super) async fn realtime_tool_call(
                         tool,
                         spoken_summary: None,
                         result: None,
-                        error: Some("`mission_id` is required to cancel a mission".to_string()),
+                        error: Some(err_msg),
                     }),
                 )
                     .into_response();
             };
+
+            let (spec, eval_ctx) = build_voice_bridge_policy_spec(&rt, "jarvis");
+            if let Some((reason, _risk, _cat)) = rt.policy.evaluate_control_plane_gate(
+                &spec,
+                &eval_ctx,
+                "jarvis_mission_cancel",
+                &args,
+            ) {
+                let err_msg = format!("Blocked by PolicyEngine: {reason}");
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::FORBIDDEN,
+                    true,
+                    Some(mission_id.to_string()),
+                    Some(&err_msg),
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: Some(
+                            "Canceling that mission is restricted by policy and needs confirmation in the Jarvis UI.".to_string(),
+                        ),
+                        result: None,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let policy_decision = rt
+                .policy
+                .evaluate(
+                    &spec,
+                    &eval_ctx,
+                    &PolicyRequest {
+                        source: PolicyCallSource::ControlPlaneAppTool,
+                        tool_name: "jarvis_mission_cancel".to_string(),
+                        arguments: args.clone(),
+                        category: ActionCategory::ControlPlaneMutate,
+                        risk: RiskLevel::Medium,
+                        target_resource: Some(mission_id.to_string()),
+                        harness_reason: None,
+                    },
+                )
+                .await;
+            if let PolicyDecision::Deny { reason, .. }
+            | PolicyDecision::RequireApproval { reason, .. } = policy_decision
+            {
+                let err_msg = format!("Blocked by PolicyEngine: {reason}");
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::FORBIDDEN,
+                    true,
+                    Some(mission_id.to_string()),
+                    Some(&err_msg),
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: Some(
+                            "Canceling that mission is restricted by policy and needs confirmation in the Jarvis UI.".to_string(),
+                        ),
+                        result: None,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
 
             let reason = opt_arg_str(&args, &["reason"])
                 .map(str::to_string)
@@ -1546,6 +1961,16 @@ pub(super) async fn realtime_tool_call(
                     let spoken = format!(
                         "Canceled mission {}.",
                         clip_spoken_label(&mission.title, 60)
+                    );
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        true,
+                        StatusCode::OK,
+                        false,
+                        Some(mission.id.clone()),
+                        Some(&spoken),
                     );
                     (
                         StatusCode::OK,
@@ -1568,6 +1993,16 @@ pub(super) async fn realtime_tool_call(
                     } else {
                         StatusCode::BAD_REQUEST
                     };
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        false,
+                        status,
+                        false,
+                        Some(mission_id.to_string()),
+                        Some(&msg),
+                    );
                     (
                         status,
                         Json(RealtimeVoiceToolCallResponse {
@@ -1596,6 +2031,16 @@ pub(super) async fn realtime_tool_call(
                 } else {
                     format!("You have {} pending approvals.", approvals.len())
                 };
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    true,
+                    StatusCode::OK,
+                    false,
+                    None,
+                    Some(&spoken),
+                );
                 (
                     StatusCode::OK,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1608,21 +2053,45 @@ pub(super) async fn realtime_tool_call(
                 )
                     .into_response()
             }
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(RealtimeVoiceToolCallResponse {
-                    ok: false,
-                    tool,
-                    spoken_summary: None,
-                    result: None,
-                    error: Some(sanitize_error_text(&err.to_string())),
-                }),
-            )
-                .into_response(),
+            Err(err) => {
+                let safe = sanitize_error_text(&err.to_string());
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    false,
+                    None,
+                    Some(&safe),
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: None,
+                        result: None,
+                        error: Some(safe),
+                    }),
+                )
+                    .into_response()
+            }
         },
 
         "decide_approval" => {
             let Some(approval_id) = opt_arg_str(&args, &["approval_id", "id"]) else {
+                let err_msg = "`approval_id` is required to decide an approval".to_string();
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    None,
+                    Some(&err_msg),
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1630,12 +2099,23 @@ pub(super) async fn realtime_tool_call(
                         tool,
                         spoken_summary: None,
                         result: None,
-                        error: Some("`approval_id` is required to decide an approval".to_string()),
+                        error: Some(err_msg),
                     }),
                 )
                     .into_response();
             };
             let Some(approved) = args.get("approved").and_then(|v| v.as_bool()) else {
+                let err_msg = "boolean `approved` field is required".to_string();
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    None,
+                    Some(&err_msg),
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(RealtimeVoiceToolCallResponse {
@@ -1643,11 +2123,183 @@ pub(super) async fn realtime_tool_call(
                         tool,
                         spoken_summary: None,
                         result: None,
-                        error: Some("boolean `approved` field is required".to_string()),
+                        error: Some(err_msg),
                     }),
                 )
                     .into_response();
             };
+
+            let requested_scope = opt_arg_str(&args, &["scope"])
+                .unwrap_or("once")
+                .to_ascii_lowercase();
+            if requested_scope != "once" {
+                let err_msg = format!(
+                    "Voice approvals only support scope `once`; `{requested_scope}` approvals must be confirmed in the Jarvis UI."
+                );
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::FORBIDDEN,
+                    true,
+                    None,
+                    Some(&err_msg),
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: Some(
+                            "Session or standing approvals cannot be granted over voice. Please confirm in the Jarvis UI.".to_string(),
+                        ),
+                        result: None,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let (spec, eval_ctx) = build_voice_bridge_policy_spec(&rt, "jarvis");
+            if let Some((reason, _risk, _cat)) = rt.policy.evaluate_control_plane_gate(
+                &spec,
+                &eval_ctx,
+                "jarvis_approval_decide",
+                &args,
+            ) {
+                let err_msg = format!("Blocked by PolicyEngine: {reason}");
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::FORBIDDEN,
+                    true,
+                    None,
+                    Some(&err_msg),
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: Some(
+                            "That approval decision is restricted by policy. Please review it in the Jarvis UI or Telegram.".to_string(),
+                        ),
+                        result: None,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let policy_decision = rt
+                .policy
+                .evaluate(
+                    &spec,
+                    &eval_ctx,
+                    &PolicyRequest {
+                        source: PolicyCallSource::ControlPlaneAppTool,
+                        tool_name: "jarvis_approval_decide".to_string(),
+                        arguments: args.clone(),
+                        category: ActionCategory::ControlPlaneMutate,
+                        risk: RiskLevel::Medium,
+                        target_resource: Some(approval_id.to_string()),
+                        harness_reason: None,
+                    },
+                )
+                .await;
+            if let PolicyDecision::Deny { reason, .. }
+            | PolicyDecision::RequireApproval { reason, .. } = policy_decision
+            {
+                let err_msg = format!("Blocked by PolicyEngine: {reason}");
+                emit_voice_tool_audit(
+                    &rt,
+                    &correlation,
+                    &tool,
+                    false,
+                    StatusCode::FORBIDDEN,
+                    true,
+                    None,
+                    Some(&err_msg),
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(RealtimeVoiceToolCallResponse {
+                        ok: false,
+                        tool,
+                        spoken_summary: Some(
+                            "That approval decision is restricted by policy. Please review it in the Jarvis UI or Telegram.".to_string(),
+                        ),
+                        result: None,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
+
+            if approved {
+                match rt.db.get_approval(approval_id) {
+                    Ok(Some(existing)) => {
+                        if let Some(risk @ (RiskLevel::High | RiskLevel::Critical)) = existing.risk
+                        {
+                            let err_msg = format!(
+                                "Approval `{approval_id}` has {:?} risk and cannot be approved over autonomous voice; approve via the Jarvis UI or Telegram.",
+                                risk
+                            );
+                            emit_voice_tool_audit(
+                                &rt,
+                                &correlation,
+                                &tool,
+                                false,
+                                StatusCode::FORBIDDEN,
+                                true,
+                                existing.mission_id.clone(),
+                                Some(&err_msg),
+                            );
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(RealtimeVoiceToolCallResponse {
+                                    ok: false,
+                                    tool,
+                                    spoken_summary: Some(
+                                        "High-risk approvals cannot be granted over voice. Please review and approve this request in the Jarvis UI or Telegram.".to_string(),
+                                    ),
+                                    result: None,
+                                    error: Some(err_msg),
+                                }),
+                            )
+                                .into_response();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let safe = sanitize_error_text(&err.to_string());
+                        emit_voice_tool_audit(
+                            &rt,
+                            &correlation,
+                            &tool,
+                            false,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            false,
+                            None,
+                            Some(&safe),
+                        );
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(RealtimeVoiceToolCallResponse {
+                                ok: false,
+                                tool,
+                                spoken_summary: None,
+                                result: None,
+                                error: Some(safe),
+                            }),
+                        )
+                            .into_response();
+                    }
+                }
+            }
 
             let decision_req = ApprovalDecisionRequest {
                 approved,
@@ -1660,11 +2312,7 @@ pub(super) async fn realtime_tool_call(
                             "Rejected via voice realtime bridge".to_string()
                         })
                     }),
-                scope: Some(
-                    opt_arg_str(&args, &["scope"])
-                        .unwrap_or("once")
-                        .to_string(),
-                ),
+                scope: Some("once".to_string()),
                 grant_rule: None,
             };
 
@@ -1678,6 +2326,16 @@ pub(super) async fn realtime_tool_call(
                     } else {
                         format!("Rejected {}.", clip_spoken_label(&record.tool_name, 40))
                     };
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        true,
+                        StatusCode::OK,
+                        false,
+                        record.mission_id.clone(),
+                        Some(&spoken),
+                    );
                     (
                         StatusCode::OK,
                         Json(RealtimeVoiceToolCallResponse {
@@ -1690,30 +2348,56 @@ pub(super) async fn realtime_tool_call(
                     )
                         .into_response()
                 }
-                Err(err) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(RealtimeVoiceToolCallResponse {
-                        ok: false,
-                        tool,
-                        spoken_summary: None,
-                        result: None,
-                        error: Some(sanitize_error_text(&err.to_string())),
-                    }),
-                )
-                    .into_response(),
+                Err(err) => {
+                    let safe = sanitize_error_text(&err.to_string());
+                    emit_voice_tool_audit(
+                        &rt,
+                        &correlation,
+                        &tool,
+                        false,
+                        StatusCode::BAD_REQUEST,
+                        false,
+                        None,
+                        Some(&safe),
+                    );
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(RealtimeVoiceToolCallResponse {
+                            ok: false,
+                            tool,
+                            spoken_summary: None,
+                            result: None,
+                            error: Some(safe),
+                        }),
+                    )
+                        .into_response()
+                }
             }
         }
 
-        _ => (
-            StatusCode::FORBIDDEN,
-            Json(RealtimeVoiceToolCallResponse {
-                ok: false,
-                tool,
-                spoken_summary: None,
-                result: None,
-                error: Some("Tool is not permitted on the realtime voice bridge".to_string()),
-            }),
-        )
-            .into_response(),
+        _ => {
+            let err_msg = "Tool is not permitted on the realtime voice bridge".to_string();
+            emit_voice_tool_audit(
+                &rt,
+                &correlation,
+                &tool,
+                false,
+                StatusCode::FORBIDDEN,
+                true,
+                None,
+                Some(&err_msg),
+            );
+            (
+                StatusCode::FORBIDDEN,
+                Json(RealtimeVoiceToolCallResponse {
+                    ok: false,
+                    tool,
+                    spoken_summary: None,
+                    result: None,
+                    error: Some(err_msg),
+                }),
+            )
+                .into_response()
+        }
     }
 }

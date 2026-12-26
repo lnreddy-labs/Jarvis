@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 fn row_to_bus_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<BusEvent> {
     let kind_str: String = row.get(2)?;
@@ -40,7 +40,10 @@ impl Database {
         let created_at = event.created_at.to_rfc3339();
         self.with_writer(|conn| {
             let next_seq: i64 = conn.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events",
+                "SELECT MAX(
+                    COALESCE((SELECT MAX(seq) FROM events), 0),
+                    COALESCE((SELECT MAX(last_seq) FROM event_consumer_cursors), 0)
+                 ) + 1",
                 [],
                 |row| row.get(0),
             )?;
@@ -86,6 +89,46 @@ impl Database {
         })
     }
 
+    pub fn get_event_consumer_cursor(&self, consumer_id: &str) -> Result<Option<i64>> {
+        self.with_reader(|conn| {
+            let seq = conn
+                .query_row(
+                    "SELECT last_seq FROM event_consumer_cursors WHERE consumer_id = ?1",
+                    params![consumer_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(seq)
+        })
+    }
+
+    pub fn upsert_event_consumer_cursor(&self, consumer_id: &str, last_seq: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO event_consumer_cursors (consumer_id, last_seq, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(consumer_id) DO UPDATE SET
+                     last_seq = MAX(event_consumer_cursors.last_seq, excluded.last_seq),
+                     updated_at = excluded.updated_at",
+                params![consumer_id, last_seq, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn min_event_consumer_cursor(&self) -> Result<Option<i64>> {
+        self.with_reader(|conn| {
+            let min_seq: Option<i64> = conn.query_row(
+                "SELECT MIN(last_seq) FROM event_consumer_cursors",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(min_seq)
+        })
+    }
+
     pub fn list_events_after_seq(&self, after_seq: i64, limit: usize) -> Result<Vec<BusEvent>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -99,6 +142,32 @@ impl Database {
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![after_seq, limit as i64], row_to_bus_event)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn list_events_by_correlation(
+        &self,
+        correlation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<BusEvent>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, topic, kind, agent_id, thread_id, run_id, mission_id, correlation_id, hop_count, causation_event_id, payload_json, created_at, seq
+                 FROM events
+                 WHERE correlation_id = ?1
+                 ORDER BY COALESCE(seq, rowid) ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![correlation_id, limit as i64], row_to_bus_event)?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);
@@ -145,6 +214,68 @@ impl Database {
                 out.push(r?);
             }
             Ok(out)
+        })
+    }
+
+    /// Prunes events older than `retention_days` or exceeding the newest `max_rows` rows,
+    /// while NEVER deleting any row with `seq > min(event_consumer_cursors.last_seq)` when
+    /// active consumer cursors exist.
+    #[allow(dead_code)]
+    pub fn prune_old_events(&self, retention_days: u64, max_rows: usize) -> Result<usize> {
+        let cutoff_days = retention_days.min(36_500) as i64;
+        let cutoff_ts = (Utc::now() - ChronoDuration::days(cutoff_days)).to_rfc3339();
+        self.with_writer(|conn| {
+            let min_cursor: Option<i64> = conn.query_row(
+                "SELECT MIN(last_seq) FROM event_consumer_cursors",
+                [],
+                |row| row.get(0),
+            )?;
+
+            let age_deleted = if let Some(mc) = min_cursor {
+                conn.execute(
+                    "DELETE FROM events
+                     WHERE created_at < ?1
+                       AND COALESCE(seq, rowid) <= ?2",
+                    params![cutoff_ts, mc],
+                )?
+            } else {
+                conn.execute(
+                    "DELETE FROM events
+                     WHERE created_at < ?1",
+                    params![cutoff_ts],
+                )?
+            };
+
+            let cap_deleted = if max_rows > 0 {
+                if let Some(mc) = min_cursor {
+                    conn.execute(
+                        "DELETE FROM events
+                         WHERE rowid NOT IN (
+                             SELECT rowid
+                             FROM events
+                             ORDER BY COALESCE(seq, rowid) DESC
+                             LIMIT ?1
+                         )
+                           AND COALESCE(seq, rowid) <= ?2",
+                        params![max_rows as i64, mc],
+                    )?
+                } else {
+                    conn.execute(
+                        "DELETE FROM events
+                         WHERE rowid NOT IN (
+                             SELECT rowid
+                             FROM events
+                             ORDER BY COALESCE(seq, rowid) DESC
+                             LIMIT ?1
+                         )",
+                        params![max_rows as i64],
+                    )?
+                }
+            } else {
+                0
+            };
+
+            Ok(age_deleted + cap_deleted)
         })
     }
 

@@ -181,7 +181,42 @@ export function createEventDispatcher(): {
     sharedSpeechController.announce(text, "mission-announcer");
   };
 
+  const MAX_TERMINAL_RUN_IDS = 256;
+  const terminalRunIds = new Set<string>();
+  const recordTerminalRunId = (runId?: string | null) => {
+    if (!runId) return;
+    if (terminalRunIds.has(runId)) {
+      terminalRunIds.delete(runId);
+    }
+    terminalRunIds.add(runId);
+    while (terminalRunIds.size > MAX_TERMINAL_RUN_IDS) {
+      const oldest = terminalRunIds.values().next().value;
+      if (typeof oldest === "string") {
+        terminalRunIds.delete(oldest);
+      } else {
+        break;
+      }
+    }
+  };
+
+  let lagHydrationInFlight = false;
+  const triggerLagHydration = () => {
+    if (lagHydrationInFlight) return;
+    lagHydrationInFlight = true;
+    void hydrateCriticalShell().finally(() => {
+      lagHydrationInFlight = false;
+    });
+  };
+
   const handleEvent = (evt: BusEvent) => {
+    if (
+      evt.kind === "stream_lagged" ||
+      (evt as unknown as { type?: string }).type === "stream_lagged"
+    ) {
+      triggerLagHydration();
+      return;
+    }
+
     const tid = evt.thread_id;
     const mid = evt.mission_id ?? (evt.payload as { mission_id?: string } | null)?.mission_id ?? null;
 
@@ -214,6 +249,9 @@ export function createEventDispatcher(): {
 
     // 1. Streaming deltas (pure in-memory, zero REST calls)
     if (evt.kind === "message_delta") {
+      if (evt.run_id && terminalRunIds.has(evt.run_id)) {
+        return;
+      }
       const payload = evt.payload as {
         delta?: string;
         full_text?: string;
@@ -264,6 +302,9 @@ export function createEventDispatcher(): {
     }
 
     if (evt.kind === "assistant_stream_delta") {
+      if (evt.run_id && terminalRunIds.has(evt.run_id)) {
+        return;
+      }
       const payload = evt.payload as {
         delta?: string;
         full_text?: string;
@@ -300,6 +341,9 @@ export function createEventDispatcher(): {
     }
 
     if (evt.kind === "reasoning_delta") {
+      if (evt.run_id && terminalRunIds.has(evt.run_id)) {
+        return;
+      }
       const payload = evt.payload as {
         delta?: string;
         text?: string;
@@ -485,8 +529,14 @@ export function createEventDispatcher(): {
               ? "failed"
               : "canceled";
 
-      if (tid && evt.kind !== "agent_run_started") {
-        chatActions.clearThreadStreams(tid);
+      const targetRunId = evt.run_id ?? payload?.run?.id ?? null;
+      if (evt.kind === "agent_run_started") {
+        if (targetRunId) terminalRunIds.delete(targetRunId);
+      } else {
+        recordTerminalRunId(targetRunId);
+        if (tid) {
+          chatActions.clearThreadStreams(tid);
+        }
       }
 
       if (payload?.run) {
@@ -1102,10 +1152,16 @@ export function createEventDispatcher(): {
 export function startEventDispatcher(): () => void {
   void hydrateCriticalShell();
 
+  let needsReconnectHydration = false;
   const { handleEvent, dispose } = createEventDispatcher();
   const disconnect = jarvisClient.connectEventStream(handleEvent, (isConnected) => {
     connectionActions.setConnected(isConnected);
-    if (isConnected) {
+    if (!isConnected) {
+      needsReconnectHydration = true;
+      return;
+    }
+    if (needsReconnectHydration) {
+      needsReconnectHydration = false;
       void hydrateCriticalShell();
     }
   });

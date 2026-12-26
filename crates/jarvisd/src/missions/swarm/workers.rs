@@ -2,7 +2,8 @@
 //! stopping, retrying, and live model switching.
 
 use super::board::{parse_swarm_mentions, post_board_message, post_board_message_internal};
-use super::normalize_worker_lookup;
+use super::dispatch::dispatch_next_waiting_worker;
+use super::{normalize_worker_lookup, swarm_correlation_context};
 use super::worktrees::{create_git_worktree, remove_git_worktree};
 use crate::db::missions::NewMissionStepParams;
 use crate::db::CreateThreadOptions;
@@ -12,7 +13,7 @@ use crate::state::AgentRuntime;
 use crate::workforce::{resolve_for_ephemeral_worker, EffectiveCapabilitySpec};
 use anyhow::{anyhow, Result};
 use jarvis_core::{
-    AddSwarmWorkerRequest, ArchetypeId, AutonomyTier, BusEvent, CorrelationContext, EventKind,
+    AddSwarmWorkerRequest, ArchetypeId, AutonomyTier, BusEvent, EventKind,
     MissionStepKind, MissionStepStatus, SwarmRecord, SwarmWorkerRecord,
 };
 use serde_json::json;
@@ -279,6 +280,8 @@ pub async fn add_worker(
         &worker_thread.id,
     )?;
 
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
+
     // Record corresponding MissionStep when linked to a Mission
     if let Some(ref mid) = swarm.mission_id {
         let next_idx = rt
@@ -300,14 +303,7 @@ pub async fn add_worker(
             swarm_worker_id: Some(worker.id.clone()),
             model: worker.model.clone(),
         }) {
-            let corr = rt
-                .db
-                .get_mission(mid)
-                .ok()
-                .flatten()
-                .map(|m| m.correlation_id)
-                .unwrap_or_else(|| CorrelationContext::root().correlation_id);
-            emit_mission_step_updated(rt, mid, &step, &corr);
+            emit_mission_step_updated(rt, mid, &step, &corr.correlation_id);
         }
     }
 
@@ -318,7 +314,7 @@ pub async fn add_worker(
             Some(worker.agent_id.clone()),
             Some(worker.thread_id.clone()),
             None,
-            CorrelationContext::root(),
+            corr,
             json!({ "swarm_id": swarm_id, "worker": worker }),
         )
         .with_mission_id(swarm.mission_id.clone()),
@@ -379,15 +375,22 @@ pub async fn stop_worker(
         .update_swarm_worker_state(&worker.id, Some("stopped"), Some(None), None, None)?
         .ok_or_else(|| anyhow!("worker `{}` disappeared", worker.id))?;
 
-    let _ = rt.bus.publish(BusEvent::new(
-        format!("swarm.{swarm_id}.worker"),
-        EventKind::SwarmWorkerUpdated,
-        Some(updated.agent_id.clone()),
-        Some(updated.thread_id.clone()),
-        None,
-        CorrelationContext::root(),
-        json!({ "swarm_id": swarm_id, "worker": updated }),
-    ));
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            format!("swarm.{swarm_id}.worker"),
+            EventKind::SwarmWorkerUpdated,
+            Some(updated.agent_id.clone()),
+            Some(updated.thread_id.clone()),
+            None,
+            corr,
+            json!({ "swarm_id": swarm_id, "worker": updated }),
+        )
+        .with_mission_id(swarm.mission_id.clone()),
+    );
+
+    // Freeing a per-mission `max_workers` slot must wake any queued waiting peer.
+    dispatch_next_waiting_worker(rt, swarm_id).await;
 
     Ok(updated)
 }
@@ -410,25 +413,42 @@ pub async fn retry_worker(
             anyhow!("worker `{worker_id_or_roster}` not found in swarm `{swarm_id}`")
         })?;
 
+    // Guard: never revive or retry workers when the parent Mission is paused for budget,
+    // interrupted, or terminal — caller must resume the Mission first.
+    if let Some(ref mid) = swarm.mission_id {
+        if let Some(mission) = rt.db.get_mission(mid)? {
+            if !mission.status.is_active() {
+                return Err(anyhow!(
+                    "cannot retry worker in swarm `{swarm_id}` while parent mission `{mid}` is `{}`; resume the mission first",
+                    mission.status.as_str()
+                ));
+            }
+        }
+        check_preflight_budget(rt, mid).await?;
+    }
+
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
+
     if swarm.status == "paused" || swarm.status == "failed" {
         if let Ok(Some(resumed)) = rt.db.update_swarm_status(swarm_id, "active") {
-            let _ = rt.bus.publish(BusEvent::new(
-                format!("swarm.{swarm_id}.updated"),
-                EventKind::SwarmUpdated,
-                None,
-                resumed.coordinator_thread_id.clone(),
-                None,
-                CorrelationContext::root(),
-                json!({ "swarm": resumed }),
-            ));
+            let _ = rt.bus.publish(
+                BusEvent::new(
+                    format!("swarm.{swarm_id}.updated"),
+                    EventKind::SwarmUpdated,
+                    None,
+                    resumed.coordinator_thread_id.clone(),
+                    None,
+                    corr.clone(),
+                    json!({ "swarm": resumed }),
+                )
+                .with_mission_id(swarm.mission_id.clone()),
+            );
         }
     }
 
-    if let Some(ref rid) = worker.active_run_id {
-        let _ = rt.cancel_run(rid, Some("Retrying swarm worker.".to_string()));
-    }
-    let _ = rt.cancel_thread_runs(&worker.thread_id, Some("Retrying swarm worker.".to_string()));
-
+    // Clear `active_run_id` and reset to `"waiting"` BEFORE canceling the previous run so
+    // the canceled run's watcher sees a stale `active_run_id` and cannot clobber the retry.
+    let previous_run_id = worker.active_run_id.clone();
     if let Ok(Some(reset)) = rt.db.update_swarm_worker_state(
         &worker.id,
         Some("waiting"),
@@ -436,16 +456,24 @@ pub async fn retry_worker(
         None,
         None,
     ) {
-        let _ = rt.bus.publish(BusEvent::new(
-            format!("swarm.{swarm_id}.worker"),
-            EventKind::SwarmWorkerUpdated,
-            Some(reset.agent_id.clone()),
-            Some(reset.thread_id.clone()),
-            None,
-            CorrelationContext::root(),
-            json!({ "swarm_id": swarm_id, "worker": reset }),
-        ));
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("swarm.{swarm_id}.worker"),
+                EventKind::SwarmWorkerUpdated,
+                Some(reset.agent_id.clone()),
+                Some(reset.thread_id.clone()),
+                None,
+                corr,
+                json!({ "swarm_id": swarm_id, "worker": reset }),
+            )
+            .with_mission_id(swarm.mission_id.clone()),
+        );
     }
+
+    if let Some(ref rid) = previous_run_id {
+        let _ = rt.cancel_run(rid, Some("Retrying swarm worker.".to_string()));
+    }
+    let _ = rt.cancel_thread_runs(&worker.thread_id, Some("Retrying swarm worker.".to_string()));
 
     let content = match extra_instruction.map(str::trim).filter(|s| !s.is_empty()) {
         Some(instr) => {
@@ -484,7 +512,7 @@ pub async fn set_worker_model(
         return Err(anyhow!("`model` must not be empty"));
     }
 
-    let _swarm = rt
+    let swarm = rt
         .db
         .get_swarm(swarm_id)?
         .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
@@ -501,15 +529,19 @@ pub async fn set_worker_model(
         .update_swarm_worker_model(&worker.id, clean_model)?
         .ok_or_else(|| anyhow!("worker `{}` disappeared", worker.id))?;
 
-    let _ = rt.bus.publish(BusEvent::new(
-        format!("swarm.{swarm_id}.worker"),
-        EventKind::SwarmWorkerUpdated,
-        Some(updated.agent_id.clone()),
-        Some(updated.thread_id.clone()),
-        None,
-        CorrelationContext::root(),
-        json!({ "swarm_id": swarm_id, "worker": updated }),
-    ));
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
+    let _ = rt.bus.publish(
+        BusEvent::new(
+            format!("swarm.{swarm_id}.worker"),
+            EventKind::SwarmWorkerUpdated,
+            Some(updated.agent_id.clone()),
+            Some(updated.thread_id.clone()),
+            None,
+            corr,
+            json!({ "swarm_id": swarm_id, "worker": updated }),
+        )
+        .with_mission_id(swarm.mission_id.clone()),
+    );
 
     let note = match reason.map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => format!(

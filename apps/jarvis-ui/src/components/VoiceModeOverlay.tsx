@@ -87,6 +87,72 @@ function formatVoiceDisplayName(voice: SpeechSynthesisVoice): string {
 // VoiceModeOverlay (Hands-free Live Voice Mode dock above the composer)
 // ---------------------------------------------------------------------------
 
+export interface VoiceThreadSwitchRefs {
+  awaitingResponse: boolean;
+  promptedApprovalId: string | null;
+  waitingApprovalReply: boolean;
+  wasBusy: boolean;
+  spokenMessageIds: Set<string>;
+}
+
+/**
+ * Resets transient turn-based voice state when the active conversation thread changes
+ * so stale `awaitingResponse` flags never stick and existing messages in the newly opened
+ * thread are never replayed aloud.
+ */
+export function applyVoiceThreadSwitchReset(
+  refs: VoiceThreadSwitchRefs,
+  options: {
+    isBusy: boolean;
+    lastAssistantMessageId?: string | null;
+    stopSpeech?: () => void;
+    resetSpeechStream?: () => void;
+  }
+): void {
+  refs.awaitingResponse = false;
+  refs.promptedApprovalId = null;
+  refs.waitingApprovalReply = false;
+  refs.wasBusy = options.isBusy;
+  options.stopSpeech?.();
+  options.resetSpeechStream?.();
+  if (options.lastAssistantMessageId) {
+    refs.spokenMessageIds.add(options.lastAssistantMessageId);
+  }
+}
+
+/**
+ * Dispatches a recognized voice transcript to the chat host while guarding against
+ * `isBusy` blocks (whether signalled via a thrown Error or a `false` return value)
+ * so `VoiceModeOverlay` never gets stuck in `"thinking"`.
+ */
+export async function dispatchVoiceTranscriptSend(
+  text: string,
+  send: (text: string) => Promise<void | boolean> | void | boolean,
+  isBusy: boolean
+): Promise<{ sent: boolean; error?: string }> {
+  if (isBusy) {
+    return {
+      sent: false,
+      error: "Jarvis is still responding to the previous turn.",
+    };
+  }
+  try {
+    const result = await send(text);
+    if (result === false) {
+      return {
+        sent: false,
+        error: "Jarvis is still responding to the previous turn.",
+      };
+    }
+    return { sent: true };
+  } catch (err) {
+    return {
+      sent: false,
+      error: err instanceof Error ? err.message : "Failed to send message.",
+    };
+  }
+}
+
 export interface VoiceModeOverlayProps {
   /** Whether Live Voice Mode is currently open and active. */
   active: boolean;
@@ -94,8 +160,8 @@ export interface VoiceModeOverlayProps {
   threadId?: string | null;
   /** Called when the user exits Live Voice Mode. */
   onClose: () => void;
-  /** Called to submit a spoken prompt to Jarvis. */
-  onSendMessage: (text: string) => Promise<void> | void;
+  /** Called to submit a spoken prompt to Jarvis. Return `false` or throw when blocked. */
+  onSendMessage: (text: string) => Promise<void | boolean> | void | boolean;
   /** Called when Auto-send is OFF so transcript is placed into the composer draft. */
   onInsertDraft?: (text: string) => void;
   /** True while Jarvis is actively processing/streaming a run. */
@@ -1153,11 +1219,62 @@ export const VoiceModeOverlay: React.FC<VoiceModeOverlayProps> = ({
     scheduleResumeListening,
   ]);
 
+  // Reset transient turn-based voice state when the active thread changes (VOC-02)
+  const prevThreadIdRef = useRef<string | null>(threadId ?? null);
+  useEffect(() => {
+    const nextThreadId = threadId ?? null;
+    if (prevThreadIdRef.current === nextThreadId) {
+      return;
+    }
+    prevThreadIdRef.current = nextThreadId;
+
+    const refsState: VoiceThreadSwitchRefs = {
+      awaitingResponse: awaitingResponseRef.current,
+      promptedApprovalId: promptedApprovalIdRef.current,
+      waitingApprovalReply: waitingApprovalReplyRef.current,
+      wasBusy: wasBusyRef.current,
+      spokenMessageIds: spokenMessageIdsRef.current,
+    };
+    applyVoiceThreadSwitchReset(refsState, {
+      isBusy: isBusyRef.current,
+      lastAssistantMessageId: lastAssistantMessage?.id ?? null,
+      stopSpeech: () => {
+        if (sharedSpeechController.getActiveOwnerId() === VOICE_MODE_OWNER_ID) {
+          sharedSpeechController.stop();
+        }
+      },
+      resetSpeechStream: () => {
+        sharedSpeechController.resetStream();
+      },
+    });
+    awaitingResponseRef.current = refsState.awaitingResponse;
+    promptedApprovalIdRef.current = refsState.promptedApprovalId;
+    waitingApprovalReplyRef.current = refsState.waitingApprovalReply;
+    wasBusyRef.current = refsState.wasBusy;
+
+    setLiveTranscript("");
+    setStatusNote(null);
+    setErrorMsg(null);
+    if (activeRef.current && effectiveModeRef.current !== "realtime") {
+      setPhase(
+        pendingApprovalRef.current
+          ? "waiting_approval"
+          : isBusyRef.current
+            ? "thinking"
+            : "idle"
+      );
+    }
+  }, [threadId, lastAssistantMessage?.id]);
+
   // Also catch a newly arrived assistant message shortly after `isBusy` cleared
   useEffect(() => {
     if (!active || effectiveMode === "realtime" || isBusy || !autoSpeak || pendingApproval) return;
     if (!lastAssistantMessage?.id || !lastAssistantMessage.content) return;
-    if (!awaitingResponseRef.current) return;
+    if (!awaitingResponseRef.current) {
+      // Seed historical messages that finish loading after a thread switch so they are never replayed.
+      spokenMessageIdsRef.current.add(lastAssistantMessage.id);
+      return;
+    }
     if (spokenMessageIdsRef.current.has(lastAssistantMessage.id)) return;
 
     spokenMessageIdsRef.current.add(lastAssistantMessage.id);

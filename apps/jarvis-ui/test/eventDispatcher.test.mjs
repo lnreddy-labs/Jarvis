@@ -602,4 +602,199 @@ describe("eventDispatcher", () => {
     unsubscribeToasts();
     dispose();
   });
+
+  it("ignores late message_delta and reasoning_delta after a run reaches a terminal state", () => {
+    const { handleEvent, dispose } = eventDispatcherMod.createEventDispatcher();
+
+    // Active run streams normally
+    handleEvent(
+      makeEvent({
+        kind: "agent_run_started",
+        thread_id: "t-late",
+        run_id: "run-term-1",
+      })
+    );
+    handleEvent(
+      makeEvent({
+        kind: "message_delta",
+        thread_id: "t-late",
+        run_id: "run-term-1",
+        payload: { delta: "Partial answer" },
+      })
+    );
+    assert.equal(chatStoreMod.chatStore.getState().streamingByThread["t-late"], "Partial answer");
+
+    // Terminal event clears stream and marks run-term-1 terminal
+    handleEvent(
+      makeEvent({
+        kind: "agent_run_completed",
+        thread_id: "t-late",
+        run_id: "run-term-1",
+      })
+    );
+    assert.equal("t-late" in chatStoreMod.chatStore.getState().streamingByThread, false);
+
+    // Late-arriving deltas for the completed run MUST be ignored
+    handleEvent(
+      makeEvent({
+        kind: "message_delta",
+        thread_id: "t-late",
+        run_id: "run-term-1",
+        payload: { delta: "ghost trailing token" },
+      })
+    );
+    handleEvent(
+      makeEvent({
+        kind: "reasoning_delta",
+        thread_id: "t-late",
+        run_id: "run-term-1",
+        payload: { text: "ghost thought" },
+      })
+    );
+    assert.equal("t-late" in chatStoreMod.chatStore.getState().streamingByThread, false);
+    assert.equal("t-late" in chatStoreMod.chatStore.getState().reasoningByThread, false);
+
+    // A subsequent new run on the same thread streams normally
+    handleEvent(
+      makeEvent({
+        kind: "message_delta",
+        thread_id: "t-late",
+        run_id: "run-fresh-2",
+        payload: { delta: "Fresh run output" },
+      })
+    );
+    assert.equal(chatStoreMod.chatStore.getState().streamingByThread["t-late"], "Fresh run output");
+
+    dispose();
+  });
+
+  it("triggers hydration refresh when a synthetic stream_lagged frame arrives", async () => {
+    const { handleEvent, dispose } = eventDispatcherMod.createEventDispatcher();
+    const fetchedUrls = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      fetchedUrls.push(String(url));
+      return Promise.reject(new Error("network disabled in unit tests"));
+    };
+
+    try {
+      handleEvent(makeEvent({ kind: "stream_lagged", topic: "stream.lagged" }));
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 10));
+      assert.ok(
+        fetchedUrls.some((u) => u.includes("/api/health")),
+        `expected stream_lagged to trigger hydrateCriticalShell (/api/health), got: ${JSON.stringify(fetchedUrls)}`
+      );
+      // Synthetic transport frame must not pollute durable activity ring
+      assert.equal(activityStoreMod.activityStore.getState().events.length, 0);
+    } finally {
+      globalThis.fetch = prevFetch;
+      dispose();
+    }
+  });
+
+  it("clears streaming buffers when connection transitions from connected to disconnected", () => {
+    connectionStoreMod.connectionStore.setState({ connected: true });
+    chatStoreMod.chatStore.setState({
+      streamingByThread: { "t-1": "in flight response..." },
+      reasoningByThread: { "t-1": "in flight reasoning..." },
+    });
+    activityStoreMod.activityStore.setState({
+      subagentStreamingById: { "sub-1": "subagent partial output..." },
+      subagentReasoningById: { "sub-1": "subagent partial thought..." },
+    });
+
+    // Transition true -> false clears all live streaming buffers
+    connectionStoreMod.connectionActions.setConnected(false);
+
+    assert.equal(connectionStoreMod.connectionStore.getState().connected, false);
+    assert.deepEqual(chatStoreMod.chatStore.getState().streamingByThread, {});
+    assert.deepEqual(chatStoreMod.chatStore.getState().reasoningByThread, {});
+    assert.deepEqual(activityStoreMod.activityStore.getState().subagentStreamingById, {});
+    assert.deepEqual(activityStoreMod.activityStore.getState().subagentReasoningById, {});
+  });
+
+  it("resumes WS stream with ?after_seq and uses capped exponential backoff on reconnect", async () => {
+    const workspaceApiMod = await viteServer.ssrLoadModule("/src/api/workspaceApi.ts");
+    const createdSockets = [];
+    const scheduledDelays = [];
+    const prevWebSocket = globalThis.WebSocket;
+    const prevSetTimeout = globalThis.window.setTimeout;
+    const prevClearTimeout = globalThis.window.clearTimeout;
+    let pendingTimerFn = null;
+
+    class MockWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.closed = false;
+        this.onopen = null;
+        this.onclose = null;
+        this.onerror = null;
+        this.onmessage = null;
+        createdSockets.push(this);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    globalThis.WebSocket = MockWebSocket;
+    globalThis.window.setTimeout = (fn, ms) => {
+      scheduledDelays.push(ms);
+      pendingTimerFn = fn;
+      return scheduledDelays.length;
+    };
+    globalThis.window.clearTimeout = () => {
+      pendingTimerFn = null;
+    };
+
+    try {
+      const api = workspaceApiMod.createWorkspaceApi({
+        baseUrl: "http://127.0.0.1:4789",
+        appendWsToken: (url) => url,
+      });
+
+      const received = [];
+      const disconnect = api.connectEventStream((ev) => received.push(ev));
+
+      assert.equal(createdSockets.length, 1);
+      assert.equal(createdSockets[0].url, "ws://127.0.0.1:4789/ws");
+
+      // Open socket and receive durable events with seq 10 and 42
+      createdSockets[0].onopen?.();
+      createdSockets[0].onmessage?.({
+        data: JSON.stringify(makeEvent({ seq: 10, kind: "agent_run_started" })),
+      });
+      createdSockets[0].onmessage?.({
+        data: JSON.stringify(makeEvent({ seq: 42, kind: "agent_run_completed" })),
+      });
+      assert.equal(received.length, 2);
+
+      // Disconnect triggers first backoff (500ms..625ms)
+      createdSockets[0].onclose?.();
+      assert.equal(scheduledDelays.length, 1);
+      assert.ok(
+        scheduledDelays[0] >= 500 && scheduledDelays[0] <= 625,
+        `expected first backoff in [500, 625]ms, got ${scheduledDelays[0]}`
+      );
+
+      // Fire reconnect timer -> URL includes ?after_seq=42
+      pendingTimerFn?.();
+      assert.equal(createdSockets.length, 2);
+      assert.equal(createdSockets[1].url, "ws://127.0.0.1:4789/ws?after_seq=42");
+
+      // Immediate close without open increases backoff (1000ms..1250ms)
+      createdSockets[1].onclose?.();
+      assert.equal(scheduledDelays.length, 2);
+      assert.ok(
+        scheduledDelays[1] >= 1000 && scheduledDelays[1] <= 1250,
+        `expected second backoff in [1000, 1250]ms, got ${scheduledDelays[1]}`
+      );
+
+      disconnect();
+    } finally {
+      globalThis.WebSocket = prevWebSocket;
+      globalThis.window.setTimeout = prevSetTimeout;
+      globalThis.window.clearTimeout = prevClearTimeout;
+    }
+  });
 });

@@ -1,5 +1,8 @@
+#[cfg(test)]
+use crate::providers::build_pooled_http_client;
 use crate::providers::{
-    ChatMessage, ModelProvider, ProviderMetadata, ProviderResponse, ToolCallRequest, ToolSpec,
+    read_response_text_capped, send_with_retry, ChatMessage, ModelProvider, ProviderMetadata,
+    ProviderResponse, ToolCallRequest, ToolSpec, DEFAULT_MAX_HTTP_RETRIES, MAX_JSON_RESPONSE_BYTES,
 };
 use crate::secrets::SecretStore;
 use anyhow::{anyhow, Context, Result};
@@ -12,6 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
+const GEMINI_MODELS_TIMEOUT_SECS: u64 = 6;
+const GEMINI_COMPLETE_TIMEOUT_SECS: u64 = 90;
+
 /// Native Google Gemini REST API provider (`generateContent`).
 /// Supports system instructions, multi-turn chat, multimodal inlineData images, and native tool calling.
 pub struct GeminiProvider {
@@ -21,11 +27,12 @@ pub struct GeminiProvider {
 }
 
 impl GeminiProvider {
+    #[cfg(test)]
     pub fn new(cfg: GeminiConfig, secrets: Arc<SecretStore>) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(90))
-            .build()
-            .expect("failed to build reqwest client");
+        Self::with_client(cfg, secrets, build_pooled_http_client())
+    }
+
+    pub fn with_client(cfg: GeminiConfig, secrets: Arc<SecretStore>, client: Client) -> Self {
         Self {
             cfg,
             client,
@@ -163,17 +170,18 @@ impl ModelProvider for GeminiProvider {
             self.cfg.base_url.trim_end_matches('/')
         );
 
-        let resp = self
-            .client
-            .get(&endpoint)
-            .header("x-goog-api-key", api_key.trim())
-            .timeout(Duration::from_secs(6))
-            .send()
-            .await
-            .with_context(|| format!("failed to fetch Gemini models from {endpoint}"))?;
+        let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, None, |_| {
+            self.client
+                .get(&endpoint)
+                .header("x-goog-api-key", api_key.trim())
+                .timeout(Duration::from_secs(GEMINI_MODELS_TIMEOUT_SECS))
+        })
+        .await
+        .with_context(|| format!("failed to fetch Gemini models from {endpoint}"))?;
 
         let status = resp.status();
-        let raw_text = resp.text().await?;
+        let raw_text =
+            read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Gemini models").await?;
         if !status.is_success() {
             return Err(anyhow!("Gemini models API error ({status}): {raw_text}"));
         }
@@ -360,17 +368,18 @@ impl ModelProvider for GeminiProvider {
             }]);
         }
 
-        let resp = self
-            .client
-            .post(&endpoint)
-            .header("x-goog-api-key", api_key.trim())
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("failed to call Gemini endpoint {endpoint}"))?;
+        let resp = send_with_retry(DEFAULT_MAX_HTTP_RETRIES, None, |_| {
+            self.client
+                .post(&endpoint)
+                .header("x-goog-api-key", api_key.trim())
+                .timeout(Duration::from_secs(GEMINI_COMPLETE_TIMEOUT_SECS))
+                .json(&body)
+        })
+        .await
+        .with_context(|| format!("failed to call Gemini endpoint {endpoint}"))?;
 
         let status = resp.status();
-        let raw_text = resp.text().await?;
+        let raw_text = read_response_text_capped(resp, MAX_JSON_RESPONSE_BYTES, "Gemini").await?;
         if !status.is_success() {
             return Err(anyhow!("Gemini API error ({status}): {raw_text}"));
         }

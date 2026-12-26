@@ -2,7 +2,8 @@ use super::chat_bridge::TELEGRAM_JARVIS_THREAD_TITLE;
 use super::commands::process_telegram_poller_message;
 use super::short_id;
 use super::telegram_poller::{
-    process_telegram_clarification_callback, process_telegram_poller_callback,
+    load_persisted_telegram_offset, process_telegram_clarification_callback,
+    process_telegram_poll_updates, process_telegram_poller_callback,
 };
 use crate::api::build_router;
 use crate::bus::EventBus;
@@ -275,6 +276,7 @@ async fn scanner_safe_get_confirmation_page_and_single_use_post_confirm() {
 #[tokio::test]
 async fn telegram_webhook_validates_secret_and_decides_approval() {
     let (app, rt, dir) = make_relay_test_app();
+    rt.live_notifications.write().unwrap().telegram_chat_id = "123456".to_string();
     let (_record, wakeup_rx) = seed_pending_approval(&rt, "appr-tg-web-1");
 
     let secret = rt.policy.resolve_relay_signing_secret(&rt.secrets, "JARVIS_RELAY_SECRET");
@@ -285,6 +287,8 @@ async fn telegram_webhook_validates_secret_and_decides_approval() {
         "update_id": 1001,
         "callback_query": {
             "id": "cbq-1",
+            "from": { "id": 123456 },
+            "message": { "chat": { "id": 123456 } },
             "data": cbs.reject_callback_data
         }
     });
@@ -1018,6 +1022,262 @@ async fn telegram_poller_authorizes_chat_and_resolves_clarification_choice() {
     let replay =
         process_telegram_clarification_callback(&rt, &client, "", "123456", &auth_cb).await;
     assert!(replay.is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn telegram_webhook_rejects_unauthorized_chat_with_403() {
+    let (app, rt, dir) = make_relay_test_app();
+    rt.live_notifications.write().unwrap().telegram_chat_id = "123456".to_string();
+    let (_record, _wakeup_rx) = seed_pending_approval(&rt, "appr-tg-unauth-1");
+
+    let secret = rt
+        .policy
+        .resolve_relay_signing_secret(&rt.secrets, "JARVIS_RELAY_SECRET");
+    let cbs = relay::mint_telegram_approval_callbacks(&rt.db, &secret, "appr-tg-unauth-1", 3600)
+        .unwrap();
+
+    // 1. Wrong chat/user ID -> 403 Forbidden (approval stays pending, token unconsumed)
+    let unauth_payload = json!({
+        "update_id": 2001,
+        "callback_query": {
+            "id": "cbq-unauth-1",
+            "from": { "id": 999999 },
+            "message": { "chat": { "id": 999999 } },
+            "data": cbs.approve_callback_data
+        }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/relay/telegram/webhook")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-telegram-bot-api-secret-token",
+                    "test-relay-hmac-secret-987654321",
+                )
+                .body(Body::from(unauth_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        rt.db
+            .get_approval("appr-tg-unauth-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    // 2. Missing from/message metadata -> 403 Forbidden (fail-closed)
+    let missing_meta_payload = json!({
+        "update_id": 2002,
+        "callback_query": {
+            "id": "cbq-unauth-2",
+            "data": cbs.approve_callback_data
+        }
+    });
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/relay/telegram/webhook")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-telegram-bot-api-secret-token",
+                    "test-relay-hmac-secret-987654321",
+                )
+                .body(Body::from(missing_meta_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        rt.db
+            .get_approval("appr-tg-unauth-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_endpoints_return_403_when_relay_disabled() {
+    let (app, rt, dir) = make_relay_test_app();
+    {
+        let mut cfg = rt.live_notifications.write().unwrap();
+        cfg.telegram_chat_id = "123456".to_string();
+    }
+    let (_record, _wakeup_rx) = seed_pending_approval(&rt, "appr-disabled-1");
+
+    let secret = rt
+        .policy
+        .resolve_relay_signing_secret(&rt.secrets, "JARVIS_RELAY_SECRET");
+    let pair = relay::mint_approval_relay_pair(
+        &rt.db,
+        &secret,
+        "https://jarvis.example.ts.net",
+        "appr-disabled-1",
+        "teams",
+        3600,
+    )
+    .unwrap();
+    let cbs = relay::mint_telegram_approval_callbacks(&rt.db, &secret, "appr-disabled-1", 3600)
+        .unwrap();
+
+    // Disable remote relay
+    rt.live_notifications.write().unwrap().relay_enabled = false;
+
+    // 1. GET /api/relay/approvals/:token -> 403 Forbidden
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/relay/approvals/{}", pair.approve_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. POST /api/relay/approvals/:token/confirm -> 403 Forbidden (approval stays pending)
+    let confirm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/relay/approvals/{}/confirm", pair.approve_token))
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. POST /api/relay/telegram/webhook -> 403 Forbidden
+    let tg_payload = json!({
+        "update_id": 3001,
+        "callback_query": {
+            "id": "cbq-disabled-1",
+            "from": { "id": 123456 },
+            "message": { "chat": { "id": 123456 } },
+            "data": cbs.approve_callback_data
+        }
+    });
+    let tg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/relay/telegram/webhook")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-telegram-bot-api-secret-token",
+                    "test-relay-hmac-secret-987654321",
+                )
+                .body(Body::from(tg_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tg_resp.status(), StatusCode::FORBIDDEN);
+
+    assert_eq!(
+        rt.db
+            .get_approval("appr-disabled-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn telegram_poller_persists_offset_across_restart_and_deduplicates_updates() {
+    let (rt, dir) = make_telegram_twoway_test_rt("Ack", Duration::from_millis(10));
+    let client = reqwest::Client::new();
+    let bot_token = "123456:TEST_BOT_TOKEN_FOR_OFFSET_PERSISTENCE";
+    let token_fp = relay::token_sha256_hex(bot_token);
+
+    assert_eq!(load_persisted_telegram_offset(&rt.db, &token_fp), None);
+
+    // 1. Initial poll batch with update_id 100 and 101
+    let mut offset = load_persisted_telegram_offset(&rt.db, &token_fp);
+    let batch1 = vec![
+        relay_transport::TelegramPollUpdate {
+            update_id: 100,
+            callback_query: None,
+            message: Some(make_tg_msg(123_456, 1, "/help")),
+        },
+        relay_transport::TelegramPollUpdate {
+            update_id: 101,
+            callback_query: None,
+            message: Some(make_tg_msg(123_456, 2, "/brief")),
+        },
+    ];
+    let processed1 =
+        process_telegram_poll_updates(&rt, &client, "", &token_fp, &mut offset, batch1).await;
+    assert_eq!(processed1, 2);
+    assert_eq!(offset, Some(102));
+    assert_eq!(load_persisted_telegram_offset(&rt.db, &token_fp), Some(102));
+
+    // 2. Simulate restart: reload offset from SQLite and replay overlapping updates [100, 101, 102]
+    let mut restarted_offset = load_persisted_telegram_offset(&rt.db, &token_fp);
+    assert_eq!(restarted_offset, Some(102));
+    let batch2 = vec![
+        relay_transport::TelegramPollUpdate {
+            update_id: 100,
+            callback_query: None,
+            message: Some(make_tg_msg(123_456, 1, "/mission Should be skipped 100")),
+        },
+        relay_transport::TelegramPollUpdate {
+            update_id: 101,
+            callback_query: None,
+            message: Some(make_tg_msg(123_456, 2, "/mission Should be skipped 101")),
+        },
+        relay_transport::TelegramPollUpdate {
+            update_id: 102,
+            callback_query: None,
+            message: Some(make_tg_msg(123_456, 3, "/help")),
+        },
+    ];
+    let processed2 = process_telegram_poll_updates(
+        &rt,
+        &client,
+        "",
+        &token_fp,
+        &mut restarted_offset,
+        batch2,
+    )
+    .await;
+    assert_eq!(processed2, 1, "updates < persisted offset must be skipped");
+    assert_eq!(restarted_offset, Some(103));
+    assert_eq!(load_persisted_telegram_offset(&rt.db, &token_fp), Some(103));
+
+    // Confirm skipped /mission updates did NOT create any missions!
+    assert!(rt
+        .db
+        .list_missions(&MissionListFilter {
+            include_terminal: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

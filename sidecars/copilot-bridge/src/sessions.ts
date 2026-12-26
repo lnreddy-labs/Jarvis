@@ -16,18 +16,23 @@ import {
   getCurrentSharedClient,
   getSharedClient,
   resolveByokProvider,
+  stopSharedClient,
 } from "./clientPool.js";
 import { handleMockSessionSend } from "./mockMode.js";
 import {
   createPermissionRequestHandler,
   normalizePermissionMode,
+  type ApprovalScope,
   type SessionPermissionMode,
 } from "./permissions.js";
 import {
+  BoundedMap,
+  MAX_APPROVED_PATH_TOOL_CALLS,
   activeRequests,
   activeSessions,
   cancelPendingForTarget,
   hasPendingHumanGateForRequest,
+  logSidecarDiagnostic,
   normalizeAgentMode,
   pendingPermissions,
   pendingUserInputs,
@@ -69,6 +74,112 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
  * in `handleSessionSend` owns inactivity timeout enforcement.
  */
 export const SDK_UNBOUNDED_SEND_TIMEOUT_MS = 2_147_483_647;
+
+export const MAX_RESIDENT_SESSIONS = 24;
+export const IDLE_SESSION_TTL_MS = 20 * 60_000;
+
+let maxResidentSessionsLimit = MAX_RESIDENT_SESSIONS;
+let idleSessionTtlMsLimit = IDLE_SESSION_TTL_MS;
+
+export function configureSessionEvictionLimits(opts?: {
+  maxResidentSessions?: number;
+  idleSessionTtlMs?: number;
+}): void {
+  maxResidentSessionsLimit =
+    typeof opts?.maxResidentSessions === "number" &&
+    Number.isFinite(opts.maxResidentSessions) &&
+    opts.maxResidentSessions >= 0
+      ? Math.floor(opts.maxResidentSessions)
+      : MAX_RESIDENT_SESSIONS;
+  idleSessionTtlMsLimit =
+    typeof opts?.idleSessionTtlMs === "number" &&
+    Number.isFinite(opts.idleSessionTtlMs) &&
+    opts.idleSessionTtlMs >= 0
+      ? Math.floor(opts.idleSessionTtlMs)
+      : IDLE_SESSION_TTL_MS;
+}
+
+export function isConnectionError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("disconnect") ||
+    msg.includes("connection") ||
+    msg.includes("epipe") ||
+    msg.includes("broken pipe") ||
+    msg.includes("client is not running")
+  );
+}
+
+export async function evictIdleSessions(options?: {
+  maxResidentSessions?: number;
+  idleTtlMs?: number;
+  now?: number;
+  excludeSessionId?: string;
+}): Promise<string[]> {
+  const now = options?.now ?? Date.now();
+  const maxSessions = options?.maxResidentSessions ?? maxResidentSessionsLimit;
+  const ttlMs = options?.idleTtlMs ?? idleSessionTtlMsLimit;
+  const excludeSessionId = options?.excludeSessionId;
+  const evicted: string[] = [];
+
+  const disconnectCandidate = async (
+    id: string,
+    managed: ManagedSession,
+    reason: "ttl" | "lru"
+  ) => {
+    // Re-check right before evicting so an active turn is never disrupted.
+    if (managed.state.currentTurn !== null) return;
+    if (activeSessions.get(id) !== managed) return;
+    activeSessions.delete(id);
+    evicted.push(id);
+    logSidecarDiagnostic("info", "session.evicted", {
+      sessionId: id,
+      detail: `reason=${reason} active_sessions=${activeSessions.size}`,
+    });
+    try {
+      await managed.session.disconnect();
+    } catch {
+      // ignore disconnect errors during idle eviction
+    }
+  };
+
+  // Phase 1: Evict idle sessions past the idle TTL.
+  if (ttlMs > 0) {
+    const expired: Array<{ id: string; managed: ManagedSession }> = [];
+    for (const [id, managed] of activeSessions.entries()) {
+      if (id === excludeSessionId) continue;
+      if (managed.state.currentTurn !== null) continue;
+      if (sessionInitPromises.has(id)) continue;
+      if (now - managed.lastActivityAt >= ttlMs) {
+        expired.push({ id, managed });
+      }
+    }
+    for (const item of expired) {
+      await disconnectCandidate(item.id, item.managed, "ttl");
+    }
+  }
+
+  // Phase 2: Enforce idle LRU cap while never evicting sessions with an active currentTurn.
+  if (activeSessions.size > maxSessions) {
+    const idleCandidates: Array<{ id: string; managed: ManagedSession }> = [];
+    for (const [id, managed] of activeSessions.entries()) {
+      if (id === excludeSessionId) continue;
+      if (managed.state.currentTurn !== null) continue;
+      if (sessionInitPromises.has(id)) continue;
+      idleCandidates.push({ id, managed });
+    }
+    idleCandidates.sort(
+      (a, b) => a.managed.lastActivityAt - b.managed.lastActivityAt
+    );
+
+    for (const item of idleCandidates) {
+      if (activeSessions.size <= maxSessions) break;
+      await disconnectCandidate(item.id, item.managed, "lru");
+    }
+  }
+
+  return evicted;
+}
 
 export function composeEffectivePrompt(
   prompt: string,
@@ -179,7 +290,16 @@ export interface GetOrCreateManagedSessionOptions {
 
 export interface SessionSendDependencies {
   getClient?: (isByok: boolean) => Promise<{ client: CopilotClient }>;
+  stopClient?: () => Promise<void>;
   watchdogCheckIntervalMs?: number;
+}
+
+function touchManagedSession(sessionId: string, managed: ManagedSession): void {
+  managed.lastActivityAt = Date.now();
+  if (activeSessions.get(sessionId) === managed) {
+    activeSessions.delete(sessionId);
+    activeSessions.set(sessionId, managed);
+  }
 }
 
 async function getOrCreateManagedSessionUnlocked(
@@ -254,12 +374,14 @@ async function getOrCreateManagedSessionUnlocked(
 
       if (agentSwitchOk) {
         if (existing.model === model) {
+          touchManagedSession(sessionId, existing);
           return existing;
         }
         // Attempt live model switch on the resident session first
         try {
           await existing.session.setModel(model);
           existing.model = model;
+          touchManagedSession(sessionId, existing);
           return existing;
         } catch {
           // Fall through to disconnect and resume/recreate with the new model
@@ -280,7 +402,9 @@ async function getOrCreateManagedSessionUnlocked(
     permissionMode,
     agentMode,
     currentTurn: null,
-    approvedPathToolCalls: new Map(),
+    approvedPathToolCalls: new BoundedMap<string, ApprovalScope>(
+      MAX_APPROVED_PATH_TOOL_CALLS
+    ),
   };
 
   // Leave `availableTools` and `includedBuiltinAgents` UNSET so all 15 built-in tools,
@@ -379,9 +503,11 @@ async function getOrCreateManagedSessionUnlocked(
     selectedAgent: effectiveSelectedAgent,
     providerHash,
     isByok,
+    lastActivityAt: Date.now(),
     state,
   };
   activeSessions.set(sessionId, managed);
+  await evictIdleSessions({ excludeSessionId: sessionId });
   return managed;
 }
 
@@ -428,7 +554,8 @@ export async function handleSessionSend(
 ): Promise<SessionSendResult> {
   const sessionId = params.session_id?.trim() || crypto.randomUUID();
   const threadId = params.thread_id;
-  const runId = params.run_id;
+  const runId = params.run_id?.trim() || undefined;
+  const correlationId = params.correlation_id?.trim() || null;
   const prompt = params.prompt?.trim() ?? "";
 
   if (!prompt) {
@@ -477,6 +604,8 @@ export async function handleSessionSend(
     Array.isArray(params.attachments) ? params.attachments : []
   );
 
+  const stopClient = deps?.stopClient ?? stopSharedClient;
+
   try {
     if (process.env.JARVIS_COPILOT_MOCK === "1") {
       return await handleMockSessionSend(
@@ -494,35 +623,55 @@ export async function handleSessionSend(
     }
 
     const resolveClient = deps?.getClient ?? getSharedClient;
-    const { client } = await resolveClient(Boolean(byokProvider));
-    if (handle.aborted) {
-      throw new Error("Session turn canceled before Copilot session started.");
+    let managed: ManagedSession;
+    try {
+      const { client } = await resolveClient(Boolean(byokProvider));
+      if (handle.aborted) {
+        throw new Error("Session turn canceled before Copilot session started.");
+      }
+
+      managed = await getOrCreateManagedSession({
+        client,
+        sessionId,
+        model,
+        workingDirectory,
+        additionalDirectories,
+        mcpServers,
+        customTools: params.custom_tools,
+        customAgents,
+        selectedAgent,
+        systemInstruction,
+        permissionMode,
+        agentMode,
+        byokProvider,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isConnectionError(err)) {
+        activeSessions.delete(sessionId);
+        logSidecarDiagnostic("error", "session.connection_reset", {
+          correlationId,
+          runId,
+          sessionId,
+          requestId,
+          detail: msg,
+        });
+        await stopClient();
+      }
+      throw err;
     }
 
-    const managed = await getOrCreateManagedSession({
-      client,
-      sessionId,
-      model,
-      workingDirectory,
-      additionalDirectories,
-      mcpServers,
-      customTools: params.custom_tools,
-      customAgents,
-      selectedAgent,
-      systemInstruction,
-      permissionMode,
-      agentMode,
-      byokProvider,
-    });
-
     const session = managed.session;
+    const turnStartedAt = Date.now();
     const turnContext: TurnContext = {
       requestId,
       sessionId: session.sessionId,
       threadId,
       runId,
-      lastActivityAt: Date.now(),
+      correlationId,
+      lastActivityAt: turnStartedAt,
     };
+    managed.lastActivityAt = turnStartedAt;
     managed.state.currentTurn = turnContext;
 
     handle.abort = async () => {
@@ -551,7 +700,9 @@ export async function handleSessionSend(
     });
     const unsubscribeActivity = session.on(() => {
       if (!handle.aborted) {
-        turnContext.lastActivityAt = Date.now();
+        const now = Date.now();
+        turnContext.lastActivityAt = now;
+        managed.lastActivityAt = now;
       }
     });
 
@@ -590,6 +741,7 @@ export async function handleSessionSend(
             // Human approval or clarification is actively pending: pause/reset
             // the idle clock so waits > 5 minutes are never killed.
             turnContext.lastActivityAt = now;
+            managed.lastActivityAt = now;
             return;
           }
           if (now - turnContext.lastActivityAt >= idleTimeoutMs) {
@@ -603,6 +755,13 @@ export async function handleSessionSend(
             timeoutError = new Error(
               `Session turn timed out after ${idleTimeoutMs}ms of inactivity.`
             );
+            logSidecarDiagnostic("warn", "session.idle_timeout", {
+              correlationId,
+              runId,
+              sessionId: session.sessionId,
+              requestId,
+              detail: timeoutError.message,
+            });
             reject(timeoutError);
             try {
               const abortPromise = session.abort();
@@ -631,11 +790,24 @@ export async function handleSessionSend(
         throw timeoutError;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      if (
-        msg.toLowerCase().includes("disconnect") ||
-        msg.toLowerCase().includes("connection")
-      ) {
+      if (isConnectionError(err)) {
         activeSessions.delete(sessionId);
+        logSidecarDiagnostic("error", "session.connection_reset", {
+          correlationId,
+          runId,
+          sessionId,
+          requestId,
+          detail: msg,
+        });
+        await stopClient();
+      } else {
+        logSidecarDiagnostic("error", "session.send_error", {
+          correlationId,
+          runId,
+          sessionId,
+          requestId,
+          detail: msg,
+        });
       }
       throw err;
     } finally {
@@ -650,10 +822,17 @@ export async function handleSessionSend(
         // ignore unsubscribe errors
       }
       turnEvents.unsubscribe();
+      managed.lastActivityAt = Date.now();
       if (managed.state.currentTurn?.requestId === requestId) {
         managed.state.currentTurn = null;
       }
+      if (managed.state.currentTurn === null) {
+        managed.state.approvedPathToolCalls.clear();
+      }
       cancelPendingForTarget({ requestId });
+      if (activeSessions.size > maxResidentSessionsLimit) {
+        await evictIdleSessions();
+      }
     }
   } finally {
     activeRequests.delete(requestId);
@@ -682,6 +861,7 @@ export async function handleSessionConfigure(params: SessionConfigureParams): Pr
     ? normalizeAgentMode(params.agent_mode)
     : managed.state.agentMode;
   await applyLiveSessionModes(managed.session, managed.state, nextPerm, nextAgent);
+  touchManagedSession(sessionId, managed);
   return {
     configured: true,
     session_id: sessionId,

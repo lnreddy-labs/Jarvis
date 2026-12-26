@@ -244,18 +244,18 @@ pub fn recall_scored(
     } else {
         query.statuses.clone()
     };
-    let active_only = statuses.len() == 1 && statuses[0] == MemoryStatus::Active;
 
     let mut candidates: HashMap<String, (ContinuityMemory, f32, Vec<String>)> = HashMap::new();
 
     if let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if active_only {
-            for (mem, fts_score) in
-                db.fts_search_continuity_memories(q, &query.zones, limit.saturating_mul(2).max(30))?
-            {
-                if matches_query_filters(&mem, query, &statuses) {
-                    candidates.insert(mem.id.clone(), (mem, fts_score, Vec::new()));
-                }
+        for (mem, fts_score) in db.fts_search_continuity_memories_with_statuses(
+            q,
+            &query.zones,
+            &statuses,
+            limit.saturating_mul(2).max(30),
+        )? {
+            if matches_query_filters(&mem, query, &statuses) {
+                candidates.insert(mem.id.clone(), (mem, fts_score, Vec::new()));
             }
         }
 

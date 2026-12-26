@@ -20,6 +20,7 @@ pub use board::{
     board_post_coordinator_wake_mode, has_queued_worker_mentions, normalize_message_kind,
     parse_swarm_mentions, post_board_message,
 };
+pub(crate) use dispatch::dispatch_next_waiting_worker;
 pub use dispatch::{
     is_recoverable_worker_error, schedule_coordinator_wakeup, should_wake_coordinator,
 };
@@ -42,6 +43,27 @@ use jarvis_core::{
 use serde_json::json;
 use std::sync::Arc;
 use tracing::warn;
+
+/// Resolves the `CorrelationContext` for a swarm by inheriting its linked parent Mission's
+/// `correlation_id` when present, falling back to `CorrelationContext::root()` only when absent.
+pub(crate) fn swarm_correlation_context(
+    rt: &AgentRuntime,
+    mission_id: Option<&str>,
+) -> CorrelationContext {
+    if let Some(mid) = mission_id {
+        if let Ok(Some(mission)) = rt.db.get_mission(mid) {
+            let trimmed = mission.correlation_id.trim();
+            if !trimmed.is_empty() {
+                return CorrelationContext {
+                    correlation_id: trimmed.to_string(),
+                    hop_count: 0,
+                    causation_event_id: None,
+                };
+            }
+        }
+    }
+    CorrelationContext::root()
+}
 
 pub fn normalize_swarm_status(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -232,6 +254,7 @@ pub async fn stop_swarm(
         .filter(|s| !s.is_empty())
         .unwrap_or("Swarm stopped.");
 
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
     let pending_approvals = rt.db.list_approvals(true).unwrap_or_default();
 
     for w in &swarm.workers {
@@ -257,15 +280,18 @@ pub async fn stop_swarm(
                 None,
                 None,
             ) {
-                let _ = rt.bus.publish(BusEvent::new(
-                    format!("swarm.{swarm_id}.worker"),
-                    EventKind::SwarmWorkerUpdated,
-                    Some(updated_worker.agent_id.clone()),
-                    Some(updated_worker.thread_id.clone()),
-                    None,
-                    CorrelationContext::root(),
-                    json!({ "swarm_id": swarm_id, "worker": updated_worker }),
-                ));
+                let _ = rt.bus.publish(
+                    BusEvent::new(
+                        format!("swarm.{swarm_id}.worker"),
+                        EventKind::SwarmWorkerUpdated,
+                        Some(updated_worker.agent_id.clone()),
+                        Some(updated_worker.thread_id.clone()),
+                        None,
+                        corr.clone(),
+                        json!({ "swarm_id": swarm_id, "worker": updated_worker }),
+                    )
+                    .with_mission_id(swarm.mission_id.clone()),
+                );
             }
         }
     }
@@ -286,15 +312,22 @@ pub async fn stop_swarm(
 
     let refreshed = rt.db.get_swarm(swarm_id)?;
     if let Some(ref updated_swarm) = refreshed {
-        let _ = rt.bus.publish(BusEvent::new(
-            format!("swarm.{swarm_id}.updated"),
-            EventKind::SwarmUpdated,
-            None,
-            updated_swarm.coordinator_thread_id.clone(),
-            None,
-            CorrelationContext::root(),
-            json!({ "swarm": updated_swarm }),
-        ));
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("swarm.{swarm_id}.updated"),
+                EventKind::SwarmUpdated,
+                None,
+                updated_swarm.coordinator_thread_id.clone(),
+                None,
+                corr,
+                json!({ "swarm": updated_swarm }),
+            )
+            .with_mission_id(updated_swarm.mission_id.clone()),
+        );
+        if matches!(target_status, "completed" | "failed") {
+            let worker_ids: Vec<String> = updated_swarm.workers.iter().map(|w| w.id.clone()).collect();
+            rt.mission_coord.prune_swarm(swarm_id, &worker_ids);
+        }
         if target_status == "completed" && previous_status != "completed" {
             let _ = archive_completed_swarm(rt, updated_swarm);
         }
@@ -413,8 +446,24 @@ pub async fn update_swarm_status(
     let normalized = normalize_swarm_status(status)?;
     let existing = rt.db.get_swarm(swarm_id)?;
     let previous_status = existing.as_ref().map(|s| s.status.clone());
+    let corr = swarm_correlation_context(
+        rt,
+        existing.as_ref().and_then(|s| s.mission_id.as_deref()),
+    );
 
     if let Some(ref current_swarm) = existing {
+        if normalized == "active" {
+            if let Some(ref mid) = current_swarm.mission_id {
+                if let Some(mission) = rt.db.get_mission(mid)? {
+                    if !mission.status.is_active() {
+                        return Err(anyhow!(
+                            "cannot activate swarm `{swarm_id}` while parent mission `{mid}` is `{}`; resume the mission first",
+                            mission.status.as_str()
+                        ));
+                    }
+                }
+            }
+        }
         if matches!(normalized, "paused" | "completed" | "failed") {
             let cancel_reason = format!("Swarm status changed to `{normalized}`.");
             let pending_approvals = rt.db.list_approvals(true).unwrap_or_default();
@@ -441,15 +490,18 @@ pub async fn update_swarm_status(
                     None,
                     None,
                 ) {
-                    let _ = rt.bus.publish(BusEvent::new(
-                        format!("swarm.{swarm_id}.worker"),
-                        EventKind::SwarmWorkerUpdated,
-                        Some(updated_worker.agent_id.clone()),
-                        Some(updated_worker.thread_id.clone()),
-                        None,
-                        CorrelationContext::root(),
-                        json!({ "swarm_id": swarm_id, "worker": updated_worker }),
-                    ));
+                    let _ = rt.bus.publish(
+                        BusEvent::new(
+                            format!("swarm.{swarm_id}.worker"),
+                            EventKind::SwarmWorkerUpdated,
+                            Some(updated_worker.agent_id.clone()),
+                            Some(updated_worker.thread_id.clone()),
+                            None,
+                            corr.clone(),
+                            json!({ "swarm_id": swarm_id, "worker": updated_worker }),
+                        )
+                        .with_mission_id(current_swarm.mission_id.clone()),
+                    );
                 }
             }
         }
@@ -458,15 +510,22 @@ pub async fn update_swarm_status(
     let _ = rt.db.update_swarm_status(swarm_id, normalized)?;
     let updated = rt.db.get_swarm(swarm_id)?;
     if let Some(ref swarm) = updated {
-        let _ = rt.bus.publish(BusEvent::new(
-            format!("swarm.{swarm_id}.updated"),
-            EventKind::SwarmUpdated,
-            None,
-            swarm.coordinator_thread_id.clone(),
-            None,
-            CorrelationContext::root(),
-            json!({ "swarm": swarm }),
-        ));
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("swarm.{swarm_id}.updated"),
+                EventKind::SwarmUpdated,
+                None,
+                swarm.coordinator_thread_id.clone(),
+                None,
+                corr,
+                json!({ "swarm": swarm }),
+            )
+            .with_mission_id(swarm.mission_id.clone()),
+        );
+        if matches!(normalized, "completed" | "failed") {
+            let worker_ids: Vec<String> = swarm.workers.iter().map(|w| w.id.clone()).collect();
+            rt.mission_coord.prune_swarm(swarm_id, &worker_ids);
+        }
         if normalized == "completed" && previous_status.as_deref() != Some("completed") {
             // Best-effort compounding memory: never fail the status update.
             let _ = archive_completed_swarm(rt, swarm);
@@ -577,15 +636,18 @@ fn archive_completed_swarm(rt: &Arc<AgentRuntime>, swarm: &SwarmRecord) -> Resul
     let source = format!("swarm:{}", swarm.id);
     match rt.kb.archive_digest_to_raw(&slug_prefix, &title, &source, &digest) {
         Ok(path) => {
-            rt.bus.publish_ephemeral(BusEvent::new(
-                "control_plane.kb_updated",
-                EventKind::CustomTopic,
-                None,
-                swarm.coordinator_thread_id.clone(),
-                None,
-                CorrelationContext::root(),
-                json!({ "path": path, "title": title, "source": "swarm_archive" }),
-            ));
+            rt.bus.publish_ephemeral(
+                BusEvent::new(
+                    "control_plane.kb_updated",
+                    EventKind::CustomTopic,
+                    None,
+                    swarm.coordinator_thread_id.clone(),
+                    None,
+                    swarm_correlation_context(rt, swarm.mission_id.as_deref()),
+                    json!({ "path": path, "title": title, "source": "swarm_archive" }),
+                )
+                .with_mission_id(swarm.mission_id.clone()),
+            );
             Ok(path)
         }
         Err(err) => {
@@ -602,6 +664,7 @@ pub async fn delete_swarm(
     let Some(existing) = rt.db.get_swarm(swarm_id)? else {
         return Ok(None);
     };
+    let corr = swarm_correlation_context(rt, existing.mission_id.as_deref());
 
     if let Some(ref mid) = existing.mission_id {
         if let Ok(Some(mission)) = rt.db.get_mission(mid) {
@@ -634,6 +697,8 @@ pub async fn delete_swarm(
 
     let deleted = rt.db.delete_swarm(swarm_id)?;
     if deleted.is_some() {
+        let worker_ids: Vec<String> = existing.workers.iter().map(|w| w.id.clone()).collect();
+        rt.mission_coord.prune_swarm(swarm_id, &worker_ids);
         for worker in &existing.workers {
             if existing.coordinator_thread_id.as_deref() == Some(worker.thread_id.as_str()) {
                 continue;
@@ -657,15 +722,18 @@ pub async fn delete_swarm(
                 &worker.thread_id,
             );
         }
-        let _ = rt.bus.publish(BusEvent::new(
-            format!("swarm.{swarm_id}.updated"),
-            EventKind::SwarmUpdated,
-            None,
-            existing.coordinator_thread_id.clone(),
-            None,
-            CorrelationContext::root(),
-            json!({ "swarm_id": swarm_id, "deleted": true }),
-        ));
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("swarm.{swarm_id}.updated"),
+                EventKind::SwarmUpdated,
+                None,
+                existing.coordinator_thread_id.clone(),
+                None,
+                corr,
+                json!({ "swarm_id": swarm_id, "deleted": true }),
+            )
+            .with_mission_id(existing.mission_id.clone()),
+        );
     }
     Ok(deleted)
 }

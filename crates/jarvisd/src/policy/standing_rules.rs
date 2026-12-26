@@ -1,5 +1,10 @@
 use crate::db::Database;
-use jarvis_core::{ActionCategory, RiskLevel, StandingRuleRecord};
+use jarvis_core::{ActionCategory, RiskLevel, StandingRuleRecord, UpdateStandingRuleRequest};
+
+/// Note prefix marking a short-TTL single-use standing rule created for a durable post-restart
+/// `"once"` approval wakeup. Consumed (disabled) immediately upon its first match so the
+/// restarted run avoids an infinite re-approval loop without leaking a reusable permission.
+pub const SINGLE_USE_APPROVAL_NOTE_PREFIX: &str = "[once-resume]";
 
 /// Case-insensitive glob matcher supporting `*` (0+ chars) and `?` (1 char).
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
@@ -32,7 +37,13 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
 }
 
 /// Searches active, non-expired SQLite `standing_rules` for a matching rule.
-/// Increments `match_count` and `last_matched_at` when a rule matches.
+///
+/// Note (F6.5 validation): `StandingRuleRecord` currently models Allow-only trust grants in
+/// Stage 4, while explicit Deny rules live in Stage 1 (`permissions.denied_tools`), which always
+/// executes before Stage 4 standing rules and cannot be overridden by any standing rule.
+///
+/// Increments `match_count` and `last_matched_at` when a rule matches, and disables single-use
+/// durable-resume grants immediately after their first match.
 pub fn find_matching_standing_rule(
     db: &Database,
     agent_id: &str,
@@ -63,6 +74,19 @@ pub fn find_matching_standing_rule(
             }
         }
         let _ = db.record_standing_rule_match(&rule.id);
+        if rule
+            .note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(SINGLE_USE_APPROVAL_NOTE_PREFIX))
+        {
+            let _ = db.update_standing_rule(
+                &rule.id,
+                &UpdateStandingRuleRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            );
+        }
         return Some(rule);
     }
     None

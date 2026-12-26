@@ -136,25 +136,49 @@ export function createWorkspaceApi(http: ApiTransport) {
       onEvent: (event: BusEvent) => void,
       onStateChange?: (connected: boolean) => void
     ): () => void {
-      const baseWsUrl = http.baseUrl.replace(/^http/, "ws") + "/ws";
+      const BASE_BACKOFF_MS = 500;
+      const MAX_BACKOFF_MS = 15_000;
       let closed = false;
       let ws: WebSocket | null = null;
       let retryTimer: number | undefined;
+      let lastSeq = 0;
+      let lastBaseWsUrl = "";
+      let reconnectAttempt = 0;
+
+      const nextReconnectDelayMs = (): number => {
+        const expDelay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** reconnectAttempt);
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
+        const jitterMax = Math.max(1, Math.round(expDelay * 0.25));
+        const jitter = Math.floor(Math.random() * jitterMax);
+        return Math.min(MAX_BACKOFF_MS, expDelay + jitter);
+      };
 
       const connect = () => {
         if (closed) return;
-        ws = new WebSocket(http.appendWsToken(baseWsUrl));
-        ws.onopen = () => onStateChange?.(true);
+        const baseWsUrl = http.baseUrl.replace(/^http/, "ws") + "/ws";
+        if (lastBaseWsUrl && lastBaseWsUrl !== baseWsUrl) {
+          lastSeq = 0;
+        }
+        lastBaseWsUrl = baseWsUrl;
+        const targetWsUrl = lastSeq > 0 ? `${baseWsUrl}?after_seq=${lastSeq}` : baseWsUrl;
+        ws = new WebSocket(http.appendWsToken(targetWsUrl));
+        ws.onopen = () => {
+          reconnectAttempt = 0;
+          onStateChange?.(true);
+        };
         ws.onclose = () => {
           onStateChange?.(false);
           if (!closed) {
-            retryTimer = window.setTimeout(connect, 2500);
+            retryTimer = window.setTimeout(connect, nextReconnectDelayMs());
           }
         };
         ws.onerror = () => ws?.close();
         ws.onmessage = (msg) => {
           try {
-            const parsed = JSON.parse(String(msg.data)) as BusEvent;
+            const parsed = JSON.parse(String(msg.data)) as BusEvent & { seq?: number | null };
+            if (typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq > lastSeq) {
+              lastSeq = parsed.seq;
+            }
             onEvent(parsed);
           } catch {
             // ignore malformed frames
