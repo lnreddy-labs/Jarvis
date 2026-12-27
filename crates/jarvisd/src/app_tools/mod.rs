@@ -113,6 +113,8 @@ pub fn app_tool_approval_reason(
             triggers: vec![TriggerSpec::Manual],
             mcp_servers: Vec::new(),
             tools: Vec::new(),
+            skills: Vec::new(),
+            disabled_skills: Vec::new(),
             permissions: AgentPermissions::default(),
             archived: false,
             archived_at: None,

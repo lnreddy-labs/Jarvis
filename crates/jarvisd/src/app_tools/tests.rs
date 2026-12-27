@@ -1986,6 +1986,8 @@ async fn browser_request_handoff_schema_registration_and_caption_helpers() {
             triggers: vec![TriggerSpec::Manual],
             mcp_servers: vec!["playwright".to_string()],
             tools: Vec::new(),
+            skills: Vec::new(),
+            disabled_skills: Vec::new(),
             permissions: AgentPermissions::default(),
             archived: false,
             archived_at: None,

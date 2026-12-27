@@ -935,6 +935,54 @@ fn parse_notification_event(method: &str, params: &Value) -> Option<HarnessEvent
                 .map(|s| s.to_string()),
             raw: params.clone(),
         }),
+        "session.skills_loaded" => Some(HarnessEvent::SkillsLoaded {
+            subagent_id: opt_nonempty_str(params, "subagent_id"),
+            skills: params.get("skills").cloned().unwrap_or_else(|| json!([])),
+            warnings: params
+                .get("warnings")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            errors: params
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
+        "session.skill_invoked" => Some(HarnessEvent::SkillInvoked {
+            subagent_id: opt_nonempty_str(params, "subagent_id"),
+            name: params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            path: params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            description: opt_nonempty_str(params, "description"),
+            source: opt_nonempty_str(params, "source"),
+            trigger: opt_nonempty_str(params, "trigger"),
+            allowed_tools: params
+                .get("allowed_tools")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            arguments: opt_nonempty_str(params, "arguments"),
+        }),
         "session.permission_request" => {
             let approval_id = params
                 .get("approval_id")
@@ -1285,6 +1333,12 @@ impl AgentHarness for CopilotSdkHarness {
         }
         if !req.additional_directories.is_empty() {
             params["additional_directories"] = json!(req.additional_directories);
+        }
+        if !req.skill_directories.is_empty() {
+            params["skill_directories"] = json!(req.skill_directories);
+        }
+        if !req.disabled_skills.is_empty() {
+            params["disabled_skills"] = json!(req.disabled_skills);
         }
         if !req.mcp_servers.is_empty() {
             params["mcp_servers"] = serde_json::to_value(&req.mcp_servers)?;
@@ -1704,6 +1758,59 @@ impl AgentHarness for CopilotSdkHarness {
             )
             .await?;
         Ok(())
+    }
+
+    async fn list_session_skills(&self, session_id: Option<&str>) -> Result<Value> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Ok(json!({ "session_id": session_id, "skills": [] }));
+        };
+        let params = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => json!({ "session_id": sid }),
+            None => json!({}),
+        };
+        self.call_rpc(&worker, "skills.list", params, Duration::from_secs(15))
+            .await
+    }
+
+    async fn reload_skills(&self, session_id: Option<&str>) -> Result<Value> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Ok(json!({
+                "reloaded_sessions": [],
+                "warnings": [],
+                "errors": []
+            }));
+        };
+        let params = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => json!({ "session_id": sid }),
+            None => json!({}),
+        };
+        self.call_rpc(&worker, "skills.reload", params, Duration::from_secs(20))
+            .await
+    }
+
+    async fn toggle_skill(
+        &self,
+        name: &str,
+        enabled: bool,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
+        let Some(worker) = self.get_existing_worker().await else {
+            return Ok(json!({
+                "name": name,
+                "enabled": enabled,
+                "updated_sessions": [],
+                "errors": []
+            }));
+        };
+        let mut params = json!({
+            "name": name,
+            "enabled": enabled,
+        });
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params["session_id"] = json!(sid);
+        }
+        self.call_rpc(&worker, "skills.toggle", params, Duration::from_secs(15))
+            .await
     }
 
     async fn shutdown(&self) {
@@ -2214,6 +2321,8 @@ mod tests {
             turn_context: None,
             working_directory: None,
             additional_directories: Vec::new(),
+            skill_directories: Vec::new(),
+            disabled_skills: Vec::new(),
             permission_mode: "allow-all".to_string(),
             agent_mode: "interactive".to_string(),
             mcp_servers: HashMap::new(),

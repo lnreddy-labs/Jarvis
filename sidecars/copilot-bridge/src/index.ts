@@ -35,6 +35,9 @@ import {
   type SessionConfigureParams,
   type SessionDeleteParams,
   type SessionSendParams,
+  type SkillsListParams,
+  type SkillsReloadParams,
+  type SkillsToggleParams,
   type ToolRespondParams,
   type UserInputRespondParams,
 } from "./protocol.js";
@@ -44,6 +47,9 @@ import {
   handleSessionConfigure,
   handleSessionDelete,
   handleSessionSend,
+  handleSkillsList,
+  handleSkillsReload,
+  handleSkillsToggle,
 } from "./sessions.js";
 
 function extractTraceMeta(req: RpcRequest): {
@@ -213,6 +219,63 @@ export async function dispatchRpc(req: RpcRequest): Promise<void> {
     try {
       const result = await handleSessionDelete(
         (req.params ?? {}) as SessionDeleteParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "skills.list") {
+    try {
+      const result = await handleSkillsList(
+        (req.params ?? {}) as SkillsListParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "skills.reload") {
+    try {
+      const result = await handleSkillsReload(
+        (req.params ?? {}) as SkillsReloadParams
+      );
+      sendResult(id, result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logSidecarDiagnostic("error", "rpc.error", {
+        ...traceMeta,
+        requestId: id != null ? String(id) : null,
+        method: req.method,
+        detail: msg,
+      });
+      sendError(id, -32000, msg);
+    }
+    return;
+  }
+
+  if (req.method === "skills.toggle") {
+    try {
+      const result = await handleSkillsToggle(
+        (req.params ?? {}) as SkillsToggleParams
       );
       sendResult(id, result);
     } catch (err) {

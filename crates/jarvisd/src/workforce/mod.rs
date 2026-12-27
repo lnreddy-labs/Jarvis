@@ -49,6 +49,8 @@ mod tests {
                 triggers: vec![TriggerSpec::Manual],
                 mcp_servers: vec!["github".to_string(), "fetch".to_string()],
                 tools: vec![],
+                skills: vec![],
+                disabled_skills: vec![],
                 permissions: AgentPermissions {
                     filesystem: fs_scope,
                     network: NetworkScope::Restricted,

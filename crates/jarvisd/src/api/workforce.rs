@@ -956,6 +956,8 @@ pub(super) async fn create_automation(
                 .filter(|s| !s.is_empty())
                 .collect(),
             tools: Vec::new(),
+            skills: Vec::new(),
+            disabled_skills: Vec::new(),
             permissions: AgentPermissions::default(),
             archived,
             archived_at,
@@ -1123,6 +1125,14 @@ pub(super) async fn update_automation(
             tools: existing
                 .as_ref()
                 .map(|a| a.meta.tools.clone())
+                .unwrap_or_default(),
+            skills: existing
+                .as_ref()
+                .map(|a| a.meta.skills.clone())
+                .unwrap_or_default(),
+            disabled_skills: existing
+                .as_ref()
+                .map(|a| a.meta.disabled_skills.clone())
                 .unwrap_or_default(),
             permissions: existing
                 .as_ref()

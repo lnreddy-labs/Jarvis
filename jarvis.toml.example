@@ -9,6 +9,10 @@
 bind_addr = "127.0.0.1:4789"
 db_path = "./data/jarvis.db"
 agents_dir = "./agents"
+# Directories scanned by the Copilot SDK for SKILL.md Agent Skills
+skills_dirs = ["./skills"]
+# Optional list of skill names to disable globally
+# disabled_skills = []
 mcp_config_path = "./data/mcp.json"
 knowledge_dir = "./data/knowledge"
 log_level = "info"

@@ -51,6 +51,9 @@ import {
   type SessionDeleteParams,
   type SessionSendParams,
   type SessionSendResult,
+  type SkillsListParams,
+  type SkillsReloadParams,
+  type SkillsToggleParams,
   type ToolCallOut,
   type TurnContext,
   type UserInputHandler,
@@ -278,6 +281,8 @@ export interface GetOrCreateManagedSessionOptions {
   model: string;
   workingDirectory: string | undefined;
   additionalDirectories: string[] | undefined;
+  skillDirectories?: string[] | undefined;
+  disabledSkills?: string[] | undefined;
   mcpServers: Record<string, MCPServerConfig> | undefined;
   customTools: IncomingCustomToolSpec[] | undefined;
   customAgents: CustomAgentConfig[] | undefined;
@@ -311,6 +316,8 @@ async function getOrCreateManagedSessionUnlocked(
     model,
     workingDirectory,
     additionalDirectories,
+    skillDirectories,
+    disabledSkills,
     mcpServers,
     customTools,
     customAgents,
@@ -331,6 +338,12 @@ async function getOrCreateManagedSessionUnlocked(
   const additionalDirectoriesHash = sha256(
     stableStringify(additionalDirectories ?? [])
   );
+  const skillsConfigHash = sha256(
+    stableStringify({
+      directories: skillDirectories ?? [],
+      disabledSkills: disabledSkills ?? [],
+    })
+  );
 
   const rawSelectedAgent = selectedAgent?.trim() || null;
   const effectiveSelectedAgent =
@@ -348,7 +361,8 @@ async function getOrCreateManagedSessionUnlocked(
       existing.customAgentsHash === customAgentsHash &&
       existing.isByok === isByok &&
       existing.providerHash === providerHash &&
-      existing.additionalDirectoriesHash === additionalDirectoriesHash;
+      existing.additionalDirectoriesHash === additionalDirectoriesHash &&
+      existing.skillsConfigHash === skillsConfigHash;
 
     if (configMatches) {
       await applyLiveSessionModes(
@@ -489,6 +503,19 @@ async function getOrCreateManagedSessionUnlocked(
       ...(effectiveSelectedAgent ? { selected: effectiveSelectedAgent } : {}),
     };
   }
+  if (
+    (skillDirectories && skillDirectories.length > 0) ||
+    (disabledSkills && disabledSkills.length > 0)
+  ) {
+    baseConfig.skills = {
+      ...(skillDirectories && skillDirectories.length > 0
+        ? { directories: skillDirectories }
+        : {}),
+      ...(disabledSkills && disabledSkills.length > 0
+        ? { disabledSkills }
+        : {}),
+    };
+  }
 
   let session: CopilotSession;
   let resumed = false;
@@ -548,6 +575,7 @@ async function getOrCreateManagedSessionUnlocked(
     model,
     workingDirectory,
     additionalDirectoriesHash,
+    skillsConfigHash,
     systemInstructionHash,
     mcpHash,
     toolsHash,
@@ -635,6 +663,16 @@ export async function handleSessionSend(
         .map((d) => String(d).trim())
         .filter((d) => d.length > 0)
     : undefined;
+  const skillDirectories = Array.isArray(params.skill_directories)
+    ? params.skill_directories
+        .map((d) => String(d).trim())
+        .filter((d) => d.length > 0)
+    : undefined;
+  const disabledSkills = Array.isArray(params.disabled_skills)
+    ? params.disabled_skills
+        .map((s) => String(s).trim())
+        .filter((s) => s.length > 0)
+    : undefined;
   const permissionMode = normalizePermissionMode(params.permission_mode);
   const agentMode = normalizeAgentMode(params.agent_mode);
   const mcpServers = normalizeMcpServers(params.mcp_servers);
@@ -688,6 +726,8 @@ export async function handleSessionSend(
         model,
         workingDirectory,
         additionalDirectories,
+        skillDirectories,
+        disabledSkills,
         mcpServers,
         customTools: params.custom_tools,
         customAgents,
@@ -1053,3 +1093,117 @@ export async function handleComplete(
     await handleSessionDelete({ session_id: ephemeralId }).catch(() => {});
   }
 }
+
+// ---------------------------------------------------------------------------
+// Live Skill Management RPC Handlers (list / reload / toggle)
+// ---------------------------------------------------------------------------
+
+function resolveTargetManagedSessions(sessionId?: string): ManagedSession[] {
+  const trimmed = sessionId?.trim() ?? "";
+  if (trimmed) {
+    const managed = activeSessions.get(trimmed);
+    return managed ? [managed] : [];
+  }
+  return Array.from(activeSessions.values());
+}
+
+export async function handleSkillsList(params: SkillsListParams): Promise<{
+  session_id: string | null;
+  skills: Array<{
+    name: string;
+    description: string;
+    source: string | null;
+    path: string | null;
+    user_invocable: boolean;
+    enabled: boolean;
+  }>;
+}> {
+  const targets = resolveTargetManagedSessions(params.session_id);
+  const target = targets.length > 0 ? targets[targets.length - 1] : undefined;
+  if (!target) {
+    return { session_id: params.session_id?.trim() || null, skills: [] };
+  }
+  const res = await target.session.rpc.skills.list();
+  const skills = Array.isArray(res?.skills)
+    ? res.skills.map((s) => ({
+        name: s.name,
+        description: s.description ?? "",
+        source: s.source ?? null,
+        path: s.path ?? null,
+        user_invocable: Boolean(s.userInvocable),
+        enabled: Boolean(s.enabled),
+      }))
+    : [];
+  return { session_id: target.sessionId, skills };
+}
+
+export async function handleSkillsReload(params: SkillsReloadParams): Promise<{
+  reloaded_sessions: string[];
+  warnings: string[];
+  errors: string[];
+}> {
+  const targets = resolveTargetManagedSessions(params.session_id);
+  const reloadedSessions: string[] = [];
+  const warnings: string[] = [];
+  const errors: string[] = [];
+
+  for (const managed of targets) {
+    try {
+      const diag = await managed.session.rpc.skills.reload();
+      reloadedSessions.push(managed.sessionId);
+      if (Array.isArray(diag?.warnings)) {
+        warnings.push(...diag.warnings);
+      }
+      if (Array.isArray(diag?.errors)) {
+        errors.push(...diag.errors);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`session ${managed.sessionId}: ${msg}`);
+    }
+  }
+
+  return {
+    reloaded_sessions: reloadedSessions,
+    warnings: Array.from(new Set(warnings)),
+    errors: Array.from(new Set(errors)),
+  };
+}
+
+export async function handleSkillsToggle(params: SkillsToggleParams): Promise<{
+  name: string;
+  enabled: boolean;
+  updated_sessions: string[];
+  errors: string[];
+}> {
+  const name = params.name?.trim() ?? "";
+  if (!name) {
+    throw new Error("skills.toggle requires a non-empty skill name.");
+  }
+  const enabled = params.enabled !== false;
+  const targets = resolveTargetManagedSessions(params.session_id);
+  const updatedSessions: string[] = [];
+  const errors: string[] = [];
+
+  for (const managed of targets) {
+    try {
+      if (enabled) {
+        await managed.session.rpc.skills.enable({ name });
+      } else {
+        await managed.session.rpc.skills.disable({ name });
+      }
+      updatedSessions.push(managed.sessionId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`session ${managed.sessionId}: ${msg}`);
+    }
+  }
+
+  return {
+    name,
+    enabled,
+    updated_sessions: updatedSessions,
+    errors,
+  };
+}
+

@@ -20,6 +20,9 @@ import {
   evictIdleSessions,
   getOrCreateManagedSession,
   handleSessionSend,
+  handleSkillsList,
+  handleSkillsReload,
+  handleSkillsToggle,
 } from "../dist/sessions.js";
 
 function delay(ms) {
@@ -58,6 +61,27 @@ function createFakeSession(sessionId, options = {}) {
       agent: {
         select: async () => {},
         deselect: async () => {},
+      },
+      skills: {
+        list: async () => ({
+          skills: options.skillsList ?? [],
+        }),
+        reload: async () => {
+          if (typeof options.onSkillsReload === "function") {
+            return await options.onSkillsReload(sessionId);
+          }
+          return { warnings: [], errors: [] };
+        },
+        enable: async (p) => {
+          if (typeof options.onSkillsToggle === "function") {
+            await options.onSkillsToggle(sessionId, p.name, true);
+          }
+        },
+        disable: async (p) => {
+          if (typeof options.onSkillsToggle === "function") {
+            await options.onSkillsToggle(sessionId, p.name, false);
+          }
+        },
       },
     },
     on(eventTypeOrHandler, maybeHandler) {
@@ -766,6 +790,146 @@ describe("copilot-bridge sessions P0-6 / P0-8 / P0-9", () => {
         },
       ],
       defaultProvider: "jarvis-byok",
+    });
+  });
+
+  it("native Agent Skills: configures skills.directories/disabledSkills, emits skill events, and supports live list/reload/toggle", async () => {
+    const reloadCalls = [];
+    const toggleCalls = [];
+    const client = createFakeClient({
+      sessionOptions: {
+        skillsList: [
+          {
+            name: "code-review",
+            description: "Reviews code",
+            source: "custom",
+            path: "/skills/code-review/SKILL.md",
+            userInvocable: true,
+            enabled: true,
+          },
+        ],
+        onSkillsReload: async (sid) => {
+          reloadCalls.push(sid);
+          return { warnings: ["warn-1"], errors: [] };
+        },
+        onSkillsToggle: async (sid, name, enabled) => {
+          toggleCalls.push({ sid, name, enabled });
+        },
+        onSendAndWait: async (payload, _timeout, session) => {
+          session.emit({
+            type: "session.skills_loaded",
+            data: {
+              skills: [
+                {
+                  name: "code-review",
+                  description: "Reviews code",
+                  source: "custom",
+                  path: "/skills/code-review/SKILL.md",
+                  userInvocable: true,
+                  enabled: true,
+                },
+              ],
+              warnings: [],
+              errors: [],
+            },
+          });
+          session.emit({
+            type: "skill.invoked",
+            data: {
+              name: "code-review",
+              path: "/skills/code-review/SKILL.md",
+              description: "Reviews code",
+              source: "custom",
+              trigger: "agent-invoked",
+              allowedTools: ["view"],
+              content: "# Review",
+            },
+          });
+          return {
+            type: "assistant.message",
+            data: { messageId: "msg-skill-1", content: `reply:${payload.prompt}` },
+          };
+        },
+      },
+    });
+    const deps = { getClient: async () => ({ client }) };
+
+    await handleSessionSend(
+      "req-skills-1",
+      {
+        session_id: "sess-skills-1",
+        model: "gpt-4.1",
+        prompt: "Review this PR",
+        skill_directories: ["/abs/skills"],
+        disabled_skills: ["deprecated-skill"],
+        custom_agents: [
+          {
+            name: "reviewer",
+            prompt: "Review PRs",
+            skills: ["code-review"],
+          },
+        ],
+      },
+      deps
+    );
+
+    assert.equal(client.createConfigs.length, 1);
+    assert.deepEqual(client.createConfigs[0].skills, {
+      directories: ["/abs/skills"],
+      disabledSkills: ["deprecated-skill"],
+    });
+    assert.deepEqual(client.createConfigs[0].agents?.definitions?.[0]?.skills, [
+      "code-review",
+    ]);
+
+    const loadedNotif = capturedNotifications.find(
+      (n) => n.method === "session.skills_loaded"
+    );
+    assert.ok(loadedNotif, "expected session.skills_loaded notification");
+    assert.equal(loadedNotif.params.skills[0].name, "code-review");
+
+    const invokedNotif = capturedNotifications.find(
+      (n) => n.method === "session.skill_invoked"
+    );
+    assert.ok(invokedNotif, "expected session.skill_invoked notification");
+    assert.equal(invokedNotif.params.name, "code-review");
+    assert.equal(invokedNotif.params.trigger, "agent-invoked");
+    assert.deepEqual(invokedNotif.params.allowed_tools, ["view"]);
+
+    // Live RPCs operate on resident sessions without restart
+    const listed = await handleSkillsList({ session_id: "sess-skills-1" });
+    assert.equal(listed.session_id, "sess-skills-1");
+    assert.equal(listed.skills.length, 1);
+    assert.equal(listed.skills[0].name, "code-review");
+
+    const reloaded = await handleSkillsReload({});
+    assert.deepEqual(reloaded.reloaded_sessions, ["sess-skills-1"]);
+    assert.deepEqual(reloaded.warnings, ["warn-1"]);
+    assert.deepEqual(reloadCalls, ["sess-skills-1"]);
+
+    const toggled = await handleSkillsToggle({
+      name: "code-review",
+      enabled: false,
+    });
+    assert.deepEqual(toggled.updated_sessions, ["sess-skills-1"]);
+    assert.deepEqual(toggleCalls, [
+      { sid: "sess-skills-1", name: "code-review", enabled: false },
+    ]);
+
+    // Changing skill_directories invalidates configMatches and reconfigures session
+    await handleSessionSend(
+      "req-skills-2",
+      {
+        session_id: "sess-skills-1",
+        model: "gpt-4.1",
+        prompt: "Review again",
+        skill_directories: ["/abs/skills", "/abs/extra-skills"],
+      },
+      deps
+    );
+    assert.equal(client.createConfigs.length, 2);
+    assert.deepEqual(client.createConfigs[1].skills, {
+      directories: ["/abs/skills", "/abs/extra-skills"],
     });
   });
 });

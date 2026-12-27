@@ -357,6 +357,9 @@ impl AgentRuntime {
             }
         }
 
+        let skill_directories = self.resolved_skill_directories();
+        let disabled_skills = self.effective_disabled_skills(agent);
+
         let req = HarnessTurnRequest {
             session_id: session_id.clone(),
             thread_id: thread.id.clone(),
@@ -368,6 +371,8 @@ impl AgentRuntime {
             turn_context,
             working_directory: Some(working_directory),
             additional_directories,
+            skill_directories,
+            disabled_skills,
             permission_mode: effective_permission_mode,
             agent_mode: thread.agent_mode.clone(),
             mcp_servers,
@@ -1173,6 +1178,62 @@ impl AgentRuntime {
                                 "raw": raw,
                             }),
                         ));
+                    }
+                    HarnessEvent::SkillsLoaded {
+                        subagent_id,
+                        skills,
+                        warnings,
+                        errors,
+                    } => {
+                        let _ = consumer_bus.publish(
+                            BusEvent::new(
+                                "skills.loaded",
+                                EventKind::SkillsLoaded,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({
+                                    "subagent_id": subagent_id,
+                                    "skills": skills,
+                                    "warnings": warnings,
+                                    "errors": errors,
+                                }),
+                            )
+                            .with_mission_id(c_mission_id.clone()),
+                        );
+                    }
+                    HarnessEvent::SkillInvoked {
+                        subagent_id,
+                        name,
+                        path,
+                        description,
+                        source,
+                        trigger,
+                        allowed_tools,
+                        arguments,
+                    } => {
+                        let _ = consumer_bus.publish(
+                            BusEvent::new(
+                                format!("skills.invoked.{name}"),
+                                EventKind::SkillInvoked,
+                                Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
+                                Some(c_run_id.clone()),
+                                c_corr.clone(),
+                                json!({
+                                    "subagent_id": subagent_id,
+                                    "name": name,
+                                    "path": path,
+                                    "description": description,
+                                    "source": source,
+                                    "trigger": trigger,
+                                    "allowed_tools": allowed_tools,
+                                    "arguments": arguments,
+                                }),
+                            )
+                            .with_mission_id(c_mission_id.clone()),
+                        );
                     }
                     HarnessEvent::PermissionRequest {
                         approval_id,

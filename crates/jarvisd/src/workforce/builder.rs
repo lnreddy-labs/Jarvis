@@ -304,6 +304,12 @@ pub fn draft_specialist(
             } else {
                 req.tools.clone()
             },
+            skills: existing_def
+                .map(|a| a.meta.skills.clone())
+                .unwrap_or_default(),
+            disabled_skills: existing_def
+                .map(|a| a.meta.disabled_skills.clone())
+                .unwrap_or_default(),
             permissions,
             archived: false,
             archived_at: None,

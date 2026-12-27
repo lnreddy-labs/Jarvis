@@ -130,6 +130,15 @@ export function normalizeCustomAgents(
         .filter((t) => t.length > 0);
     }
 
+    if (Array.isArray(item.skills)) {
+      const normalizedSkills = item.skills
+        .map((s) => String(s).trim())
+        .filter((s) => s.length > 0);
+      if (normalizedSkills.length > 0) {
+        cfg.skills = normalizedSkills;
+      }
+    }
+
     const mcpServers = normalizeMcpServers(item.mcp_servers);
     if (mcpServers) {
       cfg.mcpServers = mcpServers;

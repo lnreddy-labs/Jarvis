@@ -161,6 +161,16 @@ impl JarvisConfig {
                 cfg.security.allowed_origins = parsed;
             }
         }
+        if let Ok(skill_dirs) = std::env::var("JARVIS_SKILLS_DIRS") {
+            let parsed: Vec<String> = skill_dirs
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parsed.is_empty() {
+                cfg.daemon.skills_dirs = parsed;
+            }
+        }
         if let Ok(stt_provider) = std::env::var("JARVIS_VOICE_STT_PROVIDER") {
             if !stt_provider.trim().is_empty() {
                 cfg.voice.stt_provider = stt_provider.trim().to_string();
@@ -232,6 +242,12 @@ pub struct DaemonConfig {
     pub db_path: String,
     #[serde(default = "default_agents_dir")]
     pub agents_dir: String,
+    /// Directories scanned by the Copilot SDK for `SKILL.md` Agent Skills.
+    #[serde(default = "default_skills_dirs")]
+    pub skills_dirs: Vec<String>,
+    /// Globally disabled skill names (matched against `SKILL.md` frontmatter `name`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_skills: Vec<String>,
     #[serde(default = "default_mcp_config_path")]
     pub mcp_config_path: String,
     #[serde(default = "default_knowledge_dir")]
@@ -248,6 +264,8 @@ impl Default for DaemonConfig {
             bind_addr: default_bind_addr(),
             db_path: default_db_path(),
             agents_dir: default_agents_dir(),
+            skills_dirs: default_skills_dirs(),
+            disabled_skills: Vec::new(),
             mcp_config_path: default_mcp_config_path(),
             knowledge_dir: default_knowledge_dir(),
             log_level: default_log_level(),
@@ -266,6 +284,10 @@ fn default_db_path() -> String {
 
 fn default_agents_dir() -> String {
     "./agents".to_string()
+}
+
+fn default_skills_dirs() -> Vec<String> {
+    vec!["./skills".to_string()]
 }
 
 fn default_mcp_config_path() -> String {

@@ -8,6 +8,7 @@ mod memory;
 mod missions;
 pub mod relay;
 mod settings;
+mod skills;
 mod threads;
 mod workforce;
 mod workspace;
@@ -362,6 +363,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
             "/api/rules/:id",
             patch(settings::update_rule).delete(settings::delete_rule),
         )
+        // Native Copilot Agent Skills (discovery, live reload, live enable/disable)
+        .route("/api/skills", get(skills::list_skills))
+        .route("/api/skills/reload", post(skills::reload_skills))
+        .route("/api/skills/:name/toggle", post(skills::toggle_skill))
         // Workforce: Agents, Guided Specialists, Automations
         .route("/api/agents", get(workforce::list_agents))
         .route("/api/agents/generate", post(workforce::generate_agent))

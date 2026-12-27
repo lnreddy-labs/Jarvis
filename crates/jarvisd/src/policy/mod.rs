@@ -151,6 +151,8 @@ mod tests {
                 triggers: vec![TriggerSpec::Manual],
                 mcp_servers: vec![],
                 tools: vec![],
+                skills: vec![],
+                disabled_skills: vec![],
                 permissions,
                 archived: false,
                 archived_at: None,

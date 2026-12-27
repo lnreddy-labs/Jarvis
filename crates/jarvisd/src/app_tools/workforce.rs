@@ -578,6 +578,14 @@ pub(crate) fn tool_upsert_automation(
                 .as_ref()
                 .map(|a| a.meta.tools.clone())
                 .unwrap_or_default(),
+            skills: existing
+                .as_ref()
+                .map(|a| a.meta.skills.clone())
+                .unwrap_or_default(),
+            disabled_skills: existing
+                .as_ref()
+                .map(|a| a.meta.disabled_skills.clone())
+                .unwrap_or_default(),
             permissions: existing
                 .as_ref()
                 .map(|a| a.meta.permissions.clone())

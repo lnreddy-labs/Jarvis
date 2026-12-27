@@ -567,6 +567,7 @@ pub struct AgentRuntime {
     pub live_copilot: Arc<RwLock<CopilotSidecarConfig>>,
     pub live_copilot_auth: Arc<RwLock<Option<HarnessAuthStatus>>>,
     pub live_copilot_quota: RwLock<Option<(Instant, AccountQuotaResponse)>>,
+    pub live_disabled_skills: RwLock<Vec<String>>,
     pub config_save_lock: Mutex<()>,
     pub shutdown_rx: watch::Receiver<bool>,
     _default_shutdown_tx: Option<watch::Sender<bool>>,
@@ -629,6 +630,7 @@ impl AgentRuntime {
         let live_voice = RwLock::new(cfg.voice.clone());
         let live_redact_secrets = RwLock::new(cfg.security.redact_secrets_in_logs);
         let live_default_working_directory = RwLock::new(default_working_directory.clone());
+        let live_disabled_skills = RwLock::new(cfg.daemon.disabled_skills.clone());
         let (default_shutdown_tx, shutdown_rx) = watch::channel(false);
 
         Self {
@@ -668,6 +670,7 @@ impl AgentRuntime {
             live_copilot,
             live_copilot_auth,
             live_copilot_quota: RwLock::new(None),
+            live_disabled_skills,
             config_save_lock: Mutex::new(()),
             shutdown_rx,
             _default_shutdown_tx: Some(default_shutdown_tx),
@@ -1049,6 +1052,90 @@ impl AgentRuntime {
         let count = workforce::reload_agents_map(Path::new(&self.cfg.daemon.agents_dir), &self.agents)?;
         self.reconcile_scheduler();
         Ok(count)
+    }
+
+    /// Resolve configured `daemon.skills_dirs` to clean absolute paths so every session
+    /// (including isolated git worktree swarm workers and threads with custom working directories)
+    /// receives consistent Copilot SDK skill roots.
+    pub fn resolved_skill_directories(&self) -> Vec<String> {
+        let base_dir = self
+            .config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let mut out = Vec::new();
+        for raw in &self.cfg.daemon.skills_dirs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let joined = if p.is_absolute() { p } else { base_dir.join(p) };
+            let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+            let s = resolved.to_string_lossy().to_string();
+            #[cfg(target_os = "windows")]
+            let clean = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+            #[cfg(not(target_os = "windows"))]
+            let clean = s;
+            if !out.iter().any(|existing| existing == &clean) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    /// Merge live globally disabled skills with an agent's frontmatter `disabled_skills`.
+    pub fn effective_disabled_skills(&self, agent: &AgentDefinition) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .live_disabled_skills
+            .read()
+            .expect("live_disabled_skills rwlock poisoned")
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for skill in &agent.meta.disabled_skills {
+            let trimmed = skill.trim();
+            if !trimmed.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Discover local `SKILL.md` definitions across configured skill directories.
+    pub fn discover_local_skills(&self) -> jarvis_core::SkillDiscoveryResult {
+        let dirs: Vec<PathBuf> = self
+            .resolved_skill_directories()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let disabled = self
+            .live_disabled_skills
+            .read()
+            .expect("live_disabled_skills rwlock poisoned")
+            .clone();
+        jarvis_core::discover_skills_from_dirs(&dirs, &disabled)
+    }
+
+    /// Update the live global disabled-skills list in memory without restarting Jarvis.
+    pub fn set_skill_enabled_locally(&self, name: &str, enabled: bool) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .live_disabled_skills
+            .write()
+            .expect("live_disabled_skills rwlock poisoned");
+        if enabled {
+            guard.retain(|s| !s.eq_ignore_ascii_case(trimmed));
+        } else if !guard.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+            guard.push(trimmed.to_string());
+        }
     }
 
     pub fn archive_automation_on_disk(&self, agent_id: &str, archived: bool) -> Result<AgentDefinition> {

@@ -232,6 +232,12 @@ pub struct AgentFrontmatter {
     pub mcp_servers: Vec<String>,
     #[serde(default)]
     pub tools: Vec<String>,
+    /// Native Copilot Agent Skill names eagerly preloaded for this specialist (resolved from session skill directories).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Native Copilot Agent Skill names disabled when this specialist runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_skills: Vec<String>,
     #[serde(default)]
     pub permissions: AgentPermissions,
     /// Archived automations are hidden from active scheduling (e.g. one-time runs that already fired).

@@ -65,6 +65,7 @@ describe("copilot-bridge tool, agent, and provider helpers", () => {
         description: "Reviews PRs",
         prompt: "Review carefully.",
         tools: ["view", "  grep  ", ""],
+        skills: ["security-scan", "  code-review  ", ""],
         model: "gpt-5",
         infer: true,
         mcp_servers: {
@@ -75,6 +76,7 @@ describe("copilot-bridge tool, agent, and provider helpers", () => {
         name: "unrestricted",
         prompt: "Use all tools.",
         tools: null,
+        skills: [],
       },
     ]);
 
@@ -85,6 +87,7 @@ describe("copilot-bridge tool, agent, and provider helpers", () => {
         description: "Reviews PRs",
         prompt: "Review carefully.",
         tools: ["view", "grep"],
+        skills: ["security-scan", "code-review"],
         model: "gpt-5",
         infer: true,
         mcpServers: {

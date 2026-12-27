@@ -487,6 +487,8 @@ impl ModelProvider for CopilotSidecarProvider {
                     turn_context: None,
                     working_directory: None,
                     additional_directories: Vec::new(),
+                    skill_directories: Vec::new(),
+                    disabled_skills: Vec::new(),
                     permission_mode: "allow-all".to_string(),
                     agent_mode: "interactive".to_string(),
                     mcp_servers: HashMap::new(),

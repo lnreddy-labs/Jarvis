@@ -84,6 +84,7 @@ export interface IncomingCustomAgentConfig {
   description?: string;
   prompt: string;
   tools?: string[] | null;
+  skills?: string[];
   mcp_servers?: Record<string, IncomingMcpServerConfig>;
   model?: string;
   infer?: boolean;
@@ -120,6 +121,8 @@ export interface SessionSendParams {
   turn_context?: string | null;
   working_directory?: string;
   additional_directories?: string[];
+  skill_directories?: string[];
+  disabled_skills?: string[];
   permission_mode?: string;
   agent_mode?: string;
   mcp_servers?: Record<string, IncomingMcpServerConfig>;
@@ -144,6 +147,20 @@ export interface SessionCancelParams {
 
 export interface SessionDeleteParams {
   session_id?: string;
+}
+
+export interface SkillsListParams {
+  session_id?: string;
+}
+
+export interface SkillsReloadParams {
+  session_id?: string;
+}
+
+export interface SkillsToggleParams {
+  session_id?: string;
+  name?: string;
+  enabled?: boolean;
 }
 
 export interface PermissionRespondParams {
@@ -226,6 +243,7 @@ export interface ManagedSession {
   model: string;
   workingDirectory: string | undefined;
   additionalDirectoriesHash: string;
+  skillsConfigHash: string;
   systemInstructionHash: string;
   mcpHash: string;
   toolsHash: string;

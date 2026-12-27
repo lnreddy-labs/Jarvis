@@ -573,6 +573,7 @@ impl AgentRuntime {
                 description,
                 prompt,
                 tools: None,
+                skills: agent.meta.skills,
                 mcp_servers,
                 model,
                 infer: true,

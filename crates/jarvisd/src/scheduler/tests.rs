@@ -180,6 +180,8 @@ fn next_run_for_agent_handles_once_archived_and_draft() {
             }],
             mcp_servers: Vec::new(),
             tools: Vec::new(),
+            skills: Vec::new(),
+            disabled_skills: Vec::new(),
             permissions: jarvis_core::AgentPermissions::default(),
             archived,
             archived_at: archived.then(|| Utc::now().to_rfc3339()),

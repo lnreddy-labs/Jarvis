@@ -97,6 +97,8 @@ pub struct HarnessCustomAgentConfig {
     pub prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub mcp_servers: HashMap<String, HarnessMcpServer>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,6 +133,8 @@ pub struct HarnessTurnRequest {
     pub turn_context: Option<String>,
     pub working_directory: Option<String>,
     pub additional_directories: Vec<String>,
+    pub skill_directories: Vec<String>,
+    pub disabled_skills: Vec<String>,
     pub permission_mode: String,
     pub agent_mode: String,
     pub mcp_servers: HashMap<String, HarnessMcpServer>,
@@ -179,6 +183,22 @@ pub enum HarnessEvent {
         agent_name: Option<String>,
         summary: Option<String>,
         raw: Value,
+    },
+    SkillsLoaded {
+        subagent_id: Option<String>,
+        skills: Value,
+        warnings: Vec<String>,
+        errors: Vec<String>,
+    },
+    SkillInvoked {
+        subagent_id: Option<String>,
+        name: String,
+        path: String,
+        description: Option<String>,
+        source: Option<String>,
+        trigger: Option<String>,
+        allowed_tools: Vec<String>,
+        arguments: Option<String>,
     },
     PermissionRequest {
         approval_id: String,
@@ -358,5 +378,31 @@ pub trait AgentHarness: Send + Sync {
             snapshots: Vec::new(),
             fetched_at: chrono::Utc::now(),
         })
+    }
+
+    async fn list_session_skills(&self, _session_id: Option<&str>) -> Result<Value> {
+        Ok(serde_json::json!({ "session_id": _session_id, "skills": [] }))
+    }
+
+    async fn reload_skills(&self, _session_id: Option<&str>) -> Result<Value> {
+        Ok(serde_json::json!({
+            "reloaded_sessions": [],
+            "warnings": [],
+            "errors": []
+        }))
+    }
+
+    async fn toggle_skill(
+        &self,
+        name: &str,
+        enabled: bool,
+        _session_id: Option<&str>,
+    ) -> Result<Value> {
+        Ok(serde_json::json!({
+            "name": name,
+            "enabled": enabled,
+            "updated_sessions": [],
+            "errors": []
+        }))
     }
 }

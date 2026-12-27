@@ -6,6 +6,8 @@ import type {
   AssistantReasoningEvent,
   AssistantUsageEvent,
   CopilotSession,
+  SkillInvokedEvent,
+  SkillsLoadedEvent,
   SubagentCompletedEvent,
   SubagentConfiguredEvent,
   SubagentFailedEvent,
@@ -641,6 +643,56 @@ export function attachTurnEventListeners(
         agent_name: evt.data.agentName || displayName,
         agent_display_name: displayName,
         summary: `Selected ${displayName}`,
+      });
+    })
+  );
+
+  unsubscribers.push(
+    session.on("session.skills_loaded", (evt: SkillsLoadedEvent) => {
+      if (handle.aborted) return;
+      const data = evt.data;
+      if (!data) return;
+      const skills = Array.isArray(data.skills)
+        ? data.skills.map((s) => ({
+            name: s.name,
+            description: s.description ?? "",
+            source: s.source ?? null,
+            path: s.path ?? null,
+            user_invocable: Boolean(s.userInvocable),
+            enabled: Boolean(s.enabled),
+          }))
+        : [];
+      sendNotification("session.skills_loaded", {
+        request_id: requestId,
+        session_id: session.sessionId,
+        thread_id: threadId ?? null,
+        run_id: runId ?? null,
+        subagent_id: evt.agentId?.trim() || null,
+        skills,
+        warnings: Array.isArray(data.warnings) ? data.warnings : [],
+        errors: Array.isArray(data.errors) ? data.errors : [],
+      });
+    })
+  );
+
+  unsubscribers.push(
+    session.on("skill.invoked", (evt: SkillInvokedEvent) => {
+      if (handle.aborted) return;
+      const data = evt.data;
+      if (!data) return;
+      sendNotification("session.skill_invoked", {
+        request_id: requestId,
+        session_id: session.sessionId,
+        thread_id: threadId ?? null,
+        run_id: runId ?? null,
+        subagent_id: evt.agentId?.trim() || null,
+        name: data.name,
+        path: data.path ?? "",
+        description: data.description ?? null,
+        source: data.source ?? null,
+        trigger: data.trigger ?? null,
+        allowed_tools: Array.isArray(data.allowedTools) ? data.allowedTools : [],
+        arguments: data.arguments ?? null,
       });
     })
   );
