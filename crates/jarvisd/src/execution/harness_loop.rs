@@ -339,7 +339,10 @@ impl AgentRuntime {
                 None
             };
 
-        let mut additional_directories = vec![self.kb.root_dir_display()];
+        // Do NOT mount the Knowledge Base directory into `additional_directories`;
+        // all KB reads and writes must flow through `jarvis_kb_*` tools so indexing,
+        // backlinks, personal-memory boundaries, and recoverable trash stay intact.
+        let mut additional_directories: Vec<String> = Vec::new();
         if !attachments.is_empty() {
             if let Some(att_dir) = crate::attachment_store::thread_attachments_dir_for_db(
                 &self.cfg.daemon.db_path,

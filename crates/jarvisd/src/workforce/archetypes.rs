@@ -33,6 +33,8 @@ pub const READ_AND_MEMORY_APP_TOOLS: &[&str] = &[
     "jarvis_kb_write",
     "jarvis_kb_ingest",
     "jarvis_kb_lint",
+    "jarvis_kb_delete",
+    "jarvis_kb_restore",
     "jarvis_swarm_read_board",
     "jarvis_swarm_read_worker",
     "jarvis_swarm_worktree_diff",
@@ -47,9 +49,10 @@ pub const READ_AND_MEMORY_APP_TOOLS: &[&str] = &[
     "jarvis_workforce_list_templates",
 ];
 
-/// Strict least-privilege app tool allowlist for ephemeral mission/swarm workers.
-/// Never grants destructive control-plane mutations (`jarvis_delete_*`, `jarvis_manage_mcp`,
-/// `jarvis_manage_thread`, `jarvis_upsert_automation`, `jarvis_kb_write`).
+/// Least-privilege app tool allowlist for ephemeral mission/swarm workers.
+/// Grants shared Wiki KB maintenance tools while never granting destructive control-plane
+/// mutations (`jarvis_delete_*`, `jarvis_manage_mcp`, `jarvis_manage_thread`,
+/// `jarvis_upsert_automation`). Personal memory remains read-only via `ResolvedMemoryScope`.
 pub fn ephemeral_worker_allowed_app_tools(archetype: ArchetypeId) -> BTreeSet<String> {
     let mut set: BTreeSet<String> = [
         "jarvis_system_status",
@@ -59,6 +62,11 @@ pub fn ephemeral_worker_allowed_app_tools(archetype: ArchetypeId) -> BTreeSet<St
         "jarvis_memory_save",
         "jarvis_kb_overview",
         "jarvis_kb_read",
+        "jarvis_kb_write",
+        "jarvis_kb_ingest",
+        "jarvis_kb_lint",
+        "jarvis_kb_delete",
+        "jarvis_kb_restore",
         "jarvis_swarm_read_board",
         "jarvis_swarm_read_worker",
         "jarvis_swarm_post",

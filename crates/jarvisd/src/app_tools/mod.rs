@@ -253,6 +253,7 @@ pub async fn execute_app_tool(
         "jarvis_kb_ingest" => memory_kb::tool_kb_ingest(rt, ctx, args),
         "jarvis_kb_lint" => memory_kb::tool_kb_lint(rt),
         "jarvis_kb_delete" => memory_kb::tool_kb_delete(rt, ctx, args),
+        "jarvis_kb_restore" => memory_kb::tool_kb_restore(rt, ctx, args),
 
         // Continuity Engine (Typed Long-Term Memory & Open Loops)
         "jarvis_continuity_recall" => continuity::tool_continuity_recall(rt, args).await,

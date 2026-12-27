@@ -124,8 +124,9 @@ Every PR runs `python3 scripts/check_architecture.py` in CI to verify:
 - **`WorkforceStatsPort` (`workforce/registry.rs`)**: Narrow L1 trait inverting summary stats (`latest_run_at_by_agent`, `count_active_missions_by_agent`) from Layer 0 `Database` (implemented in Layer 3 `state.rs`), keeping `workforce/` free of concrete SQLite imports.
 - **Starter Archetypes (`workforce/archetypes.rs`)**: Built-in `engineer`, `researcher`, `sentinel`, `analyst`, and `custom` templates exposed via `GET /api/workforce/templates`.
 - **Guided Specialist Lifecycle (`workforce/builder.rs`)**: **Draft → Dry-Run → Activate** (`POST /api/workforce/specialists/draft`, `.../dry-run`, `.../activate`) with anti-sprawl similarity checks against existing specialists before writing new `agents/<id>/AGENT.md` definitions (emitting `autonomy_tier` without legacy `permission_mode`).
-- **Layer 3 Playbooks & LLM Wiki (`wiki.rs`)**:
-  - `./data/knowledge/raw/` stores ingested raw artifacts; `./data/knowledge/wiki/` stores compiled Markdown pages; `./data/knowledge/wiki/playbooks/<agent-id>.md` stores specialist playbooks (automatically injected into non-`jarvis` specialist prompts, capped at 2,000 chars).
+- **Layer 3 Playbooks, LLM Wiki & Autonomy-First Permissions (`wiki.rs`, [Knowledge Base Permissions](docs/knowledge-base-permissions.md))**:
+  - `./data/knowledge/raw/` stores immutable ingested sources; `./data/knowledge/wiki/` stores shared compiled Markdown pages; `./data/knowledge/wiki/preferences/` holds personal memory pages (read-only for specialists); `./data/knowledge/wiki/playbooks/<agent-id>.md` stores Layer-3 specialist playbooks (automatically injected into non-`jarvis` specialist prompts, capped at 2,000 chars).
+  - All agents and specialists have autonomous read/write access to the shared Wiki via `jarvis_kb_*` tools by default while personal memory remains protected, direct filesystem/shell bypasses targeting `./data/knowledge` are blocked in `DefaultPolicyEngine` Stage 1, and deletions move pages into `.trash/` for recovery via `jarvis_kb_restore` / `/api/kb/restore`.
   - `scheduler/librarian.rs` runs a nightly Wiki Librarian sweep (configurable hour via `[memory] librarian_hour_local = 2`).
 
 ### 4. 6-Surface Desktop IA (`apps/jarvis-ui`)
@@ -260,7 +261,9 @@ All `/api/*` routes honor optional `Authorization: Bearer <JARVIS_API_TOKEN>` (o
 | `POST` | `/api/memory/search` | Search persistent memories |
 | `DELETE` | `/api/memory/:id` | Delete a memory entry |
 | `GET` | `/api/kb/overview` | Overview of `raw/`, `wiki/`, and `wiki/playbooks/` pages |
-| `GET`, `PUT`, `DELETE` | `/api/kb/page` | Read, write, or delete a Knowledge Base page |
+| `GET`, `PUT`, `DELETE` | `/api/kb/page` | Read, write, or soft-delete (move to `.trash/`) a Knowledge Base page |
+| `GET` | `/api/kb/trash` | List recoverable soft-deleted Knowledge Base pages in `.trash/` |
+| `POST` | `/api/kb/restore` | Restore a soft-deleted Knowledge Base page by `trash_id` or `path` |
 | `POST` | `/api/kb/raw` | Ingest a raw source artifact into `raw/` |
 | `POST` | `/api/kb/search` | Full-text search across the Knowledge Base |
 | `POST` | `/api/kb/lint` | Audit broken links, orphans, and uncompiled `raw/` sources |

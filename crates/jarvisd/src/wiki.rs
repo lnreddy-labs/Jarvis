@@ -164,6 +164,15 @@ pub struct WikiLintReport {
     pub healthy: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WikiTrashEntry {
+    pub trash_id: String,
+    pub original_path: String,
+    pub title: String,
+    pub deleted_at: String,
+    pub trash_path: String,
+}
+
 pub struct KnowledgeBase {
     root_dir: PathBuf,
 }
@@ -211,6 +220,10 @@ impl KnowledgeBase {
         }
 
         Ok(kb)
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
     }
 
     pub fn root_dir_display(&self) -> String {
@@ -496,19 +509,163 @@ impl KnowledgeBase {
         Ok(rel)
     }
 
-    pub fn delete_page(&self, rel_path: &str) -> Result<bool> {
-        let clean = normalize_rel_path(rel_path)?;
-        if matches!(clean.as_str(), "SCHEMA.md" | "index.md" | "log.md") {
+    /// Soft-delete a Knowledge Base page by moving it into `.trash/<trash_id>/page.md`
+    /// with a `meta.json` record so deletions are always recoverable via `restore_page`.
+    pub fn delete_page(&self, rel_path: &str) -> Result<Option<WikiTrashEntry>> {
+        let mut clean = normalize_rel_path(rel_path)?;
+        let lower = clean.to_ascii_lowercase();
+        if matches!(lower.as_str(), "schema.md" | "index.md" | "log.md")
+            || lower == ".trash"
+            || lower.starts_with(".trash/")
+        {
             return Err(anyhow!("cannot delete core knowledge base file `{clean}`"));
         }
-        let abs = self.resolve_safe(&clean)?;
-        if !abs.is_file() {
-            return Ok(false);
+
+        let mut abs = self.resolve_safe(&clean)?;
+        if !abs.is_file() && !lower.starts_with("wiki/") && !lower.starts_with("raw/") {
+            let mut wiki_candidate = format!("wiki/{clean}");
+            if !wiki_candidate.ends_with(".md") {
+                wiki_candidate.push_str(".md");
+            }
+            if let Ok(candidate_abs) = self.resolve_safe(&wiki_candidate) {
+                if candidate_abs.is_file() {
+                    clean = wiki_candidate;
+                    abs = candidate_abs;
+                }
+            }
         }
-        fs::remove_file(&abs)?;
+        if !abs.is_file() {
+            return Ok(None);
+        }
+
+        let raw_content = fs::read_to_string(&abs).unwrap_or_default();
+        let meta = parse_markdown_meta(&clean, &raw_content);
+        let now = Utc::now();
+        let id_suffix: String = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
+        let trash_id = format!("{}-{id_suffix}", now.format("%Y%m%d-%H%M%S"));
+        let entry_dir = self.root_dir.join(".trash").join(&trash_id);
+        fs::create_dir_all(&entry_dir)?;
+
+        let dst_page = entry_dir.join("page.md");
+        if fs::rename(&abs, &dst_page).is_err() {
+            fs::copy(&abs, &dst_page)?;
+            fs::remove_file(&abs)?;
+        }
+
+        let entry = WikiTrashEntry {
+            trash_id: trash_id.clone(),
+            original_path: clean.clone(),
+            title: meta.title,
+            deleted_at: now.to_rfc3339(),
+            trash_path: format!(".trash/{trash_id}/page.md"),
+        };
+        let meta_json = serde_json::to_string_pretty(&entry)?;
+        fs::write(entry_dir.join("meta.json"), meta_json)?;
+
         let _ = self.rebuild_index();
-        let _ = self.append_log("delete", &clean, &format!("Removed `{clean}`."));
-        Ok(true)
+        let _ = self.append_log(
+            "delete",
+            &clean,
+            &format!("Moved `{clean}` to trash (`{trash_id}`). Recoverable via restore."),
+        );
+        Ok(Some(entry))
+    }
+
+    /// List all recoverable deleted Knowledge Base pages in `.trash/`, newest first.
+    pub fn list_deleted_pages(&self) -> Result<Vec<WikiTrashEntry>> {
+        let trash_dir = self.root_dir.join(".trash");
+        if !trash_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries = Vec::new();
+        for dir_entry in fs::read_dir(&trash_dir)?.flatten() {
+            let path = dir_entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let meta_path = path.join("meta.json");
+            let page_path = path.join("page.md");
+            if !meta_path.is_file() || !page_path.is_file() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&meta_path) {
+                if let Ok(entry) = serde_json::from_str::<WikiTrashEntry>(&raw) {
+                    entries.push(entry);
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        Ok(entries)
+    }
+
+    /// Look up a trash entry by exact `trash_id` or most recent matching `original_path`.
+    pub fn find_deleted_page(&self, trash_id_or_path: &str) -> Result<Option<WikiTrashEntry>> {
+        let needle = trash_id_or_path.trim();
+        if needle.is_empty() || needle.contains("..") || needle.contains('\0') {
+            return Err(anyhow!("invalid trash identifier or path `{trash_id_or_path}`"));
+        }
+        let entries = self.list_deleted_pages()?;
+        if let Some(found) = entries.iter().find(|e| e.trash_id == needle) {
+            return Ok(Some(found.clone()));
+        }
+        let norm_needle = needle
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        let wiki_needle = if norm_needle.starts_with("wiki/") || norm_needle.starts_with("raw/") {
+            norm_needle.clone()
+        } else if norm_needle.ends_with(".md") {
+            format!("wiki/{norm_needle}")
+        } else {
+            format!("wiki/{norm_needle}.md")
+        };
+        Ok(entries
+            .into_iter()
+            .find(|e| {
+                let orig = e.original_path.to_ascii_lowercase();
+                orig == norm_needle || orig == wiki_needle
+            }))
+    }
+
+    /// Restore a soft-deleted Knowledge Base page from `.trash/` back to its original path.
+    pub fn restore_page(&self, trash_id_or_path: &str, overwrite: bool) -> Result<WikiPageDetail> {
+        let entry = self
+            .find_deleted_page(trash_id_or_path)?
+            .ok_or_else(|| anyhow!("no deleted knowledge base page found matching `{trash_id_or_path}`"))?;
+        let clean = normalize_rel_path(&entry.original_path)?;
+        let dst = self.resolve_safe(&clean)?;
+        if dst.exists() && !overwrite {
+            return Err(anyhow!(
+                "knowledge base page `{clean}` already exists; set `overwrite: true` to replace it"
+            ));
+        }
+        let entry_dir = self.root_dir.join(".trash").join(&entry.trash_id);
+        let src_page = entry_dir.join("page.md");
+        if !src_page.is_file() {
+            return Err(anyhow!("trash payload missing for `{}`", entry.trash_id));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::rename(&src_page, &dst).is_err() {
+            fs::copy(&src_page, &dst)?;
+            fs::remove_file(&src_page)?;
+        }
+        let _ = fs::remove_dir_all(&entry_dir);
+
+        let _ = self.rebuild_index();
+        let _ = self.append_log(
+            "restore",
+            &clean,
+            &format!("Restored `{clean}` from trash (`{}`).", entry.trash_id),
+        );
+        self.read_page(&clean)
     }
 
     pub fn rebuild_index(&self) -> Result<String> {
@@ -753,15 +910,16 @@ impl KnowledgeBase {
         Ok(())
     }
 
-    /// Concise system-prompt block giving Jarvis & specialist agents awareness of the Personal Knowledge Base.
+    /// Concise system-prompt block giving Jarvis & specialist agents awareness of the Knowledge Base.
     pub fn prompt_context(&self) -> String {
-        let root_str = self.root_dir_display();
         let index_md = fs::read_to_string(self.root_dir.join("index.md")).unwrap_or_default();
         let index_excerpt: String = index_md.trim().chars().take(3000).collect();
 
         format!(
-            "\n\n## Personal Knowledge Base (`{root_str}`)\n\
-             Use `jarvis_memory_search`/`jarvis_memory_save`/`jarvis_memory_delete` for atomic facts/prefs (`user.*`, `pref.*`, `stack.*`), and `jarvis_kb_read`/`jarvis_kb_write`/`jarvis_kb_ingest`/`jarvis_kb_lint` for `wiki/` pages (YAML frontmatter + `[[wikilinks]]`; `raw/` is immutable; never store secrets).\n\n\
+            "\n\n## Knowledge Base (Shared Wiki & Memory)\n\
+             - Always use KB tools (`jarvis_kb_overview`, `jarvis_kb_read`, `jarvis_kb_write`, `jarvis_kb_ingest`, `jarvis_kb_delete`, `jarvis_kb_restore`, `jarvis_kb_lint`) for all Wiki reads/edits — never modify Knowledge Base files directly on disk or via shell.\n\
+             - All agents and specialists can autonomously create, update, connect (`[[wikilinks]]`), organize, and soft-delete (recoverable via `.trash/` / `jarvis_kb_restore`) shared `wiki/` pages (YAML frontmatter; `raw/` is immutable; never store secrets).\n\
+             - Personal memory (`global`/`workspace` KV via `jarvis_memory_*` and `wiki/preferences/`) is readable by all agents, and writable only by Jarvis.\n\n\
              ### Knowledge Index\n\
              {index_excerpt}"
         )
@@ -1650,4 +1808,75 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn soft_delete_moves_page_to_trash_updates_index_and_restores_cleanly() {
+        let dir = std::env::temp_dir().join(format!("jarvis-kb-trash-{}", uuid::Uuid::new_v4()));
+        let kb = KnowledgeBase::open(dir.clone()).unwrap();
+
+        let original_md = "---\ntitle: Tech Radar\nsummary: Emerging techradar-unique-signal tooling radar.\ntags: [techradar, ai]\n---\n\n# Tech Radar\n\nTracking [[overview]] and new model releases.\n";
+        kb.write_wiki_page("wiki/concepts/techradar.md", original_md, Some("seed radar"))
+            .unwrap();
+
+        // Core KB files cannot be deleted
+        assert!(kb.delete_page("SCHEMA.md").is_err());
+        assert!(kb.delete_page("index.md").is_err());
+        assert!(kb.delete_page("log.md").is_err());
+
+        // Soft-delete moves file into .trash/<id>/page.md and removes it from live wiki & index
+        let entry = kb
+            .delete_page("wiki/concepts/techradar.md")
+            .unwrap()
+            .expect("page should be moved to trash");
+        assert_eq!(entry.original_path, "wiki/concepts/techradar.md");
+        assert_eq!(entry.title, "Tech Radar");
+        assert!(!dir.join("wiki/concepts/techradar.md").exists());
+        assert!(dir.join(&entry.trash_path).is_file());
+
+        let ov_after_del = kb.overview().unwrap();
+        assert!(
+            !ov_after_del
+                .wiki_pages
+                .iter()
+                .any(|p| p.path == "wiki/concepts/techradar.md"),
+            "trashed page must not appear in live overview"
+        );
+        assert!(!ov_after_del.index_md.contains("concepts/techradar"));
+        assert!(kb.search("techradar-unique-signal", 10).unwrap().is_empty());
+
+        let trash_list = kb.list_deleted_pages().unwrap();
+        assert_eq!(trash_list.len(), 1);
+        assert_eq!(trash_list[0].trash_id, entry.trash_id);
+
+        // Restore by trash_id brings page back with full content, updates index.md and log.md
+        let restored = kb.restore_page(&entry.trash_id, false).unwrap();
+        assert_eq!(restored.path, "wiki/concepts/techradar.md");
+        assert_eq!(restored.content, original_md);
+        assert!(kb.list_deleted_pages().unwrap().is_empty());
+        assert!(kb.overview().unwrap().index_md.contains("concepts/techradar"));
+        assert!(!kb.search("techradar-unique-signal", 10).unwrap().is_empty());
+
+        // Soft-delete again, write a replacement page, verify overwrite=false fails and overwrite=true succeeds
+        let entry2 = kb
+            .delete_page("concepts/techradar.md")
+            .unwrap()
+            .expect("bare relative delete resolves wiki/");
+        assert_eq!(entry2.original_path, "wiki/concepts/techradar.md");
+        kb.write_wiki_page(
+            "wiki/concepts/techradar.md",
+            "---\ntitle: Replacement\n---\n\nNew content.\n",
+            None,
+        )
+        .unwrap();
+        assert!(kb.restore_page("wiki/concepts/techradar.md", false).is_err());
+        let restored2 = kb.restore_page("wiki/concepts/techradar.md", true).unwrap();
+        assert_eq!(restored2.content, original_md);
+
+        let log_md = fs::read_to_string(dir.join("log.md")).unwrap();
+        assert!(log_md.contains("] delete | wiki/concepts/techradar.md"));
+        assert!(log_md.contains("] restore | wiki/concepts/techradar.md"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
+

@@ -12,6 +12,7 @@ pub use registry::{
     archive_automation_on_disk, build_automation_record, list_agent_summaries, reload_agents_map,
     WorkforceStatsPort,
 };
+pub(crate) use spec::{is_personal_wiki_path, is_raw_kb_path, normalize_wiki_path};
 pub use spec::{resolve_for_agent, resolve_for_ephemeral_worker, EffectiveCapabilitySpec};
 
 #[cfg(test)]
@@ -104,7 +105,11 @@ mod tests {
         assert_eq!(spec_from_jarvis.permissions.filesystem, FilesystemScope::ReadOnly);
         assert_eq!(spec_from_jarvis.allowed_mcp_servers, vec!["github".to_string()]);
         assert!(!spec_from_jarvis.allowed_app_tools.contains("*"));
-        assert!(!spec_from_jarvis.memory_scope.can_write_wiki_path("wiki/projects/x.md"));
+        assert!(spec_from_jarvis.memory_scope.can_write_wiki_path("wiki/projects/x.md"));
+        assert!(!spec_from_jarvis.memory_scope.can_write_wiki_path("wiki/preferences/user.md"));
+        assert!(!spec_from_jarvis.memory_scope.can_write_wiki_path("preferences/remembered-facts.md"));
+        assert!(!spec_from_jarvis.memory_scope.can_write_wiki_path("SCHEMA.md"));
+        assert!(!spec_from_jarvis.memory_scope.can_write_wiki_path("wiki/playbooks/jarvis.md"));
         assert!(!spec_from_jarvis.memory_scope.playbook_writable);
         assert!(spec_from_jarvis.memory_scope.can_write_kv_scope("mission:m-1"));
         assert!(!spec_from_jarvis.memory_scope.can_write_kv_scope("global"));

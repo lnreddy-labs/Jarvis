@@ -51,6 +51,16 @@ pub(super) struct SaveKbPageRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct RestoreKbPageRequest {
+    #[serde(default)]
+    trash_id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct IngestKbRawRequest {
     title: String,
     #[serde(default)]
@@ -327,9 +337,81 @@ pub(super) async fn kb_delete_page(
     Query(q): Query<KbPageQuery>,
 ) -> impl IntoResponse {
     match rt.kb.delete_page(&q.path) {
-        Ok(deleted) => (
+        Ok(Some(entry)) => (
             StatusCode::OK,
-            Json(json!({ "deleted": deleted, "path": q.path })),
+            Json(json!({
+                "deleted": true,
+                "recoverable": true,
+                "path": entry.original_path,
+                "trash_id": entry.trash_id,
+                "entry": entry,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(json!({
+                "deleted": false,
+                "recoverable": true,
+                "path": q.path,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn kb_list_trash(State(rt): State<Arc<AgentRuntime>>) -> impl IntoResponse {
+    match rt.kb.list_deleted_pages() {
+        Ok(entries) => (
+            StatusCode::OK,
+            Json(json!({
+                "count": entries.len(),
+                "entries": entries,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn kb_restore_page(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<RestoreKbPageRequest>,
+) -> impl IntoResponse {
+    let target = req
+        .trash_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(target) = target else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "provide `trash_id` or `path` to restore" })),
+        )
+            .into_response();
+    };
+    match rt.kb.restore_page(target, req.overwrite) {
+        Ok(page) => (
+            StatusCode::OK,
+            Json(json!({
+                "restored": true,
+                "page": page,
+            })),
         )
             .into_response(),
         Err(err) => (

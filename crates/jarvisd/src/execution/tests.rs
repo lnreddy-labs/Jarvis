@@ -976,8 +976,8 @@ use tokio::sync::{mpsc, watch};
                 "ephemeral researcher must NOT receive jarvis_delete_automation: {tool_names:?}"
             );
             assert!(
-                !tool_names.contains(&"jarvis_kb_write"),
-                "ephemeral researcher must NOT receive jarvis_kb_write: {tool_names:?}"
+                tool_names.contains(&"jarvis_kb_write"),
+                "ephemeral researcher SHOULD receive jarvis_kb_write for shared Wiki: {tool_names:?}"
             );
             assert_ne!(
                 turn_req.permission_mode, "allow-all",

@@ -41,7 +41,69 @@ pub struct ResolvedMemoryScope {
     pub injection_profile: InjectionProfile,
 }
 
+/// Normalize a user/tool-supplied Knowledge Base relative path into a canonical
+/// slash-separated form (prepending `wiki/` for bare page paths, matching `wiki.rs`).
+/// Returns `None` for empty paths or parent-directory traversal (`..`).
+pub(crate) fn normalize_wiki_path(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let prefixed = if lower == "schema.md"
+        || lower == "index.md"
+        || lower == "log.md"
+        || lower == "raw"
+        || lower.starts_with("raw/")
+        || lower == "wiki"
+        || lower.starts_with("wiki/")
+        || lower == ".trash"
+        || lower.starts_with(".trash/")
+    {
+        trimmed
+    } else {
+        format!("wiki/{trimmed}")
+    };
+    Some(prefixed)
+}
+
+/// Returns `true` when `rel_path` targets personal memory inside the Knowledge Base
+/// (`wiki/preferences/*`). Specialists may read personal memory, never modify or delete it.
+pub(crate) fn is_personal_wiki_path(rel_path: &str) -> bool {
+    let Some(norm) = normalize_wiki_path(rel_path) else {
+        return false;
+    };
+    let lower = norm.to_ascii_lowercase();
+    lower == "wiki/preferences" || lower.starts_with("wiki/preferences/")
+}
+
+/// Returns `true` when `rel_path` targets immutable raw sources (`raw/*`).
+pub(crate) fn is_raw_kb_path(rel_path: &str) -> bool {
+    let Some(norm) = normalize_wiki_path(rel_path) else {
+        return false;
+    };
+    let lower = norm.to_ascii_lowercase();
+    lower == "raw" || lower.starts_with("raw/")
+}
+
+fn is_personal_kv_scope(scope: &str) -> bool {
+    let lower = scope.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "*" | "global" | "workspace" | "jarvis" | "user")
+}
+
 impl ResolvedMemoryScope {
+    pub fn can_write_personal_memory(&self) -> bool {
+        self.wiki_write_prefixes.iter().any(|p| p == "*")
+    }
+
     pub fn can_write_kv_scope(&self, scope: &str) -> bool {
         let trimmed = scope.trim();
         self.allowed_write_scopes
@@ -49,22 +111,84 @@ impl ResolvedMemoryScope {
             .any(|s| s == "*" || s.eq_ignore_ascii_case(trimmed))
     }
 
+    pub fn can_ingest_kb(&self) -> bool {
+        !self.wiki_write_prefixes.is_empty()
+    }
+
     pub fn can_write_wiki_path(&self, rel_path: &str) -> bool {
-        let norm = rel_path.trim().replace('\\', "/");
-        if self.wiki_write_prefixes.iter().any(|p| p == "*") {
+        let Some(norm) = normalize_wiki_path(rel_path) else {
+            return false;
+        };
+        let lower = norm.to_ascii_lowercase();
+
+        // System-managed and immutable KB paths are never writable via wiki page edits
+        if lower == "raw"
+            || lower.starts_with("raw/")
+            || lower == "index.md"
+            || lower == "log.md"
+            || lower == ".trash"
+            || lower.starts_with(".trash/")
+        {
+            return false;
+        }
+
+        // Main Jarvis retains full personal Knowledge Base access
+        if self.can_write_personal_memory() {
             return true;
         }
-        if self.playbook_writable {
-            if let Some(ref pb) = self.playbook_path {
-                if norm.eq_ignore_ascii_case(pb) {
-                    return true;
+
+        // Personal memory (`wiki/preferences/*`) and core `SCHEMA.md` are read-only for specialists
+        if lower == "schema.md" || is_personal_wiki_path(&norm) {
+            return false;
+        }
+
+        // Layer-3 specialist playbooks: only the owning specialist may edit its own playbook
+        if lower == "wiki/playbooks" || lower.starts_with("wiki/playbooks/") {
+            if self.playbook_writable {
+                if let Some(ref pb) = self.playbook_path {
+                    let norm_pb = pb
+                        .trim()
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                        .to_ascii_lowercase();
+                    let target = if lower.ends_with(".md") {
+                        lower
+                    } else {
+                        format!("{lower}.md")
+                    };
+                    if target == norm_pb {
+                        return true;
+                    }
                 }
             }
+            return false;
         }
+
         self.wiki_write_prefixes.iter().any(|prefix| {
-            let p = prefix.trim().replace('\\', "/");
-            !p.is_empty() && norm.starts_with(&p)
+            let p = prefix
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            !p.is_empty() && lower.starts_with(&p)
         })
+    }
+
+    pub fn can_delete_wiki_path(&self, rel_path: &str) -> bool {
+        let Some(norm) = normalize_wiki_path(rel_path) else {
+            return false;
+        };
+        let lower = norm.to_ascii_lowercase();
+        if matches!(lower.as_str(), "schema.md" | "index.md" | "log.md")
+            || lower == ".trash"
+            || lower.starts_with(".trash/")
+        {
+            return false;
+        }
+        if self.can_write_personal_memory() {
+            return true;
+        }
+        self.can_write_wiki_path(&norm)
     }
 }
 
@@ -315,8 +439,10 @@ pub fn resolve_for_ephemeral_worker(
         read_scopes,
         allowed_write_scopes: vec![mission_scope.clone()],
         default_write_scope: mission_scope,
-        // Ephemeral workers NEVER write directly to Layer 2 User Wiki KB
-        wiki_write_prefixes: Vec::new(),
+        // All agents & workers can autonomously maintain the shared Wiki (`wiki/`);
+        // personal memory (`wiki/preferences/*`), `SCHEMA.md`, `raw/`, and Layer-3 playbooks
+        // remain protected by `ResolvedMemoryScope::can_write_wiki_path`.
+        wiki_write_prefixes: vec!["wiki/".to_string()],
         playbook_path,
         // Ephemeral workers have read-only access to Layer 3 specialist playbooks
         playbook_writable: false,
@@ -395,7 +521,11 @@ fn resolve_memory_scope_for_agent(
         }
     }
 
-    let default_write_scope = cfg.write_scope.clone().unwrap_or_else(|| own_scope.clone());
+    let default_write_scope = cfg
+        .write_scope
+        .clone()
+        .filter(|s| !s.trim().is_empty() && !is_personal_kv_scope(s))
+        .unwrap_or_else(|| own_scope.clone());
     let mut allowed_write_scopes = vec![default_write_scope.clone(), own_scope, agent.meta.id.clone()];
     allowed_write_scopes.sort();
     allowed_write_scopes.dedup();
@@ -411,11 +541,16 @@ fn resolve_memory_scope_for_agent(
         None
     };
 
+    // Autonomy-first default: all specialists have read/write access to the shared Wiki (`wiki/`).
+    // Personal memory (`wiki/preferences/*`), `SCHEMA.md`, `raw/`, and other specialists'
+    // Layer-3 playbooks remain protected by `ResolvedMemoryScope::can_write_wiki_path`.
+    let wiki_write_prefixes = vec!["wiki/".to_string()];
+
     ResolvedMemoryScope {
         read_scopes,
         allowed_write_scopes,
         default_write_scope,
-        wiki_write_prefixes: cfg.wiki_write_prefixes,
+        wiki_write_prefixes,
         playbook_path,
         playbook_writable: cfg.playbook_enabled,
         continuity_categories: vec![

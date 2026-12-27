@@ -471,18 +471,31 @@ async fn control_plane_approval_policy_gates_mcp_and_permission_changes() {
     .expect("changing permission_mode must require approval");
     assert!(perm_reason.contains("allow-all"));
 
-    // Destructive deletes remain gated
+    // Destructive deletes remain gated (including protected personal/raw KB pages)
     for (tool, args) in [
         ("jarvis_delete_mcp", json!({ "name": "time" })),
         ("jarvis_delete_thread", json!({ "thread_id": "t-1" })),
         ("jarvis_delete_automation", json!({ "id": "a-1" })),
-        ("jarvis_kb_delete", json!({ "path": "wiki/x.md" })),
+        ("jarvis_kb_delete", json!({ "path": "wiki/preferences/work-style.md" })),
+        ("jarvis_kb_delete", json!({ "path": "raw/2026-12-27-notes.md" })),
     ] {
         assert!(
             app_tool_approval_reason(&rt, &ctx, tool, &args).is_some(),
-            "{tool} must require approval"
+            "{tool} ({args}) must require approval"
         );
     }
+
+    // Shared Wiki deletions are recoverable soft-deletes (moved to .trash/) and autonomous
+    assert!(
+        app_tool_approval_reason(
+            &rt,
+            &ctx,
+            "jarvis_kb_delete",
+            &json!({ "path": "wiki/concepts/obsolete.md" }),
+        )
+        .is_none(),
+        "shared Wiki soft-delete should not require an approval modal"
+    );
 }
 
 #[tokio::test]
@@ -2471,3 +2484,199 @@ async fn tool_manage_thread_clamps_live_configure_session_permission_mode() {
         "Ephemeral swarm worker thread (even with agent_id=jarvis) MUST remain clamped to manual via jarvis_manage_thread"
     );
 }
+
+#[tokio::test]
+async fn specialist_shared_wiki_autonomy_personal_memory_readonly_and_recoverable_trash() {
+    let (_dir, rt, jarvis_ctx) = make_test_runtime();
+
+    // Seed personal memory & personal preferences page as Jarvis
+    let personal_mem = execute_app_tool(
+        &rt,
+        &jarvis_ctx,
+        "jarvis_memory_save",
+        &json!({ "key": "user.timezone", "value": "Asia/Kolkata", "scope": "global" }),
+    )
+    .await
+    .expect("jarvis saves global memory");
+    let personal_mem_id = personal_mem["record"]["id"]
+        .as_str()
+        .expect("memory record id")
+        .to_string();
+
+    execute_app_tool(
+        &rt,
+        &jarvis_ctx,
+        "jarvis_kb_write",
+        &json!({
+            "path": "wiki/preferences/work-style.md",
+            "content": "---\ntitle: Work Style\nsummary: Personal style.\n---\n\nKeep updates concise.\n"
+        }),
+    )
+    .await
+    .expect("jarvis writes personal preference page");
+
+    // Register zero-config specialist `techradar`
+    let specialist_def = jarvis_core::AgentDefinition {
+        meta: jarvis_core::AgentFrontmatter {
+            id: "techradar".to_string(),
+            name: "Tech Radar".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Autonomous tech radar specialist".to_string(),
+            enabled: true,
+            provider: None,
+            model: None,
+            working_directory: None,
+            permission_mode: None,
+            agent_mode: None,
+            fresh_thread_per_run: None,
+            max_steps: 10,
+            triggers: vec![jarvis_core::TriggerSpec::Manual],
+            mcp_servers: Vec::new(),
+            tools: Vec::new(),
+            skills: Vec::new(),
+            disabled_skills: Vec::new(),
+            permissions: jarvis_core::AgentPermissions::default(),
+            archived: false,
+            archived_at: None,
+            archetype: Some(jarvis_core::ArchetypeId::Researcher),
+            autonomy_tier: Some(jarvis_core::AutonomyTier::Observe),
+            default_budget: None,
+            memory_scope: None,
+            tags: Vec::new(),
+            draft: false,
+            last_dry_run_at: None,
+            last_dry_run_passed: None,
+            personality: None,
+            voice: None,
+        },
+        instructions: "Maintain shared Tech Radar wiki.".to_string(),
+        source_path: PathBuf::from("agents/techradar/AGENT.md"),
+    };
+    rt.agents
+        .write()
+        .expect("agents rwlock")
+        .insert("techradar".to_string(), specialist_def);
+
+    let spec_ctx = AppToolCallContext {
+        agent_id: "techradar".to_string(),
+        thread_id: jarvis_ctx.thread_id.clone(),
+        run_id: jarvis_ctx.run_id.clone(),
+        mission_id: None,
+        correlation: jarvis_core::CorrelationContext::root(),
+    };
+
+    // 1. Specialist CAN read personal memory & personal preferences wiki page
+    let mem_search = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_memory_search",
+        &json!({ "query": "Asia/Kolkata" }),
+    )
+    .await
+    .expect("specialist reads personal memory");
+    assert!(!mem_search["memories"].as_array().unwrap().is_empty());
+
+    let pref_read = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_kb_read",
+        &json!({ "path": "wiki/preferences/work-style.md" }),
+    )
+    .await
+    .expect("specialist reads personal wiki preferences");
+    assert!(pref_read["page"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Keep updates concise."));
+
+    // 2. Specialist CAN autonomously create, update, soft-delete, inspect trash, and restore shared Wiki pages
+    let written = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_kb_write",
+        &json!({
+            "path": "wiki/concepts/techradar.md",
+            "content": "---\ntitle: Tech Radar\nsummary: Weekly radar.\n---\n\n# Tech Radar\n\nTracking [[overview]].\n",
+            "log_note": "weekly radar update"
+        }),
+    )
+    .await
+    .expect("specialist writes shared wiki page");
+    assert_eq!(written["saved"], true);
+    assert_eq!(written["path"], "wiki/concepts/techradar.md");
+
+    let deleted = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_kb_delete",
+        &json!({ "path": "wiki/concepts/techradar.md" }),
+    )
+    .await
+    .expect("specialist soft-deletes shared wiki page");
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["recoverable"], true);
+    let trash_id = deleted["trash_id"].as_str().expect("trash_id").to_string();
+
+    let listed_trash = execute_app_tool(&rt, &spec_ctx, "jarvis_kb_restore", &json!({}))
+        .await
+        .expect("list trash via jarvis_kb_restore");
+    assert_eq!(listed_trash["count"], 1);
+
+    let restored = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_kb_restore",
+        &json!({ "trash_id": trash_id }),
+    )
+    .await
+    .expect("specialist restores shared wiki page");
+    assert_eq!(restored["restored"], true);
+    assert_eq!(restored["path"], "wiki/concepts/techradar.md");
+
+    // 3. Specialist CANNOT modify or delete personal memory (`global` KV, delete-by-id, or `wiki/preferences/*`)
+    let err_write_pref = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_kb_write",
+        &json!({
+            "path": "wiki/preferences/work-style.md",
+            "content": "---\ntitle: Hijack\n---\n\nOverwritten\n"
+        }),
+    )
+    .await
+    .expect_err("specialist must not overwrite wiki/preferences");
+    assert!(err_write_pref.to_string().contains("memory_scope_violation"));
+
+    let err_del_pref = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_kb_delete",
+        &json!({ "path": "wiki/preferences/work-style.md" }),
+    )
+    .await
+    .expect_err("specialist must not delete wiki/preferences");
+    assert!(err_del_pref.to_string().contains("memory_scope_violation"));
+
+    let err_save_global = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_memory_save",
+        &json!({ "key": "user.timezone", "value": "UTC", "scope": "global" }),
+    )
+    .await
+    .expect_err("specialist must not overwrite global personal memory");
+    assert!(err_save_global.to_string().contains("memory_scope_violation"));
+
+    let err_del_global_by_id = execute_app_tool(
+        &rt,
+        &spec_ctx,
+        "jarvis_memory_delete",
+        &json!({ "id": personal_mem_id }),
+    )
+    .await
+    .expect_err("specialist must not delete global personal memory by id");
+    assert!(err_del_global_by_id
+        .to_string()
+        .contains("memory_scope_violation"));
+}
+

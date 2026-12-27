@@ -1,6 +1,8 @@
 use crate::db::Database;
 use crate::mcp_store::McpStore;
-use crate::policy::control_plane::evaluate_control_plane_gate;
+use crate::policy::control_plane::{
+    evaluate_control_plane_gate, is_path_inside_dir, shell_command_targets_dir,
+};
 use crate::policy::relay::{generate_ephemeral_relay_secret, resolve_relay_signing_secret};
 use crate::policy::standing_rules::{find_matching_standing_rule, glob_matches};
 use crate::policy::{PolicyCallSource, PolicyEngine, PolicyEvalContext, PolicyRequest};
@@ -14,12 +16,14 @@ use jarvis_core::{
     PolicyDecision, PolicyDenyCode, RiskLevel, StandingRuleRecord,
 };
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub struct DefaultPolicyEngine {
     db: Arc<Database>,
     mcp_store: Arc<McpStore>,
     ephemeral_relay_secret: Vec<u8>,
+    kb_root_dir: Option<PathBuf>,
 }
 
 impl DefaultPolicyEngine {
@@ -28,14 +32,33 @@ impl DefaultPolicyEngine {
             db,
             mcp_store,
             ephemeral_relay_secret: generate_ephemeral_relay_secret(),
+            kb_root_dir: None,
         }
+    }
+
+    /// Attach the Knowledge Base root directory so Stage 1 blocks direct filesystem writes
+    /// and shell mutations targeting the KB, forcing all edits through `jarvis_kb_*` tools.
+    pub fn with_kb_root_dir(mut self, kb_root_dir: PathBuf) -> Self {
+        self.kb_root_dir = Some(kb_root_dir);
+        self
+    }
+
+    fn thread_working_directory(&self, thread_id: &str) -> Option<PathBuf> {
+        self.db
+            .get_thread(thread_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.working_directory)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
     }
 }
 
 #[async_trait]
 impl PolicyEngine for DefaultPolicyEngine {
     /// 5-stage deterministic policy evaluation pipeline (`02-workforce-modules.md` §2.4):
-    /// 1. Hard Invariants (denied_tools, disabled MCPs, dry-run mutation block, control-plane gates, memory scope)
+    /// 1. Hard Invariants (denied_tools, disabled MCPs, dry-run mutation block, KB direct-write guard, memory scope, control-plane gates)
     /// 2. Capability Scope Clamps (`AgentPermissions`: filesystem, execution, network)
     /// 3. Explicit Per-Agent Tool Overrides (`require_approval_tools` > `auto_approve_tools`)
     /// 4. Standing Trust Rules (`standing_rules` SQLite table)
@@ -91,8 +114,26 @@ impl PolicyEngine for DefaultPolicyEngine {
             };
         }
 
-        // 3-layer memory scope enforcement on memory/KB write tools
-        if req.tool_name == "jarvis_memory_save" || req.tool_name == "jarvis_memory_delete" {
+        // Direct Knowledge Base filesystem/shell write bypass guard:
+        // All KB modifications MUST go through `jarvis_kb_*` tools to preserve indexing,
+        // backlinks, validation, revision history, and recoverable soft-deletion.
+        if let Some(ref kb_root) = self.kb_root_dir {
+            if matches!(
+                req.category,
+                ActionCategory::WorkspaceWrite | ActionCategory::HostWrite | ActionCategory::ShellExec
+            ) {
+                let base_dir = self.thread_working_directory(&ctx.thread_id);
+                if let Some(reason) = detect_direct_kb_bypass(req, kb_root, base_dir.as_deref()) {
+                    return PolicyDecision::Deny {
+                        reason,
+                        code: PolicyDenyCode::MemoryScopeViolation,
+                    };
+                }
+            }
+        }
+
+        // 3-layer memory scope enforcement on memory/KB write & delete tools
+        if req.tool_name == "jarvis_memory_save" {
             let target_scope = req
                 .arguments
                 .get("scope")
@@ -103,28 +144,153 @@ impl PolicyEngine for DefaultPolicyEngine {
             if !subject.memory_scope.can_write_kv_scope(target_scope) {
                 return PolicyDecision::Deny {
                     reason: format!(
-                        "Agent `{}` is not permitted to write to memory scope `{target_scope}` (allowed: [{}])",
+                        "Agent `{}` is not permitted to modify personal/restricted memory scope `{target_scope}` (allowed: [{}])",
                         subject.agent_id,
                         subject.memory_scope.allowed_write_scopes.join(", ")
                     ),
                     code: PolicyDenyCode::MemoryScopeViolation,
                 };
             }
+        } else if req.tool_name == "jarvis_memory_delete" {
+            if let Some(id) = req
+                .arguments
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(Some((record_scope, _))) = self.db.get_legacy_memory_scope_key(id) {
+                    if !subject.memory_scope.can_write_kv_scope(&record_scope) {
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "Agent `{}` cannot delete memory `{id}` in protected scope `{record_scope}`",
+                                subject.agent_id
+                            ),
+                            code: PolicyDenyCode::MemoryScopeViolation,
+                        };
+                    }
+                }
+            }
+            let target_scope = req
+                .arguments
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&subject.memory_scope.default_write_scope);
+            if !subject.memory_scope.can_write_kv_scope(target_scope) {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "Agent `{}` is not permitted to delete from memory scope `{target_scope}` (allowed: [{}])",
+                        subject.agent_id,
+                        subject.memory_scope.allowed_write_scopes.join(", ")
+                    ),
+                    code: PolicyDenyCode::MemoryScopeViolation,
+                };
+            }
+        } else if req.tool_name == "jarvis_continuity_remember" {
+            let target_scope = req
+                .arguments
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if subject.memory_scope.can_write_personal_memory() {
+                    "global"
+                } else {
+                    &subject.memory_scope.default_write_scope
+                });
+            if !subject.memory_scope.can_write_kv_scope(target_scope) {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "Agent `{}` is not permitted to write personal Continuity memory in scope `{target_scope}`",
+                        subject.agent_id
+                    ),
+                    code: PolicyDenyCode::MemoryScopeViolation,
+                };
+            }
+            if let Some(sid) = req
+                .arguments
+                .get("supersedes_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(Some(existing)) = self.db.get_continuity_memory(sid) {
+                    if !subject.memory_scope.can_write_kv_scope(&existing.scope) {
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "Agent `{}` cannot supersede personal Continuity memory `{sid}` in scope `{}`",
+                                subject.agent_id, existing.scope
+                            ),
+                            code: PolicyDenyCode::MemoryScopeViolation,
+                        };
+                    }
+                }
+            }
+        } else if req.tool_name == "jarvis_continuity_close_loop" {
+            if let Some(mid) = req
+                .arguments
+                .get("memory_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(Some(existing)) = self.db.get_continuity_memory(mid) {
+                    if !subject.memory_scope.can_write_kv_scope(&existing.scope) {
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "Agent `{}` cannot resolve personal Continuity loop `{mid}` in scope `{}`",
+                                subject.agent_id, existing.scope
+                            ),
+                            code: PolicyDenyCode::MemoryScopeViolation,
+                        };
+                    }
+                }
+            }
         } else if req.tool_name == "jarvis_kb_write" {
             if let Some(rel_path) = req.arguments.get("path").and_then(|v| v.as_str()) {
                 if !subject.memory_scope.can_write_wiki_path(rel_path) {
                     return PolicyDecision::Deny {
                         reason: format!(
-                            "Agent `{}` is not permitted to write Knowledge Base page `{rel_path}`",
+                            "Agent `{}` is not permitted to modify protected Knowledge Base page `{rel_path}` (personal `wiki/preferences/`, `SCHEMA.md`, `raw/`, and other agents' playbooks are read-only for specialists)",
                             subject.agent_id
                         ),
                         code: PolicyDenyCode::MemoryScopeViolation,
                     };
                 }
             }
-        } else if req.tool_name == "jarvis_kb_ingest"
-            && subject.memory_scope.wiki_write_prefixes.is_empty()
-        {
+        } else if req.tool_name == "jarvis_kb_delete" {
+            if let Some(rel_path) = req.arguments.get("path").and_then(|v| v.as_str()) {
+                if !subject.memory_scope.can_delete_wiki_path(rel_path) {
+                    return PolicyDecision::Deny {
+                        reason: format!(
+                            "Agent `{}` is not permitted to delete protected Knowledge Base page `{rel_path}`",
+                            subject.agent_id
+                        ),
+                        code: PolicyDenyCode::MemoryScopeViolation,
+                    };
+                }
+            }
+        } else if req.tool_name == "jarvis_kb_restore" {
+            if let Some(rel_path) = req
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !subject.memory_scope.can_write_wiki_path(rel_path) {
+                    return PolicyDecision::Deny {
+                        reason: format!(
+                            "Agent `{}` is not permitted to restore protected Knowledge Base page `{rel_path}`",
+                            subject.agent_id
+                        ),
+                        code: PolicyDenyCode::MemoryScopeViolation,
+                    };
+                }
+            }
+        } else if req.tool_name == "jarvis_kb_ingest" && !subject.memory_scope.can_ingest_kb() {
             return PolicyDecision::Deny {
                 reason: format!(
                     "Agent `{}` is not permitted to ingest into the Knowledge Base (`wiki_write_prefixes` is empty)",
@@ -334,23 +500,17 @@ impl PolicyEngine for DefaultPolicyEngine {
             };
         }
 
-        // Scoped Memory/Playbook/Wiki writes (already validated by Stage 1 scope guard!)
+        // Scoped Memory/Playbook/Wiki writes (already validated by Stage 1 dry_run & scope guards!)
+        // Autonomy-first: all agents and specialists (including Observe-tier researchers/sentinels)
+        // can autonomously maintain the shared Wiki and their own operational memory/playbook,
+        // while personal memory remains read-only for specialists and dry_run blocks all mutations.
         if matches!(
             req.category,
             ActionCategory::MemoryWrite | ActionCategory::PlaybookWrite | ActionCategory::WikiWrite
         ) {
-            return match subject.autonomy_tier {
-                AutonomyTier::Observe => PolicyDecision::Deny {
-                    reason: format!(
-                        "Observe tier blocks `{}` unless explicitly listed in `auto_approve_tools`",
-                        req.tool_name
-                    ),
-                    code: PolicyDenyCode::ObserveTierViolation,
-                },
-                AutonomyTier::Recommend | AutonomyTier::Execute => PolicyDecision::Allow {
-                    source: PolicyAllowSource::TierDefault,
-                    audit_note: Some("Within declared memory/wiki scope".to_string()),
-                },
+            return PolicyDecision::Allow {
+                source: PolicyAllowSource::TierDefault,
+                audit_note: Some("Within declared memory/wiki scope".to_string()),
             };
         }
 
@@ -595,3 +755,87 @@ pub(crate) fn extract_mcp_server_name(
     }
     None
 }
+
+fn detect_direct_kb_bypass(
+    req: &PolicyRequest,
+    kb_root: &Path,
+    base_dir: Option<&Path>,
+) -> Option<String> {
+    const WRITE_PATH_KEYS: &[&str] = &[
+        "fileName",
+        "path",
+        "file_path",
+        "filepath",
+        "target_path",
+        "save_path",
+        "destination",
+        "newPath",
+        "oldPath",
+    ];
+    const SHELL_CMD_KEYS: &[&str] = &["fullCommandText", "command", "script", "cmd"];
+
+    match req.category {
+        ActionCategory::WorkspaceWrite | ActionCategory::HostWrite => {
+            if let Some(res) = req.target_resource.as_deref() {
+                if is_path_inside_dir(res, kb_root, base_dir) {
+                    return Some(
+                        "Direct filesystem writes to the Knowledge Base are blocked; use `jarvis_kb_write`, `jarvis_kb_ingest`, `jarvis_kb_delete`, or `jarvis_kb_restore` instead to preserve indexing, backlinks, validation, and revision history.".to_string(),
+                    );
+                }
+            }
+            for key in WRITE_PATH_KEYS {
+                if let Some(p) = req.arguments.get(*key).and_then(|v| v.as_str()) {
+                    if is_path_inside_dir(p, kb_root, base_dir) {
+                        return Some(
+                            "Direct filesystem writes to the Knowledge Base are blocked; use `jarvis_kb_write`, `jarvis_kb_ingest`, `jarvis_kb_delete`, or `jarvis_kb_restore` instead to preserve indexing, backlinks, validation, and revision history.".to_string(),
+                        );
+                    }
+                }
+            }
+            if let Some(paths) = req.arguments.get("possiblePaths").and_then(|v| v.as_array()) {
+                for entry in paths {
+                    if let Some(p) = entry.as_str() {
+                        if is_path_inside_dir(p, kb_root, base_dir) {
+                            return Some(
+                                "Direct filesystem writes to the Knowledge Base are blocked; use `jarvis_kb_write`, `jarvis_kb_ingest`, `jarvis_kb_delete`, or `jarvis_kb_restore` instead to preserve indexing, backlinks, validation, and revision history.".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            None
+        }
+        ActionCategory::ShellExec => {
+            if let Some(paths) = req.arguments.get("possiblePaths").and_then(|v| v.as_array()) {
+                for entry in paths {
+                    if let Some(p) = entry.as_str() {
+                        if is_path_inside_dir(p, kb_root, base_dir) {
+                            return Some(
+                                "Direct shell commands targeting the Knowledge Base directory are blocked; use `jarvis_kb_overview`, `jarvis_kb_read`, `jarvis_kb_write`, `jarvis_kb_ingest`, `jarvis_kb_delete`, `jarvis_kb_restore`, or `jarvis_kb_lint` instead.".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(res) = req.target_resource.as_deref() {
+                if shell_command_targets_dir(res, kb_root, base_dir) {
+                    return Some(
+                        "Direct shell commands targeting the Knowledge Base directory are blocked; use `jarvis_kb_overview`, `jarvis_kb_read`, `jarvis_kb_write`, `jarvis_kb_ingest`, `jarvis_kb_delete`, `jarvis_kb_restore`, or `jarvis_kb_lint` instead.".to_string(),
+                    );
+                }
+            }
+            for key in SHELL_CMD_KEYS {
+                if let Some(cmd) = req.arguments.get(*key).and_then(|v| v.as_str()) {
+                    if shell_command_targets_dir(cmd, kb_root, base_dir) {
+                        return Some(
+                            "Direct shell commands targeting the Knowledge Base directory are blocked; use `jarvis_kb_overview`, `jarvis_kb_read`, `jarvis_kb_write`, `jarvis_kb_ingest`, `jarvis_kb_delete`, `jarvis_kb_restore`, or `jarvis_kb_lint` instead.".to_string(),
+                        );
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+

@@ -210,10 +210,10 @@ pub async fn run_daemon_with_readiness(
         Arc::clone(&copilot_harness),
         Arc::clone(&secret_store),
     ));
-    let policy: Arc<dyn policy::PolicyEngine> = Arc::new(policy::DefaultPolicyEngine::new(
-        Arc::clone(&db),
-        Arc::clone(&mcp_store),
-    ));
+    let policy: Arc<dyn policy::PolicyEngine> = Arc::new(
+        policy::DefaultPolicyEngine::new(Arc::clone(&db), Arc::clone(&mcp_store))
+            .with_kb_root_dir(kb.root_dir().to_path_buf()),
+    );
     let live_memory = Arc::new(std::sync::RwLock::new(cfg.memory.clone()));
     let continuity: Arc<dyn continuity::ContinuityPort> =
         Arc::new(continuity::DefaultContinuityEngine::new(

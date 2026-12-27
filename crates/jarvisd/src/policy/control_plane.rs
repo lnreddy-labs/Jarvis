@@ -100,10 +100,27 @@ pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, Risk
         }
 
         // Destructive deletions
-        "jarvis_delete_mcp"
-        | "jarvis_delete_thread"
-        | "jarvis_delete_automation"
-        | "jarvis_kb_delete" => (ActionCategory::ControlPlaneDestructive, RiskLevel::Critical),
+        "jarvis_delete_mcp" | "jarvis_delete_thread" | "jarvis_delete_automation" => {
+            (ActionCategory::ControlPlaneDestructive, RiskLevel::Critical)
+        }
+        "jarvis_kb_delete" => {
+            let path = opt_str(args, "path").unwrap_or("");
+            if crate::workforce::is_personal_wiki_path(path)
+                || crate::workforce::is_raw_kb_path(path)
+            {
+                (ActionCategory::ControlPlaneDestructive, RiskLevel::Critical)
+            } else {
+                // Shared Wiki deletion moves pages to `.trash/` (recoverable)
+                (ActionCategory::WikiWrite, RiskLevel::Medium)
+            }
+        }
+        "jarvis_kb_restore" => {
+            if opt_str(args, "trash_id").is_none() && opt_str(args, "path").is_none() {
+                (ActionCategory::ControlPlaneRead, RiskLevel::Low)
+            } else {
+                (ActionCategory::WikiWrite, RiskLevel::Low)
+            }
+        }
 
         // Memory / Wiki / Playbook writes
         "jarvis_memory_save"
@@ -112,7 +129,9 @@ pub fn classify_app_tool(tool_name: &str, args: &Value) -> (ActionCategory, Risk
         | "jarvis_continuity_close_loop" => (ActionCategory::MemoryWrite, RiskLevel::Low),
         "jarvis_kb_write" => {
             let path = opt_str(args, "path").unwrap_or("");
-            if path.replace('\\', "/").starts_with("wiki/playbooks/") {
+            if crate::workforce::normalize_wiki_path(path)
+                .is_some_and(|p| p.to_ascii_lowercase().starts_with("wiki/playbooks/"))
+            {
                 (ActionCategory::PlaybookWrite, RiskLevel::Low)
             } else {
                 (ActionCategory::WikiWrite, RiskLevel::Low)
@@ -216,6 +235,155 @@ fn normalize_workspace_root(working_directory: &std::path::Path) -> std::path::P
     out
 }
 
+/// Returns `true` when `raw_path` (resolved relative to `base_dir` if non-absolute) resolves
+/// to `target_dir` or any path beneath `target_dir`, following symlinks and collapsing `..`.
+pub fn is_path_inside_dir(
+    raw_path: &str,
+    target_dir: &std::path::Path,
+    base_dir: Option<&std::path::Path>,
+) -> bool {
+    use std::path::{Component, PathBuf};
+
+    let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+
+    let root = normalize_workspace_root(target_dir);
+    let normalized_input = trimmed.replace('\\', "/");
+    let candidate = PathBuf::from(&normalized_input);
+    let mut cur = if candidate.is_absolute()
+        || (normalized_input.len() >= 2
+            && normalized_input.as_bytes()[0].is_ascii_alphabetic()
+            && normalized_input.as_bytes()[1] == b':')
+    {
+        PathBuf::new()
+    } else if let Some(base) = base_dir {
+        normalize_workspace_root(base)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_workspace_root(&cwd)
+    } else {
+        PathBuf::new()
+    };
+
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(c) = std::fs::canonicalize(&cur) {
+                    cur = c;
+                }
+                cur.pop();
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(c) = std::fs::canonicalize(&cur) {
+                    cur = c;
+                }
+            }
+        }
+    }
+
+    if cur.starts_with(&root) {
+        return true;
+    }
+
+    let norm_cur = cur
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let norm_root = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    !norm_root.is_empty()
+        && (norm_cur == norm_root || norm_cur.starts_with(&format!("{norm_root}/")))
+}
+
+fn contains_path_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel_idx) = haystack_lower[search_from..].find(needle_lower) {
+        let start = search_from + rel_idx;
+        let end = start + needle_lower.len();
+        let before_ok = start == 0
+            || matches!(
+                bytes[start - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'/' | b'=' | b':' | b'(' | b';' | b'>'
+            );
+        let after_ok = end == bytes.len()
+            || matches!(
+                bytes[end],
+                b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'/' | b')' | b';' | b'&' | b'|'
+            );
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
+}
+
+/// Returns `true` when a shell command appears to target `target_dir` directly (either because
+/// `base_dir` itself is inside `target_dir`, or because the command text references the canonical
+/// or relative path to `target_dir`).
+pub fn shell_command_targets_dir(
+    command: &str,
+    target_dir: &std::path::Path,
+    base_dir: Option<&std::path::Path>,
+) -> bool {
+    let root = normalize_workspace_root(target_dir);
+    if let Some(base) = base_dir {
+        let norm_base = normalize_workspace_root(base);
+        if norm_base.starts_with(&root) {
+            return true;
+        }
+    }
+
+    let cmd_norm = command.replace('\\', "/").to_ascii_lowercase();
+    let root_norm = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let root_clean = root_norm.strip_prefix("//?/").unwrap_or(&root_norm);
+    if !root_clean.is_empty() && cmd_norm.contains(root_clean) {
+        return true;
+    }
+
+    let raw_norm = target_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if !raw_norm.is_empty() && raw_norm != root_clean && contains_path_token(&cmd_norm, &raw_norm) {
+        return true;
+    }
+
+    if let Some(base) = base_dir {
+        let norm_base = normalize_workspace_root(base);
+        if let Ok(rel) = root.strip_prefix(&norm_base) {
+            let rel_norm = rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            if !rel_norm.is_empty() && contains_path_token(&cmd_norm, &rel_norm) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Workspace-aware classification of a `jarvis_*` control-plane tool into
 /// `(ActionCategory, RiskLevel, outside_workspace)`.
 pub fn classify_app_tool_with_workspace(
@@ -314,11 +482,18 @@ pub(super) fn evaluate_control_plane_gate(
         }
         "jarvis_kb_delete" => {
             let path = opt_str(args, "path").unwrap_or("<unknown>");
-            Some((
-                format!("Delete Knowledge Base page `{path}`"),
-                RiskLevel::Critical,
-                ActionCategory::ControlPlaneDestructive,
-            ))
+            if crate::workforce::is_personal_wiki_path(path)
+                || crate::workforce::is_raw_kb_path(path)
+            {
+                Some((
+                    format!("Move protected Knowledge Base page `{path}` to trash"),
+                    RiskLevel::Critical,
+                    ActionCategory::ControlPlaneDestructive,
+                ))
+            } else {
+                // Shared Wiki deletions move pages to `.trash/` and are recoverable via restore
+                None
+            }
         }
         "jarvis_send_teams_notification" | "teams_post_message" => {
             let auto_approved = subject.permissions.auto_approve_tools.iter().any(|t| {

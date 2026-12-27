@@ -108,14 +108,14 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_kb_write",
             "Write Knowledge Base Wiki Page",
-            "Create or update a structured Markdown wiki page under `wiki/` (categories: `wiki/preferences/`, `wiki/projects/`, `wiki/entities/`, `wiki/concepts/`, `wiki/syntheses/`, and Layer-3 specialist playbooks `wiki/playbooks/<agent_id>.md`). Automatically validates `raw/` immutability, enforces specialist memory write scopes, rebuilds `index.md`, appends to `log.md`, and reports any broken `[[wikilinks]]`. Always include YAML frontmatter (`title`, `summary`, `tags`, `updated`) and cross-link related pages with `[[wikilinks]]`.",
+            "Create or update a structured Markdown wiki page under `wiki/` (shared categories: `wiki/projects/`, `wiki/entities/`, `wiki/concepts/`, `wiki/syntheses/`, top-level `wiki/`, plus Layer-3 specialist playbooks `wiki/playbooks/<agent_id>.md`; personal `wiki/preferences/` is writable only by Jarvis). Automatically validates `raw/` immutability, rebuilds `index.md`, appends to `log.md`, and reports any broken `[[wikilinks]]`. Always include YAML frontmatter (`title`, `summary`, `tags`, `updated`) and cross-link related pages with `[[wikilinks]]`.",
             json!({
                 "type": "object",
                 "required": ["path", "content"],
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative wiki path (e.g. 'wiki/projects/jarvis.md', 'wiki/preferences/work-style.md', or 'wiki/playbooks/<agent_id>.md')."
+                        "description": "Relative wiki path (e.g. 'wiki/concepts/techradar.md', 'wiki/projects/jarvis.md', or 'wiki/playbooks/<agent_id>.md')."
                     },
                     "content": {
                         "type": "string",
@@ -156,13 +156,28 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
         ),
         spec(
             "jarvis_kb_delete",
-            "Delete Knowledge Base Page",
-            "Delete an obsolete page from the Personal Knowledge Base (protects `SCHEMA.md`, `index.md`, and `log.md`), rebuilds `index.md`, and logs the removal. Always requires explicit user approval.",
+            "Soft-Delete Knowledge Base Page",
+            "Move an obsolete Knowledge Base page into `.trash/` (recoverable via `jarvis_kb_restore`), rebuild `index.md`, and log the removal. Protects `SCHEMA.md`, `index.md`, and `log.md`; specialists can soft-delete shared `wiki/` pages and their own playbook, while personal `wiki/preferences/` and `raw/` remain protected.",
             json!({
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string", "description": "Relative path of the page to delete." }
+                    "path": { "type": "string", "description": "Relative path of the page to move to trash." }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_kb_restore",
+            "List or Restore Deleted Knowledge Base Pages",
+            "Inspect soft-deleted Knowledge Base pages in `.trash/` (when called with no arguments) or restore a deleted page back to its original path by `trash_id` or `path`, rebuilding `index.md` and logging the restore.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "trash_id": { "type": "string", "description": "Exact trash entry ID returned by `jarvis_kb_delete` or trash listing." },
+                    "path": { "type": "string", "description": "Original relative page path to restore its most recently deleted copy." },
+                    "overwrite": { "type": "boolean", "description": "Overwrite an existing live page at the original path (default false)." }
                 }
             }),
             true,
@@ -237,6 +252,14 @@ pub(crate) async fn tool_memory_save(
     let value = opt_str(args, "value").ok_or_else(|| anyhow!("`value` is required"))?;
     let default_scope = default_write_scope_for_ctx(rt, ctx);
     let scope = opt_str(args, "scope").unwrap_or(&default_scope);
+    if let Some(scope_guard) = resolve_specialist_memory_scope(rt, ctx) {
+        if !scope_guard.can_write_kv_scope(scope) {
+            return Err(anyhow!(
+                "memory_scope_violation: specialist `{}` cannot modify personal memory in scope `{scope}`",
+                ctx.agent_id
+            ));
+        }
+    }
 
     let clean_key = crate::continuity::collector::sanitize_text(key);
     let clean_key = clean_key.trim();
@@ -316,18 +339,58 @@ pub(crate) async fn tool_memory_save(
     }))
 }
 
+fn resolve_specialist_memory_scope(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolCallContext,
+) -> Option<crate::workforce::spec::ResolvedMemoryScope> {
+    if ctx.agent_id == "jarvis" {
+        return None;
+    }
+    let agent = rt.get_agent(&ctx.agent_id).ok()?;
+    let guardrails = rt.guardrails_config();
+    let spec = resolve_for_agent(
+        &agent,
+        None,
+        None,
+        &[],
+        &[],
+        PathBuf::from(rt.current_default_working_directory()),
+        &guardrails.default_mission_budget,
+        rt.memory_config().proactive_wiki_recall,
+        false,
+    );
+    Some(spec.memory_scope)
+}
+
 pub(crate) fn tool_memory_delete(
     rt: &Arc<AgentRuntime>,
     ctx: &AppToolCallContext,
     args: &Value,
 ) -> Result<Value> {
+    let specialist_scope = resolve_specialist_memory_scope(rt, ctx);
     let (legacy_deleted, target_scope_key) = if let Some(id) = opt_str(args, "id") {
         let meta = rt.db.get_legacy_memory_scope_key(id).ok().flatten();
+        if let (Some(ref scope_guard), Some((ref record_scope, _))) = (&specialist_scope, &meta) {
+            if !scope_guard.can_write_kv_scope(record_scope) {
+                return Err(anyhow!(
+                    "memory_scope_violation: specialist `{}` cannot delete personal memory `{id}` in scope `{record_scope}`",
+                    ctx.agent_id
+                ));
+            }
+        }
         let del = rt.db.delete_memory(id)?;
         (del, meta)
     } else if let Some(key) = opt_str(args, "key") {
         let default_scope = default_write_scope_for_ctx(rt, ctx);
         let scope = opt_str(args, "scope").unwrap_or(&default_scope);
+        if let Some(ref scope_guard) = specialist_scope {
+            if !scope_guard.can_write_kv_scope(scope) {
+                return Err(anyhow!(
+                    "memory_scope_violation: specialist `{}` cannot delete personal memory in scope `{scope}`",
+                    ctx.agent_id
+                ));
+            }
+        }
         let del = rt.db.delete_memory_by_key(scope, key)?;
         (del, Some((scope.to_string(), key.to_string())))
     } else {
@@ -490,39 +553,12 @@ pub(crate) fn tool_kb_write(
 
     // Defense-in-depth Layer-2/Layer-3 wiki write scope enforcement for specialists
     // (mirrors PolicyEngine Stage 1 when tools are executed directly or via tests).
-    if ctx.agent_id != "jarvis" {
-        if let Ok(agent) = rt.get_agent(&ctx.agent_id) {
-            let guardrails = rt.guardrails_config();
-            let spec = resolve_for_agent(
-                &agent,
-                None,
-                None,
-                &[],
-                &[],
-                PathBuf::from(rt.current_default_working_directory()),
-                &guardrails.default_mission_budget,
-                rt.memory_config().proactive_wiki_recall,
-                false,
-            );
-            let normalized = {
-                let p = path.trim().replace('\\', "/");
-                let mut out = if p == "SCHEMA.md" || p.starts_with("wiki/") {
-                    p
-                } else {
-                    format!("wiki/{p}")
-                };
-                if out != "SCHEMA.md" && !out.ends_with(".md") {
-                    out.push_str(".md");
-                }
-                out
-            };
-            if !spec.memory_scope.can_write_wiki_path(&normalized) {
-                return Err(anyhow!(
-                    "memory_scope_violation: specialist `{}` is only permitted to write its own Layer-3 playbook ({:?}) or declared `memory_scope.wiki_write_prefixes`",
-                    ctx.agent_id,
-                    spec.memory_scope.playbook_path
-                ));
-            }
+    if let Some(scope_guard) = resolve_specialist_memory_scope(rt, ctx) {
+        if !scope_guard.can_write_wiki_path(path) {
+            return Err(anyhow!(
+                "memory_scope_violation: specialist `{}` cannot modify protected Knowledge Base page `{path}` (personal `wiki/preferences/`, `SCHEMA.md`, `raw/`, and other agents' playbooks are read-only for specialists)",
+                ctx.agent_id
+            ));
         }
     }
 
@@ -607,20 +643,78 @@ pub(crate) fn tool_kb_delete(
     args: &Value,
 ) -> Result<Value> {
     let path = opt_str(args, "path").ok_or_else(|| anyhow!("`path` is required"))?;
-    let deleted = rt.kb.delete_page(path)?;
-    if !deleted {
-        return Err(anyhow!("knowledge base page `{path}` not found"));
+    if let Some(scope_guard) = resolve_specialist_memory_scope(rt, ctx) {
+        if !scope_guard.can_delete_wiki_path(path) {
+            return Err(anyhow!(
+                "memory_scope_violation: specialist `{}` cannot delete protected Knowledge Base page `{path}`",
+                ctx.agent_id
+            ));
+        }
     }
+    let entry = rt
+        .kb
+        .delete_page(path)?
+        .ok_or_else(|| anyhow!("knowledge base page `{path}` not found"))?;
     emit_ui_refresh(
         rt,
         ctx,
         "control_plane.kb_updated",
-        json!({ "deleted": path }),
+        json!({ "deleted": entry.original_path, "trash_id": entry.trash_id }),
     );
     Ok(json!({
         "deleted": true,
-        "path": path,
-        "summary": format!("Deleted KB page `{path}`"),
+        "recoverable": true,
+        "path": entry.original_path,
+        "trash_id": entry.trash_id,
+        "entry": entry,
+        "summary": format!(
+            "Moved KB page `{}` to trash (`{}`); recoverable via `jarvis_kb_restore`",
+            entry.original_path, entry.trash_id
+        ),
+    }))
+}
+
+pub(crate) fn tool_kb_restore(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolCallContext,
+    args: &Value,
+) -> Result<Value> {
+    let target = opt_str(args, "trash_id").or_else(|| opt_str(args, "path"));
+    let Some(target) = target else {
+        let entries = rt.kb.list_deleted_pages()?;
+        return Ok(json!({
+            "count": entries.len(),
+            "entries": entries,
+            "summary": format!("{} recoverable deleted KB page(s) in trash", entries.len()),
+        }));
+    };
+
+    let overwrite = opt_bool(args, "overwrite").unwrap_or(false);
+    if let Some(scope_guard) = resolve_specialist_memory_scope(rt, ctx) {
+        if let Some(entry) = rt.kb.find_deleted_page(target)? {
+            if !scope_guard.can_write_wiki_path(&entry.original_path) {
+                return Err(anyhow!(
+                    "memory_scope_violation: specialist `{}` cannot restore protected Knowledge Base page `{}`",
+                    ctx.agent_id,
+                    entry.original_path
+                ));
+            }
+        }
+    }
+
+    let page = rt.kb.restore_page(target, overwrite)?;
+    emit_ui_refresh(
+        rt,
+        ctx,
+        "control_plane.kb_updated",
+        json!({ "restored": page.path, "title": page.title }),
+    );
+    Ok(json!({
+        "restored": true,
+        "path": page.path,
+        "title": page.title,
+        "page": page,
+        "summary": format!("Restored KB page `{}`", page.path),
     }))
 }
 

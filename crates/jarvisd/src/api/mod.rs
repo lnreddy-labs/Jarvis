@@ -529,6 +529,8 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
                 .put(memory::kb_write_page)
                 .delete(memory::kb_delete_page),
         )
+        .route("/api/kb/trash", get(memory::kb_list_trash))
+        .route("/api/kb/restore", post(memory::kb_restore_page))
         .route("/api/kb/raw", post(memory::kb_ingest_raw))
         .route("/api/kb/search", post(memory::kb_search))
         .route("/api/kb/lint", post(memory::kb_lint))

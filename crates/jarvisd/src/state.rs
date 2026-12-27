@@ -727,10 +727,10 @@ impl AgentRuntime {
             Arc::clone(&harness),
             Arc::clone(&secrets),
         ));
-        let policy: Arc<dyn PolicyEngine> = Arc::new(DefaultPolicyEngine::new(
-            Arc::clone(&db),
-            Arc::clone(&mcp_store),
-        ));
+        let policy: Arc<dyn PolicyEngine> = Arc::new(
+            DefaultPolicyEngine::new(Arc::clone(&db), Arc::clone(&mcp_store))
+                .with_kb_root_dir(kb.root_dir().to_path_buf()),
+        );
         let live_memory = Arc::new(RwLock::new(cfg.memory.clone()));
         let continuity: Arc<dyn ContinuityPort> = Arc::new(DefaultContinuityEngine::new(
             Arc::clone(&db),

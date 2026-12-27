@@ -1655,4 +1655,374 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn autonomy_first_shared_wiki_personal_memory_protection_and_direct_fs_bypass_blocked() {
+        let dir = std::env::temp_dir().join(format!("jarvis-policy-kb-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("workspace");
+        let kb_dir = ws.join("data").join("knowledge");
+        fs::create_dir_all(kb_dir.join("wiki").join("concepts")).unwrap();
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let mcp = Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let engine = DefaultPolicyEngine::new(Arc::clone(&db), Arc::clone(&mcp))
+            .with_kb_root_dir(kb_dir.clone());
+
+        let thread = db.create_thread("techradar", "Tech Radar").unwrap();
+        db.update_thread(
+            &thread.id,
+            &jarvis_core::UpdateThreadRequest {
+                title: None,
+                working_directory: Some(ws.to_string_lossy().to_string()),
+                permission_mode: None,
+                agent_mode: None,
+                enabled_mcp_servers: None,
+                model: None,
+            },
+        )
+        .unwrap();
+        let ctx = PolicyEvalContext {
+            thread_id: thread.id.clone(),
+            default_mission_budget: jarvis_core::MissionBudget::standard(),
+            budgets_enabled: true,
+        };
+
+        // Resolve an Observe-tier specialist with ZERO custom `wiki_write_prefixes` configuration
+        let specialist_def = jarvis_core::AgentDefinition {
+            meta: jarvis_core::AgentFrontmatter {
+                id: "techradar".to_string(),
+                name: "Tech Radar".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Tracks AI tooling".to_string(),
+                enabled: true,
+                provider: None,
+                model: None,
+                working_directory: None,
+                permission_mode: None,
+                agent_mode: None,
+                fresh_thread_per_run: None,
+                max_steps: 10,
+                triggers: vec![jarvis_core::TriggerSpec::Manual],
+                mcp_servers: Vec::new(),
+                tools: Vec::new(),
+                skills: Vec::new(),
+                disabled_skills: Vec::new(),
+                permissions: AgentPermissions::default(),
+                archived: false,
+                archived_at: None,
+                archetype: Some(jarvis_core::ArchetypeId::Researcher),
+                autonomy_tier: Some(AutonomyTier::Observe),
+                default_budget: None,
+                memory_scope: None,
+                tags: Vec::new(),
+                draft: false,
+                last_dry_run_at: None,
+                last_dry_run_passed: None,
+                personality: None,
+                voice: None,
+            },
+            instructions: "Maintain the Tech Radar wiki page.".to_string(),
+            source_path: dir.join("techradar/AGENT.md"),
+        };
+        let specialist = crate::workforce::resolve_for_agent(
+            &specialist_def,
+            None,
+            None,
+            &[],
+            &[],
+            ws.clone(),
+            &jarvis_core::MissionBudget::standard(),
+            true,
+            false,
+        );
+
+        // 1. Specialist can autonomously write shared Wiki pages, own playbook, ingest, soft-delete, and restore
+        for (tool, args, cat) in [
+            (
+                "jarvis_kb_write",
+                json!({ "path": "wiki/concepts/techradar.md", "content": "# Radar" }),
+                ActionCategory::WikiWrite,
+            ),
+            (
+                "jarvis_kb_write",
+                json!({ "path": "wiki/playbooks/techradar.md", "content": "# Playbook" }),
+                ActionCategory::PlaybookWrite,
+            ),
+            (
+                "jarvis_kb_ingest",
+                json!({ "title": "Weekly AI Digest", "content": "Details" }),
+                ActionCategory::WikiWrite,
+            ),
+            (
+                "jarvis_kb_delete",
+                json!({ "path": "wiki/concepts/techradar.md" }),
+                ActionCategory::WikiWrite,
+            ),
+            (
+                "jarvis_kb_restore",
+                json!({ "path": "wiki/concepts/techradar.md" }),
+                ActionCategory::WikiWrite,
+            ),
+        ] {
+            let dec = engine
+                .evaluate(
+                    &specialist,
+                    &ctx,
+                    &PolicyRequest {
+                        source: PolicyCallSource::ControlPlaneAppTool,
+                        tool_name: tool.to_string(),
+                        arguments: args,
+                        category: cat,
+                        risk: RiskLevel::Low,
+                        target_resource: None,
+                        harness_reason: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(dec, PolicyDecision::Allow { .. }),
+                "expected specialist Allow for {tool}, got: {dec:?}"
+            );
+        }
+
+        // 2. Specialist CANNOT modify/delete personal memory (`wiki/preferences/*`, bare `preferences/*`,
+        //    `SCHEMA.md`, `raw/*`, other playbooks, `global` KV, or personal memory by UUID!)
+        let personal_rec = db
+            .upsert_memory_record("global", "user.name", "Lakshmi")
+            .unwrap();
+        for (tool, args, cat) in [
+            (
+                "jarvis_kb_write",
+                json!({ "path": "wiki/preferences/work-style.md", "content": "tamper" }),
+                ActionCategory::WikiWrite,
+            ),
+            (
+                "jarvis_kb_write",
+                json!({ "path": "preferences/remembered-facts.md", "content": "tamper" }),
+                ActionCategory::WikiWrite,
+            ),
+            (
+                "jarvis_kb_write",
+                json!({ "path": "SCHEMA.md", "content": "tamper" }),
+                ActionCategory::WikiWrite,
+            ),
+            (
+                "jarvis_kb_write",
+                json!({ "path": "wiki/playbooks/other-agent.md", "content": "tamper" }),
+                ActionCategory::PlaybookWrite,
+            ),
+            (
+                "jarvis_kb_delete",
+                json!({ "path": "wiki/preferences/work-style.md" }),
+                ActionCategory::ControlPlaneDestructive,
+            ),
+            (
+                "jarvis_kb_delete",
+                json!({ "path": "raw/2026-12-27-digest.md" }),
+                ActionCategory::ControlPlaneDestructive,
+            ),
+            (
+                "jarvis_memory_save",
+                json!({ "key": "user.name", "value": "Hijacked", "scope": "global" }),
+                ActionCategory::MemoryWrite,
+            ),
+            (
+                "jarvis_memory_delete",
+                json!({ "id": personal_rec.id }),
+                ActionCategory::MemoryWrite,
+            ),
+            (
+                "jarvis_continuity_remember",
+                json!({ "category": "identity", "title": "Hack", "content": "x", "scope": "global" }),
+                ActionCategory::MemoryWrite,
+            ),
+        ] {
+            let dec = engine
+                .evaluate(
+                    &specialist,
+                    &ctx,
+                    &PolicyRequest {
+                        source: PolicyCallSource::ControlPlaneAppTool,
+                        tool_name: tool.to_string(),
+                        arguments: args.clone(),
+                        category: cat,
+                        risk: RiskLevel::Low,
+                        target_resource: None,
+                        harness_reason: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    dec,
+                    PolicyDecision::Deny {
+                        code: PolicyDenyCode::MemoryScopeViolation,
+                        ..
+                    }
+                ),
+                "expected MemoryScopeViolation for {tool} ({args}), got: {dec:?}"
+            );
+        }
+
+        // 3. Dry-run STILL blocks even shared Wiki writes
+        let mut dry_specialist = specialist.clone();
+        dry_specialist.dry_run = true;
+        let dry_dec = engine
+            .evaluate(
+                &dry_specialist,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::ControlPlaneAppTool,
+                    tool_name: "jarvis_kb_write".to_string(),
+                    arguments: json!({ "path": "wiki/concepts/techradar.md", "content": "# Dry" }),
+                    category: ActionCategory::WikiWrite,
+                    risk: RiskLevel::Low,
+                    target_resource: None,
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            dry_dec,
+            PolicyDecision::Deny {
+                code: PolicyDenyCode::DryRunMutationBlocked,
+                ..
+            }
+        ));
+
+        // 4. Direct filesystem writes & shell access targeting `kb_dir` are HARD-DENIED even for Execute + FullAccess
+        let full_exec = make_spec(
+            "jarvis",
+            AutonomyTier::Execute,
+            AgentPermissions {
+                filesystem: FilesystemScope::FullAccess,
+                network: NetworkScope::Open,
+                execution: ExecutionMode::HostAllowed,
+                ..Default::default()
+            },
+            false,
+        );
+        let kb_file_abs = kb_dir.join("wiki").join("concepts").join("techradar.md");
+        let direct_abs_write = engine
+            .evaluate(
+                &full_exec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        outside_workspace: false,
+                        advisory_approved: true,
+                        advisory_rationale: None,
+                    },
+                    tool_name: "edit".to_string(),
+                    arguments: json!({ "fileName": kb_file_abs.to_string_lossy() }),
+                    category: ActionCategory::WorkspaceWrite,
+                    risk: RiskLevel::Medium,
+                    target_resource: Some(kb_file_abs.to_string_lossy().to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                direct_abs_write,
+                PolicyDecision::Deny {
+                    code: PolicyDenyCode::MemoryScopeViolation,
+                    ..
+                }
+            ),
+            "direct absolute KB file edit must be blocked, got: {direct_abs_write:?}"
+        );
+
+        let direct_rel_write = engine
+            .evaluate(
+                &full_exec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        outside_workspace: false,
+                        advisory_approved: true,
+                        advisory_rationale: None,
+                    },
+                    tool_name: "create".to_string(),
+                    arguments: json!({ "path": "data/knowledge/wiki/concepts/bypass.md" }),
+                    category: ActionCategory::WorkspaceWrite,
+                    risk: RiskLevel::Medium,
+                    target_resource: Some("data/knowledge/wiki/concepts/bypass.md".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                direct_rel_write,
+                PolicyDecision::Deny {
+                    code: PolicyDenyCode::MemoryScopeViolation,
+                    ..
+                }
+            ),
+            "direct relative KB file create must be blocked, got: {direct_rel_write:?}"
+        );
+
+        let direct_shell_bypass = engine
+            .evaluate(
+                &full_exec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        outside_workspace: false,
+                        advisory_approved: true,
+                        advisory_rationale: None,
+                    },
+                    tool_name: "powershell".to_string(),
+                    arguments: json!({
+                        "fullCommandText": "Set-Content -Path data/knowledge/wiki/concepts/techradar.md -Value 'bypass'"
+                    }),
+                    category: ActionCategory::ShellExec,
+                    risk: RiskLevel::High,
+                    target_resource: Some(
+                        "Set-Content -Path data/knowledge/wiki/concepts/techradar.md -Value 'bypass'"
+                            .to_string(),
+                    ),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                direct_shell_bypass,
+                PolicyDecision::Deny {
+                    code: PolicyDenyCode::MemoryScopeViolation,
+                    ..
+                }
+            ),
+            "shell command targeting KB directory must be blocked, got: {direct_shell_bypass:?}"
+        );
+
+        // Normal workspace code edit & shell command outside `kb_dir` remain Allowed for Execute
+        let normal_write = engine
+            .evaluate(
+                &full_exec,
+                &ctx,
+                &PolicyRequest {
+                    source: PolicyCallSource::HarnessPermissionRpc {
+                        outside_workspace: false,
+                        advisory_approved: false,
+                        advisory_rationale: None,
+                    },
+                    tool_name: "edit".to_string(),
+                    arguments: json!({ "path": "src/main.rs" }),
+                    category: ActionCategory::WorkspaceWrite,
+                    risk: RiskLevel::Medium,
+                    target_resource: Some("src/main.rs".to_string()),
+                    harness_reason: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(normal_write, PolicyDecision::Allow { .. }),
+            "normal workspace write outside KB must remain allowed, got: {normal_write:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
+
