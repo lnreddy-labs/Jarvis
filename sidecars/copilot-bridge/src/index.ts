@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import type { PermissionRequestResult } from "@github/copilot-sdk";
+import type { PermissionRequestResult } from "@microsoft/copilot-sdk";
 import {
   disconnectAllManagedSessions,
   handleCopilotAuthStatus,

@@ -337,7 +337,7 @@ impl ModelProvider for CopilotSidecarProvider {
     async fn fetch_models(&self) -> Result<Vec<String>> {
         let cfg = self.current_cfg();
         let Some(byok) = cfg.active_byok().cloned() else {
-            // Native GitHub Copilot subscription mode: discover models directly from @github/copilot-sdk
+            // Native GitHub Copilot subscription mode: discover models directly from @microsoft/copilot-sdk
             if let Ok(auth) = self.harness.copilot_auth_status().await {
                 if let Ok(mut guard) = self.cached_native_auth.write() {
                     *guard = Some(auth);

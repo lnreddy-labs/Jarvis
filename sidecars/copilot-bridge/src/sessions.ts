@@ -2,15 +2,15 @@ import crypto from "node:crypto";
 import type {
   CopilotClient,
   CopilotSession,
+  CreateSessionOptions,
   CustomAgentConfig,
   MCPServerConfig,
   MessageOptions,
+  NamedProviderConfig,
   PermissionHandler,
-  ProviderConfig,
-  ResumeSessionConfig,
-  SessionConfig,
-  SessionConfigBase,
-} from "@github/copilot-sdk";
+  ResumeSessionOptions,
+  SessionOptionsBase,
+} from "@microsoft/copilot-sdk";
 import { materializeAttachments } from "./attachments.js";
 import {
   getCurrentSharedClient,
@@ -285,7 +285,7 @@ export interface GetOrCreateManagedSessionOptions {
   systemInstruction: string | undefined;
   permissionMode: SessionPermissionMode;
   agentMode: SessionAgentMode;
-  byokProvider: ProviderConfig | undefined;
+  byokProvider: NamedProviderConfig | undefined;
 }
 
 export interface SessionSendDependencies {
@@ -407,29 +407,52 @@ async function getOrCreateManagedSessionUnlocked(
     ),
   };
 
-  // Leave `availableTools` and `includedBuiltinAgents` UNSET so all 15 built-in tools,
-  // subagents, skills, and configured MCP server tools remain natively enabled.
-  const baseConfig: SessionConfigBase = {
+  // Leave `tools.availableTools` and `agents.includedBuiltinAgents` UNSET so all
+  // built-in tools, subagents, skills, and configured MCP server tools remain natively enabled.
+  const baseConfig: SessionOptionsBase = {
     model,
-    streaming: true,
-    permissionMode,
-    autopilot: {
-      continuationEnabled: agentMode === "autopilot",
-      maxContinues: 5,
+    events: {
+      streaming: true,
     },
-    infiniteSessions: { enabled: true },
-    toolSearch: {
-      enabled: true,
-      deferThreshold: 8,
+    permissions: {
+      mode: permissionMode,
+      onRequest: createSessionPermissionHandler(state),
     },
-    enableFileChangeTracking: true,
-    interactiveUser: true,
-    onPermissionRequest: createSessionPermissionHandler(state),
-    onUserInputRequest: createSessionUserInputHandler(state),
+    execution: {
+      autopilot: {
+        continuationEnabled: agentMode === "autopilot",
+        maxContinues: 5,
+      },
+    },
+    state: {
+      infiniteSessions: { enabled: true },
+    },
+    tools: {
+      search: {
+        enabled: true,
+        deferThreshold: 8,
+      },
+    },
+    filesystem: {
+      trackFileChanges: true,
+    },
+    github: {
+      interactiveUser: true,
+    },
+    interaction: {
+      onUserInputRequest: createSessionUserInputHandler(state),
+    },
   };
 
   if (byokProvider) {
-    baseConfig.provider = byokProvider;
+    baseConfig.inference = {
+      providers: [byokProvider],
+      defaultProvider: byokProvider.name,
+    };
+    baseConfig.github = {
+      ...baseConfig.github,
+      capi: { enabled: false },
+    };
   }
   if (normalizedSystemInstruction) {
     baseConfig.systemMessage = {
@@ -441,33 +464,62 @@ async function getOrCreateManagedSessionUnlocked(
     baseConfig.workingDirectory = workingDirectory;
   }
   if (additionalDirectories && additionalDirectories.length > 0) {
-    baseConfig.additionalDirectories = additionalDirectories;
+    baseConfig.filesystem = {
+      ...baseConfig.filesystem,
+      additionalDirectories,
+    };
   }
   if (mcpServers) {
-    baseConfig.mcpServers = mcpServers;
+    baseConfig.mcp = {
+      servers: mcpServers,
+    };
   }
   const sdkCustomTools = buildSdkCustomTools(customTools, state);
   if (sdkCustomTools) {
-    baseConfig.tools = sdkCustomTools;
+    baseConfig.tools = {
+      ...baseConfig.tools,
+      definitions: sdkCustomTools,
+    };
   }
-  if (customAgents && customAgents.length > 0) {
-    baseConfig.customAgents = customAgents;
-  }
-  if (effectiveSelectedAgent) {
-    baseConfig.agent = effectiveSelectedAgent;
+  if ((customAgents && customAgents.length > 0) || effectiveSelectedAgent) {
+    baseConfig.agents = {
+      ...(customAgents && customAgents.length > 0
+        ? { definitions: customAgents }
+        : {}),
+      ...(effectiveSelectedAgent ? { selected: effectiveSelectedAgent } : {}),
+    };
   }
 
   let session: CopilotSession;
   let resumed = false;
   try {
-    const resumeConfig: ResumeSessionConfig = { ...baseConfig };
+    const resumeConfig: ResumeSessionOptions = byokProvider
+      ? { ...baseConfig }
+      : {
+          ...baseConfig,
+          github: {
+            ...baseConfig.github,
+            capi: { enabled: true },
+          },
+          inference: {
+            ...baseConfig.inference,
+            defaultProvider: null,
+          },
+        };
     session = await client.resumeSession(sessionId, resumeConfig);
     resumed = true;
   } catch {
-    const createConfig: SessionConfig = {
+    const createConfig: CreateSessionOptions = {
       ...baseConfig,
       sessionId,
-      ...(workingDirectory ? { trustWorkingDirectory: "session" } : {}),
+      ...(workingDirectory
+        ? {
+            filesystem: {
+              ...baseConfig.filesystem,
+              trustWorkingDirectory: "session",
+            },
+          }
+        : {}),
     };
     session = await client.createSession(createConfig);
   }

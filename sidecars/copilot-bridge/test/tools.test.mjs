@@ -128,6 +128,7 @@ describe("copilot-bridge tool, agent, and provider helpers", () => {
           wire_api: "responses",
         }),
         {
+          name: "jarvis-byok",
           type: "openai",
           baseUrl: "https://api.example.test/v1",
           wireApi: "responses",
@@ -143,6 +144,7 @@ describe("copilot-bridge tool, agent, and provider helpers", () => {
           apiKey: "ignored-when-bearer-present",
         }),
         {
+          name: "jarvis-byok",
           type: "anthropic",
           baseUrl: "https://anthropic.example.test",
           bearerToken: "tok-abc",
@@ -157,6 +159,7 @@ describe("copilot-bridge tool, agent, and provider helpers", () => {
           azure: { api_version: "2024-10-21" },
         }),
         {
+          name: "jarvis-byok",
           type: "azure",
           baseUrl: "https://my-azure.openai.azure.com",
           wireApi: "completions",

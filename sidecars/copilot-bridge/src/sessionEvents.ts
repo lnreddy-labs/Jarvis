@@ -14,7 +14,7 @@ import type {
   ToolExecutionCompleteEvent,
   ToolExecutionStartEvent,
   UsageInfoEvent,
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import {
   sendNotification,
   truncatePreview,
@@ -219,6 +219,12 @@ export function attachTurnEventListeners(
     });
   };
 
+  const extractLegacyParentToolCallId = (data: unknown): string | null => {
+    if (!data || typeof data !== "object") return null;
+    const raw = (data as { parentToolCallId?: unknown }).parentToolCallId;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  };
+
   const resolveSubagentId = (
     agentId?: string | null,
     parentToolCallId?: string | null
@@ -402,7 +408,8 @@ export function attachTurnEventListeners(
           ? `${evt.data.mcpServerName}/${evt.data.mcpToolName}`
           : evt.data.toolName;
       const args = evt.data.arguments ?? {};
-      const subagentId = resolveSubagentId(evt.agentId, evt.data.parentToolCallId);
+      const parentToolCallId = extractLegacyParentToolCallId(evt.data);
+      const subagentId = resolveSubagentId(evt.agentId, parentToolCallId);
       toolSubagentMap.set(toolCallId, subagentId);
 
       if (!subagentId && currentStreamedText.trim().length > 0) {
@@ -442,7 +449,7 @@ export function attachTurnEventListeners(
         tool_name: toolName,
         arguments: args,
         subagent_id: subagentId,
-        parent_tool_call_id: evt.data.parentToolCallId ?? null,
+        parent_tool_call_id: parentToolCallId,
       });
     })
   );
@@ -457,8 +464,9 @@ export function attachTurnEventListeners(
       const rawContent = evt.data.result?.content ?? evt.data.result?.detailedContent ?? "";
       const resultPreview = truncatePreview(rawContent, 1600);
       const errorMsg = evt.data.error?.message ?? null;
+      const parentToolCallId = extractLegacyParentToolCallId(evt.data);
       const subagentId =
-        resolveSubagentId(evt.agentId, evt.data.parentToolCallId) ??
+        resolveSubagentId(evt.agentId, parentToolCallId) ??
         toolSubagentMap.get(toolCallId) ??
         null;
       if (!subagentId) {
@@ -488,7 +496,7 @@ export function attachTurnEventListeners(
         result_preview: resultPreview,
         error: errorMsg,
         subagent_id: subagentId,
-        parent_tool_call_id: evt.data.parentToolCallId ?? null,
+        parent_tool_call_id: parentToolCallId,
         spawned_subagent_id: spawnedSubagentId,
       });
     })
@@ -642,7 +650,10 @@ export function attachTurnEventListeners(
       if (handle.aborted) return;
       const data = evt.data;
       if (!data) return;
-      const subagentId = resolveSubagentId(evt.agentId, data.parentToolCallId);
+      const subagentId = resolveSubagentId(
+        evt.agentId,
+        extractLegacyParentToolCallId(data)
+      );
       const cost =
         typeof data.cost === "number" && Number.isFinite(data.cost) && data.cost >= 0
           ? data.cost

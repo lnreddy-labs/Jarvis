@@ -1,9 +1,9 @@
 import crypto from "node:crypto";
 import type {
   CopilotSession,
-  SessionConfigBase,
+  SessionInteractionOptions,
   ToolResultObject,
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import type {
   ApprovalScope,
   PendingPermissionEntry,
@@ -14,7 +14,9 @@ import type {
 // SDK Helper Types
 // ---------------------------------------------------------------------------
 
-export type UserInputHandler = NonNullable<SessionConfigBase["onUserInputRequest"]>;
+export type UserInputHandler = NonNullable<
+  SessionInteractionOptions["onUserInputRequest"]
+>;
 export type UserInputRequest = Parameters<UserInputHandler>[0];
 export type UserInputResponse = Awaited<ReturnType<UserInputHandler>>;
 export type NativeAgentMode = "interactive" | "plan" | "autopilot";

@@ -555,7 +555,7 @@ pub struct CopilotSidecarConfig {
     pub available_models: Vec<String>,
     #[serde(default)]
     pub mock_mode: bool,
-    /// Optional BYOK provider passed through to `@github/copilot-sdk` `createSession({ provider })`.
+    /// Optional BYOK provider passed through to `@microsoft/copilot-sdk` `createSession({ inference: { providers, defaultProvider } })`.
     #[serde(default)]
     pub byok: Option<CopilotByokConfig>,
 }

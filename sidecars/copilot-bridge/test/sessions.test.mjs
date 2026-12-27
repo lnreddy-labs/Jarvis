@@ -683,4 +683,89 @@ describe("copilot-bridge sessions P0-6 / P0-8 / P0-9", () => {
       "approvedPathToolCalls must be cleared in finally at turn end"
     );
   });
+
+  it("v2 migration: sends restructured nested CreateSessionOptions and BYOK NamedProviderConfig routing", async () => {
+    const client = createFakeClient();
+    const deps = { getClient: async () => ({ client }) };
+
+    await handleSessionSend(
+      "req-v2-1",
+      {
+        session_id: "sess-v2-byok",
+        model: "gemini-4-hydrogen",
+        prompt: "Hello v2",
+        working_directory: "/tmp/workspace",
+        additional_directories: ["/tmp/kb"],
+        permission_mode: "assisted",
+        agent_mode: "autopilot",
+        mcp_servers: {
+          docs: { url: "https://mcp.example.test" },
+        },
+        custom_tools: [
+          {
+            name: "jarvis_ping",
+            description: "Ping",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        custom_agents: [
+          {
+            name: "reviewer",
+            prompt: "Review PRs",
+          },
+        ],
+        selected_agent: "reviewer",
+        provider: {
+          type: "openai",
+          base_url: "https://byok.example.test/v1",
+          api_key: "sk-v2",
+        },
+      },
+      deps
+    );
+
+    assert.equal(client.createConfigs.length, 1);
+    const cfg = client.createConfigs[0];
+    assert.equal(cfg.sessionId, "sess-v2-byok");
+    assert.equal(cfg.model, "gemini-4-hydrogen");
+    assert.equal(cfg.workingDirectory, "/tmp/workspace");
+    assert.deepEqual(cfg.events, { streaming: true });
+    assert.equal(cfg.permissions?.mode, "assisted");
+    assert.equal(typeof cfg.permissions?.onRequest, "function");
+    assert.equal(typeof cfg.interaction?.onUserInputRequest, "function");
+    assert.deepEqual(cfg.execution, {
+      autopilot: { continuationEnabled: true, maxContinues: 5 },
+    });
+    assert.deepEqual(cfg.state, { infiniteSessions: { enabled: true } });
+    assert.deepEqual(cfg.tools?.search, { enabled: true, deferThreshold: 8 });
+    assert.equal(cfg.tools?.definitions?.length, 1);
+    assert.deepEqual(cfg.filesystem, {
+      trackFileChanges: true,
+      additionalDirectories: ["/tmp/kb"],
+      trustWorkingDirectory: "session",
+    });
+    assert.deepEqual(cfg.mcp?.servers?.docs, {
+      type: "http",
+      url: "https://mcp.example.test",
+      tools: ["*"],
+    });
+    assert.equal(cfg.agents?.definitions?.length, 1);
+    assert.equal(cfg.agents?.selected, "reviewer");
+    assert.deepEqual(cfg.github, {
+      interactiveUser: true,
+      capi: { enabled: false },
+    });
+    assert.deepEqual(cfg.inference, {
+      providers: [
+        {
+          name: "jarvis-byok",
+          type: "openai",
+          baseUrl: "https://byok.example.test/v1",
+          wireApi: "completions",
+          apiKey: "sk-v2",
+        },
+      ],
+      defaultProvider: "jarvis-byok",
+    });
+  });
 });

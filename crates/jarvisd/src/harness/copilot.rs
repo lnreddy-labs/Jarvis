@@ -250,7 +250,7 @@ impl Drop for CancelSessionTurnGuard {
     }
 }
 
-/// Session-native `@github/copilot-sdk` harness communicating with `sidecars/copilot-bridge`
+/// Session-native `@microsoft/copilot-sdk` harness communicating with `sidecars/copilot-bridge`
 /// over persistent newline-delimited JSON-RPC 2.0 on stdio.
 pub struct CopilotSdkHarness {
     cfg: Arc<StdRwLock<CopilotSidecarConfig>>,

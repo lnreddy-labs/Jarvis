@@ -1,6 +1,6 @@
 # Jarvis
 
-Jarvis is a local-first personal AI Chief of Staff & multi-session control plane built on a **6-layer Rust daemon (`jarvisd`)**, a **pluggable `AgentHarness` layer** (`@github/copilot-sdk` with Native GitHub Copilot and BYOK support), and a **Tauri v2 + React desktop/web app (`apps/jarvis-ui`)**.
+Jarvis is a local-first personal AI Chief of Staff & multi-session control plane built on a **6-layer Rust daemon (`jarvisd`)**, a **pluggable `AgentHarness` layer** (`@microsoft/copilot-sdk` with Native GitHub Copilot and BYOK support), and a **Tauri v2 + React desktop/web app (`apps/jarvis-ui`)**.
 
 Jarvis pairs interactive multi-session Chat with durable **Missions** (`single` and `swarm`), a **Hard Safety Envelope** (idempotency keys, concurrency caps with permit parking, two-stage hard budget watchdogs, and boot restart recovery), a unified **Autonomy Engine** (`Observe` / `Recommend` / `Execute`) with **Standing Rules**, **Interactive Remote Approval Relays** (including zero-tunnel **Two-Way Telegram Bot Control**), a guided **Workforce** builder with Layer 3 playbooks, and full **Voice** (STT, Neural/Browser TTS, spoken Mission briefings, and **Live Realtime Voice Mission-Bridge**).
 
@@ -46,7 +46,7 @@ Jarvis pairs interactive multi-session Chat with durable **Missions** (`single` 
 
 - **`crates/jarvisd`** — 6-layer strictly acyclic Rust Axum HTTP + WebSocket daemon (`127.0.0.1:4789`), SQLite WAL persistence, `workforce/`, `policy/`, `state.rs`, `execution/`, `missions/`, `app_tools/`, `scheduler/`, `api/`, `voice.rs`, `attachments.rs`, `notifications.rs`, and Windows Service SCM integration.
 - **`crates/jarvis-core`** — Shared Rust domain models, `AGENT.md` frontmatter parser, `jarvis.toml` config loader, Mission/Workforce/Policy/Event DTOs.
-- **`sidecars/copilot-bridge`** — Persistent Node.js/TypeScript JSON-RPC 2.0 stdio harness worker wrapping `@github/copilot-sdk`.
+- **`sidecars/copilot-bridge`** — Persistent Node.js/TypeScript JSON-RPC 2.0 stdio harness worker wrapping `@microsoft/copilot-sdk`.
 - **`apps/jarvis-ui`** — Tauri v2 + React + TypeScript 6-surface desktop/web control plane.
 - **`agents/`** — Built-in declarative `AGENT.md` runbooks (`jarvis`, `daily-briefing`, `friday-timesheet`, `github-reviewer`, `jira-autoprep`, `prod-file-monitor`, `security-triage`, `vuln-triage`).
 - **`scripts/`** — Windows PowerShell workflows (`dev.ps1`, `build-installer.ps1`, `install-windows-service.ps1`, `uninstall-windows-service.ps1`).

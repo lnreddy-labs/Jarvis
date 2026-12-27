@@ -39,7 +39,9 @@ function createFakeSdk(options = {}) {
     constructor(opts = {}) {
       this.id = createdClients.length + 1;
       this.opts = opts;
-      this.mode = opts.useLoggedInUser === false ? "byok" : "github";
+      assert.equal(opts.mode, "coding-agent", "v2 CopilotClient must set explicit mode");
+      assert.ok(opts.observability?.logLevel, "v2 CopilotClient must set observability.logLevel");
+      this.mode = opts.github?.useLoggedInUser === false ? "byok" : "github";
       this.startCalls = 0;
       this.stopCalls = 0;
       this.authStatusCalls = 0;

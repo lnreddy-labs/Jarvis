@@ -7,7 +7,7 @@ import type {
   Tool,
   ToolInvocation,
   ToolResultObject,
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import {
   pendingToolInvocations,
   sendNotification,

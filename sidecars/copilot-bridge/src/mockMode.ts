@@ -3,7 +3,7 @@ import type {
   PermissionRequest,
   PermissionRequestResult,
   ToolResultObject,
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import { normalizePermissionMode } from "./permissions.js";
 import {
   pendingPermissions,

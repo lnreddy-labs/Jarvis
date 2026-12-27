@@ -3,11 +3,11 @@ import type {
   PermissionHandler,
   PermissionRequest,
   PermissionRequestResult,
-  SessionConfigBase,
-} from "@github/copilot-sdk";
+  SessionPermissionOptions,
+} from "@microsoft/copilot-sdk";
 
 export type PermissionHandlerInvocation = Parameters<PermissionHandler>[1];
-export type NativePermissionMode = NonNullable<SessionConfigBase["permissionMode"]>;
+export type NativePermissionMode = NonNullable<SessionPermissionOptions["mode"]>;
 export type SessionPermissionMode = NativePermissionMode;
 export type ApprovalScope = "once" | "session";
 

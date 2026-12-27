@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import type {
+  ClientObservabilityOptions,
   CopilotClient,
   CopilotClientOptions,
-  ProviderConfig,
-} from "@github/copilot-sdk";
+  NamedProviderConfig,
+} from "@microsoft/copilot-sdk";
 import {
   getMockAuthStatus,
   getMockModels,
@@ -22,9 +23,11 @@ import {
 // BYOK Provider Resolution (e.g., Gemini OpenAI-Compatible Endpoint)
 // ---------------------------------------------------------------------------
 
+export const DEFAULT_BYOK_PROVIDER_NAME = "jarvis-byok";
+
 export function resolveByokProvider(
   param?: IncomingByokProvider | null
-): ProviderConfig | undefined {
+): NamedProviderConfig | undefined {
   // Explicit `null` means the caller selected native GitHub Copilot mode — do not fall back to env vars.
   if (param === null) {
     return undefined;
@@ -78,7 +81,8 @@ export function resolveByokProvider(
     ""
   ).trim();
 
-  const config: ProviderConfig = {
+  const config: NamedProviderConfig = {
+    name: DEFAULT_BYOK_PROVIDER_NAME,
     type,
     baseUrl,
   };
@@ -113,7 +117,7 @@ export function resolveByokProvider(
 // ---------------------------------------------------------------------------
 
 export type ClientAuthMode = "byok" | "github";
-type CopilotClientConstructor = new (options?: CopilotClientOptions) => CopilotClient;
+type CopilotClientConstructor = new (options: CopilotClientOptions) => CopilotClient;
 
 export interface CopilotSdkModule {
   CopilotClient?: CopilotClientConstructor;
@@ -143,12 +147,14 @@ export function setCopilotSdkForTests(sdk: CopilotSdkModule | null): void {
 
 export async function getCopilotSdk(): Promise<CopilotSdkModule> {
   if (sharedSdkModule) return sharedSdkModule;
-  const sdk: CopilotSdkModule = await import("@github/copilot-sdk");
+  const sdk: CopilotSdkModule = await import("@microsoft/copilot-sdk");
   sharedSdkModule = sdk;
   return sdk;
 }
 
-export function buildClientLogLevel(): NonNullable<CopilotClientOptions["logLevel"]> {
+export function buildClientLogLevel(): NonNullable<
+  ClientObservabilityOptions["logLevel"]
+> {
   const raw = (process.env.JARVIS_COPILOT_LOG_LEVEL ?? "error").trim().toLowerCase();
   if (
     raw === "none" ||
@@ -205,24 +211,31 @@ async function createAndStartCopilotClient(
   const CopilotClientCtor = sdk.CopilotClient ?? sdk.default?.CopilotClient;
   if (!CopilotClientCtor) {
     throw new Error(
-      "Could not find CopilotClient export in @github/copilot-sdk. Verify package version or set JARVIS_COPILOT_MOCK=1."
+      "Could not find CopilotClient export in @microsoft/copilot-sdk. Verify package version or set JARVIS_COPILOT_MOCK=1."
     );
   }
   const clientOpts: CopilotClientOptions = {
-    logLevel: buildClientLogLevel(),
+    mode: "coding-agent",
+    observability: {
+      logLevel: buildClientLogLevel(),
+    },
   };
   const cliOverride = process.env.JARVIS_COPILOT_CLI_PATH?.trim();
   if (cliOverride && fs.existsSync(cliOverride)) {
-    clientOpts.connection = { kind: "stdio", path: cliOverride };
+    clientOpts.runtime = { kind: "spawned-stdio", path: cliOverride };
+  } else if (!process.env.COPILOT_SDK_DEFAULT_CONNECTION?.trim()) {
+    // Keep child-process isolation by default (matching v1 behavior and preserving
+    // independent BYOK/GitHub client lifetimes) unless explicitly opted in via env.
+    clientOpts.runtime = { kind: "spawned-stdio" };
   }
   if (isByok) {
     // In BYOK mode, Copilot runtime does not need GitHub authentication;
     // disabling logged-in user auth ignores ambient GITHUB_TOKEN/GH_TOKEN env vars.
-    clientOpts.useLoggedInUser = false;
+    clientOpts.github = { useLoggedInUser: false };
   } else {
     const ghToken = resolveGithubToken();
     if (ghToken) {
-      clientOpts.gitHubToken = ghToken;
+      clientOpts.github = { token: ghToken };
     }
   }
   const client: CopilotClient = new CopilotClientCtor(clientOpts);
