@@ -44,6 +44,7 @@ fn swarm_digest_markdown_prefers_done_posts_and_falls_back_to_recent() {
             model: Some("gpt-5".into()),
             workspace_mode: "inherit".into(),
             worktree_path: None,
+            base_commit_sha: None,
             status: "done".into(),
             thread_id: "t1".into(),
             active_run_id: None,
@@ -667,20 +668,21 @@ async fn worktree_diff_merge_and_live_model_switch_end_to_end() {
         .contains("from worktree"));
     assert!(!wt_path.exists(), "worktree should be cleaned up");
 
-    // 3. Live mid-swarm worker model switch
+    // 3. Live mid-swarm worker model switch (resume = false)
     let switched = set_worker_model(
         &rt,
         &detail.swarm.id,
         "coder",
         "claude-sonnet-4.5",
         Some("quota fallback"),
+        false,
     )
     .await
     .unwrap();
     assert_eq!(switched.model.as_deref(), Some("claude-sonnet-4.5"));
     let worker_thread = db.get_thread(&worker.thread_id).unwrap().unwrap();
     assert_eq!(worker_thread.model.as_deref(), Some("claude-sonnet-4.5"));
-    // Switching model must NOT wake the worker
+    // Switching model with resume=false must NOT wake the worker
     assert_eq!(switched.status, "waiting");
 
     let board = db.list_swarm_messages(&detail.swarm.id, None, 50).unwrap();
@@ -695,8 +697,6 @@ async fn worktree_diff_merge_and_live_model_switch_end_to_end() {
 #[test]
 fn recoverable_worker_error_classifier_matches_transient_and_rejects_permanent() {
     // Recoverable / transient errors
-    assert!(is_recoverable_worker_error("Approval request timed out after 300s"));
-    assert!(is_recoverable_worker_error("Approval timed out waiting for operator"));
     assert!(is_recoverable_worker_error(
         "HTTP 429 Too Many Requests: rate limit exceeded"
     ));
@@ -708,7 +708,13 @@ fn recoverable_worker_error_classifier_matches_transient_and_rejects_permanent()
     assert!(is_recoverable_worker_error("Model is currently overloaded"));
     assert!(is_recoverable_worker_error("Gateway timeout (504)"));
 
-    // Non-recoverable errors (including permanent approval rejections)
+    // Non-recoverable errors (including approval timeouts and permanent approval rejections)
+    assert!(!is_recoverable_worker_error(
+        "Approval request timed out after 300s"
+    ));
+    assert!(!is_recoverable_worker_error(
+        "Approval timed out waiting for operator"
+    ));
     assert!(!is_recoverable_worker_error("Approval rejected by policy"));
     assert!(!is_recoverable_worker_error("Approval denied by user"));
     assert!(!is_recoverable_worker_error("Invalid JSON schema in tool call"));
@@ -3360,5 +3366,477 @@ async fn concurrent_merge_worker_worktree_serializes_without_git_index_lock_race
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn board_pagination_returns_latest_messages_and_pages_backwards() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+    use tokio::sync::mpsc;
+
+    struct NoopHarness;
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str { "copilot" }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> { Ok(Vec::new()) }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> { Ok(()) }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> { Ok(()) }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> { Ok(()) }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> { Ok(()) }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> { Ok(()) }
+        async fn delete_session(&self, _: &str) -> Result<()> { Ok(()) }
+    }
+
+    let (dir, db, rt) = make_swarm_test_runtime("board-pagination", Arc::new(NoopHarness));
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Pagination Test".to_string()),
+            goal: "Verify >200 board messages are never truncated".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let initial_seq = detail.messages.last().map(|m| m.seq).unwrap_or(0);
+    for i in 1..=205 {
+        db.post_swarm_message(
+            &detail.swarm.id,
+            "coordinator",
+            &[],
+            &format!("msg #{i}"),
+            "update",
+        )
+        .unwrap();
+    }
+    let total_seq = initial_seq + 205;
+    let first_latest_seq = total_seq - 199;
+
+    // Default detail returns latest 200 messages in ascending order (never dropping #201+)
+    let latest = get_swarm_detail(&rt, &detail.swarm.id).unwrap().unwrap();
+    assert_eq!(latest.messages.len(), 200);
+    assert_eq!(latest.messages.first().unwrap().seq, first_latest_seq);
+    assert_eq!(latest.messages.last().unwrap().seq, total_seq);
+
+    // Paginating backwards before first_latest_seq returns seq 1..first_latest_seq in ascending order
+    let older = get_swarm_detail_paginated(&rt, &detail.swarm.id, Some(first_latest_seq), 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(older.messages.len(), (first_latest_seq - 1) as usize);
+    assert_eq!(older.messages.first().unwrap().seq, 1);
+    assert_eq!(older.messages.last().unwrap().seq, first_latest_seq - 1);
+
+    // Coordinator prompt includes @verifier & disjoint ownership guidance
+    let prompt = build_coordinator_prompt(&rt, &latest.swarm);
+    assert!(prompt.contains("@verifier"));
+    assert!(prompt.contains("disjoint file ownership"));
+    assert!(prompt.contains("Stay out of direct code edits"));
+    assert!(prompt.contains("@all"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worktree_refuses_downgrade_tracks_base_commit_and_guards_dirty_main() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+    use tokio::sync::mpsc;
+
+    struct NoopHarness;
+    #[async_trait]
+    impl AgentHarness for NoopHarness {
+        fn name(&self) -> &str { "copilot" }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> { Ok(Vec::new()) }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "ok".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> { Ok(()) }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> { Ok(()) }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> { Ok(()) }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> { Ok(()) }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> { Ok(()) }
+        async fn delete_session(&self, _: &str) -> Result<()> { Ok(()) }
+    }
+
+    let (dir, db, rt) = make_swarm_test_runtime("worktree-reliability", Arc::new(NoopHarness));
+
+    // 1. Non-git directory MUST fail rather than silently downgrading to inherit
+    let non_git_dir = dir.join("not-a-repo");
+    std::fs::create_dir_all(&non_git_dir).unwrap();
+    let non_git_swarm = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Non-Git".to_string()),
+            goal: "Test worktree error".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(non_git_dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+    let err = add_worker(
+        &rt,
+        &non_git_swarm.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "editor".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Editor".to_string()),
+            model: None,
+            workspace_mode: Some("worktree".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("not a git repository"),
+        "expected clear non-git error, got: {err}"
+    );
+
+    // 2. Real git repo: base_commit_sha recorded, .jarvis-worktrees/ excluded, Worker B diff accurate after Worker A merges
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |cwd: &PathBuf, args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(cwd).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&repo_dir, &["init"]);
+    run_git(&repo_dir, &["config", "user.name", "Test"]);
+    run_git(&repo_dir, &["config", "user.email", "test@local"]);
+    std::fs::write(repo_dir.join("base.txt"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+    let initial_sha = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let swarm = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Parallel Worktrees".to_string()),
+            goal: "Two workers edit disjoint files".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(repo_dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker_a = add_worker(
+        &rt,
+        &swarm.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "worker-a".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("A".to_string()),
+            model: None,
+            workspace_mode: Some("worktree".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+    let worker_b = add_worker(
+        &rt,
+        &swarm.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "worker-b".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("B".to_string()),
+            model: None,
+            workspace_mode: Some("worktree".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(worker_a.base_commit_sha.as_deref(), Some(initial_sha.as_str()));
+    assert_eq!(worker_b.base_commit_sha.as_deref(), Some(initial_sha.as_str()));
+
+    // Main repo status must remain clean (.jarvis-worktrees/ excluded via .git/info/exclude)
+    assert!(
+        run_git(&repo_dir, &["status", "--porcelain"]).is_empty(),
+        ".jarvis-worktrees/ must not pollute git status"
+    );
+
+    let wt_a = PathBuf::from(worker_a.worktree_path.as_ref().unwrap());
+    let wt_b = PathBuf::from(worker_b.worktree_path.as_ref().unwrap());
+    std::fs::write(wt_a.join("a.txt"), "from A\n").unwrap();
+    std::fs::write(wt_b.join("b.txt"), "from B\n").unwrap();
+    run_git(&wt_b, &["add", "."]);
+    run_git(&wt_b, &["commit", "-m", "worker B commit"]);
+
+    // Merge Worker A first (moves main HEAD forward)
+    let res_a = merge_worker_worktree(
+        &rt,
+        &swarm.swarm.id,
+        "worker-a",
+        MergeSwarmWorktreeRequest {
+            commit_message: Some("Merge A".to_string()),
+            cleanup_worktree: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(res_a.merged);
+
+    // Worker B's diff must still show ONLY b.txt (not an inverse diff of a.txt)
+    let diff_b = get_worker_worktree_diff(&rt, &swarm.swarm.id, "worker-b").unwrap();
+    assert!(diff_b.has_changes);
+    assert!(diff_b.diff.contains("b.txt"));
+    assert!(!diff_b.diff.contains("a.txt"));
+
+    // Dirty main workspace guard: uncommitted edit in main blocks merge cleanly
+    std::fs::write(repo_dir.join("dirty.txt"), "uncommitted\n").unwrap();
+    let blocked = merge_worker_worktree(
+        &rt,
+        &swarm.swarm.id,
+        "worker-b",
+        MergeSwarmWorktreeRequest {
+            commit_message: None,
+            cleanup_worktree: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!blocked.merged);
+    assert!(blocked.summary.to_ascii_lowercase().contains("commit or stash"));
+    std::fs::remove_file(repo_dir.join("dirty.txt")).unwrap();
+
+    // Now Worker B merges cleanly onto main
+    let res_b = merge_worker_worktree(
+        &rt,
+        &swarm.swarm.id,
+        "worker-b",
+        MergeSwarmWorktreeRequest {
+            commit_message: None,
+            cleanup_worktree: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(res_b.merged);
+    assert!(repo_dir.join("b.txt").is_file());
+
+    // Mark worker-b done and complete swarm -> clean worktree is auto-removed
+    db.update_swarm_worker_state(&worker_b.id, Some("done"), Some(None), None, None)
+        .unwrap();
+    let _ = update_swarm_status(&rt, &swarm.swarm.id, "completed")
+        .await
+        .unwrap();
+    assert!(
+        !wt_b.exists(),
+        "clean finished worktree should be cleaned up when swarm completes"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn set_worker_model_resume_and_remove_worker_cleanup() {
+    use crate::harness::{AgentHarness, HarnessEvent, HarnessTurnRequest, HarnessTurnResult};
+    use async_trait::async_trait;
+    use jarvis_core::{HarnessCapabilities, HarnessToolSummary};
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    struct TrackingHarness {
+        deleted_sessions: Arc<Mutex<Vec<String>>>,
+        turns_started: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentHarness for TrackingHarness {
+        fn name(&self) -> &str { "copilot" }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                filesystem: false,
+                shell: false,
+                mcp: false,
+                subagents: false,
+                streaming: false,
+                approvals: false,
+                clarifications: false,
+                infinite_sessions: false,
+            }
+        }
+        async fn list_builtin_tools(&self) -> Result<Vec<HarnessToolSummary>> { Ok(Vec::new()) }
+        async fn send_turn(
+            &self,
+            req: HarnessTurnRequest,
+            _tx: mpsc::UnboundedSender<HarnessEvent>,
+        ) -> Result<HarnessTurnResult> {
+            self.turns_started.lock().unwrap().push(req.prompt.clone());
+            Ok(HarnessTurnResult {
+                session_id: req.session_id,
+                content: "@coordinator [done] resumed on new model".to_string(),
+                reasoning_text: None,
+                already_committed: false,
+                tool_executions: Vec::new(),
+            })
+        }
+        async fn respond_permission(&self, _: &str, _: bool, _: &str, _: Option<String>) -> Result<()> { Ok(()) }
+        async fn configure_session(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Result<()> { Ok(()) }
+        async fn respond_user_input(&self, _: &str, _: String, _: bool, _: bool) -> Result<()> { Ok(()) }
+        async fn respond_tool_invocation(&self, _: &str, _: bool, _: String, _: Option<String>) -> Result<()> { Ok(()) }
+        async fn cancel_session(&self, _: &str, _: Option<&str>) -> Result<()> { Ok(()) }
+        async fn delete_session(&self, sid: &str) -> Result<()> {
+            self.deleted_sessions.lock().unwrap().push(sid.to_string());
+            Ok(())
+        }
+    }
+
+    let deleted_sessions = Arc::new(Mutex::new(Vec::new()));
+    let turns_started = Arc::new(Mutex::new(Vec::new()));
+    let harness = Arc::new(TrackingHarness {
+        deleted_sessions: deleted_sessions.clone(),
+        turns_started: turns_started.clone(),
+    });
+
+    let (dir, db, rt) = make_swarm_test_runtime("model-resume-remove", harness);
+    let detail = create_swarm(
+        &rt,
+        CreateSwarmRequest {
+            title: Some("Resume & Remove".to_string()),
+            goal: "Test model resume and worker removal".to_string(),
+            coordinator_thread_id: None,
+            working_directory: Some(dir.to_string_lossy().to_string()),
+            workers: Vec::new(),
+            auto_start_coordinator: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let worker = add_worker(
+        &rt,
+        &detail.swarm.id,
+        AddSwarmWorkerRequest {
+            roster_name: "coder".to_string(),
+            agent_id: Some("jarvis".to_string()),
+            archetype: None,
+            role: Some("Coder".to_string()),
+            model: Some("gpt-4.1".to_string()),
+            workspace_mode: Some("inherit".to_string()),
+            brief: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Put worker into error state and attach a harness session ID
+    db.update_swarm_worker_state(&worker.id, Some("error"), Some(None), None, Some(Some("quota")))
+        .unwrap();
+    db.set_thread_harness_session_id(&worker.thread_id, Some("sess-worker-1"))
+        .unwrap();
+
+    // Hot-swap model with resume=true -> switches model and triggers a turn
+    let resumed = set_worker_model(
+        &rt,
+        &detail.swarm.id,
+        "coder",
+        "claude-sonnet-4.5",
+        Some("quota fallback"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.model.as_deref(), Some("claude-sonnet-4.5"));
+
+    // Wait briefly for the resumed turn to execute
+    for _ in 0..40 {
+        if !turns_started.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !turns_started.lock().unwrap().is_empty(),
+        "set_worker_model(resume=true) must wake and run the worker"
+    );
+
+    // Remove worker -> deletes DB row, thread, and harness session
+    let removed = remove_worker(&rt, &detail.swarm.id, "coder", true)
+        .await
+        .unwrap();
+    assert_eq!(removed.id, worker.id);
+    assert!(db.get_swarm_worker(&worker.id).unwrap().is_none());
+    assert!(db.get_thread(&worker.thread_id).unwrap().is_none());
+    assert!(
+        deleted_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "sess-worker-1"),
+        "remove_worker must delete harness session"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 

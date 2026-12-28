@@ -17,8 +17,8 @@ mod worktrees;
 mod tests;
 
 pub use board::{
-    board_post_coordinator_wake_mode, has_queued_worker_mentions, normalize_message_kind,
-    parse_swarm_mentions, post_board_message,
+    board_post_coordinator_wake_mode, has_queued_worker_mentions, parse_swarm_mentions,
+    post_board_message,
 };
 pub(crate) use dispatch::dispatch_next_waiting_worker;
 pub use dispatch::{
@@ -27,7 +27,7 @@ pub use dispatch::{
 pub(crate) use watchdog::run_swarm_watchdog_tick;
 pub use watchdog::{recover_orphaned_swarms_on_startup, spawn_swarm_watchdog};
 pub use workers::{
-    add_worker, resolve_worker_capability_spec, retry_worker, sanitize_roster_name,
+    add_worker, remove_worker, resolve_worker_capability_spec, retry_worker, sanitize_roster_name,
     set_worker_model, stop_worker,
 };
 pub use worktrees::{get_worker_worktree_diff, merge_worker_worktree};
@@ -105,11 +105,13 @@ pub fn build_coordinator_prompt(rt: &AgentRuntime, swarm: &SwarmRecord) -> Strin
          ## Available Specialist Agents\n\
          {}\n\n\
          ## Orchestration Instructions\n\
-         1. Decompose the goal into clear, non-overlapping slices for parallel workers.\n\
-         2. Spawn workers with `jarvis_swarm_add_worker` (passing `swarm_id: \"{}\"`), choosing descriptive `roster_name`s (e.g. `backend`, `frontend`, `verifier`), matching `agent_id` (or `jarvis`), `workspace_mode` (`\"inherit\"` for readers/verifiers or `\"worktree\"` for parallel editors), and a self-contained `brief`.\n\
-         3. After spawning workers via `jarvis_swarm_add_worker`, briefly tell the user what workers were launched and end your turn — Jarvis will automatically wake you in this main thread once workers finish or need your input (do NOT poll or sleep in a loop!).\n\
-         4. Use `jarvis_swarm_read_board`, `jarvis_swarm_read_worker` (to inspect any worker's full transcript, reasoning, and tool calls), and `jarvis_swarm_post` (with `sender: \"coordinator\"` and `@<roster_name>` mentions) to steer workers, review outputs, and coordinate handoffs.\n\
-         5. Once all work is verified and complete, call `jarvis_swarm_update_status` (with `status: \"completed\"`) and deliver a clear synthesized answer directly to the user.",
+         1. **Stay out of direct code edits**: Your job is planning, delegation, review coordination, and final synthesis — delegate implementation work to workers rather than editing source files yourself.\n\
+         2. **Split by disjoint file ownership**: Decompose the goal into clear, non-overlapping slices and state explicitly in each worker's `brief` which files/modules it owns and must not touch. Spawn workers with `jarvis_swarm_add_worker` (passing `swarm_id: \"{}\"`), descriptive `roster_name`s (e.g. `backend`, `frontend`, `verifier`), matching `agent_id` (or `jarvis`), and `workspace_mode`: use `\"worktree\"` for parallel editors and `\"inherit\"` for read-only reviewers/verifiers.\n\
+         3. **Spawn a dedicated read-only `@verifier`**: For code or multi-worker tasks, spawn 1 dedicated read-only `@verifier` per 2–4 editing workers (`workspace_mode: \"inherit\"`, optionally on a different model for independent review). Instruct `@verifier` to review diffs, run build/test checks without editing files, and bounce concrete file/line fixes directly back to `@<worker>` by name.\n\
+         4. **Treat `@mentions` as wakeup doorbells**: Every `@mention` wakes that agent and consumes a turn. Mention only the peer(s) who need to act next (e.g. `@backend`, `@verifier`) and avoid unnecessary `@all` broadcasts.\n\
+         5. **End your turn after spawning**: After launching workers via `jarvis_swarm_add_worker`, briefly tell the user what workers were launched and end your turn — Jarvis will automatically wake you in this main thread once workers finish or need your input (do NOT poll or sleep in a loop!).\n\
+         6. **Monitor & steer**: Use `jarvis_swarm_read_board`, `jarvis_swarm_read_worker` (to inspect any worker's full transcript, reasoning, and tool calls), and `jarvis_swarm_post` (with `sender: \"coordinator\"` and targeted `@<roster_name>` mentions) to steer workers, review outputs, and coordinate handoffs.\n\
+         7. **Finish cleanly**: Once `@verifier` confirms all checks are green and work is complete, call `jarvis_swarm_update_status` (with `status: \"completed\"`) and deliver a clear synthesized answer directly to the user.",
         swarm.title,
         swarm.id,
         workdir,
@@ -120,10 +122,22 @@ pub fn build_coordinator_prompt(rt: &AgentRuntime, swarm: &SwarmRecord) -> Strin
 }
 
 pub fn get_swarm_detail(rt: &AgentRuntime, swarm_id: &str) -> Result<Option<SwarmDetailResponse>> {
+    get_swarm_detail_paginated(rt, swarm_id, None, 200)
+}
+
+pub fn get_swarm_detail_paginated(
+    rt: &AgentRuntime,
+    swarm_id: &str,
+    before_seq: Option<i64>,
+    limit: usize,
+) -> Result<Option<SwarmDetailResponse>> {
     let Some(swarm) = rt.db.get_swarm(swarm_id)? else {
         return Ok(None);
     };
-    let messages = rt.db.list_swarm_messages(swarm_id, None, 200)?;
+    let effective_limit = limit.clamp(1, 500);
+    let messages = rt
+        .db
+        .list_latest_swarm_messages(swarm_id, before_seq, effective_limit)?;
     Ok(Some(SwarmDetailResponse { swarm, messages }))
 }
 
@@ -296,6 +310,10 @@ pub async fn stop_swarm(
         }
     }
 
+    if target_status == "completed" {
+        cleanup_completed_swarm_worktrees(rt, &swarm).await;
+    }
+
     let _ = rt.db.update_swarm_status(swarm_id, target_status)?;
 
     let board_note = format!("[stopped] Swarm set to `{target_status}`: {stop_reason}");
@@ -348,6 +366,38 @@ pub async fn stop_swarm(
     Ok(refreshed)
 }
 
+async fn cleanup_completed_swarm_worktrees(rt: &Arc<AgentRuntime>, swarm: &SwarmRecord) {
+    let base_workdir = swarm
+        .working_directory
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| rt.current_default_working_directory());
+
+    let workers = rt
+        .db
+        .list_swarm_workers(&swarm.id)
+        .unwrap_or_else(|_| swarm.workers.clone());
+
+    for worker in &workers {
+        if worker.workspace_mode != "worktree" {
+            continue;
+        }
+        if !matches!(worker.status.as_str(), "done" | "stopped") {
+            continue;
+        }
+        if let Some(ref wt) = worker.worktree_path {
+            // Non-forced removal preserves any worktree with uncommitted local changes.
+            if worktrees::remove_git_worktree(Some(&base_workdir), wt, false).await {
+                let _ = rt.db.update_swarm_worker_worktree(
+                    &worker.id,
+                    None,
+                    Some(&base_workdir),
+                );
+            }
+        }
+    }
+}
+
 async fn propagate_swarm_terminal_to_mission(
     rt: &Arc<AgentRuntime>,
     swarm: &SwarmRecord,
@@ -383,7 +433,7 @@ async fn propagate_swarm_terminal_to_mission(
                 .map(str::to_string)
                 .or_else(|| {
                     rt.db
-                        .list_swarm_messages(&swarm.id, None, 50)
+                        .list_latest_swarm_messages(&swarm.id, None, 50)
                         .ok()
                         .and_then(|msgs| {
                             msgs.into_iter()
@@ -505,6 +555,9 @@ pub async fn update_swarm_status(
                 }
             }
         }
+        if normalized == "completed" {
+            cleanup_completed_swarm_worktrees(rt, current_swarm).await;
+        }
     }
 
     let _ = rt.db.update_swarm_status(swarm_id, normalized)?;
@@ -621,7 +674,7 @@ pub fn build_swarm_digest_markdown(swarm: &SwarmRecord, messages: &[SwarmMessage
 fn archive_completed_swarm(rt: &Arc<AgentRuntime>, swarm: &SwarmRecord) -> Result<String> {
     let messages = rt
         .db
-        .list_swarm_messages(&swarm.id, None, 500)
+        .list_latest_swarm_messages(&swarm.id, None, 500)
         .unwrap_or_default();
     let digest = build_swarm_digest_markdown(swarm, &messages);
     let short_id: String = swarm.id.chars().take(8).collect();

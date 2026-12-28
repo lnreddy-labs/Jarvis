@@ -688,11 +688,27 @@ pub(super) async fn create_swarm(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct GetSwarmQuery {
+    #[serde(default)]
+    before_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RemoveSwarmWorkerQuery {
+    #[serde(default)]
+    force: bool,
+}
+
 pub(super) async fn get_swarm(
     State(rt): State<Arc<AgentRuntime>>,
     Path(swarm_id): Path<String>,
+    Query(q): Query<GetSwarmQuery>,
 ) -> impl IntoResponse {
-    match crate::missions::swarm::get_swarm_detail(&rt, &swarm_id) {
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    match crate::missions::swarm::get_swarm_detail_paginated(&rt, &swarm_id, q.before_seq, limit) {
         Ok(Some(detail)) => (StatusCode::OK, Json(json!(detail))).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -895,6 +911,7 @@ pub(super) async fn update_swarm_worker_model(
         &worker_id,
         &req.model,
         req.reason.as_deref(),
+        req.resume.unwrap_or(false),
     )
     .await
     {
@@ -903,6 +920,36 @@ pub(super) async fn update_swarm_worker_model(
             let msg = err.to_string();
             let status = if msg.contains("not found") {
                 StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+pub(super) async fn remove_swarm_worker(
+    State(rt): State<Arc<AgentRuntime>>,
+    Path((swarm_id, worker_id)): Path<(String, String)>,
+    Query(q): Query<RemoveSwarmWorkerQuery>,
+) -> impl IntoResponse {
+    match crate::missions::swarm::remove_worker(&rt, &swarm_id, &worker_id, q.force).await {
+        Ok(worker) => (
+            StatusCode::OK,
+            Json(json!({
+                "deleted": true,
+                "removed": true,
+                "worker_id": worker.id,
+                "worker": worker,
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("uncommitted") || msg.contains("force=true") {
+                StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_REQUEST
             };

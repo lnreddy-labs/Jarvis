@@ -14,6 +14,59 @@ export interface WorktreeDiffModalProps {
   onClose: () => void;
   onAfterMergeAttempt: (swarmId: string) => void;
   onShowToast: (message: string) => void;
+  onAskResolveConflicts?: (worker: SwarmWorkerRecord, conflicts: string[]) => Promise<boolean>;
+}
+
+interface DiffFileSection {
+  id: string;
+  path: string;
+  header: string;
+  additions: number;
+  deletions: number;
+  lines: string[];
+}
+
+function parseDiffIntoFileSections(rawDiff: string): DiffFileSection[] {
+  if (!rawDiff) return [];
+  const lines = rawDiff.replace(/\r\n/g, "\n").split("\n");
+  const sections: DiffFileSection[] = [];
+  let current: DiffFileSection | null = null;
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      if (current) sections.push(current);
+      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      const path = match ? match[2] : line.replace(/^diff --git\s+/, "");
+      current = {
+        id: `${sections.length}:${path}`,
+        path,
+        header: line,
+        additions: 0,
+        deletions: 0,
+        lines: [line],
+      };
+      continue;
+    }
+    if (!current) {
+      if (!line.trim()) continue;
+      current = {
+        id: "0:diff",
+        path: "Changes",
+        header: "",
+        additions: 0,
+        deletions: 0,
+        lines: [],
+      };
+    }
+    current.lines.push(line);
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      current.additions += 1;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      current.deletions += 1;
+    }
+  }
+  if (current) sections.push(current);
+  return sections;
 }
 
 export const WorktreeDiffModal: React.FC<WorktreeDiffModalProps> = ({
@@ -22,6 +75,7 @@ export const WorktreeDiffModal: React.FC<WorktreeDiffModalProps> = ({
   onClose,
   onAfterMergeAttempt,
   onShowToast,
+  onAskResolveConflicts,
 }) => {
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
@@ -29,7 +83,9 @@ export const WorktreeDiffModal: React.FC<WorktreeDiffModalProps> = ({
   const [mergeCommitMessage, setMergeCommitMessage] = useState("");
   const [mergeCleanupWorktree, setMergeCleanupWorktree] = useState(false);
   const [mergingWorktree, setMergingWorktree] = useState(false);
+  const [askingConflicts, setAskingConflicts] = useState(false);
   const [mergeResult, setMergeResult] = useState<MergeSwarmWorktreeResponse | null>(null);
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
 
   const fetchWorkerDiff = useCallback(async (targetSwarmId: string, workerId: string) => {
     setDiffLoading(true);
@@ -51,23 +107,63 @@ export const WorktreeDiffModal: React.FC<WorktreeDiffModalProps> = ({
     setMergeCommitMessage("");
     setMergeCleanupWorktree(false);
     setMergeResult(null);
+    setCollapsedFiles({});
     void fetchWorkerDiff(swarmId, worker.id);
   }, [swarmId, worker.id, fetchWorkerDiff]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !mergingWorktree) {
+      if (e.key === "Escape" && !mergingWorktree && !askingConflicts) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [mergingWorktree, onClose]);
+  }, [mergingWorktree, askingConflicts, onClose]);
 
-  const diffLines = useMemo(() => {
-    if (!diffData?.diff) return [];
-    return diffData.diff.replace(/\r\n/g, "\n").split("\n");
-  }, [diffData?.diff]);
+  const diffSections = useMemo(
+    () => parseDiffIntoFileSections(diffData?.diff ?? ""),
+    [diffData?.diff]
+  );
+
+  const toggleFileCollapsed = (fileId: string) => {
+    setCollapsedFiles((prev) => ({ ...prev, [fileId]: !prev[fileId] }));
+  };
+
+  const setAllFilesCollapsed = (collapsed: boolean) => {
+    const next: Record<string, boolean> = {};
+    for (const sec of diffSections) {
+      next[sec.id] = collapsed;
+    }
+    setCollapsedFiles(next);
+  };
+
+  const handleAskResolveClick = async () => {
+    if (!mergeResult || mergeResult.conflicts.length === 0 || askingConflicts) return;
+    setAskingConflicts(true);
+    try {
+      if (onAskResolveConflicts) {
+        const ok = await onAskResolveConflicts(worker, mergeResult.conflicts);
+        if (ok) onClose();
+      } else {
+        const filesList = mergeResult.conflicts.map((f) => `- \`${f}\``).join("\n");
+        await jarvisClient.postSwarmMessage(swarmId, {
+          sender: "user",
+          content: `@${worker.roster_name} Please resolve the merge conflicts in your worktree for the following files and report back when ready to re-merge:\n${filesList}`,
+          kind: "user_steer",
+        });
+        onShowToast(`Asked @${worker.roster_name} to resolve conflicts`);
+        onAfterMergeAttempt(swarmId);
+        onClose();
+      }
+    } catch (err) {
+      setDiffError(
+        err instanceof Error ? err.message : `Failed to notify @${worker.roster_name}`
+      );
+    } finally {
+      setAskingConflicts(false);
+    }
+  };
 
   const handleMergeWorktree = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -186,13 +282,29 @@ export const WorktreeDiffModal: React.FC<WorktreeDiffModalProps> = ({
                 <p className="swarm-merge-feedback-summary">{mergeResult.summary}</p>
               )}
               {mergeResult.conflicts.length > 0 && (
-                <ul className="swarm-conflict-list">
-                  {mergeResult.conflicts.map((file) => (
-                    <li key={file}>
-                      <code>{file}</code>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  <ul className="swarm-conflict-list">
+                    {mergeResult.conflicts.map((file) => (
+                      <li key={file}>
+                        <code>{file}</code>
+                      </li>
+                    ))}
+                  </ul>
+                  {!mergeResult.merged && (
+                    <div className="swarm-conflict-actions">
+                      <button
+                        type="button"
+                        className="swarm-conflict-resolve-btn"
+                        disabled={askingConflicts || mergingWorktree}
+                        onClick={() => void handleAskResolveClick()}
+                      >
+                        {askingConflicts
+                          ? `Notifying @${worker.roster_name}…`
+                          : `Ask @${worker.roster_name} to resolve conflicts`}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -208,9 +320,24 @@ export const WorktreeDiffModal: React.FC<WorktreeDiffModalProps> = ({
                   </div>
                   <div className="swarm-diff-files-row">
                     {diffData.changed_files.map((file) => (
-                      <span key={file} className="swarm-diff-file-chip" title={file}>
+                      <button
+                        key={file}
+                        type="button"
+                        className="swarm-diff-file-chip is-clickable"
+                        title={`Jump to ${file}`}
+                        onClick={() => {
+                          const targetSec = diffSections.find(
+                            (s) => s.path === file || s.path.endsWith(`/${file}`)
+                          );
+                          if (targetSec) {
+                            setCollapsedFiles((prev) => ({ ...prev, [targetSec.id]: false }));
+                            const el = document.getElementById(`diff-sec-${targetSec.id}`);
+                            el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                          }
+                        }}
+                      >
                         {file}
-                      </span>
+                      </button>
                     ))}
                   </div>
                 </div>
@@ -223,15 +350,73 @@ export const WorktreeDiffModal: React.FC<WorktreeDiffModalProps> = ({
                 </div>
               )}
 
-              {diffData.has_changes || diffLines.length > 0 ? (
+              {diffData.has_changes || diffSections.length > 0 ? (
                 <div className="swarm-diff-section swarm-diff-viewer-section">
-                  <div className="swarm-diff-section-label">Unified Diff</div>
-                  <div className="swarm-diff-viewer" role="region" aria-label="Unified diff">
-                    {diffLines.map((line, idx) => (
-                      <div key={idx} className={`swarm-diff-line is-${classifyDiffLine(line)}`}>
-                        {line || " "}
+                  <div className="swarm-diff-section-head">
+                    <span className="swarm-diff-section-label">
+                      Unified Diff ({diffSections.length}{" "}
+                      {diffSections.length === 1 ? "file" : "files"})
+                    </span>
+                    {diffSections.length > 1 && (
+                      <div className="swarm-diff-collapse-actions">
+                        <button
+                          type="button"
+                          className="swarm-filter-reset"
+                          onClick={() => setAllFilesCollapsed(false)}
+                        >
+                          Expand all
+                        </button>
+                        <button
+                          type="button"
+                          className="swarm-filter-reset"
+                          onClick={() => setAllFilesCollapsed(true)}
+                        >
+                          Collapse all
+                        </button>
                       </div>
-                    ))}
+                    )}
+                  </div>
+                  <div className="swarm-diff-viewer is-grouped" role="region" aria-label="Unified diff">
+                    {diffSections.map((sec) => {
+                      const isCollapsed = Boolean(collapsedFiles[sec.id]);
+                      return (
+                        <div key={sec.id} id={`diff-sec-${sec.id}`} className="swarm-diff-file-group">
+                          <button
+                            type="button"
+                            className="swarm-diff-file-header"
+                            aria-expanded={!isCollapsed}
+                            onClick={() => toggleFileCollapsed(sec.id)}
+                          >
+                            <span className="swarm-diff-file-caret" aria-hidden="true">
+                              {isCollapsed ? "▸" : "▾"}
+                            </span>
+                            <span className="swarm-diff-file-path truncate" title={sec.path}>
+                              {sec.path}
+                            </span>
+                            <span className="swarm-diff-file-counts">
+                              {sec.additions > 0 && (
+                                <span className="swarm-diff-count-add">+{sec.additions}</span>
+                              )}
+                              {sec.deletions > 0 && (
+                                <span className="swarm-diff-count-del">-{sec.deletions}</span>
+                              )}
+                            </span>
+                          </button>
+                          {!isCollapsed && (
+                            <div className="swarm-diff-file-lines">
+                              {sec.lines.map((line, idx) => (
+                                <div
+                                  key={idx}
+                                  className={`swarm-diff-line is-${classifyDiffLine(line)}`}
+                                >
+                                  {line || " "}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               ) : (

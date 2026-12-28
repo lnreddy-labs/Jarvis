@@ -96,6 +96,7 @@ export function useSwarmActions({
   const [stoppingSwarm, setStoppingSwarm] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string | null>(null);
+  const [removingWorkerId, setRemovingWorkerId] = useState<string | null>(null);
   const [retryingWorkerId, setRetryingWorkerId] = useState<string | null>(null);
   const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
   const [switchingModelWorkerId, setSwitchingModelWorkerId] = useState<string | null>(null);
@@ -174,6 +175,46 @@ export function useSwarmActions({
       setError(err instanceof Error ? err.message : "Failed to stop worker");
     } finally {
       setStoppingWorkerId(null);
+    }
+  };
+
+  const handleRemoveWorker = async (worker: SwarmWorkerRecord) => {
+    if (!activeSwarm || removingWorkerId) return;
+    setRemovingWorkerId(worker.id);
+    setError(null);
+    try {
+      await jarvisClient.removeSwarmWorker(activeSwarm.id, worker.id);
+      setDetail((prev) => {
+        if (!prev || prev.swarm.id !== activeSwarm.id) return prev;
+        return {
+          ...prev,
+          swarm: {
+            ...prev.swarm,
+            workers: prev.swarm.workers.filter((w) => w.id !== worker.id),
+          },
+        };
+      });
+      commitSwarms(
+        (prev) =>
+          prev.map((sw) =>
+            sw.id === activeSwarm.id
+              ? { ...sw, workers: sw.workers.filter((w) => w.id !== worker.id) }
+              : sw
+          ),
+        !isEmbedded
+      );
+      setStageView((prev) =>
+        prev.kind === "worker" && prev.workerId === worker.id ? { kind: "board" } : prev
+      );
+      emitToast({
+        kind: "info",
+        title: `Removed @${worker.roster_name}`,
+      });
+      await refreshActiveSwarm(activeSwarm.id, true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to remove @${worker.roster_name}`);
+    } finally {
+      setRemovingWorkerId(null);
     }
   };
 
@@ -334,11 +375,38 @@ export function useSwarmActions({
     }
   };
 
+  const handleAskResolveConflicts = async (
+    worker: SwarmWorkerRecord,
+    conflicts: string[]
+  ): Promise<boolean> => {
+    if (!activeSwarm) return false;
+    const filesList = conflicts.map((f) => `- \`${f}\``).join("\n");
+    const content = `@${worker.roster_name} Please resolve the merge conflicts in your worktree for the following files and report back when ready to re-merge:\n${filesList}`;
+    setError(null);
+    try {
+      const posted = await jarvisClient.postSwarmMessage(activeSwarm.id, {
+        sender: "user",
+        content,
+        kind: "user_steer",
+      });
+      setDetail((prev) => appendPostedMessage(prev, activeSwarm.id, posted));
+      showToast(`Asked @${worker.roster_name} to resolve ${conflicts.length} conflict${conflicts.length === 1 ? "" : "s"}`);
+      void refreshActiveSwarm(activeSwarm.id, true);
+      return true;
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : `Failed to message @${worker.roster_name}`
+      );
+      return false;
+    }
+  };
+
   return {
     updatingStatus,
     stoppingSwarm,
     deleting,
     stoppingWorkerId,
+    removingWorkerId,
     retryingWorkerId,
     decidingApprovalId,
     switchingModelWorkerId,
@@ -348,10 +416,12 @@ export function useSwarmActions({
     handleDeleteSwarm,
     handleStopSwarm,
     handleStopWorker,
+    handleRemoveWorker,
     handleRetryWorker,
     handleSwarmApprovalDecision,
     handleSwitchWorkerModel,
     handlePostSteerMessage,
     handleQuickSteerActiveTarget,
+    handleAskResolveConflicts,
   };
 }

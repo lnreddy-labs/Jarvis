@@ -176,6 +176,7 @@ const DEDUP_RATE_LIMIT_MAX_ENTRIES: usize = 512;
 pub struct MissionCoordinationState {
     pub coordinator_wake_locks: tokio::sync::Mutex<HashSet<String>>,
     pub coordinator_wake_pending: tokio::sync::Mutex<HashMap<String, bool>>,
+    pub swarm_dispatch_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub worker_auto_retries: Mutex<HashMap<String, u8>>,
     pub last_idempotency_prune: Mutex<Option<Instant>>,
     pub active_watchdogs: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -213,10 +214,18 @@ impl MissionCoordinationState {
         }
     }
 
-    /// Removes per-swarm coalesced wakeups and per-worker auto-retry counters on terminal transitions.
+    /// Removes per-swarm coalesced wakeups, idle dispatch locks, and per-worker auto-retry counters on terminal transitions.
     pub fn prune_swarm(&self, swarm_id: &str, worker_ids: &[String]) {
         if let Ok(mut pending) = self.coordinator_wake_pending.try_lock() {
             pending.remove(swarm_id);
+        }
+        if let Ok(mut dispatch_locks) = self.swarm_dispatch_locks.try_lock() {
+            if dispatch_locks
+                .get(swarm_id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                dispatch_locks.remove(swarm_id);
+            }
         }
         if !worker_ids.is_empty() {
             let prefixes: Vec<String> = worker_ids.iter().map(|wid| format!("{wid}:")).collect();
@@ -1254,6 +1263,22 @@ impl AgentRuntime {
             repo_key,
             mutex,
         }
+    }
+
+    /// Acquires the exclusive per-swarm dispatch lock for `swarm_id`, ensuring concurrent
+    /// mention/message dispatch waves on the same swarm serialize cleanly.
+    pub async fn acquire_swarm_dispatch_lock(
+        &self,
+        swarm_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self.mission_coord.swarm_dispatch_locks.lock().await;
+            Arc::clone(
+                map.entry(swarm_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        mutex.lock_owned().await
     }
 
     pub(crate) fn register_run_permit(

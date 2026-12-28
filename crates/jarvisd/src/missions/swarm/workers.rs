@@ -198,13 +198,17 @@ pub async fn add_worker(
         .unwrap_or("inherit")
         .to_ascii_lowercase();
 
-    let (workspace_mode, worktree_path) = if requested_ws == "worktree" {
-        match create_git_worktree(&base_workdir, swarm_id, &base_name).await {
-            Some(wt) => ("worktree".to_string(), Some(wt)),
-            None => ("inherit".to_string(), None),
-        }
+    let (workspace_mode, worktree_path, base_commit_sha) = if requested_ws == "worktree" {
+        let (wt, base_sha) = create_git_worktree(&base_workdir, swarm_id, &base_name)
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "failed to create isolated git worktree for `@{base_name}` (refusing to silently downgrade to shared `inherit` workspace): {err}"
+                )
+            })?;
+        ("worktree".to_string(), Some(wt), Some(base_sha))
     } else {
-        ("inherit".to_string(), None)
+        ("inherit".to_string(), None, None)
     };
 
     let worker_workdir = worktree_path.clone().unwrap_or(base_workdir);
@@ -268,7 +272,7 @@ pub async fn add_worker(
         &default_mcp,
     )?;
 
-    let worker = rt.db.add_swarm_worker_with_archetype(
+    let mut worker = rt.db.add_swarm_worker_with_archetype(
         swarm_id,
         &base_name,
         &resolved_agent_id,
@@ -279,6 +283,12 @@ pub async fn add_worker(
         worktree_path.as_deref(),
         &worker_thread.id,
     )?;
+
+    if let Some(ref sha) = base_commit_sha {
+        rt.db
+            .set_swarm_worker_base_commit_sha(&worker.id, Some(sha.as_str()))?;
+        worker.base_commit_sha = Some(sha.clone());
+    }
 
     let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
 
@@ -472,13 +482,23 @@ pub async fn retry_worker(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| rt.current_default_working_directory());
-            let recreated = create_git_worktree(&base_workdir, swarm_id, &worker.roster_name).await;
-            let effective_workdir = recreated.as_deref().unwrap_or(&base_workdir);
+            let (recreated_wt, base_sha) =
+                create_git_worktree(&base_workdir, swarm_id, &worker.roster_name)
+                    .await
+                    .map_err(|err| {
+                        anyhow!(
+                            "failed to recreate isolated git worktree for `@{}`: {err}",
+                            worker.roster_name
+                        )
+                    })?;
             let _ = rt.db.update_swarm_worker_worktree(
                 &worker.id,
-                recreated.as_deref(),
-                Some(effective_workdir),
+                Some(&recreated_wt),
+                Some(&recreated_wt),
             );
+            let _ = rt
+                .db
+                .set_swarm_worker_base_commit_sha(&worker.id, Some(&base_sha));
         } else if let Some(wt) = existing_wt {
             let thread_needs_sync = rt
                 .db
@@ -554,6 +574,7 @@ pub async fn set_worker_model(
     worker_id_or_roster: &str,
     model: &str,
     reason: Option<&str>,
+    resume: bool,
 ) -> Result<SwarmWorkerRecord> {
     let clean_model = model.trim();
     if clean_model.is_empty() {
@@ -609,5 +630,115 @@ pub async fn set_worker_model(
     )
     .await;
 
+    if resume && matches!(updated.status.as_str(), "waiting" | "error" | "stopped") {
+        if let Some(ref mid) = swarm.mission_id {
+            if let Some(mission) = rt.db.get_mission(mid)? {
+                if !mission.status.is_active() {
+                    return Err(anyhow!(
+                        "cannot resume worker in swarm `{swarm_id}` after model switch while parent mission `{mid}` is `{}`; resume the mission first",
+                        mission.status.as_str()
+                    ));
+                }
+            }
+            check_preflight_budget(rt, mid).await?;
+        }
+        let resume_instr = format!(
+            "@{} Model switched to `{}`. Please resume and complete your assigned task.",
+            updated.roster_name, clean_model
+        );
+        return retry_worker(rt, swarm_id, &updated.id, Some(&resume_instr)).await;
+    }
+
     Ok(updated)
+}
+
+pub async fn remove_worker(
+    rt: &Arc<AgentRuntime>,
+    swarm_id: &str,
+    worker_id_or_roster: &str,
+    force: bool,
+) -> Result<SwarmWorkerRecord> {
+    let swarm = rt
+        .db
+        .get_swarm(swarm_id)?
+        .ok_or_else(|| anyhow!("swarm `{swarm_id}` not found"))?;
+    let worker_key = normalize_worker_lookup(worker_id_or_roster);
+    let worker = rt
+        .db
+        .find_swarm_worker(swarm_id, worker_key)?
+        .ok_or_else(|| {
+            anyhow!("worker `{worker_id_or_roster}` not found in swarm `{swarm_id}`")
+        })?;
+
+    if let Some(ref rid) = worker.active_run_id {
+        let _ = rt.cancel_run(rid, Some("Swarm worker removed.".to_string()));
+    }
+    let _ = rt.cancel_thread_runs(&worker.thread_id, Some("Swarm worker removed.".to_string()));
+
+    let pending_approvals = rt.db.list_approvals(true).unwrap_or_default();
+    for approval in pending_approvals
+        .iter()
+        .filter(|a| a.thread_id == worker.thread_id)
+    {
+        let _ = rt
+            .resolve_approval(
+                &approval.id,
+                false,
+                "once",
+                Some("Swarm worker removed.".to_string()),
+            )
+            .await;
+    }
+
+    if worker.workspace_mode == "worktree" {
+        if let Some(ref wt) = worker.worktree_path {
+            let _ = remove_git_worktree(swarm.working_directory.as_deref(), wt, force).await;
+        }
+    }
+
+    let deleted = rt
+        .db
+        .delete_swarm_worker(&worker.id)?
+        .ok_or_else(|| anyhow!("worker `{}` disappeared", worker.id))?;
+
+    if swarm.coordinator_thread_id.as_deref() != Some(worker.thread_id.as_str()) {
+        if let Ok(Some(thread)) = rt.db.get_thread(&worker.thread_id) {
+            if let Some(ref sid) = thread.harness_session_id {
+                if let Err(err) = rt.harness.delete_session(sid).await {
+                    tracing::warn!(
+                        swarm_id = %swarm_id,
+                        thread_id = %worker.thread_id,
+                        session_id = %sid,
+                        %err,
+                        "Failed to delete harness session for removed swarm worker thread"
+                    );
+                }
+            }
+        }
+        let _ = rt.db.delete_thread(&worker.thread_id);
+        crate::attachment_store::delete_thread_attachments(
+            &rt.cfg.daemon.db_path,
+            &worker.thread_id,
+        );
+    }
+
+    let corr = swarm_correlation_context(rt, swarm.mission_id.as_deref());
+    if let Ok(Some(updated_swarm)) = rt.db.get_swarm(swarm_id) {
+        let _ = rt.bus.publish(
+            BusEvent::new(
+                format!("swarm.{swarm_id}.updated"),
+                EventKind::SwarmUpdated,
+                None,
+                updated_swarm.coordinator_thread_id.clone(),
+                None,
+                corr,
+                json!({ "swarm": updated_swarm }),
+            )
+            .with_mission_id(updated_swarm.mission_id.clone()),
+        );
+    }
+
+    dispatch_next_waiting_worker(rt, swarm_id).await;
+
+    Ok(deleted)
 }

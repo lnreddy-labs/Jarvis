@@ -814,6 +814,8 @@ pub struct SwarmWorkerRecord {
     pub workspace_mode: String,
     #[serde(default)]
     pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
     /// "waiting" | "working" | "blocked" | "done" | "error" | "stopped"
     pub status: String,
     pub thread_id: String,
@@ -951,6 +953,8 @@ pub struct UpdateSwarmWorkerModelRequest {
     pub model: String,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub resume: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1315,6 +1319,7 @@ mod tests {
                     model: None,
                     workspace_mode: "worktree".into(),
                     worktree_path: Some("/repo/.worktrees/coder-1".into()),
+                    base_commit_sha: None,
                     status: "waiting".into(),
                     thread_id: "t-w1".into(),
                     active_run_id: None,

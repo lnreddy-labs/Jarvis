@@ -307,6 +307,7 @@ export interface SwarmWorkerRecord {
   model?: string | null;
   workspace_mode: SwarmWorkspaceMode | string;
   worktree_path?: string | null;
+  base_commit_sha?: string | null;
   status: SwarmWorkerStatus | string;
   thread_id: string;
   active_run_id?: string | null;
@@ -401,6 +402,7 @@ export interface MergeSwarmWorktreeResponse {
 export interface UpdateSwarmWorkerModelRequest {
   model: string;
   reason?: string | null;
+  resume?: boolean;
 }
 
 // ---------------------------------------------------------------------------

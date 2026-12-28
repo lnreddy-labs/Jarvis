@@ -239,8 +239,15 @@ export function createMissionsApi(http: ApiTransport) {
       return http.request("/api/swarms");
     },
 
-    getSwarm(swarmId: string): Promise<SwarmDetailResponse> {
-      return http.request(`/api/swarms/${encodeURIComponent(swarmId)}`);
+    getSwarm(
+      swarmId: string,
+      opts?: { beforeSeq?: number; limit?: number }
+    ): Promise<SwarmDetailResponse> {
+      const params = new URLSearchParams();
+      if (opts?.beforeSeq != null) params.set("before_seq", String(opts.beforeSeq));
+      if (opts?.limit != null) params.set("limit", String(opts.limit));
+      const qs = params.toString();
+      return http.request(`/api/swarms/${encodeURIComponent(swarmId)}${qs ? `?${qs}` : ""}`);
     },
 
     createSwarm(payload: CreateSwarmRequest): Promise<SwarmDetailResponse> {
@@ -353,6 +360,18 @@ export function createMissionsApi(http: ApiTransport) {
       return http.request(`/api/swarms/${encodeURIComponent(swarmId)}`, {
         method: "DELETE",
       });
+    },
+
+    removeSwarmWorker(
+      swarmId: string,
+      workerId: string,
+      opts?: { force?: boolean }
+    ): Promise<{ removed?: boolean; deleted?: boolean; worker_id?: string }> {
+      const qs = opts?.force ? "?force=true" : "";
+      return http.request(
+        `/api/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(workerId)}${qs}`,
+        { method: "DELETE" }
+      );
     },
   };
 }

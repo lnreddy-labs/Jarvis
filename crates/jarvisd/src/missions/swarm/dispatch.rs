@@ -17,11 +17,12 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 const MAX_QUEUED_CONTINUATIONS: u8 = 5;
+const MAX_AUTO_RETRIES: u8 = 2;
 
-fn auto_retry_backoff_duration(worker_id: &str) -> Duration {
+fn auto_retry_backoff_duration(worker_id: &str, retry_attempt: u8) -> Duration {
     #[cfg(test)]
     {
-        let _ = worker_id;
+        let _ = (worker_id, retry_attempt);
         Duration::from_millis(25)
     }
     #[cfg(not(test))]
@@ -33,20 +34,26 @@ fn auto_retry_backoff_duration(worker_id: &str) -> Duration {
         let hash = worker_id
             .bytes()
             .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
-        let jitter_ms = (nanos ^ hash) % 500;
-        Duration::from_millis(2000 + jitter_ms)
+        let base_ms = match retry_attempt {
+            1 => 2000,
+            _ => 5000,
+        };
+        let jitter_ms = (nanos ^ hash ^ (retry_attempt as u64).wrapping_mul(997)) % 500;
+        Duration::from_millis(base_ms + jitter_ms)
     }
 }
 
 /// Returns `true` when a worker run failure looks transient/recoverable
-/// (e.g. approval timeout, rate limit, gateway 5xx, or dropped connection).
+/// (e.g. rate limit, gateway 5xx, or dropped connection).
+/// Approval timeouts are excluded because retrying without operator input would only re-block.
 pub fn is_recoverable_worker_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
+    if lower.contains("approval timed out") || lower.contains("approval request timed out") {
+        return false;
+    }
     const PATTERNS: &[&str] = &[
         "timeout",
         "timed out",
-        "approval request timed out",
-        "approval timed out",
         "rate limit",
         "429",
         "502",
@@ -381,6 +388,27 @@ fn trigger_worker_turn_with_depth<'a>(
     queued_depth: u8,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
+        let dispatch_guard = rt.acquire_swarm_dispatch_lock(&swarm.id).await;
+
+        // Re-check fresh worker state under dispatch lock to prevent duplicate concurrent spawns.
+        if let Ok(Some(fresh_worker)) = rt.db.get_swarm_worker(&worker.id) {
+            if fresh_worker.status == "stopped" {
+                return Ok(());
+            }
+            if matches!(fresh_worker.status.as_str(), "working" | "blocked") {
+                if let Some(ref rid) = fresh_worker.active_run_id {
+                    let is_still_live = rt
+                        .active_cancels
+                        .read()
+                        .map(|g| g.contains_key(rid))
+                        .unwrap_or(false);
+                    if is_still_live {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         // Stage 1 Pre-Flight Budget Gate & Per-Mission Worker Concurrency Cap
         let linked_mission_step_id: Option<String> = if let Some(ref mid) = swarm.mission_id {
             check_preflight_budget(rt, mid).await?;
@@ -610,6 +638,8 @@ fn trigger_worker_turn_with_depth<'a>(
             );
         }
 
+        drop(dispatch_guard);
+
         // Spawn watcher task to observe run completion, update worker status, and sync board summary
         let rt_watch = Arc::clone(rt);
         let swarm_id = swarm.id.clone();
@@ -786,7 +816,7 @@ fn trigger_worker_turn_with_depth<'a>(
                 return;
             }
 
-            // Auto-recovery for transient / approval-timeout failures (at most 1 automatic retry per brief).
+            // Auto-recovery for transient failures (up to MAX_AUTO_RETRIES automatic retries per brief).
             // NEVER auto-retry when the parent mission was paused for budget or is no longer active.
             let mission_paused_or_inactive = mission_id_opt
                 .as_deref()
@@ -803,21 +833,21 @@ fn trigger_worker_turn_with_depth<'a>(
                     if let Some(latest_swarm) = rt_watch.db.get_swarm(&swarm_id).ok().flatten() {
                         if latest_swarm.status == "active" {
                             let retry_key = format!("{worker_id}:{seq_before_turn}");
-                            let allow_auto_retry = {
+                            let next_retry_attempt: Option<u8> = {
                                 let mut guard = rt_watch
                                     .mission_coord
                                     .worker_auto_retries
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 let count = guard.entry(retry_key).or_insert(0);
-                                if *count < 1 {
-                                    *count = 1;
-                                    true
+                                if *count < MAX_AUTO_RETRIES {
+                                    *count += 1;
+                                    Some(*count)
                                 } else {
-                                    false
+                                    None
                                 }
                             };
-                            if allow_auto_retry {
+                            if let Some(retry_attempt) = next_retry_attempt {
                                 // Reset worker to `"waiting"` with no active run before backoff sleep.
                                 if let Ok(Some(reset_worker)) = rt_watch.db.update_swarm_worker_state(
                                     &worker_id,
@@ -841,7 +871,9 @@ fn trigger_worker_turn_with_depth<'a>(
                                 }
                                 let short_err = truncate_summary(&err_msg, 160);
                                 let recovery_note = format!(
-                                    "[recovery] @{roster_name} failed ({short_err}) — automatically restarting worker (attempt 2/2)..."
+                                    "[recovery] @{roster_name} failed ({short_err}) — automatically restarting worker (attempt {}/{})...",
+                                    retry_attempt + 1,
+                                    MAX_AUTO_RETRIES + 1
                                 );
                                 let _ = post_board_message_internal(
                                     &rt_watch,
@@ -853,7 +885,11 @@ fn trigger_worker_turn_with_depth<'a>(
                                     false,
                                 )
                                 .await;
-                                tokio::time::sleep(auto_retry_backoff_duration(&worker_id)).await;
+                                tokio::time::sleep(auto_retry_backoff_duration(
+                                    &worker_id,
+                                    retry_attempt,
+                                ))
+                                .await;
 
                                 let still_active_mission = mission_id_opt
                                     .as_deref()
@@ -1139,8 +1175,9 @@ fn trigger_worker_turn_with_depth<'a>(
     })
 }
 
-/// Fairly dispatches queued `waiting` swarm workers with unread mentions whenever a peer
-/// finishes/stops/recovers or `max_workers` is raised (`01-mission-schema.md` §4.2).
+/// Fairly dispatches queued `waiting` swarm workers with unread mentions in FIFO order
+/// (by earliest unread mention `seq`) whenever a peer finishes/stops/recovers or `max_workers`
+/// is raised (`01-mission-schema.md` §4.2).
 pub(crate) async fn dispatch_next_waiting_worker(rt: &Arc<AgentRuntime>, swarm_id: &str) {
     let Some(swarm) = rt.db.get_swarm(swarm_id).ok().flatten() else {
         return;
@@ -1167,22 +1204,40 @@ pub(crate) async fn dispatch_next_waiting_worker(rt: &Arc<AgentRuntime>, swarm_i
     }
 
     let latest_seq = rt.db.get_swarm_latest_seq(swarm_id).unwrap_or(0);
+    let mut candidates: Vec<(i64, chrono::DateTime<chrono::Utc>, SwarmWorkerRecord)> = Vec::new();
     for worker in workers {
         if worker.status != "waiting" || worker.last_seen_seq >= latest_seq {
             continue;
-        }
-        let (_, now_at_cap) = evaluate_worker_cap(&mission.budget, &guardrails, active_working);
-        if now_at_cap {
-            break;
         }
         let unread = rt
             .db
             .list_swarm_messages(swarm_id, Some(worker.last_seen_seq), 50)
             .unwrap_or_default();
-        if has_queued_worker_mentions(&unread, &worker.roster_name)
-            && trigger_worker_turn(rt, &swarm, &worker, latest_seq)
-                .await
-                .is_ok()
+        let earliest_mention_seq = unread
+            .iter()
+            .filter(|m| {
+                !m.sender.eq_ignore_ascii_case(&worker.roster_name)
+                    && m.mentions
+                        .iter()
+                        .any(|x| x == "all" || x.eq_ignore_ascii_case(&worker.roster_name))
+            })
+            .map(|m| m.seq)
+            .min();
+        if let Some(first_seq) = earliest_mention_seq {
+            candidates.push((first_seq, worker.created_at, worker));
+        }
+    }
+
+    candidates.sort_by_key(|(first_seq, created_at, _)| (*first_seq, *created_at));
+
+    for (_first_seq, _created_at, worker) in candidates {
+        let (_, now_at_cap) = evaluate_worker_cap(&mission.budget, &guardrails, active_working);
+        if now_at_cap {
+            break;
+        }
+        if trigger_worker_turn(rt, &swarm, &worker, latest_seq)
+            .await
+            .is_ok()
         {
             active_working += 1;
         }

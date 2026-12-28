@@ -60,6 +60,7 @@ export function useSwarmBoardController({
 
   const [loadingList, setLoadingList] = useState(!isEmbedded);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // 2-pane Main Stage view state
@@ -211,7 +212,27 @@ export function useSwarmBoardController({
       if (!silent) setLoadingDetail(true);
       try {
         const resp = await jarvisClient.getSwarm(swarmId);
-        setDetail(resp);
+        setDetail((prev) => {
+          if (!prev || prev.swarm.id !== resp.swarm.id || prev.messages.length === 0) {
+            return resp;
+          }
+          // Preserve any previously paginated older messages below the newest page window.
+          const minIncomingSeq = resp.messages.reduce(
+            (min, m) => (m.seq < min ? m.seq : min),
+            Number.POSITIVE_INFINITY
+          );
+          const incomingIds = new Set(resp.messages.map((m) => m.id));
+          const preservedOlder = prev.messages.filter(
+            (m) => m.seq < minIncomingSeq && !incomingIds.has(m.id)
+          );
+          if (preservedOlder.length === 0) {
+            return resp;
+          }
+          return {
+            swarm: resp.swarm,
+            messages: [...preservedOlder, ...resp.messages],
+          };
+        });
         // Never invoke parent store updates inside a React setState updater, and
         // avoid clobbering the full swarms list when embedded with a single locked swarm.
         commitSwarms(
@@ -235,6 +256,48 @@ export function useSwarmBoardController({
     [commitSwarms, isEmbedded]
   );
 
+  const hasOlderMessages = useMemo(
+    () =>
+      Boolean(
+        activeSwarm &&
+          messages.length > 0 &&
+          messages.length < activeSwarm.message_count &&
+          messages[0].seq > 1
+      ),
+    [activeSwarm, messages]
+  );
+
+  const handleLoadOlderMessages = useCallback(async (): Promise<number> => {
+    if (!activeSwarm || loadingOlderMessages || messages.length === 0) return 0;
+    const oldestSeq = messages[0].seq;
+    if (oldestSeq <= 1) return 0;
+    setLoadingOlderMessages(true);
+    try {
+      const resp = await jarvisClient.getSwarm(activeSwarm.id, {
+        beforeSeq: oldestSeq,
+        limit: 200,
+      });
+      let addedCount = 0;
+      setDetail((prev) => {
+        if (!prev || prev.swarm.id !== activeSwarm.id) return prev;
+        const existingIds = new Set(prev.messages.map((m) => m.id));
+        const older = resp.messages.filter((m) => !existingIds.has(m.id));
+        addedCount = older.length;
+        if (older.length === 0) return prev;
+        return {
+          swarm: resp.swarm,
+          messages: [...older, ...prev.messages],
+        };
+      });
+      return addedCount;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load older messages");
+      return 0;
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [activeSwarm, loadingOlderMessages, messages]);
+
   const refreshThreadMessages = useCallback(async (threadId: string, silent = false) => {
     if (!silent) setThreadLoading(true);
     try {
@@ -257,23 +320,59 @@ export function useSwarmBoardController({
     setConfirmDelete(false);
   }, [lockedSwarmId, initialSwarmId, selectionNonce]);
 
-  // Initial load + refresh on WebSocket swarmRevision changes
+  // Initial list load (standalone only) + debounced list refresh on swarmRevision ticks
+  const initialListLoadedRef = useRef(false);
   useEffect(() => {
-    void refreshSwarmsList(swarmRevision > 0);
-  }, [refreshSwarmsList, swarmRevision]);
+    if (isEmbedded) {
+      setLoadingList(false);
+      return;
+    }
+    if (!initialListLoadedRef.current) {
+      initialListLoadedRef.current = true;
+      void refreshSwarmsList(false);
+      return;
+    }
+    if (swarmRevision <= 0) return;
+    const timer = window.setTimeout(() => {
+      void refreshSwarmsList(true);
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [isEmbedded, refreshSwarmsList, swarmRevision]);
 
   const effectiveSwarmId = lockedSwarmId ?? selectedSwarmId;
 
-  // Load detail when effectiveSwarmId, selectionNonce, or swarmRevision changes
+  // Reset delete confirmation only when switching swarms
+  useEffect(() => {
+    setConfirmDelete(false);
+  }, [effectiveSwarmId, selectionNonce]);
+
+  // Load detail immediately on swarm switch/nonce change; coalesce rapid swarmRevision ticks
+  const lastFetchedTargetRef = useRef<{ swarmId: string | null; nonce: number }>({
+    swarmId: null,
+    nonce: -1,
+  });
   useEffect(() => {
     if (!effectiveSwarmId) {
+      lastFetchedTargetRef.current = { swarmId: null, nonce: selectionNonce };
       setDetail(null);
       setStageView({ kind: "board" });
       setThreadMessages([]);
       return;
     }
-    setConfirmDelete(false);
-    void refreshActiveSwarm(effectiveSwarmId, detailSwarmIdRef.current === effectiveSwarmId);
+    const targetChanged =
+      lastFetchedTargetRef.current.swarmId !== effectiveSwarmId ||
+      lastFetchedTargetRef.current.nonce !== selectionNonce;
+    lastFetchedTargetRef.current = { swarmId: effectiveSwarmId, nonce: selectionNonce };
+
+    if (targetChanged || detailSwarmIdRef.current !== effectiveSwarmId) {
+      void refreshActiveSwarm(effectiveSwarmId, detailSwarmIdRef.current === effectiveSwarmId);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void refreshActiveSwarm(effectiveSwarmId, true);
+    }, 200);
+    return () => window.clearTimeout(timer);
   }, [effectiveSwarmId, selectionNonce, swarmRevision, refreshActiveSwarm]);
 
   // Reset thread view state when switching between coordinator/workers
@@ -495,6 +594,8 @@ export function useSwarmBoardController({
     folderBasename,
     isLoading,
     loadingDetail,
+    loadingOlderMessages,
+    hasOlderMessages,
     error,
     setError,
     stageView,
@@ -523,6 +624,7 @@ export function useSwarmBoardController({
     rosterNameByThreadId,
     pendingApprovalThreadIds,
     refreshActiveSwarm,
+    handleLoadOlderMessages,
     refreshThreadMessages,
     insertMentionIntoComposer,
     handleOpenLaunchModal,

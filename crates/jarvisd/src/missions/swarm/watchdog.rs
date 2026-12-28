@@ -221,27 +221,34 @@ pub(crate) async fn run_swarm_watchdog_tick(
 
             live_working_count += 1;
 
-            if worker.status == "working"
-                && (now - worker.updated_at).num_seconds() >= WORKER_STALL_THRESHOLD_SECS
-            {
-                let run_key = worker.active_run_id.as_deref().unwrap_or("none");
-                let alert_key = format!("stall:{}:{}:{}", swarm.id, worker.id, run_key);
-                if alerted.insert(alert_key) {
-                    warn!(
-                        swarm_id = %swarm.id,
-                        worker = %worker.roster_name,
-                        run_id = %run_key,
-                        "Watchdog detected stalled swarm worker (>5m without update)"
-                    );
-                    let msg = format!(
-                        "[watchdog] @coordinator Worker @{} has been running for over 5 minutes without posting an update — check its thread via jarvis_swarm_read_worker or stop/redirect it.",
-                        worker.roster_name
-                    );
-                    let _ = post_board_message_internal(
-                        rt, &swarm.id, "watchdog", &msg, "update", false, false,
-                    )
-                    .await;
-                    schedule_coordinator_wakeup(Arc::clone(rt), swarm.id.clone(), true);
+            if worker.status == "working" {
+                let last_activity = rt
+                    .db
+                    .latest_thread_activity_at(&worker.thread_id)
+                    .ok()
+                    .flatten()
+                    .map(|ts| ts.max(worker.updated_at))
+                    .unwrap_or(worker.updated_at);
+                if (now - last_activity).num_seconds() >= WORKER_STALL_THRESHOLD_SECS {
+                    let run_key = worker.active_run_id.as_deref().unwrap_or("none");
+                    let alert_key = format!("stall:{}:{}:{}", swarm.id, worker.id, run_key);
+                    if alerted.insert(alert_key) {
+                        warn!(
+                            swarm_id = %swarm.id,
+                            worker = %worker.roster_name,
+                            run_id = %run_key,
+                            "Watchdog detected stalled swarm worker (>5m without thread activity)"
+                        );
+                        let msg = format!(
+                            "[watchdog] @coordinator Worker @{} has been running for over 5 minutes without activity — check its thread via jarvis_swarm_read_worker or stop/redirect it.",
+                            worker.roster_name
+                        );
+                        let _ = post_board_message_internal(
+                            rt, &swarm.id, "watchdog", &msg, "update", false, false,
+                        )
+                        .await;
+                        schedule_coordinator_wakeup(Arc::clone(rt), swarm.id.clone(), true);
+                    }
                 }
             }
         }

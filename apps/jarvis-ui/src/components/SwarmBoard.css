@@ -2608,3 +2608,630 @@
   background: var(--accent-soft);
   border-color: var(--accent-border);
 }
+
+/* ==========================================================================
+   Board Filter Bar, Pagination & Unread Divider
+   ========================================================================== */
+
+.swarm-rail-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.swarm-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.swarm-filter-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 160px;
+  min-width: 140px;
+  max-width: 280px;
+}
+
+.swarm-filter-search {
+  width: 100%;
+  height: 26px;
+  padding: 0 22px 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-0);
+  font-size: 11.5px;
+  outline: none;
+  transition: border-color 0.12s ease;
+}
+
+.swarm-filter-search:focus {
+  border-color: var(--accent);
+}
+
+.swarm-filter-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.swarm-filter-search-clear:hover {
+  color: var(--text-0);
+  background: var(--bg-hover);
+}
+
+.swarm-filter-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.swarm-filter-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.swarm-filter-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.swarm-filter-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.swarm-filter-author-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.swarm-filter-author-chip:hover {
+  background: var(--accent-soft-hover);
+}
+
+.swarm-filter-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.swarm-filter-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.swarm-filter-reset {
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.swarm-filter-reset:hover {
+  background: var(--accent-soft);
+}
+
+.swarm-filter-reset-inline {
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.swarm-sender-pill.is-clickable {
+  cursor: pointer;
+  transition: filter 0.12s ease, border-color 0.12s ease;
+}
+
+.swarm-sender-pill.is-clickable:hover {
+  filter: brightness(1.08);
+  border-color: var(--accent-border);
+}
+
+.swarm-sender-pill.is-filtered {
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+
+.swarm-load-older-row {
+  display: flex;
+  justify-content: center;
+  padding-bottom: 4px;
+}
+
+.swarm-load-older-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.swarm-load-older-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-0);
+  border-color: var(--accent-border);
+}
+
+.swarm-load-older-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.swarm-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0;
+  color: var(--accent-text);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.swarm-unread-divider::before,
+.swarm-unread-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--accent-border);
+}
+
+/* ==========================================================================
+   Grouped Roster & Remove Worker Action
+   ========================================================================== */
+
+.swarm-roster-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 6px;
+}
+
+.swarm-roster-group-head,
+.swarm-roster-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.swarm-roster-group-toggle {
+  width: 100%;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.swarm-roster-group-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+}
+
+.swarm-roster-group-caret {
+  font-size: 10px;
+  width: 10px;
+  text-align: center;
+}
+
+.swarm-roster-group-count {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+.swarm-row-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.65;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.swarm-roster-row:hover .swarm-row-remove-btn,
+.swarm-row-remove-btn:focus-visible {
+  opacity: 1;
+}
+
+.swarm-row-remove-btn:hover:not(:disabled) {
+  background: var(--err-soft);
+  color: var(--err-text);
+}
+
+.swarm-remove-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.swarm-remove-confirm-btn {
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--err-border);
+  background: var(--err-soft);
+  color: var(--err-text);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.swarm-remove-confirm-btn:hover:not(:disabled) {
+  background: var(--err);
+  color: #fff;
+}
+
+.swarm-remove-cancel-btn {
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.swarm-remove-cancel-btn:hover:not(:disabled) {
+  color: var(--text-0);
+  background: var(--bg-hover);
+}
+
+/* ==========================================================================
+   Mentions Graph & Timeline Replay Stage
+   ========================================================================== */
+
+.swarm-graph-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.swarm-graph-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px;
+  gap: 10px;
+}
+
+.swarm-graph-canvas-wrap {
+  position: relative;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.swarm-graph-svg {
+  display: block;
+  width: 100%;
+  height: 320px;
+  user-select: none;
+}
+
+.swarm-graph-node-circle {
+  fill: var(--bg-elevated);
+}
+
+.swarm-graph-node-count {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  fill: var(--text-1);
+}
+
+.swarm-graph-node-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  fill: var(--text-0);
+}
+
+.swarm-graph-node-label.is-coordinator {
+  fill: var(--accent-text);
+  font-weight: 700;
+}
+
+.swarm-graph-weight-bg {
+  fill: var(--bg-elevated);
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.swarm-graph-weight-bg.is-active {
+  fill: var(--accent-soft);
+  stroke: var(--accent-border);
+}
+
+.swarm-graph-weight-text {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  fill: var(--text-1);
+}
+
+.swarm-graph-weight-text.is-active {
+  fill: var(--accent-text);
+}
+
+.swarm-graph-node-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-tint-1);
+  font-size: 11.5px;
+}
+
+.swarm-graph-node-bar-name {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--text-0);
+}
+
+.swarm-graph-node-bar-stat {
+  color: var(--text-2);
+  flex: 1;
+}
+
+.swarm-replay-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.swarm-replay-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.swarm-replay-slider {
+  flex: 1 1 180px;
+  min-width: 120px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.swarm-replay-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swarm-replay-post-wrap {
+  flex: 1;
+  min-height: 0;
+}
+
+.swarm-replay-post-card {
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.swarm-replay-post-body {
+  font-size: 12.5px;
+}
+
+.swarm-replay-arrows {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+
+/* ==========================================================================
+   WorktreeDiffModal Collapsible Per-File Diffs & Conflict Resolution
+   ========================================================================== */
+
+.swarm-diff-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.swarm-diff-collapse-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.swarm-diff-file-chip.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.swarm-diff-file-chip.is-clickable:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.swarm-diff-viewer.is-grouped {
+  padding: 0;
+}
+
+.swarm-diff-file-group + .swarm-diff-file-group {
+  border-top: 1px solid var(--border);
+}
+
+.swarm-diff-file-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border: none;
+  background: var(--bg-surface);
+  color: var(--text-0);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.swarm-diff-file-header:hover {
+  background: var(--bg-hover);
+}
+
+.swarm-diff-file-caret {
+  color: var(--text-2);
+  width: 11px;
+  flex-shrink: 0;
+}
+
+.swarm-diff-file-path {
+  flex: 1;
+  min-width: 0;
+}
+
+.swarm-diff-file-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.swarm-diff-count-add {
+  color: var(--ok-text);
+}
+
+.swarm-diff-count-del {
+  color: var(--err-text);
+}
+
+.swarm-diff-file-lines {
+  padding: 4px 0 6px;
+  overflow-x: auto;
+}
+
+.swarm-conflict-actions {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.swarm-conflict-resolve-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.swarm-conflict-resolve-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+
+.swarm-conflict-resolve-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

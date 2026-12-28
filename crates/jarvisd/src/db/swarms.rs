@@ -284,6 +284,7 @@ impl Database {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string()),
+            base_commit_sha: None,
             status: "waiting".to_string(),
             thread_id: thread_id.to_string(),
             active_run_id: None,
@@ -296,9 +297,9 @@ impl Database {
             conn.execute(
                 "INSERT INTO swarm_workers (
                     id, swarm_id, roster_name, agent_id, archetype, role, model, workspace_mode, worktree_path,
-                    status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at
+                    base_commit_sha, status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     record.id,
                     record.swarm_id,
@@ -309,6 +310,7 @@ impl Database {
                     record.model,
                     record.workspace_mode,
                     record.worktree_path,
+                    record.base_commit_sha,
                     record.status,
                     record.thread_id,
                     record.active_run_id,
@@ -330,7 +332,7 @@ impl Database {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
-                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
+                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype, base_commit_sha
                  FROM swarm_workers WHERE id = ?1",
             )?;
             let res = stmt
@@ -348,7 +350,7 @@ impl Database {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
-                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
+                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype, base_commit_sha
                  FROM swarm_workers
                  WHERE swarm_id = ?1 AND (id = ?2 OR LOWER(roster_name) = LOWER(?2))
                  LIMIT 1",
@@ -367,7 +369,7 @@ impl Database {
         let worker = self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
-                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
+                        status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype, base_commit_sha
                  FROM swarm_workers
                  WHERE thread_id = ?1
                  LIMIT 1",
@@ -500,6 +502,9 @@ impl Database {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         current.worktree_path = clean_wt.clone();
+        if clean_wt.is_none() {
+            current.base_commit_sha = None;
+        }
         current.updated_at = Utc::now();
         let now_str = current.updated_at.to_rfc3339();
         self.with_writer(|conn| {
@@ -507,9 +512,10 @@ impl Database {
             tx.execute(
                 "UPDATE swarm_workers
                  SET worktree_path = ?1,
-                     updated_at = ?2
-                 WHERE id = ?3",
-                params![clean_wt, now_str, worker_id],
+                     base_commit_sha = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![clean_wt, current.base_commit_sha, now_str, worker_id],
             )?;
             if let Some(ref wd) = clean_wd {
                 tx.execute(
@@ -528,6 +534,94 @@ impl Database {
             Ok(())
         })?;
         Ok(Some(current))
+    }
+
+    pub fn set_swarm_worker_base_commit_sha(
+        &self,
+        worker_id: &str,
+        sha: Option<&str>,
+    ) -> Result<()> {
+        let clean_sha = sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now_str = Utc::now().to_rfc3339();
+        self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE swarm_workers
+                 SET base_commit_sha = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![clean_sha, now_str, worker_id],
+            )?;
+            tx.execute(
+                "UPDATE swarms
+                 SET updated_at = ?1
+                 WHERE id = (SELECT swarm_id FROM swarm_workers WHERE id = ?2)",
+                params![now_str, worker_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_swarm_worker(&self, worker_id: &str) -> Result<Option<SwarmWorkerRecord>> {
+        let Some(existing) = self.get_swarm_worker(worker_id)? else {
+            return Ok(None);
+        };
+        let now_str = Utc::now().to_rfc3339();
+        self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM swarm_workers WHERE id = ?1", params![worker_id])?;
+            tx.execute(
+                "UPDATE swarms SET updated_at = ?1 WHERE id = ?2",
+                params![now_str, existing.swarm_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(Some(existing))
+    }
+
+    pub fn latest_thread_activity_at(&self, thread_id: &str) -> Result<Option<DateTime<Utc>>> {
+        self.with_reader(|conn| {
+            let msg_ts: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(created_at) FROM messages WHERE thread_id = ?1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let run_started_ts: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(started_at) FROM runs WHERE thread_id = ?1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let run_finished_ts: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(finished_at) FROM runs WHERE thread_id = ?1 AND finished_at IS NOT NULL",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+
+            let latest = [msg_ts, run_started_ts, run_finished_ts]
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                })
+                .max();
+            Ok(latest)
+        })
     }
 
     pub fn post_swarm_message(
@@ -619,6 +713,46 @@ impl Database {
         })
     }
 
+    pub fn list_latest_swarm_messages(
+        &self,
+        swarm_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SwarmMessageRecord>> {
+        let capped = limit.clamp(1, 500) as i64;
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(before) = before_seq {
+                let mut stmt = conn.prepare(
+                    "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
+                     FROM swarm_messages
+                     WHERE swarm_id = ?1 AND seq < ?2
+                     ORDER BY seq DESC
+                     LIMIT ?3",
+                )?;
+                let rows =
+                    stmt.query_map(params![swarm_id, before, capped], row_to_swarm_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, swarm_id, seq, sender, mentions_json, content, kind, created_at
+                     FROM swarm_messages
+                     WHERE swarm_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![swarm_id, capped], row_to_swarm_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
     pub fn list_swarm_messages_by_sender_since(
         &self,
         swarm_id: &str,
@@ -660,6 +794,7 @@ fn row_to_swarm(row: &Row<'_>) -> rusqlite::Result<SwarmRecord> {
 
 fn row_to_swarm_worker(row: &Row<'_>) -> rusqlite::Result<SwarmWorkerRecord> {
     let arch_str: Option<String> = row.get(15).unwrap_or(None);
+    let base_commit_sha: Option<String> = row.get(16).unwrap_or(None);
     Ok(SwarmWorkerRecord {
         id: row.get(0)?,
         swarm_id: row.get(1)?,
@@ -670,6 +805,7 @@ fn row_to_swarm_worker(row: &Row<'_>) -> rusqlite::Result<SwarmWorkerRecord> {
         model: row.get(5)?,
         workspace_mode: row.get(6)?,
         worktree_path: row.get(7)?,
+        base_commit_sha,
         status: row.get(8)?,
         thread_id: row.get(9)?,
         active_run_id: row.get(10)?,
@@ -698,7 +834,7 @@ fn row_to_swarm_message(row: &Row<'_>) -> rusqlite::Result<SwarmMessageRecord> {
 fn query_swarm_workers(conn: &Connection, swarm_id: &str) -> Result<Vec<SwarmWorkerRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, swarm_id, roster_name, agent_id, role, model, workspace_mode, worktree_path,
-                status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype
+                status, thread_id, active_run_id, last_seen_seq, last_summary, created_at, updated_at, archetype, base_commit_sha
          FROM swarm_workers
          WHERE swarm_id = ?1
          ORDER BY created_at ASC",

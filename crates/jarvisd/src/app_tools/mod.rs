@@ -292,7 +292,7 @@ pub async fn execute_app_tool(
         // Multi-Agent Swarm Orchestration
         "jarvis_swarm_create" => swarm::tool_swarm_create(rt, ctx, args).await,
         "jarvis_swarm_add_worker" => swarm::tool_swarm_add_worker(rt, args).await,
-        "jarvis_swarm_post" => swarm::tool_swarm_post(rt, args).await,
+        "jarvis_swarm_post" => swarm::tool_swarm_post(rt, ctx, args).await,
         "jarvis_swarm_read_board" => swarm::tool_swarm_read_board(rt, args),
         "jarvis_swarm_read_worker" => swarm::tool_swarm_read_worker(rt, args),
         "jarvis_swarm_update_status" => swarm::tool_swarm_update_status(rt, args).await,
@@ -302,6 +302,7 @@ pub async fn execute_app_tool(
         "jarvis_swarm_worktree_diff" => swarm::tool_swarm_worktree_diff(rt, args),
         "jarvis_swarm_merge_worktree" => swarm::tool_swarm_merge_worktree(rt, args).await,
         "jarvis_swarm_set_worker_model" => swarm::tool_swarm_set_worker_model(rt, args).await,
+        "jarvis_swarm_remove_worker" => swarm::tool_swarm_remove_worker(rt, args).await,
 
         // Native Tasks & Smart Reminders
         "jarvis_create_tasks" => tasks::tool_create_tasks(rt, ctx, args),

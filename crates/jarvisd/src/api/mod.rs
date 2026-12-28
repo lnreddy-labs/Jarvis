@@ -492,6 +492,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/swarms/:id/stop", post(missions::stop_swarm))
         .route("/api/swarms/:id/workers", post(missions::add_swarm_worker))
         .route(
+            "/api/swarms/:id/workers/:worker_id",
+            delete(missions::remove_swarm_worker),
+        )
+        .route(
             "/api/swarms/:id/workers/:worker_id/stop",
             post(missions::stop_swarm_worker),
         )

@@ -38,6 +38,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "005_continuity_entity_zone_and_signals",
         apply: apply_continuity_entity_zone_and_signals,
     },
+    Migration {
+        version: 6,
+        name: "006_swarm_worker_base_commit_sha",
+        apply: apply_swarm_worker_base_commit_sha,
+    },
 ];
 
 pub(super) fn run_migrations(conn: &Connection) -> Result<()> {
@@ -851,6 +856,16 @@ fn apply_continuity_entity_zone_and_signals(conn: &Connection) -> Result<()> {
     )
     .context("failed to backfill continuity_signals.updated_at and create index")?;
 
+    Ok(())
+}
+
+fn apply_swarm_worker_base_commit_sha(conn: &Connection) -> Result<()> {
+    ensure_column(
+        conn,
+        "swarm_workers",
+        "base_commit_sha",
+        "ALTER TABLE swarm_workers ADD COLUMN base_commit_sha TEXT",
+    )?;
     Ok(())
 }
 

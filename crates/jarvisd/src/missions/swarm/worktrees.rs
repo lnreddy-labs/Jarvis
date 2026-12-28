@@ -16,11 +16,80 @@ use tracing::{info, warn};
 
 const MAX_WORKTREE_DIFF_CHARS: usize = 48_000;
 
+fn ensure_worktrees_git_exclude(repo_dir: &Path) {
+    let exclude_out = match Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return,
+    };
+    let raw_path = String::from_utf8_lossy(&exclude_out.stdout)
+        .trim()
+        .to_string();
+    if raw_path.is_empty() {
+        return;
+    }
+    let exclude_path = {
+        let p = PathBuf::from(&raw_path);
+        if p.is_absolute() {
+            p
+        } else {
+            repo_dir.join(p)
+        }
+    };
+    if let Some(parent) = exclude_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    let already_excluded = existing.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == ".jarvis-worktrees/" || trimmed == ".jarvis-worktrees"
+    });
+    if already_excluded {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(".jarvis-worktrees/\n");
+    if let Err(err) = std::fs::write(&exclude_path, updated) {
+        warn!(
+            path = %exclude_path.display(),
+            %err,
+            "Failed to append .jarvis-worktrees/ to git info/exclude"
+        );
+    }
+}
+
+fn read_worktree_head_sha(wt_path: &Path) -> Result<String> {
+    let head_out = Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| anyhow!("failed to resolve worktree HEAD: {e}"))?;
+    if !head_out.status.success() {
+        return Err(anyhow!(
+            "failed to resolve worktree HEAD: {}",
+            String::from_utf8_lossy(&head_out.stderr).trim()
+        ));
+    }
+    let sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if sha.is_empty() {
+        return Err(anyhow!("worktree HEAD resolved to an empty commit SHA"));
+    }
+    Ok(sha)
+}
+
 pub(super) async fn create_git_worktree(
     working_dir: &str,
     swarm_id: &str,
     roster_name: &str,
-) -> Option<String> {
+) -> Result<(String, String)> {
     let working_dir = working_dir.to_string();
     let swarm_id = swarm_id.to_string();
     let roster_name = roster_name.to_string();
@@ -28,50 +97,42 @@ pub(super) async fn create_git_worktree(
     tokio::task::spawn_blocking(move || {
         let repo_dir = Path::new(&working_dir);
         if !repo_dir.is_dir() {
-            warn!(
-                working_dir = %working_dir,
-                roster_name = %roster_name,
-                "Swarm worktree skipped: working directory does not exist; falling back to inherit"
-            );
-            return None;
+            return Err(anyhow!(
+                "working directory `{working_dir}` does not exist"
+            ));
         }
 
         let check = Command::new("git")
             .arg("-C")
             .arg(repo_dir)
             .args(["rev-parse", "--is-inside-work-tree"])
-            .output();
+            .output()
+            .map_err(|err| anyhow!("failed to invoke git in `{working_dir}`: {err}"))?;
 
-        let is_git = match check {
-            Ok(out) if out.status.success() => {
-                String::from_utf8_lossy(&out.stdout).trim() == "true"
-            }
-            _ => false,
-        };
+        let is_git = check.status.success()
+            && String::from_utf8_lossy(&check.stdout).trim() == "true";
 
         if !is_git {
-            warn!(
-                working_dir = %working_dir,
-                roster_name = %roster_name,
-                "Swarm worktree skipped: directory is not a git repository; falling back to inherit"
-            );
-            return None;
+            return Err(anyhow!(
+                "working directory `{working_dir}` is not a git repository"
+            ));
         }
+
+        ensure_worktrees_git_exclude(repo_dir);
 
         let swarm_short: String = swarm_id.chars().take(8).collect();
         let worktrees_root = repo_dir.join(".jarvis-worktrees");
         if let Err(err) = std::fs::create_dir_all(&worktrees_root) {
-            warn!(
-                path = %worktrees_root.display(),
-                %err,
-                "Failed to create .jarvis-worktrees directory; falling back to inherit"
-            );
-            return None;
+            return Err(anyhow!(
+                "failed to create `.jarvis-worktrees` directory at `{}`: {err}",
+                worktrees_root.display()
+            ));
         }
 
         let target: PathBuf = worktrees_root.join(format!("{swarm_short}-{roster_name}"));
         if target.is_dir() {
-            return Some(target.to_string_lossy().to_string());
+            let base_sha = read_worktree_head_sha(&target)?;
+            return Ok((target.to_string_lossy().to_string(), base_sha));
         }
 
         // Prune stale git worktree administrative metadata before adding so recreating
@@ -92,38 +153,30 @@ pub(super) async fn create_git_worktree(
         {
             Ok(out) if out.status.success() => {
                 let path_str = target.to_string_lossy().to_string();
+                let base_sha = read_worktree_head_sha(&target)?;
                 info!(
                     swarm_id = %swarm_id,
                     roster_name = %roster_name,
                     worktree = %path_str,
+                    base_commit_sha = %base_sha,
                     "Created isolated git worktree for swarm worker"
                 );
-                Some(path_str)
+                Ok((path_str, base_sha))
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                warn!(
-                    swarm_id = %swarm_id,
-                    roster_name = %roster_name,
-                    stderr = %stderr.trim(),
-                    "git worktree add failed; falling back to inherit workspace mode"
-                );
-                None
+                Err(anyhow!(
+                    "`git worktree add` failed for `@{roster_name}`: {}",
+                    stderr.trim()
+                ))
             }
-            Err(err) => {
-                warn!(
-                    swarm_id = %swarm_id,
-                    roster_name = %roster_name,
-                    %err,
-                    "Failed to spawn git for worktree creation; falling back to inherit"
-                );
-                None
-            }
+            Err(err) => Err(anyhow!(
+                "failed to spawn git for worktree creation: {err}"
+            )),
         }
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|e| anyhow!("worktree creation task failed: {e}"))?
 }
 
 /// Removes an isolated git worktree under `.jarvis-worktrees`.
@@ -276,12 +329,49 @@ fn is_git_identity_error(stderr: &str) -> bool {
         || lower.contains("user.email")
 }
 
+fn resolve_worktree_base_ref(
+    wt_path: &Path,
+    base_commit_sha: Option<&str>,
+    main_head: Option<&str>,
+) -> Option<String> {
+    if let Some(sha) = base_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let verify = Command::new("git")
+            .arg("-C")
+            .arg(wt_path)
+            .args(["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")])
+            .output();
+        if let Ok(out) = verify {
+            if out.status.success() {
+                return Some(sha.to_string());
+            }
+        }
+    }
+    if let Some(mh) = main_head.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mb_out) = Command::new("git")
+            .arg("-C")
+            .arg(wt_path)
+            .args(["merge-base", mh, "HEAD"])
+            .output()
+        {
+            if mb_out.status.success() {
+                let mb = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
+                if !mb.is_empty() {
+                    return Some(mb);
+                }
+            }
+        }
+        return Some(mh.to_string());
+    }
+    None
+}
+
 fn compute_worker_worktree_diff(
     swarm_id: String,
     worker_id: String,
     roster_name: String,
     wt_path: PathBuf,
     repo_dir_opt: Option<String>,
+    base_commit_sha: Option<String>,
 ) -> Result<SwarmWorktreeDiffResponse> {
     let status_out = Command::new("git")
         .arg("-C")
@@ -317,67 +407,65 @@ fn compute_worker_worktree_diff(
     let mut has_commits_ahead = false;
     let mut diff_sections: Vec<String> = Vec::new();
 
-    if let Some(repo_dir) = repo_dir_opt
+    let main_head: Option<String> = repo_dir_opt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .and_then(|repo_dir| {
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(base_ref) =
+        resolve_worktree_base_ref(&wt_path, base_commit_sha.as_deref(), main_head.as_deref())
     {
-        if let Ok(head_out) = Command::new("git")
+        let range = format!("{base_ref}..HEAD");
+        if let Ok(log_out) = Command::new("git")
             .arg("-C")
-            .arg(repo_dir)
-            .args(["rev-parse", "HEAD"])
+            .arg(&wt_path)
+            .args(["log", "--oneline", &range])
             .output()
         {
-            if head_out.status.success() {
-                let main_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-                if !main_head.is_empty() {
-                    let range = format!("{main_head}..HEAD");
-                    if let Ok(log_out) = Command::new("git")
+            if log_out.status.success() {
+                let log_txt = String::from_utf8_lossy(&log_out.stdout).trim().to_string();
+                if !log_txt.is_empty() {
+                    has_commits_ahead = true;
+                    diff_sections.push(format!("Commits ahead of base:\n{log_txt}"));
+
+                    if let Ok(commit_stat_out) = Command::new("git")
                         .arg("-C")
                         .arg(&wt_path)
-                        .args(["log", "--oneline", &range])
+                        .args(["diff", "--stat", &base_ref])
                         .output()
                     {
-                        if log_out.status.success() {
-                            let log_txt =
-                                String::from_utf8_lossy(&log_out.stdout).trim().to_string();
-                            if !log_txt.is_empty() {
-                                has_commits_ahead = true;
-                                diff_sections
-                                    .push(format!("Commits ahead of main HEAD:\n{log_txt}"));
+                        if commit_stat_out.status.success() {
+                            let combined_stat = String::from_utf8_lossy(&commit_stat_out.stdout)
+                                .trim()
+                                .to_string();
+                            if !combined_stat.is_empty() {
+                                stat = combined_stat;
+                            }
+                        }
+                    }
 
-                                if let Ok(commit_stat_out) = Command::new("git")
-                                    .arg("-C")
-                                    .arg(&wt_path)
-                                    .args(["diff", "--stat", &main_head])
-                                    .output()
-                                {
-                                    if commit_stat_out.status.success() {
-                                        let combined_stat =
-                                            String::from_utf8_lossy(&commit_stat_out.stdout)
-                                                .trim()
-                                                .to_string();
-                                        if !combined_stat.is_empty() {
-                                            stat = combined_stat;
-                                        }
-                                    }
-                                }
-
-                                if let Ok(commit_diff_out) = Command::new("git")
-                                    .arg("-C")
-                                    .arg(&wt_path)
-                                    .args(["diff", &main_head])
-                                    .output()
-                                {
-                                    if commit_diff_out.status.success() {
-                                        let combined =
-                                            String::from_utf8_lossy(&commit_diff_out.stdout)
-                                                .to_string();
-                                        if !combined.trim().is_empty() {
-                                            diff_sections.push(combined);
-                                        }
-                                    }
-                                }
+                    if let Ok(commit_diff_out) = Command::new("git")
+                        .arg("-C")
+                        .arg(&wt_path)
+                        .args(["diff", &base_ref])
+                        .output()
+                    {
+                        if commit_diff_out.status.success() {
+                            let combined =
+                                String::from_utf8_lossy(&commit_diff_out.stdout).to_string();
+                            if !combined.trim().is_empty() {
+                                diff_sections.push(combined);
                             }
                         }
                     }
@@ -431,6 +519,7 @@ pub fn get_worker_worktree_diff(
             worker.roster_name,
             wt_path,
             swarm.working_directory,
+            worker.base_commit_sha,
         )
     };
     match tokio::runtime::Handle::try_current() {
@@ -457,6 +546,7 @@ fn execute_worktree_merge_blocking(
     roster_name: String,
     swarm_title: String,
     commit_message: Option<String>,
+    base_commit_sha: Option<String>,
 ) -> Result<MergeGitOutcome> {
     if !wt_path.is_dir() {
         return Err(anyhow!(
@@ -494,6 +584,28 @@ fn execute_worktree_merge_blocking(
     let main_head = String::from_utf8_lossy(&main_head_out.stdout)
         .trim()
         .to_string();
+
+    // Ensure main workspace is clean before cherry-picking so uncommitted changes are never clobbered.
+    let main_status = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| anyhow!("failed to check main workspace status: {e}"))?;
+    if !main_status.status.success() {
+        return Err(anyhow!(
+            "git status failed in main workspace: {}",
+            String::from_utf8_lossy(&main_status.stderr).trim()
+        ));
+    }
+    if !String::from_utf8_lossy(&main_status.stdout).trim().is_empty() {
+        return Ok(MergeGitOutcome::EarlyReturn(MergeSwarmWorktreeResponse {
+            merged: false,
+            commit_sha: None,
+            summary: "Main workspace has uncommitted changes. Please commit or stash your main workspace changes first before merging this worktree.".to_string(),
+            conflicts: Vec::new(),
+        }));
+    }
 
     // Auto-stage and commit any uncommitted changes inside the worker's worktree
     let wt_status = Command::new("git")
@@ -565,8 +677,12 @@ fn execute_worktree_merge_blocking(
         }
     }
 
-    // Collect commits to cherry-pick onto main workspace
-    let rev_range = format!("{main_head}..HEAD");
+    // Collect commits to cherry-pick onto main workspace using recorded base_commit_sha
+    // (falling back to merge-base, then main_head) so Worker B stays accurate after Worker A merges.
+    let base_ref =
+        resolve_worktree_base_ref(&wt_path, base_commit_sha.as_deref(), Some(&main_head))
+            .unwrap_or_else(|| main_head.clone());
+    let rev_range = format!("{base_ref}..HEAD");
     let rev_list_out = Command::new("git")
         .arg("-C")
         .arg(&wt_path)
@@ -754,6 +870,7 @@ pub async fn merge_worker_worktree(
     let roster_for_git = worker.roster_name.clone();
     let title_for_git = swarm.title.clone();
     let commit_message = req.commit_message.clone();
+    let base_commit_sha = worker.base_commit_sha.clone();
 
     let outcome = tokio::task::spawn_blocking(move || {
         execute_worktree_merge_blocking(
@@ -763,6 +880,7 @@ pub async fn merge_worker_worktree(
             roster_for_git,
             title_for_git,
             commit_message,
+            base_commit_sha,
         )
     })
     .await

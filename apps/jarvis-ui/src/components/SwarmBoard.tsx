@@ -1,6 +1,7 @@
 import React from "react";
 import { SwarmBoardFeed } from "./swarm/SwarmBoardFeed";
 import { AddWorkerModal, LaunchSwarmModal } from "./swarm/SwarmCreationModals";
+import { SwarmGraphStage } from "./swarm/SwarmGraphStage";
 import { SwarmApprovalsBanner, SwarmRosterRail, SwarmRosterStrip } from "./swarm/SwarmRoster";
 import { SwarmThreadStage } from "./swarm/SwarmThreadStage";
 import { SwarmEmptyState, SwarmToolbar } from "./swarm/SwarmToolbar";
@@ -99,6 +100,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
               stageView={ctrl.stageView}
               kpis={ctrl.kpis}
               pendingApprovalThreadIds={ctrl.pendingApprovalThreadIds}
+              removingWorkerId={ctrl.removingWorkerId}
               onToggleGoalExpanded={() => ctrl.setGoalExpanded((prev) => !prev)}
               onSelectStageView={ctrl.setStageView}
               onOpenThread={onOpenThread}
@@ -106,10 +108,11 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                 ctrl.setError(null);
                 ctrl.setAddWorkerOpen(true);
               }}
+              onRemoveWorker={(worker) => void ctrl.handleRemoveWorker(worker)}
             />
           )}
 
-          {/* WIDE MAIN STAGE: 100% width in embedded mode, Mode A = Shared Board, Mode B = Thread */}
+          {/* WIDE MAIN STAGE: 100% width in embedded mode, Mode A = Shared Board, Mode B = Graph, Mode C = Thread */}
           <section className="swarm-stage" aria-label="Swarm Main Stage">
             {/* Compact Horizontal Roster Strip (replaces nested left sidebar in embedded mode) */}
             {ctrl.isEmbedded && (
@@ -153,12 +156,24 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
               </div>
             )}
 
-            {ctrl.stageView.kind === "board" || !activeStageThread ? (
+            {ctrl.stageView.kind === "graph" ? (
+              <SwarmGraphStage
+                activeSwarm={activeSwarm}
+                messages={ctrl.messages}
+                isEmbedded={ctrl.isEmbedded}
+                loadingDetail={ctrl.loadingDetail}
+                onSelectStageView={ctrl.setStageView}
+                onMentionClick={ctrl.handleMentionClick}
+                onRefreshSwarm={(swarmId) => void ctrl.refreshActiveSwarm(swarmId, false)}
+              />
+            ) : ctrl.stageView.kind === "board" || !activeStageThread ? (
               <SwarmBoardFeed
                 activeSwarm={activeSwarm}
                 messages={ctrl.messages}
                 isEmbedded={ctrl.isEmbedded}
                 loadingDetail={ctrl.loadingDetail}
+                hasOlderMessages={ctrl.hasOlderMessages}
+                loadingOlderMessages={ctrl.loadingOlderMessages}
                 composerText={ctrl.composerText}
                 sendingMsg={ctrl.sendingMsg}
                 composerRef={ctrl.composerRef}
@@ -167,6 +182,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
                 onPostSteerMessage={ctrl.handlePostSteerMessage}
                 onMentionClick={ctrl.handleMentionClick}
                 onRefreshSwarm={(swarmId) => void ctrl.refreshActiveSwarm(swarmId, false)}
+                onLoadOlderMessages={ctrl.handleLoadOlderMessages}
               />
             ) : (
               <SwarmThreadStage
@@ -211,6 +227,7 @@ export const SwarmBoard: React.FC<SwarmBoardProps> = ({
           onClose={() => ctrl.setDiffModalWorker(null)}
           onAfterMergeAttempt={(swarmId) => void ctrl.refreshActiveSwarm(swarmId, true)}
           onShowToast={ctrl.showToast}
+          onAskResolveConflicts={ctrl.handleAskResolveConflicts}
         />
       )}
 

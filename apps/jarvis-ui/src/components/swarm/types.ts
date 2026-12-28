@@ -29,6 +29,7 @@ export interface SwarmBoardProps {
 
 export type StageView =
   | { kind: "board" }
+  | { kind: "graph" }
   | { kind: "coordinator" }
   | { kind: "worker"; workerId: string };
 

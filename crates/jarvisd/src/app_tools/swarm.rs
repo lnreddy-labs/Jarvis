@@ -1,4 +1,4 @@
-use super::{opt_bool, opt_str, opt_usize, spec, truncate_str};
+use super::{opt_bool, opt_str, opt_string_vec, opt_usize, spec, truncate_str};
 use crate::harness::HarnessCustomToolSpec;
 use crate::state::{AgentRuntime, AppToolCallContext};
 use anyhow::{anyhow, Result};
@@ -27,6 +27,46 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
                     "working_directory": {
                         "type": "string",
                         "description": "Optional workspace path (defaults to current thread's working directory)."
+                    },
+                    "workers": {
+                        "type": "array",
+                        "description": "Optional initial wave of workers to spawn immediately in one call (each matching AddSwarmWorkerRequest).",
+                        "items": {
+                            "type": "object",
+                            "required": ["roster_name"],
+                            "properties": {
+                                "roster_name": {
+                                    "type": "string",
+                                    "description": "Short lowercase worker name (max 24 chars)."
+                                },
+                                "agent_id": {
+                                    "type": "string",
+                                    "description": "Optional Jarvis persistent specialist agent ID."
+                                },
+                                "archetype": {
+                                    "type": "string",
+                                    "enum": ["engineer", "researcher", "sentinel", "analyst", "custom"],
+                                    "description": "Optional starter archetype for ephemeral worker capability narrowing."
+                                },
+                                "role": {
+                                    "type": "string",
+                                    "description": "Optional human-readable role label."
+                                },
+                                "model": {
+                                    "type": "string",
+                                    "description": "Optional model override for this worker."
+                                },
+                                "workspace_mode": {
+                                    "type": "string",
+                                    "enum": ["inherit", "worktree"],
+                                    "description": "'inherit' shares the swarm workspace; 'worktree' creates an isolated git worktree."
+                                },
+                                "brief": {
+                                    "type": "string",
+                                    "description": "Self-contained assignment for this worker."
+                                }
+                            }
+                        }
                     }
                 }
             }),
@@ -36,7 +76,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_swarm_add_worker",
             "Add Swarm Worker",
-            "Spawn a worker inside an active Jarvis Swarm under a unique roster_name, backed by a dedicated thread (and optional isolated git worktree), and post its initial brief on the shared board.",
+            "Spawn a worker (or a sharded wave of workers via `tasks`) inside an active Jarvis Swarm under a unique roster_name, backed by dedicated threads (and optional isolated git worktrees), and post their initial briefs on the shared board.",
             json!({
                 "type": "object",
                 "required": ["swarm_id", "roster_name", "brief"],
@@ -47,7 +87,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
                     },
                     "roster_name": {
                         "type": "string",
-                        "description": "Short lowercase worker name (e.g. 'backend', 'frontend', 'verifier'; max 24 chars)."
+                        "description": "Short lowercase worker name (e.g. 'backend', 'frontend', 'verifier'; max 24 chars). When `tasks` is provided, used as the base prefix for `<roster_name>-1`, `<roster_name>-2`, etc."
                     },
                     "agent_id": {
                         "type": "string",
@@ -74,6 +114,11 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
                     "brief": {
                         "type": "string",
                         "description": "Self-contained assignment specifying what this worker owns, what not to touch, and what done looks like."
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of per-worker slice targets. When non-empty, spawns sharded workers `<roster_name>-1`..`<roster_name>-N`, each combining `brief` with its assigned slice target."
                     }
                 }
             }),
@@ -86,7 +131,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
             "Post a message to a swarm's shared message board. Mentioning `@<roster_name>` or `@all` automatically wakes those workers with unread board messages.",
             json!({
                 "type": "object",
-                "required": ["swarm_id", "sender", "content"],
+                "required": ["swarm_id", "content"],
                 "properties": {
                     "swarm_id": {
                         "type": "string",
@@ -94,7 +139,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
                     },
                     "sender": {
                         "type": "string",
-                        "description": "Sender identity (e.g. 'coordinator' or your own worker roster_name)."
+                        "description": "Optional fallback sender identity. Automatically enforced from the calling worker or coordinator thread when invoked inside a swarm."
                     },
                     "content": {
                         "type": "string",
@@ -307,7 +352,7 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
         spec(
             "jarvis_swarm_set_worker_model",
             "Switch Swarm Worker Model",
-            "Switch a swarm worker's model live mid-swarm (updates both the worker record and its underlying thread for subsequent turns without triggering an extra turn).",
+            "Switch a swarm worker's model live mid-swarm (updates both the worker record and its underlying thread; optionally resumes waiting/stopped/errored workers on the new model when `resume: true`).",
             json!({
                 "type": "object",
                 "required": ["swarm_id", "worker", "model"],
@@ -327,6 +372,35 @@ pub(crate) fn specs() -> Vec<HarnessCustomToolSpec> {
                     "reason": {
                         "type": "string",
                         "description": "Optional short reason noted on the swarm board (e.g. 'quota fallback')."
+                    },
+                    "resume": {
+                        "type": "boolean",
+                        "description": "If true and the worker is waiting, stopped, or errored, immediately resume it on the new model (default false)."
+                    }
+                }
+            }),
+            true,
+            false,
+        ),
+        spec(
+            "jarvis_swarm_remove_worker",
+            "Remove Swarm Worker",
+            "Permanently remove a worker from a Jarvis Swarm (cancels active runs, deletes its harness session and thread, cleans up its isolated git worktree, and removes it from the roster).",
+            json!({
+                "type": "object",
+                "required": ["swarm_id", "worker"],
+                "properties": {
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Target swarm ID."
+                    },
+                    "worker": {
+                        "type": "string",
+                        "description": "Worker roster_name (with or without leading '@') or worker ID."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "If true, force-remove the worker's git worktree even if it has uncommitted changes (default false)."
                     }
                 }
             }),
@@ -346,6 +420,11 @@ pub(crate) async fn tool_swarm_create(
         .to_string();
     let title = opt_str(args, "title").map(|s| s.to_string());
     let working_directory = opt_str(args, "working_directory").map(|s| s.to_string());
+    let workers: Vec<AddSwarmWorkerRequest> = match args.get("workers") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|err| anyhow!("invalid `workers` array: {err}"))?,
+        _ => Vec::new(),
+    };
 
     let detail = crate::missions::swarm::create_swarm_with_source(
         rt,
@@ -354,17 +433,28 @@ pub(crate) async fn tool_swarm_create(
             goal,
             working_directory,
             coordinator_thread_id: Some(ctx.thread_id.clone()),
-            workers: Vec::new(),
+            workers,
             auto_start_coordinator: false,
         },
         jarvis_core::MissionSource::Chat,
     )
     .await?;
 
+    let summary = if detail.swarm.workers.is_empty() {
+        format!("Created swarm `{}` ({})", detail.swarm.title, detail.swarm.id)
+    } else {
+        format!(
+            "Created swarm `{}` ({}) with {} worker(s)",
+            detail.swarm.title,
+            detail.swarm.id,
+            detail.swarm.workers.len()
+        )
+    };
+
     Ok(json!({
         "swarm": detail.swarm,
         "messages": detail.messages,
-        "summary": format!("Created swarm `{}` ({})", detail.swarm.title, detail.swarm.id),
+        "summary": summary,
     }))
 }
 
@@ -376,17 +466,76 @@ pub(crate) async fn tool_swarm_add_worker(rt: &Arc<AgentRuntime>, args: &Value) 
     let brief = opt_str(args, "brief")
         .ok_or_else(|| anyhow!("`brief` is required"))?
         .to_string();
+    let agent_id = opt_str(args, "agent_id").map(|s| s.to_string());
+    let archetype = opt_str(args, "archetype").and_then(jarvis_core::ArchetypeId::from_db);
+    let role = opt_str(args, "role").map(|s| s.to_string());
+    let model = opt_str(args, "model").map(|s| s.to_string());
+    let workspace_mode = opt_str(args, "workspace_mode").map(|s| s.to_string());
+
+    if let Some(tasks) = opt_string_vec(args, "tasks").filter(|t| !t.is_empty()) {
+        let base_prefix = crate::missions::swarm::sanitize_roster_name(&roster_name);
+        let total = tasks.len();
+        let mut spawned = Vec::with_capacity(total);
+        for (idx, task) in tasks.into_iter().enumerate() {
+            let suffix = format!("-{}", idx + 1);
+            let max_prefix_len = 24usize.saturating_sub(suffix.len());
+            let mut prefix = base_prefix.clone();
+            if prefix.len() > max_prefix_len {
+                prefix.truncate(max_prefix_len);
+                prefix = prefix
+                    .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_string();
+                if prefix.is_empty() {
+                    prefix = "w".to_string();
+                }
+            }
+            let shard_name = format!("{prefix}{suffix}");
+            let shard_brief = format!(
+                "{brief}\n\n## Assigned Slice ({}/{})\n{task}",
+                idx + 1,
+                total
+            );
+            let worker = crate::missions::swarm::add_worker(
+                rt,
+                swarm_id,
+                AddSwarmWorkerRequest {
+                    roster_name: shard_name,
+                    agent_id: agent_id.clone(),
+                    archetype,
+                    role: role.clone(),
+                    model: model.clone(),
+                    workspace_mode: workspace_mode.clone(),
+                    brief: Some(shard_brief),
+                },
+            )
+            .await?;
+            spawned.push(worker);
+        }
+        let names: Vec<String> = spawned
+            .iter()
+            .map(|w| format!("@{}", w.roster_name))
+            .collect();
+        return Ok(json!({
+            "workers": spawned,
+            "summary": format!(
+                "Spawned {} sharded worker(s) ({}) in swarm `{}`",
+                names.len(),
+                names.join(", "),
+                swarm_id
+            ),
+        }));
+    }
 
     let worker = crate::missions::swarm::add_worker(
         rt,
         swarm_id,
         AddSwarmWorkerRequest {
             roster_name,
-            agent_id: opt_str(args, "agent_id").map(|s| s.to_string()),
-            archetype: opt_str(args, "archetype").and_then(jarvis_core::ArchetypeId::from_db),
-            role: opt_str(args, "role").map(|s| s.to_string()),
-            model: opt_str(args, "model").map(|s| s.to_string()),
-            workspace_mode: opt_str(args, "workspace_mode").map(|s| s.to_string()),
+            agent_id,
+            archetype,
+            role,
+            model,
+            workspace_mode,
             brief: Some(brief),
         },
     )
@@ -401,13 +550,39 @@ pub(crate) async fn tool_swarm_add_worker(rt: &Arc<AgentRuntime>, args: &Value) 
     }))
 }
 
-pub(crate) async fn tool_swarm_post(rt: &Arc<AgentRuntime>, args: &Value) -> Result<Value> {
+pub(crate) async fn tool_swarm_post(
+    rt: &Arc<AgentRuntime>,
+    ctx: &AppToolCallContext,
+    args: &Value,
+) -> Result<Value> {
     let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
-    let sender = opt_str(args, "sender").unwrap_or("coordinator");
     let content = opt_str(args, "content").ok_or_else(|| anyhow!("`content` is required"))?;
     let kind = opt_str(args, "kind").unwrap_or("update");
 
-    let msg = crate::missions::swarm::post_board_message(rt, swarm_id, sender, content, kind).await?;
+    // Enforce true sender identity from the calling thread so workers cannot spoof
+    // other workers or the coordinator on the shared board.
+    let mut resolved_sender: Option<String> = None;
+    if !ctx.thread_id.trim().is_empty() {
+        if let Some((worker_swarm, worker)) =
+            rt.db.find_swarm_worker_by_thread_id(&ctx.thread_id)?
+        {
+            if worker_swarm.id == swarm_id {
+                resolved_sender = Some(worker.roster_name);
+            }
+        }
+        if resolved_sender.is_none() {
+            if let Some(swarm) = rt.db.get_swarm(swarm_id)? {
+                if swarm.coordinator_thread_id.as_deref() == Some(ctx.thread_id.as_str()) {
+                    resolved_sender = Some("coordinator".to_string());
+                }
+            }
+        }
+    }
+    let sender = resolved_sender
+        .unwrap_or_else(|| opt_str(args, "sender").unwrap_or("coordinator").to_string());
+
+    let msg =
+        crate::missions::swarm::post_board_message(rt, swarm_id, &sender, content, kind).await?;
 
     Ok(json!({
         "message": msg,
@@ -637,14 +812,48 @@ pub(crate) async fn tool_swarm_set_worker_model(
         .ok_or_else(|| anyhow!("`worker` is required"))?;
     let model = opt_str(args, "model").ok_or_else(|| anyhow!("`model` is required"))?;
     let reason = opt_str(args, "reason");
+    let resume = opt_bool(args, "resume").unwrap_or(false);
 
-    let updated = crate::missions::swarm::set_worker_model(rt, swarm_id, worker, model, reason).await?;
+    let updated =
+        crate::missions::swarm::set_worker_model(rt, swarm_id, worker, model, reason, resume)
+            .await?;
 
     Ok(json!({
         "worker": updated,
+        "summary": if resume {
+            format!(
+                "Switched worker `@{}` model to `{}` and requested resume in swarm `{}`",
+                updated.roster_name, model, swarm_id
+            )
+        } else {
+            format!(
+                "Switched worker `@{}` model to `{}` in swarm `{}`",
+                updated.roster_name, model, swarm_id
+            )
+        },
+    }))
+}
+
+pub(crate) async fn tool_swarm_remove_worker(
+    rt: &Arc<AgentRuntime>,
+    args: &Value,
+) -> Result<Value> {
+    let swarm_id = opt_str(args, "swarm_id").ok_or_else(|| anyhow!("`swarm_id` is required"))?;
+    let worker = opt_str(args, "worker")
+        .or_else(|| opt_str(args, "worker_id"))
+        .ok_or_else(|| anyhow!("`worker` is required"))?;
+    let force = opt_bool(args, "force").unwrap_or(false);
+
+    let removed = crate::missions::swarm::remove_worker(rt, swarm_id, worker, force).await?;
+
+    Ok(json!({
+        "deleted": true,
+        "removed": true,
+        "worker_id": removed.id,
+        "worker": removed,
         "summary": format!(
-            "Switched worker `@{}` model to `{}` in swarm `{}`",
-            updated.roster_name, model, swarm_id
+            "Removed worker `@{}` from swarm `{}`",
+            removed.roster_name, swarm_id
         ),
     }))
 }
