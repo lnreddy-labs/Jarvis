@@ -1301,15 +1301,20 @@ impl AgentRuntime {
                             .await
                         {
                             PolicyDecision::Allow { source, audit_note } => {
+                                let browser_tab_id =
+                                    crate::execution::approvals::extract_browser_tab_id(&tool_args);
                                 if crate::execution::approvals::is_playwright_or_browser_tool(
                                     &tool_name,
-                                ) && consumer_runtime.browser.is_human_in_control()
-                                {
+                                ) && consumer_runtime.browser.is_human_in_control_for(
+                                    Some(&c_thread_id),
+                                    browser_tab_id.as_deref(),
+                                ) {
                                     let rt_wait = Arc::clone(&consumer_runtime);
                                     let wait_tool = tool_name.clone();
                                     let wait_approval_id = approval_id.clone();
                                     let wait_agent_id = c_agent_id.clone();
                                     let wait_thread_id = c_thread_id.clone();
+                                    let wait_tab_id = browser_tab_id.clone();
                                     let wait_run_id = c_run_id.clone();
                                     let wait_mission_id = c_mission_id.clone();
                                     let wait_corr = c_corr.clone();
@@ -1319,6 +1324,7 @@ impl AgentRuntime {
                                                 &wait_tool,
                                                 &wait_agent_id,
                                                 &wait_thread_id,
+                                                wait_tab_id.as_deref(),
                                                 &wait_run_id,
                                                 wait_mission_id.as_deref(),
                                                 &wait_corr,

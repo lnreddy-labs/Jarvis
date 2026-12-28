@@ -210,6 +210,8 @@ describe("thread-aware right panel & browser workbench", () => {
       handoffAgentId: null,
       handoffThreadId: null,
       handoffTabId: null,
+      handoffs: [],
+      tabControlOwners: {},
       activeDomain: null,
       liveActionLabel: null,
       liveActionAgent: null,
@@ -440,4 +442,275 @@ describe("thread-aware right panel & browser workbench", () => {
     assert.equal(navigationStore.getState().rightPanelByThread["thread-a"], undefined);
     assert.equal(browserStore.getState().byThread["thread-a"], undefined);
   });
+
+  it("isolates Thread A human handoff from concurrent Thread B live browsing and supports targeted handback", () => {
+    const {
+      browserActions,
+      browserStore,
+      handleBrowserBusEvent,
+      selectBackgroundBrowserPiP,
+      selectBrowserControlForView,
+      selectThreadBrowserView,
+    } = browserMod;
+    const { navigationStore } = navigationMod;
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+
+    // Seed shared Chromium with tabs owned by Thread A (2 tabs) and Thread B (1 tab)
+    browserActions.setStatus({
+      running: true,
+      managed: true,
+      cdp_endpoint: "http://127.0.0.1:9333",
+      browser_binary: "/usr/bin/chromium",
+      profile_dir: "/tmp/profile",
+      viewport_width: 1280,
+      viewport_height: 840,
+      active_target_id: "tab-b1",
+      control_owner: "agent",
+      handoff_reason: null,
+      handoff_url: null,
+      handoff_agent_id: null,
+      handoff_thread_id: null,
+      handoff_tab_id: null,
+      handoffs: [],
+      tab_control_owners: {},
+      tabs: [
+        {
+          id: "tab-a1",
+          title: "Okta SSO",
+          url: "https://sso.example.com/login",
+          owner_thread_id: "thread-a",
+          is_agent_tab: true,
+          control_owner: "agent",
+        },
+        {
+          id: "tab-a2",
+          title: "Billing Docs",
+          url: "https://docs.example.com/billing",
+          owner_thread_id: "thread-a",
+          is_agent_tab: true,
+          control_owner: "agent",
+        },
+        {
+          id: "tab-b1",
+          title: "docs.rs",
+          url: "https://docs.rs/tokio",
+          owner_thread_id: "thread-b",
+          is_agent_tab: true,
+          control_owner: "agent",
+        },
+      ],
+    });
+
+    // Thread B begins actively browsing docs.rs
+    handleBrowserBusEvent({
+      id: "evt-b-action-1",
+      topic: "browser.action",
+      kind: "custom_topic",
+      agent_id: "researcher",
+      thread_id: "thread-b",
+      created_at: nowIso,
+      payload: {
+        tool: "browser_navigate",
+        label: "Navigating to docs.rs",
+        url: "https://docs.rs/tokio",
+        agent_id: "researcher",
+        thread_id: "thread-b",
+        tab_id: "tab-b1",
+        timestamp_ms: now,
+      },
+    });
+
+    // Thread A pauses for human SSO handoff on tab-a1
+    handleBrowserBusEvent({
+      id: "evt-a-handoff-1",
+      topic: "browser.handoff_requested",
+      kind: "browser.handoff_requested",
+      agent_id: "jarvis",
+      thread_id: "thread-a",
+      created_at: nowIso,
+      payload: {
+        thread_id: "thread-a",
+        tab_id: "tab-a1",
+        agent_id: "jarvis",
+        reason: "Complete Okta SSO",
+        url: "https://sso.example.com/login",
+      },
+    });
+
+    // Thread A shows human control + handoff banner, while Thread B stays live browsing!
+    const viewA = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-a"
+    );
+    const viewB = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-b"
+    );
+
+    assert.equal(viewA.controlOwner, "human");
+    assert.equal(viewA.needsHumanControl, true);
+    assert.equal(viewA.handoffReason, "Complete Okta SSO");
+    assert.equal(viewA.handoffTabId, "tab-a1");
+    assert.equal(viewA.isAgentBrowsing, false);
+
+    assert.equal(viewB.controlOwner, "agent");
+    assert.equal(viewB.needsHumanControl, false);
+    assert.equal(viewB.handoffReason, null);
+    assert.equal(viewB.isAgentBrowsing, true);
+    assert.equal(viewB.liveActionLabel, "Navigating to docs.rs");
+
+    // Per-tab control resolution isolates tab-a1 from sibling tab-a2 and Thread B's tab-b1
+    assert.equal(
+      selectBrowserControlForView(browserStore.getState(), "thread-a", "tab-a1").controlOwner,
+      "human"
+    );
+    assert.equal(
+      selectBrowserControlForView(browserStore.getState(), "thread-a", "tab-a2").controlOwner,
+      "agent"
+    );
+    assert.equal(
+      selectBrowserControlForView(browserStore.getState(), "thread-b", "tab-b1").controlOwner,
+      "agent"
+    );
+
+    // Subsequent status poll with Thread A's handoff + Thread B's fresh action preserves Thread B browsing
+    browserActions.setStatus({
+      running: true,
+      managed: true,
+      cdp_endpoint: "http://127.0.0.1:9333",
+      browser_binary: "/usr/bin/chromium",
+      profile_dir: "/tmp/profile",
+      viewport_width: 1280,
+      viewport_height: 840,
+      active_target_id: "tab-b1",
+      control_owner: "human",
+      handoff_reason: "Complete Okta SSO",
+      handoff_url: "https://sso.example.com/login",
+      handoff_agent_id: "jarvis",
+      handoff_thread_id: "thread-a",
+      handoff_tab_id: "tab-a1",
+      handoffs: [
+        {
+          scope_key: "tab:tab-a1",
+          tab_id: "tab-a1",
+          thread_id: "thread-a",
+          agent_id: "jarvis",
+          reason: "Complete Okta SSO",
+          url: "https://sso.example.com/login",
+          started_at_ms: now,
+        },
+      ],
+      tab_control_owners: { "tab-a1": "human" },
+      last_action: {
+        tool: "browser_click",
+        label: 'Clicking "Runtime"',
+        url: "https://docs.rs/tokio",
+        agent_id: "researcher",
+        thread_id: "thread-b",
+        timestamp_ms: Date.now(),
+      },
+      tabs: [
+        {
+          id: "tab-a1",
+          title: "Okta SSO",
+          url: "https://sso.example.com/login",
+          owner_thread_id: "thread-a",
+          is_agent_tab: true,
+          control_owner: "human",
+          handoff_reason: "Complete Okta SSO",
+        },
+        {
+          id: "tab-a2",
+          title: "Billing Docs",
+          url: "https://docs.example.com/billing",
+          owner_thread_id: "thread-a",
+          is_agent_tab: true,
+          control_owner: "agent",
+        },
+        {
+          id: "tab-b1",
+          title: "docs.rs",
+          url: "https://docs.rs/tokio",
+          owner_thread_id: "thread-b",
+          is_agent_tab: true,
+          control_owner: "agent",
+        },
+      ],
+    });
+
+    const viewBAfterPoll = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-b"
+    );
+    assert.equal(viewBAfterPoll.controlOwner, "agent");
+    assert.equal(viewBAfterPoll.isAgentBrowsing, true);
+    assert.equal(viewBAfterPoll.liveActionLabel, 'Clicking "Runtime"');
+
+    // Now Thread B ALSO requests human handoff concurrently on tab-b1
+    handleBrowserBusEvent({
+      id: "evt-b-handoff-2",
+      topic: "browser.handoff_requested",
+      kind: "browser.handoff_requested",
+      agent_id: "researcher",
+      thread_id: "thread-b",
+      created_at: nowIso,
+      payload: {
+        thread_id: "thread-b",
+        tab_id: "tab-b1",
+        agent_id: "researcher",
+        reason: "Approve GitHub MFA",
+        url: "https://github.com/sessions/two-factor",
+      },
+    });
+    assert.equal(browserStore.getState().handoffs.length, 2);
+
+    // Targeted handback of ONLY Thread A (tab-a1) leaves Thread B's handoff intact
+    handleBrowserBusEvent({
+      id: "evt-a-handback-3",
+      topic: "browser.control_changed",
+      kind: "custom_topic",
+      agent_id: "jarvis",
+      thread_id: "thread-a",
+      created_at: nowIso,
+      payload: {
+        control_owner: "human",
+        target_control_owner: "agent",
+        handoff_thread_id: "thread-a",
+        tab_id: "tab-a1",
+      },
+    });
+
+    const viewAResumed = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-a"
+    );
+    const viewBStillPaused = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-b"
+    );
+    assert.equal(viewAResumed.controlOwner, "agent");
+    assert.equal(viewAResumed.needsHumanControl, false);
+    assert.equal(viewBStillPaused.controlOwner, "human");
+    assert.equal(viewBStillPaused.needsHumanControl, true);
+    assert.equal(viewBStillPaused.handoffReason, "Approve GitHub MFA");
+
+    // While user is on Thread A, BrowserPiP surfaces Thread B's remaining pending handoff
+    const pipOnA = selectBackgroundBrowserPiP(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-a"
+    );
+    assert.equal(pipOnA.visible, true);
+    assert.equal(pipOnA.targetThreadId, "thread-b");
+    assert.equal(pipOnA.targetTabId, "tab-b1");
+    assert.equal(pipOnA.isHandoff, true);
+    assert.equal(pipOnA.caption, "Approve GitHub MFA");
+  });
 });
+

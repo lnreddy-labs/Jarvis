@@ -98,6 +98,7 @@ export function createWorkspaceApi(http: ApiTransport) {
       url?: string;
       thread_id?: string;
       agent_id?: string;
+      tab_id?: string;
     }): Promise<BrowserStatus> {
       return http.request("/api/browser/takeover", {
         method: "POST",
@@ -105,7 +106,11 @@ export function createWorkspaceApi(http: ApiTransport) {
       });
     },
 
-    browserHandback(payload?: { note?: string }): Promise<BrowserStatus> {
+    browserHandback(payload?: {
+      note?: string;
+      thread_id?: string;
+      tab_id?: string;
+    }): Promise<BrowserStatus> {
       return http.request("/api/browser/handback", {
         method: "POST",
         body: JSON.stringify(payload ?? {}),

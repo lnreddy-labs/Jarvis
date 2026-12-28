@@ -3,6 +3,7 @@ import { jarvisClient } from "../lib/client";
 import { emitToast } from "../lib/toast";
 import {
   browserActions,
+  selectBrowserControlForView,
   selectThreadBrowserView,
   useBrowserStore,
 } from "../state/browserStore";
@@ -199,14 +200,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   );
 
   const status = browser.status;
-  const controlOwner = browser.controlOwner;
   const autoOpenOnAgentBrowse = browser.autoOpenOnAgentBrowse;
   const controlBusy = browser.controlBusy;
   const popoutBusy = browser.popoutBusy;
-  const globalHandoffThreadId = browser.handoffThreadId;
-  const globalHandoffReason = browser.handoffReason;
-
-  const isHumanInControl = Boolean(status?.running && controlOwner === "human");
 
   const [activeTabId, setActiveTabId] = useState<string | null>(preferredTabId ?? null);
   const [urlInput, setUrlInput] = useState("");
@@ -286,37 +282,61 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const activeTab = status?.tabs.find((t) => t.id === activeTabId) ?? null;
 
-  // Determine whether an agent is actively driving the currently viewed tab/thread
+  // Determine whether an agent or human is actively controlling the currently viewed tab/thread
   const activeTabOwnerThreadId = activeTab?.owner_thread_id ?? null;
+  const effectiveControlThreadId = activeTabOwnerThreadId ?? threadId;
+  const viewControl = useMemo(
+    () => selectBrowserControlForView(browser, effectiveControlThreadId, activeTabId),
+    [browser, effectiveControlThreadId, activeTabId]
+  );
+  const activeViewHandoff = viewControl.handoff;
+  const isHumanInControl = Boolean(status?.running && viewControl.controlOwner === "human");
+
   const activeTabOwnerActivity = activeTabOwnerThreadId
     ? browser.byThread[activeTabOwnerThreadId]
     : undefined;
   const isAgentBrowsingCurrentView = Boolean(
-    threadView.isAgentBrowsing ||
-      (activeTabOwnerActivity?.isAgentBrowsing && controlOwner !== "human")
+    !isHumanInControl &&
+      (activeTabOwnerThreadId && activeTabOwnerThreadId !== threadId
+        ? activeTabOwnerActivity?.isAgentBrowsing
+        : threadView.isAgentBrowsing || activeTabOwnerActivity?.isAgentBrowsing)
   );
   const liveActionLabel =
-    threadView.isAgentBrowsing
-      ? threadView.liveActionLabel
-      : activeTabOwnerActivity?.isAgentBrowsing
+    activeTabOwnerThreadId && activeTabOwnerThreadId !== threadId
+      ? activeTabOwnerActivity?.isAgentBrowsing
         ? activeTabOwnerActivity.liveActionLabel
-        : null;
+        : null
+      : threadView.isAgentBrowsing
+        ? threadView.liveActionLabel
+        : activeTabOwnerActivity?.isAgentBrowsing
+          ? activeTabOwnerActivity.liveActionLabel
+          : null;
   const liveActionAgent =
-    threadView.isAgentBrowsing
-      ? threadView.liveActionAgent
-      : activeTabOwnerActivity?.isAgentBrowsing
+    activeTabOwnerThreadId && activeTabOwnerThreadId !== threadId
+      ? activeTabOwnerActivity?.isAgentBrowsing
         ? activeTabOwnerActivity.liveActionAgent
-        : null;
-  const drivingThreadId = threadView.isAgentBrowsing
-    ? threadId
-    : activeTabOwnerActivity?.isAgentBrowsing
-      ? activeTabOwnerThreadId
-      : null;
+        : null
+      : threadView.isAgentBrowsing
+        ? threadView.liveActionAgent
+        : activeTabOwnerActivity?.isAgentBrowsing
+          ? activeTabOwnerActivity.liveActionAgent
+          : null;
+  const drivingThreadId =
+    activeTabOwnerThreadId && activeTabOwnerThreadId !== threadId
+      ? activeTabOwnerActivity?.isAgentBrowsing
+        ? activeTabOwnerThreadId
+        : null
+      : threadView.isAgentBrowsing
+        ? threadId
+        : activeTabOwnerActivity?.isAgentBrowsing
+          ? activeTabOwnerThreadId
+          : null;
 
   const isAgentActivelyDriving = Boolean(
-    status?.running && controlOwner === "agent" && isAgentBrowsingCurrentView
+    status?.running && !isHumanInControl && isAgentBrowsingCurrentView
   );
-  const handoffReason = threadView.handoffReason ?? globalHandoffReason;
+  const handoffOwnerThreadId = activeViewHandoff?.thread_id ?? null;
+  const handoffReason = activeViewHandoff?.reason ?? null;
   const isOtherThreadTab = Boolean(
     threadId && activeTabOwnerThreadId && activeTabOwnerThreadId !== threadId
   );
@@ -326,11 +346,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const isOtherThreadHandoff = Boolean(
     isHumanInControl &&
       threadId &&
-      globalHandoffThreadId &&
-      globalHandoffThreadId !== threadId
+      handoffOwnerThreadId &&
+      handoffOwnerThreadId !== threadId
   );
   const handoffThreadTitle =
-    globalHandoffThreadId ? threadTitleById.get(globalHandoffThreadId) || "another thread" : null;
+    handoffOwnerThreadId ? threadTitleById.get(handoffOwnerThreadId) || "another thread" : null;
 
   const localSnapshots = threadView.localSnapshots;
 
@@ -1036,7 +1056,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setShowDrivingPrompt(false);
     await browserActions.takeControl(undefined, {
       url: activeTab?.url && activeTab.url !== "about:blank" ? activeTab.url : undefined,
-      threadId: threadId ?? undefined,
+      threadId: effectiveControlThreadId ?? undefined,
+      tabId: activeTabId ?? undefined,
     });
     viewportRef.current?.focus();
   };
@@ -1044,7 +1065,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const handleHandBackSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const note = handoffNote.trim();
-    const res = await browserActions.handBack(note || undefined);
+    const res = await browserActions.handBack(note || undefined, {
+      threadId: activeViewHandoff?.thread_id ?? effectiveControlThreadId ?? undefined,
+      tabId: activeViewHandoff?.tab_id ?? activeTabId ?? undefined,
+    });
     if (res) {
       setHandoffNote("");
     }
@@ -1479,6 +1503,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             {visibleTabs.map((tab) => {
               const isSel = tab.id === activeTabId;
               const isAgentTab = Boolean(tab.is_agent_tab);
+              const isTabHumanControlled = Boolean(
+                tab.control_owner === "human" || browser.tabControlOwners[tab.id] === "human"
+              );
               const tabOwnerTid = tab.owner_thread_id ?? null;
               const belongsToOtherThread = Boolean(
                 threadId && tabOwnerTid && tabOwnerTid !== threadId
@@ -1488,6 +1515,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 : null;
               const ownerTooltip = tab.owner_label || tab.owner_agent_id;
               const tabTitle = [
+                isTabHumanControlled
+                  ? tab.handoff_reason
+                    ? `Human control · ${tab.handoff_reason}`
+                    : "Human control active on this tab"
+                  : "",
                 belongsToOtherThread && tabOwnerThreadTitle
                   ? `Thread: ${tabOwnerThreadTitle}`
                   : isAgentTab && ownerTooltip
@@ -1508,8 +1540,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   tabIndex={0}
                   aria-selected={isSel}
                   className={`lb-tab ${isSel ? "active" : ""} ${isAgentTab ? "is-agent-tab" : ""} ${
-                    belongsToOtherThread ? "is-other-thread" : ""
-                  }`}
+                    isTabHumanControlled ? "is-human-tab" : ""
+                  } ${belongsToOtherThread ? "is-other-thread" : ""}`}
                   title={tabTitle}
                   onClick={() => void handleSelectTab(tab.id)}
                   onKeyDown={(e) => {
@@ -1520,7 +1552,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   }}
                 >
                   <span className="lb-tab-icon" aria-hidden="true">
-                    {isSel ? (
+                    {isTabHumanControlled ? (
+                      <span className="lb-dot warn" />
+                    ) : isSel ? (
                       <span className={`lb-dot ${wsState === "live" ? "live" : ""}`} />
                     ) : (
                       <svg
@@ -1539,7 +1573,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
                   <span className="lb-tab-title">{tab.title || "New Tab"}</span>
 
-                  {belongsToOtherThread ? (
+                  {isTabHumanControlled ? (
+                    <span
+                      className="lb-human-pill"
+                      title={tab.handoff_reason || "You are driving this tab"}
+                    >
+                      <span className="lb-human-pill-dot" />
+                      <span>Control</span>
+                    </span>
+                  ) : belongsToOtherThread ? (
                     <span
                       className="lb-thread-pill"
                       title={
@@ -1607,7 +1649,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             )}
 
             {isHumanInControl ? (
-              <span className="lb-state-pill is-human" title="You are currently driving the browser">
+              <span className="lb-state-pill is-human" title="You are currently driving this tab">
                 <span className="lb-dot warn" />
                 <span>In Control</span>
               </span>
@@ -1644,7 +1686,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   type="button"
                   className="lb-take-btn"
                   disabled={controlBusy}
-                  title="Pause agent browsing and take exclusive control"
+                  title="Pause agent browsing on this tab and take control"
                   onClick={() => void handleTakeControl()}
                 >
                   Take Control
@@ -2152,11 +2194,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 <span className="lb-handoff-reason">— {handoffReason}</span>
               )}
             </div>
-            {isOtherThreadHandoff && globalHandoffThreadId && onSelectThread && (
+            {isOtherThreadHandoff && handoffOwnerThreadId && onSelectThread && (
               <button
                 type="button"
                 className="lb-thread-context-btn is-link"
-                onClick={() => onSelectThread(globalHandoffThreadId)}
+                onClick={() => onSelectThread(handoffOwnerThreadId)}
               >
                 Go to thread →
               </button>

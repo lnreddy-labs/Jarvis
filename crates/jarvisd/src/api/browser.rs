@@ -36,12 +36,18 @@ pub(super) struct BrowserTakeoverRequest {
     thread_id: Option<String>,
     #[serde(default)]
     agent_id: Option<String>,
+    #[serde(default)]
+    tab_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct BrowserHandbackRequest {
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    tab_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,23 +248,33 @@ fn publish_browser_control_changed(
     status: &BrowserStatus,
     thread_id: Option<String>,
     agent_id: Option<String>,
+    tab_id: Option<String>,
+    target_control_owner: &str,
 ) {
     let snap = rt.browser.control_snapshot();
+    let resolved_thread = thread_id.or_else(|| snap.handoff_thread_id.clone());
+    let resolved_agent = agent_id.or_else(|| status.handoff_agent_id.clone());
+    let resolved_tab = tab_id.or_else(|| snap.handoff_tab_id.clone());
     let _ = rt.bus.publish(BusEvent::new(
         "browser.control_changed",
         EventKind::CustomTopic,
-        agent_id.or_else(|| status.handoff_agent_id.clone()),
-        thread_id.or_else(|| snap.handoff_thread_id.clone()),
+        resolved_agent,
+        resolved_thread.clone(),
         None,
         CorrelationContext::root(),
         json!({
             "control_owner": status.control_owner,
+            "target_control_owner": target_control_owner,
             "headed": status.headed,
             "handoff_reason": status.handoff_reason,
             "handoff_url": status.handoff_url,
             "handoff_agent_id": status.handoff_agent_id,
-            "handoff_thread_id": snap.handoff_thread_id,
+            "handoff_thread_id": resolved_thread,
+            "handoff_tab_id": resolved_tab,
+            "tab_id": resolved_tab,
             "handoff_note": snap.handoff_note,
+            "handoffs": status.handoffs,
+            "tab_control_owners": status.tab_control_owners,
             "status": status,
         }),
     ));
@@ -269,12 +285,22 @@ pub(super) async fn browser_takeover(
     body: Option<Json<BrowserTakeoverRequest>>,
 ) -> impl IntoResponse {
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let thread_id = req.thread_id.clone();
-    let agent_id = req.agent_id.clone();
-    rt.browser
-        .take_over(req.reason, req.url, req.thread_id, req.agent_id);
+    let handoff = rt.browser.take_over_for(
+        req.reason,
+        req.url,
+        req.thread_id,
+        req.agent_id,
+        req.tab_id,
+    );
     let status = rt.browser.status().await;
-    publish_browser_control_changed(&rt, &status, thread_id, agent_id);
+    publish_browser_control_changed(
+        &rt,
+        &status,
+        handoff.thread_id,
+        handoff.agent_id,
+        handoff.tab_id,
+        "human",
+    );
     Json(status)
 }
 
@@ -283,10 +309,34 @@ pub(super) async fn browser_handback(
     body: Option<Json<BrowserHandbackRequest>>,
 ) -> impl IntoResponse {
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let prev = rt.browser.control_snapshot();
-    rt.browser.hand_back(req.note);
+    let req_thread = req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let req_tab = req
+        .tab_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let removed = rt
+        .browser
+        .hand_back_for(req.note, req_thread.as_deref(), req_tab.as_deref());
+    let primary_removed = removed.first();
+    let event_thread = req_thread.or_else(|| primary_removed.and_then(|h| h.thread_id.clone()));
+    let event_agent = primary_removed.and_then(|h| h.agent_id.clone());
+    let event_tab = req_tab.or_else(|| primary_removed.and_then(|h| h.tab_id.clone()));
     let status = rt.browser.status().await;
-    publish_browser_control_changed(&rt, &status, prev.handoff_thread_id, prev.handoff_agent_id);
+    publish_browser_control_changed(
+        &rt,
+        &status,
+        event_thread,
+        event_agent,
+        event_tab,
+        "agent",
+    );
     Json(status)
 }
 
@@ -296,7 +346,8 @@ pub(super) async fn browser_popout(
 ) -> impl IntoResponse {
     match rt.browser.set_headed_mode(req.headed).await {
         Ok(status) => {
-            publish_browser_control_changed(&rt, &status, None, None);
+            let owner = status.control_owner.clone();
+            publish_browser_control_changed(&rt, &status, None, None, None, &owner);
             (StatusCode::OK, Json(json!(status))).into_response()
         }
         Err(err) => (

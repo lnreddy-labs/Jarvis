@@ -3,6 +3,7 @@ import { emitToast } from "../lib/toast";
 import type {
   BrowserActionSnapshot,
   BrowserControlOwner,
+  BrowserHandoffState,
   BrowserStatus,
   BrowserTabInfo,
   BusEvent,
@@ -68,6 +69,10 @@ export interface BrowserState {
   handoffAgentId: string | null;
   handoffThreadId: string | null;
   handoffTabId: string | null;
+  /** Structured per-tab / per-thread active human handoffs */
+  handoffs: BrowserHandoffState[];
+  /** Per-tab control owner map (`tab_id -> "human"`) */
+  tabControlOwners: Record<string, BrowserControlOwner>;
   lastActiveThreadId: string | null;
   byThread: Record<string, ThreadBrowserActivity>;
   controlBusy: boolean;
@@ -87,10 +92,17 @@ export interface ThreadBrowserView {
   handoffReason: string | null;
   handoffUrl: string | null;
   handoffAgentId: string | null;
+  handoffTabId: string | null;
   controlOwner: BrowserControlOwner;
   threadTabs: BrowserTabInfo[];
   threadTabCount: number;
   localSnapshots: ImageAttachment[];
+}
+
+export interface BrowserViewControlState {
+  controlOwner: BrowserControlOwner;
+  handoff: BrowserHandoffState | null;
+  allHandoffs: BrowserHandoffState[];
 }
 
 export interface BackgroundBrowserPiPState {
@@ -173,6 +185,189 @@ function normalizeControlOwner(raw?: string | null): BrowserControlOwner {
   return raw === "human" ? "human" : "agent";
 }
 
+function cleanId(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+function makeHandoffScopeKey(threadId?: string | null, tabId?: string | null): string {
+  const tab = cleanId(tabId);
+  if (tab) return `tab:${tab}`;
+  const tid = cleanId(threadId);
+  if (tid) return `thread:${tid}`;
+  return "global";
+}
+
+function resolveTabOwnerThreadId(tabs: BrowserTabInfo[], tabId: string): string | null {
+  const tab = tabs.find((t) => t.id === tabId);
+  return cleanId(tab?.owner_thread_id);
+}
+
+function handoffMatchesScope(
+  h: BrowserHandoffState,
+  tabs: BrowserTabInfo[],
+  threadId?: string | null,
+  tabId?: string | null
+): boolean {
+  const qThread = cleanId(threadId);
+  const qTab = cleanId(tabId);
+  const hTab = cleanId(h.tab_id);
+  const hThread = cleanId(h.thread_id);
+
+  // 1. Global handoff applies to every thread and tab
+  if (!hTab && !hThread) return true;
+  // 2. Unscoped query matches any active handoff
+  if (!qThread && !qTab) return true;
+  // 3. Both specify a tab: require exact tab match
+  if (hTab && qTab) return hTab === qTab;
+  // 4. Handoff is tab-scoped, query only specifies thread
+  if (hTab) {
+    const resolvedThread = hThread ?? resolveTabOwnerThreadId(tabs, hTab);
+    return Boolean(qThread && resolvedThread === qThread);
+  }
+  // 5. Handoff is thread-scoped (no specific tab_id)
+  if (hThread) {
+    if (qThread === hThread) return true;
+    if (qTab && resolveTabOwnerThreadId(tabs, qTab) === hThread) return true;
+  }
+  return false;
+}
+
+function getEffectiveHandoffs(browser: BrowserState): BrowserHandoffState[] {
+  if (Array.isArray(browser.handoffs) && browser.handoffs.length > 0) {
+    return browser.handoffs;
+  }
+  if (Array.isArray(browser.status?.handoffs) && browser.status.handoffs.length > 0) {
+    return browser.status.handoffs;
+  }
+  // Legacy fallback for callers/tests that mutate flat controlOwner/handoff* fields directly
+  if (browser.controlOwner === "human" || browser.needsHumanControl) {
+    const tid = cleanId(browser.handoffThreadId);
+    const tabId = cleanId(browser.handoffTabId);
+    return [
+      {
+        scope_key: makeHandoffScopeKey(tid, tabId),
+        tab_id: tabId,
+        thread_id: tid,
+        agent_id: cleanId(browser.handoffAgentId),
+        reason: browser.handoffReason ?? null,
+        url: browser.handoffUrl ?? null,
+        started_at_ms: 0,
+      },
+    ];
+  }
+  return [];
+}
+
+function findHandoffForScope(
+  handoffs: BrowserHandoffState[],
+  tabs: BrowserTabInfo[],
+  threadId?: string | null,
+  tabId?: string | null
+): BrowserHandoffState | null {
+  const qTab = cleanId(tabId);
+  if (qTab) {
+    const exactTab = handoffs.find((h) => cleanId(h.tab_id) === qTab);
+    if (exactTab) return exactTab;
+  }
+  return handoffs.find((h) => handoffMatchesScope(h, tabs, threadId, tabId)) ?? null;
+}
+
+function buildTabControlOwners(
+  handoffs: BrowserHandoffState[],
+  tabs: BrowserTabInfo[],
+  explicitMap?: Record<string, BrowserControlOwner>
+): Record<string, BrowserControlOwner> {
+  const next: Record<string, BrowserControlOwner> = {};
+  if (explicitMap) {
+    for (const [k, v] of Object.entries(explicitMap)) {
+      if (v === "human") next[k] = "human";
+    }
+  }
+  for (const tab of tabs) {
+    if (tab.control_owner === "human" || findHandoffForScope(handoffs, tabs, null, tab.id)) {
+      next[tab.id] = "human";
+    }
+  }
+  for (const h of handoffs) {
+    const tabId = cleanId(h.tab_id);
+    if (tabId) next[tabId] = "human";
+  }
+  return next;
+}
+
+function upsertHandoff(
+  handoffs: BrowserHandoffState[],
+  entry: BrowserHandoffState
+): BrowserHandoffState[] {
+  const filtered = handoffs.filter((h) => h.scope_key !== entry.scope_key);
+  return [entry, ...filtered];
+}
+
+function removeMatchingHandoffs(
+  handoffs: BrowserHandoffState[],
+  tabs: BrowserTabInfo[],
+  threadId?: string | null,
+  tabId?: string | null
+): BrowserHandoffState[] {
+  const qThread = cleanId(threadId);
+  const qTab = cleanId(tabId);
+  if (!qThread && !qTab) return [];
+
+  const next = handoffs.filter((h) => {
+    const hTab = cleanId(h.tab_id);
+    const hThread = cleanId(h.thread_id);
+    if (qTab) {
+      const exactTab = hTab === qTab;
+      const threadWide =
+        !hTab &&
+        Boolean(hThread) &&
+        ((Boolean(qThread) && hThread === qThread) ||
+          resolveTabOwnerThreadId(tabs, qTab) === hThread);
+      return !(exactTab || threadWide);
+    }
+    if (qThread) {
+      const threadMatch = hThread === qThread;
+      const ownedTabMatch = Boolean(hTab && resolveTabOwnerThreadId(tabs, hTab) === qThread);
+      return !(threadMatch || ownedTabMatch);
+    }
+    return true;
+  });
+
+  // Fallback: if nothing scoped matched, clear a legacy global lock so user is never trapped
+  if (next.length === handoffs.length) {
+    return handoffs.filter((h) => Boolean(cleanId(h.tab_id) || cleanId(h.thread_id)));
+  }
+  return next;
+}
+
+function deriveSummaryFromHandoffs(
+  handoffs: BrowserHandoffState[],
+  tabs: BrowserTabInfo[],
+  activeTargetId?: string | null,
+  fallbackNeedsHuman = false
+) {
+  const primary =
+    (activeTargetId ? findHandoffForScope(handoffs, tabs, null, activeTargetId) : null) ??
+    handoffs[0] ??
+    null;
+  const controlOwner: BrowserControlOwner = handoffs.length > 0 ? "human" : "agent";
+  const needsHumanControl =
+    handoffs.length > 0
+      ? handoffs.some((h) => Boolean(h.reason && h.reason.trim())) || fallbackNeedsHuman
+      : false;
+  return {
+    controlOwner,
+    needsHumanControl,
+    handoffReason: primary?.reason ?? null,
+    handoffUrl: primary?.url ?? null,
+    handoffAgentId: primary?.agent_id ?? null,
+    handoffThreadId: primary?.thread_id ?? null,
+    handoffTabId: primary?.tab_id ?? null,
+  };
+}
+
 function createEmptyThreadActivity(threadId: string): ThreadBrowserActivity {
   return {
     threadId,
@@ -219,12 +414,34 @@ export const browserStore = createStore<BrowserState>({
   handoffAgentId: null,
   handoffThreadId: null,
   handoffTabId: null,
+  handoffs: [],
+  tabControlOwners: {},
   lastActiveThreadId: null,
   byThread: {},
   controlBusy: false,
   popoutBusy: false,
   pendingChatScreenshot: null,
 });
+
+/**
+ * Resolves the active human-control / handoff state for a specific viewed tab & thread
+ * (used by `LiveBrowserPanel` so taking control or handing back one tab/thread never
+ * masks another tab/thread's live browsing state).
+ */
+export function selectBrowserControlForView(
+  browser: BrowserState,
+  threadId?: string | null,
+  tabId?: string | null
+): BrowserViewControlState {
+  const allTabs = browser.status?.tabs ?? [];
+  const allHandoffs = getEffectiveHandoffs(browser);
+  const handoff = findHandoffForScope(allHandoffs, allTabs, threadId, tabId);
+  return {
+    controlOwner: handoff ? "human" : "agent",
+    handoff,
+    allHandoffs,
+  };
+}
 
 /**
  * Computes strictly thread-scoped browser UI state for a specific Chat thread.
@@ -234,7 +451,7 @@ export function selectThreadBrowserView(
   nav: Pick<NavigationState, "rightPanelByThread" | "rightPanelTab">,
   threadId: string | null | undefined
 ): ThreadBrowserView {
-  const tid = threadId && threadId.trim() ? threadId.trim() : null;
+  const tid = cleanId(threadId);
   const panel = getThreadRightPanelState(nav, tid);
   const stageOpen = panel.open && panel.activeTab === "browser";
   const running = Boolean(browser.status?.running);
@@ -242,15 +459,18 @@ export function selectThreadBrowserView(
   const threadTabs = tid ? allTabs.filter((t) => t.owner_thread_id === tid) : [];
   const activity = tid ? browser.byThread[tid] : undefined;
 
-  const isHandoffForThread =
-    browser.needsHumanControl &&
-    (tid
-      ? browser.handoffThreadId === tid ||
-        (!browser.handoffThreadId && browser.lastActiveThreadId === tid)
-      : !browser.handoffThreadId);
+  const allHandoffs = getEffectiveHandoffs(browser);
+  const threadHandoff = findHandoffForScope(allHandoffs, allTabs, tid, null);
+  const threadControlOwner: BrowserControlOwner = threadHandoff ? "human" : "agent";
+  const isHandoffForThread = Boolean(
+    threadHandoff &&
+      (Boolean(threadHandoff.reason && threadHandoff.reason.trim()) ||
+        (browser.needsHumanControl &&
+          (!cleanId(threadHandoff.thread_id) || cleanId(threadHandoff.thread_id) === tid)))
+  );
 
   const isBrowsingForThread = Boolean(
-    browser.controlOwner !== "human" && activity?.isAgentBrowsing
+    threadControlOwner !== "human" && activity?.isAgentBrowsing
   );
 
   const threadTabDomain =
@@ -259,7 +479,7 @@ export function selectThreadBrowserView(
     ) ?? null;
 
   const activeDomain =
-    (isHandoffForThread ? extractDomain(browser.handoffUrl) : null) ??
+    (isHandoffForThread ? extractDomain(threadHandoff?.url) : null) ??
     activity?.activeDomain ??
     threadTabDomain ??
     null;
@@ -273,10 +493,11 @@ export function selectThreadBrowserView(
     liveActionLabel: isBrowsingForThread ? activity?.liveActionLabel ?? null : null,
     liveActionAgent: isBrowsingForThread ? activity?.liveActionAgent ?? null : null,
     needsHumanControl: isHandoffForThread,
-    handoffReason: isHandoffForThread ? browser.handoffReason : null,
-    handoffUrl: isHandoffForThread ? browser.handoffUrl : null,
-    handoffAgentId: isHandoffForThread ? browser.handoffAgentId : null,
-    controlOwner: browser.controlOwner,
+    handoffReason: isHandoffForThread ? threadHandoff?.reason ?? null : null,
+    handoffUrl: isHandoffForThread ? threadHandoff?.url ?? null : null,
+    handoffAgentId: isHandoffForThread ? threadHandoff?.agent_id ?? null : null,
+    handoffTabId: threadHandoff?.tab_id ?? null,
+    controlOwner: threadControlOwner,
     threadTabs,
     threadTabCount: threadTabs.length,
     localSnapshots: activity?.localSnapshots ?? [],
@@ -305,41 +526,55 @@ export function selectBackgroundBrowserPiP(
     pipKey: "",
   };
 
-  const activeTid = selectedThreadId && selectedThreadId.trim() ? selectedThreadId.trim() : null;
+  const activeTid = cleanId(selectedThreadId);
   const onChat = nav.activeSurface === "chat";
   const activePanel = getThreadRightPanelState(nav, activeTid);
   const viewingBrowserOnChat = onChat && activePanel.open && activePanel.activeTab === "browser";
+  const allTabs = browser.status?.tabs ?? [];
+  const allHandoffs = getEffectiveHandoffs(browser);
 
-  // Priority 1: Pending human handoff (SSO/MFA/CAPTCHA)
-  if (browser.needsHumanControl) {
-    const targetTid = browser.handoffThreadId ?? browser.lastActiveThreadId ?? null;
+  // Priority 1: Pending human handoff (SSO/MFA/CAPTCHA) in another thread or off Chat
+  for (const h of allHandoffs) {
+    const isUrgentHandoff = Boolean(
+      (h.reason && h.reason.trim()) || browser.needsHumanControl
+    );
+    if (!isUrgentHandoff) continue;
+    const targetTid =
+      cleanId(h.thread_id) ??
+      (cleanId(h.tab_id) ? resolveTabOwnerThreadId(allTabs, cleanId(h.tab_id)!) : null) ??
+      browser.lastActiveThreadId ??
+      null;
     const isSameThreadOnChat = onChat && Boolean(targetTid) && targetTid === activeTid;
-    // If the user is already on the requesting thread on Chat, ThreadHeader + Composer dock
-    // handle it (and desktop auto-opens the Browser tab). Show PiP only away from that thread/surface.
-    if (!isSameThreadOnChat && !(viewingBrowserOnChat && !targetTid)) {
-      const domain = extractDomain(browser.handoffUrl) ?? browser.activeDomain;
-      const caption =
-        browser.handoffReason || "Waiting for your input in the browser";
-      const pipKey = `handoff:${targetTid ?? "global"}:${browser.handoffReason ?? ""}:${browser.handoffUrl ?? ""}`;
-      const dismissed = browser.pipDismissed && browser.pipDismissedKey === pipKey;
-      if (!dismissed) {
-        return {
-          visible: true,
-          targetThreadId: targetTid,
-          targetTabId: browser.handoffTabId ?? (targetTid ? browser.byThread[targetTid]?.lastTabId ?? null : null),
-          isHandoff: true,
-          activeDomain: domain,
-          caption,
-          agentId: browser.handoffAgentId,
-          pipKey,
-        };
-      }
+    if (isSameThreadOnChat || (viewingBrowserOnChat && !targetTid)) {
+      continue;
+    }
+    const domain = extractDomain(h.url) ?? (targetTid ? browser.byThread[targetTid]?.activeDomain ?? null : browser.activeDomain);
+    const caption = h.reason || "Waiting for your input in the browser";
+    const pipKey = `handoff:${targetTid ?? "global"}:${h.tab_id ?? ""}:${h.reason ?? ""}:${h.url ?? ""}`;
+    const dismissed = browser.pipDismissed && browser.pipDismissedKey === pipKey;
+    if (!dismissed) {
+      return {
+        visible: true,
+        targetThreadId: targetTid,
+        targetTabId:
+          cleanId(h.tab_id) ??
+          (targetTid ? browser.byThread[targetTid]?.lastTabId ?? null : null),
+        isHandoff: true,
+        activeDomain: domain,
+        caption,
+        agentId: cleanId(h.agent_id),
+        pipKey,
+      };
     }
   }
 
-  // Priority 2: Active background browsing
+  // Priority 2: Active background browsing (excluding threads currently under human handoff)
   const browsingThreads = Object.values(browser.byThread)
-    .filter((t) => t.isAgentBrowsing)
+    .filter(
+      (t) =>
+        t.isAgentBrowsing &&
+        !findHandoffForScope(allHandoffs, allTabs, t.threadId, null)
+    )
     .sort((a, b) => b.liveActionUpdatedAt - a.liveActionUpdatedAt);
 
   for (const item of browsingThreads) {
@@ -483,21 +718,49 @@ function syncMirrorsFromNavigation() {
 function applyBrowserStatus(status: BrowserStatus) {
   const activeTab =
     status.tabs.find((t) => t.id === status.active_target_id) ?? status.tabs[0] ?? null;
-  const controlOwner = normalizeControlOwner(status.control_owner);
+  const legacyControlOwner = normalizeControlOwner(status.control_owner);
   const lastAction = status.last_action ?? null;
   const now = Date.now();
   const actionAgeMs =
     lastAction && typeof lastAction.timestamp_ms === "number"
       ? now - lastAction.timestamp_ms
       : Number.POSITIVE_INFINITY;
+  const actionThreadId = cleanId(lastAction?.thread_id);
+
+  let nextHandoffs: BrowserHandoffState[];
+  if (Array.isArray(status.handoffs)) {
+    nextHandoffs = status.handoffs;
+  } else if (legacyControlOwner === "human") {
+    const tid = cleanId(status.handoff_thread_id);
+    const tabId = cleanId(status.handoff_tab_id);
+    nextHandoffs = [
+      {
+        scope_key: makeHandoffScopeKey(tid, tabId),
+        tab_id: tabId,
+        thread_id: tid,
+        agent_id: cleanId(status.handoff_agent_id),
+        reason: status.handoff_reason ?? null,
+        url: status.handoff_url ?? null,
+        started_at_ms: now,
+      },
+    ];
+  } else {
+    nextHandoffs = [];
+  }
+
+  const nextTabControlOwners = buildTabControlOwners(
+    nextHandoffs,
+    status.tabs,
+    status.tab_control_owners
+  );
+  const actionBlockedByHuman = Boolean(
+    findHandoffForScope(nextHandoffs, status.tabs, actionThreadId, null)
+  );
   const hasFreshAction =
     status.running &&
-    controlOwner === "agent" &&
+    !actionBlockedByHuman &&
     actionAgeMs >= -5_000 &&
     actionAgeMs < AGENT_BROWSING_EXPIRE_MS;
-
-  const statusHandoffThreadId = status.handoff_thread_id ?? null;
-  const actionThreadId = lastAction?.thread_id ?? null;
 
   browserStore.setState((prev) => {
     const resolvedDomain =
@@ -530,6 +793,8 @@ function applyBrowserStatus(status: BrowserStatus) {
         handoffAgentId: null,
         handoffThreadId: null,
         handoffTabId: null,
+        handoffs: [],
+        tabControlOwners: {},
         byThread: clearedByThread,
       };
     }
@@ -551,14 +816,14 @@ function applyBrowserStatus(status: BrowserStatus) {
       }
     }
 
-    // If human has control, clear active agent browsing across all threads
-    if (controlOwner === "human") {
-      for (const [tid, entry] of Object.entries(nextByThread)) {
-        if (entry.isAgentBrowsing) {
-          nextByThread[tid] = { ...entry, isAgentBrowsing: false };
-        }
+    // Clear active agent browsing ONLY on threads actually under human control
+    for (const [tid, entry] of Object.entries(nextByThread)) {
+      if (entry.isAgentBrowsing && findHandoffForScope(nextHandoffs, status.tabs, tid, null)) {
+        nextByThread[tid] = { ...entry, isAgentBrowsing: false };
       }
-    } else if (hasFreshAction && actionThreadId) {
+    }
+
+    if (hasFreshAction && actionThreadId) {
       const existing = nextByThread[actionThreadId] ?? createEmptyThreadActivity(actionThreadId);
       nextByThread[actionThreadId] = {
         ...existing,
@@ -573,35 +838,41 @@ function applyBrowserStatus(status: BrowserStatus) {
       };
     }
 
-    const nextNeedsHuman =
-      controlOwner === "human"
-        ? Boolean(status.handoff_reason || prev.needsHumanControl)
-        : false;
-
-    const nextIsBrowsing =
-      controlOwner === "human"
-        ? false
-        : hasFreshAction
-          ? true
-          : hasAnyThreadBrowsing(nextByThread) ||
-            (prev.isAgentBrowsing && now - prev.liveActionUpdatedAt < AGENT_BROWSING_EXPIRE_MS);
+    const summary = deriveSummaryFromHandoffs(
+      nextHandoffs,
+      status.tabs,
+      status.active_target_id,
+      Boolean(status.handoff_reason || (nextHandoffs.length > 0 && prev.needsHumanControl))
+    );
+    const hasGlobalLock = nextHandoffs.some((h) => !cleanId(h.tab_id) && !cleanId(h.thread_id));
+    const nextIsBrowsing = hasGlobalLock
+      ? false
+      : hasFreshAction
+        ? true
+        : hasAnyThreadBrowsing(nextByThread) ||
+          (Object.keys(nextByThread).length === 0 &&
+            prev.isAgentBrowsing &&
+            now - prev.liveActionUpdatedAt < AGENT_BROWSING_EXPIRE_MS);
 
     return {
       ...prev,
       status,
       activeDomain: resolvedDomain,
-      controlOwner,
-      needsHumanControl: nextNeedsHuman,
-      handoffReason:
-        controlOwner === "human" ? (status.handoff_reason ?? prev.handoffReason) : null,
-      handoffUrl: controlOwner === "human" ? (status.handoff_url ?? prev.handoffUrl) : null,
+      controlOwner: summary.controlOwner,
+      needsHumanControl: summary.needsHumanControl,
+      handoffReason: summary.handoffReason ?? (summary.controlOwner === "human" ? prev.handoffReason : null),
+      handoffUrl: summary.handoffUrl ?? (summary.controlOwner === "human" ? prev.handoffUrl : null),
       handoffAgentId:
-        controlOwner === "human" ? (status.handoff_agent_id ?? prev.handoffAgentId) : null,
+        summary.handoffAgentId ?? (summary.controlOwner === "human" ? prev.handoffAgentId : null),
       handoffThreadId:
-        controlOwner === "human" ? (statusHandoffThreadId ?? prev.handoffThreadId) : null,
-      handoffTabId: controlOwner === "human" ? prev.handoffTabId : null,
+        summary.handoffThreadId ?? (summary.controlOwner === "human" ? prev.handoffThreadId : null),
+      handoffTabId:
+        summary.handoffTabId ?? (summary.controlOwner === "human" ? prev.handoffTabId : null),
+      handoffs: nextHandoffs,
+      tabControlOwners: nextTabControlOwners,
       lastActiveThreadId:
-        (controlOwner === "human" ? statusHandoffThreadId : actionThreadId) ??
+        (summary.controlOwner === "human" ? summary.handoffThreadId : actionThreadId) ??
+        actionThreadId ??
         prev.lastActiveThreadId,
       isAgentBrowsing: nextIsBrowsing,
       liveActionLabel:
@@ -623,22 +894,32 @@ function applyBrowserStatus(status: BrowserStatus) {
   const latest = browserStore.getState();
   const nav = navigationStore.getState();
   const currentActiveThreadId = resolveActiveThreadId();
-  if (!latest.needsHumanControl) {
-    lastAutoOpenedHandoffKey = null;
+  const activeHandoffs = getEffectiveHandoffs(latest);
+  const matchingCurrentHandoff = activeHandoffs.find((h) => {
+    const isUrgent = Boolean((h.reason && h.reason.trim()) || latest.needsHumanControl);
+    if (!isUrgent) return false;
+    const hTid = cleanId(h.thread_id);
+    return !hTid || !currentActiveThreadId || hTid === currentActiveThreadId;
+  });
+
+  if (!matchingCurrentHandoff) {
+    if (activeHandoffs.length === 0) {
+      lastAutoOpenedHandoffKey = null;
+    }
   } else {
-    const handoffTid = latest.handoffThreadId;
-    const handoffKey = `${handoffTid ?? ""}|${latest.handoffReason ?? ""}|${latest.handoffUrl ?? ""}`;
-    const isForCurrentThread =
-      !handoffTid || !currentActiveThreadId || handoffTid === currentActiveThreadId;
+    const handoffTid = cleanId(matchingCurrentHandoff.thread_id);
+    const handoffKey = `${handoffTid ?? ""}|${matchingCurrentHandoff.tab_id ?? ""}|${matchingCurrentHandoff.reason ?? ""}|${matchingCurrentHandoff.url ?? ""}`;
     if (
       handoffKey !== lastAutoOpenedHandoffKey &&
-      isForCurrentThread &&
       !latest.stageOpen &&
       !nav.isMobile &&
       nav.activeSurface === "chat"
     ) {
       lastAutoOpenedHandoffKey = handoffKey;
-      browserActions.openStage({ threadId: handoffTid ?? currentActiveThreadId });
+      browserActions.openStage({
+        threadId: handoffTid ?? currentActiveThreadId,
+        tabId: cleanId(matchingCurrentHandoff.tab_id),
+      });
       return;
     }
   }
@@ -760,11 +1041,25 @@ export const browserActions = {
   pruneThreadBrowser(threadId: string) {
     if (!threadId) return;
     browserStore.setState((prev) => {
-      if (!(threadId in prev.byThread)) return prev;
+      const hasEntry = threadId in prev.byThread;
+      const hasHandoff = prev.handoffs.some((h) => cleanId(h.thread_id) === threadId);
+      if (!hasEntry && !hasHandoff) return prev;
       const nextByThread = { ...prev.byThread };
       delete nextByThread[threadId];
+      const tabs = prev.status?.tabs ?? [];
+      const nextHandoffs = hasHandoff
+        ? removeMatchingHandoffs(prev.handoffs, tabs, threadId, null)
+        : prev.handoffs;
+      const summary = deriveSummaryFromHandoffs(
+        nextHandoffs,
+        tabs,
+        prev.status?.active_target_id
+      );
       return {
         ...prev,
+        ...summary,
+        handoffs: nextHandoffs,
+        tabControlOwners: buildTabControlOwners(nextHandoffs, tabs),
         byThread: nextByThread,
         lastActiveThreadId:
           prev.lastActiveThreadId === threadId ? null : prev.lastActiveThreadId,
@@ -792,9 +1087,11 @@ export const browserActions = {
 
   async takeControl(
     reason?: string,
-    opts?: { url?: string; threadId?: string; agentId?: string }
+    opts?: { url?: string; threadId?: string; agentId?: string; tabId?: string }
   ): Promise<BrowserStatus | null> {
     const resolvedTid = resolveActiveThreadId(opts?.threadId);
+    const panel = getThreadRightPanelState(navigationStore.getState(), resolvedTid);
+    const resolvedTabId = cleanId(opts?.tabId) ?? cleanId(panel.browserTabId);
     browserStore.setState({ controlBusy: true });
     try {
       const s = await jarvisClient.browserTakeover({
@@ -802,18 +1099,44 @@ export const browserActions = {
         url: opts?.url,
         thread_id: resolvedTid ?? undefined,
         agent_id: opts?.agentId,
+        tab_id: resolvedTabId ?? undefined,
       });
       applyBrowserStatus(s);
-      browserStore.setState((prev) => ({
-        ...prev,
-        controlOwner: "human",
-        isAgentBrowsing: false,
-        handoffReason: reason?.trim() || prev.handoffReason,
-        handoffThreadId: resolvedTid ?? prev.handoffThreadId,
-      }));
-      const panel = getThreadRightPanelState(navigationStore.getState(), resolvedTid);
+      if (!Array.isArray(s.handoffs)) {
+        // Fallback optimistic update for legacy servers that omit `handoffs`
+        const entry: BrowserHandoffState = {
+          scope_key: makeHandoffScopeKey(resolvedTid, resolvedTabId),
+          tab_id: resolvedTabId,
+          thread_id: resolvedTid,
+          agent_id: cleanId(opts?.agentId),
+          reason: reason?.trim() || null,
+          url: opts?.url ?? null,
+          started_at_ms: Date.now(),
+        };
+        browserStore.setState((prev) => {
+          const tabs = prev.status?.tabs ?? [];
+          const nextHandoffs = upsertHandoff(getEffectiveHandoffs(prev), entry);
+          const nextByThread = { ...prev.byThread };
+          if (resolvedTid && nextByThread[resolvedTid]?.isAgentBrowsing) {
+            nextByThread[resolvedTid] = { ...nextByThread[resolvedTid], isAgentBrowsing: false };
+          }
+          const summary = deriveSummaryFromHandoffs(
+            nextHandoffs,
+            tabs,
+            prev.status?.active_target_id
+          );
+          return {
+            ...prev,
+            ...summary,
+            handoffs: nextHandoffs,
+            tabControlOwners: buildTabControlOwners(nextHandoffs, tabs),
+            byThread: nextByThread,
+            isAgentBrowsing: hasAnyThreadBrowsing(nextByThread),
+          };
+        });
+      }
       if (!panel.open || panel.activeTab !== "browser") {
-        browserActions.openStage({ threadId: resolvedTid });
+        browserActions.openStage({ threadId: resolvedTid, tabId: resolvedTabId });
       }
       return s;
     } catch (err) {
@@ -828,21 +1151,70 @@ export const browserActions = {
     }
   },
 
-  async handBack(note?: string): Promise<BrowserStatus | null> {
+  async handBack(
+    note?: string,
+    opts?: { threadId?: string | null; tabId?: string | null }
+  ): Promise<BrowserStatus | null> {
     browserStore.setState({ controlBusy: true });
     try {
       const trimmed = note?.trim();
-      const s = await jarvisClient.browserHandback(trimmed ? { note: trimmed } : {});
+      let targetThreadId: string | null = null;
+      let targetTabId: string | null = null;
+
+      if (opts && (opts.threadId !== undefined || opts.tabId !== undefined)) {
+        targetThreadId = cleanId(opts.threadId);
+        targetTabId = cleanId(opts.tabId);
+      } else {
+        // Default gracefully: if the currently active thread holds a handoff, release only that
+        // thread/tab; otherwise omit targets so the backend clears any remaining lock.
+        const cur = browserStore.getState();
+        const activeTid = resolveActiveThreadId();
+        const activePanel = getThreadRightPanelState(navigationStore.getState(), activeTid);
+        const activeHandoff = activeTid
+          ? findHandoffForScope(
+              getEffectiveHandoffs(cur),
+              cur.status?.tabs ?? [],
+              activeTid,
+              activePanel.browserTabId
+            ) ??
+            findHandoffForScope(getEffectiveHandoffs(cur), cur.status?.tabs ?? [], activeTid, null)
+          : null;
+        if (activeHandoff) {
+          targetThreadId = cleanId(activeHandoff.thread_id) ?? activeTid;
+          targetTabId = cleanId(activeHandoff.tab_id);
+        }
+      }
+
+      const payload: { note?: string; thread_id?: string; tab_id?: string } = {};
+      if (trimmed) payload.note = trimmed;
+      if (targetThreadId) payload.thread_id = targetThreadId;
+      if (targetTabId) payload.tab_id = targetTabId;
+
+      const s = await jarvisClient.browserHandback(payload);
       applyBrowserStatus(s);
-      browserStore.setState({
-        controlOwner: "agent",
-        needsHumanControl: false,
-        handoffReason: null,
-        handoffUrl: null,
-        handoffAgentId: null,
-        handoffThreadId: null,
-        handoffTabId: null,
-      });
+      if (!Array.isArray(s.handoffs)) {
+        // Fallback cleanup for legacy servers that omit `handoffs`
+        browserStore.setState((prev) => {
+          const tabs = prev.status?.tabs ?? [];
+          const nextHandoffs = removeMatchingHandoffs(
+            getEffectiveHandoffs(prev),
+            tabs,
+            targetThreadId,
+            targetTabId
+          );
+          const summary = deriveSummaryFromHandoffs(
+            nextHandoffs,
+            tabs,
+            prev.status?.active_target_id
+          );
+          return {
+            ...prev,
+            ...summary,
+            handoffs: nextHandoffs,
+            tabControlOwners: buildTabControlOwners(nextHandoffs, tabs),
+          };
+        });
+      }
       emitToast({
         kind: "ok",
         title: "Handed control back to Jarvis",
@@ -1014,6 +1386,7 @@ export function handleBrowserBusEvent(evt: BusEvent) {
   if (topic === "browser.action") {
     const tool = typeof payload.tool === "string" ? payload.tool : "";
     const url = typeof payload.url === "string" ? payload.url : null;
+    const evtTabId = cleanId(typeof payload.tab_id === "string" ? payload.tab_id : null);
     const label =
       typeof payload.label === "string" && payload.label.trim()
         ? payload.label.trim()
@@ -1029,21 +1402,29 @@ export function handleBrowserBusEvent(evt: BusEvent) {
     const domain = extractDomain(url);
 
     browserStore.setState((prev) => {
+      const tabs = prev.status?.tabs ?? [];
+      const handoffs = getEffectiveHandoffs(prev);
+      const blockedForScope = Boolean(
+        findHandoffForScope(handoffs, tabs, evtThreadId, evtTabId)
+      );
       const nextByThread = { ...prev.byThread };
       if (evtThreadId) {
         const existing = nextByThread[evtThreadId] ?? createEmptyThreadActivity(evtThreadId);
         nextByThread[evtThreadId] = {
           ...existing,
-          isAgentBrowsing: prev.controlOwner === "human" ? false : true,
+          isAgentBrowsing: blockedForScope ? false : true,
           activeDomain: domain ?? existing.activeDomain,
           liveActionLabel: label,
           liveActionAgent: agentId,
           liveActionUpdatedAt: ts,
+          lastTabId: evtTabId ?? existing.lastTabId,
         };
       }
       return {
         ...prev,
-        isAgentBrowsing: prev.controlOwner === "human" ? false : true,
+        isAgentBrowsing: blockedForScope
+          ? hasAnyThreadBrowsing(nextByThread)
+          : true,
         activeDomain: domain ?? prev.activeDomain,
         liveActionLabel: label,
         liveActionAgent: agentId,
@@ -1086,42 +1467,81 @@ export function handleBrowserBusEvent(evt: BusEvent) {
       return;
     }
 
-    const nextOwner =
-      typeof payload.control_owner === "string"
-        ? normalizeControlOwner(payload.control_owner)
-        : undefined;
+    const targetOwnerRaw =
+      typeof payload.target_control_owner === "string"
+        ? payload.target_control_owner
+        : typeof payload.control_owner === "string"
+          ? payload.control_owner
+          : undefined;
+    const nextOwner = targetOwnerRaw ? normalizeControlOwner(targetOwnerRaw) : undefined;
     const reason =
       typeof payload.handoff_reason === "string" ? payload.handoff_reason : null;
     const url = typeof payload.handoff_url === "string" ? payload.handoff_url : null;
     const agentId =
       typeof payload.handoff_agent_id === "string" ? payload.handoff_agent_id : null;
+    const evtTabId = cleanId(
+      typeof payload.tab_id === "string"
+        ? payload.tab_id
+        : typeof payload.handoff_tab_id === "string"
+          ? payload.handoff_tab_id
+          : null
+    );
+    const payloadHandoffs = Array.isArray(payload.handoffs)
+      ? (payload.handoffs as BrowserHandoffState[])
+      : null;
     const headed = typeof payload.headed === "boolean" ? payload.headed : undefined;
 
     browserStore.setState((prev) => {
-      const owner = nextOwner ?? prev.controlOwner;
-      const nextByThread = { ...prev.byThread };
-      if (owner === "human") {
-        for (const [tid, entry] of Object.entries(nextByThread)) {
-          if (entry.isAgentBrowsing) {
-            nextByThread[tid] = { ...entry, isAgentBrowsing: false };
-          }
+      const tabs = prev.status?.tabs ?? [];
+      let nextHandoffs = payloadHandoffs ?? getEffectiveHandoffs(prev);
+      if (!payloadHandoffs) {
+        if (nextOwner === "human") {
+          nextHandoffs = upsertHandoff(nextHandoffs, {
+            scope_key: makeHandoffScopeKey(evtThreadId, evtTabId),
+            tab_id: evtTabId,
+            thread_id: evtThreadId,
+            agent_id: agentId,
+            reason,
+            url,
+            started_at_ms: Date.now(),
+          });
+        } else if (nextOwner === "agent") {
+          nextHandoffs = removeMatchingHandoffs(nextHandoffs, tabs, evtThreadId, evtTabId);
         }
       }
+
+      const nextByThread = { ...prev.byThread };
+      for (const [tid, entry] of Object.entries(nextByThread)) {
+        if (entry.isAgentBrowsing && findHandoffForScope(nextHandoffs, tabs, tid, null)) {
+          nextByThread[tid] = { ...entry, isAgentBrowsing: false };
+        }
+      }
+
+      const summary = deriveSummaryFromHandoffs(
+        nextHandoffs,
+        tabs,
+        prev.status?.active_target_id,
+        nextHandoffs.length > 0 && prev.needsHumanControl
+      );
+      const nextTabControlOwners = buildTabControlOwners(nextHandoffs, tabs);
+
       return {
         ...prev,
-        controlOwner: owner,
-        isAgentBrowsing: owner === "human" ? false : prev.isAgentBrowsing,
-        needsHumanControl: owner === "agent" ? false : prev.needsHumanControl,
-        handoffReason: owner === "agent" ? null : reason ?? prev.handoffReason,
-        handoffUrl: owner === "agent" ? null : url ?? prev.handoffUrl,
-        handoffAgentId: owner === "agent" ? null : agentId ?? prev.handoffAgentId,
-        handoffThreadId: owner === "agent" ? null : evtThreadId ?? prev.handoffThreadId,
-        handoffTabId: owner === "agent" ? null : prev.handoffTabId,
+        ...summary,
+        handoffs: nextHandoffs,
+        tabControlOwners: nextTabControlOwners,
+        isAgentBrowsing: hasAnyThreadBrowsing(nextByThread),
         activeDomain: extractDomain(url) ?? prev.activeDomain,
         byThread: nextByThread,
         status:
           prev.status && headed !== undefined
-            ? { ...prev.status, headed, control_owner: owner }
+            ? {
+                ...prev.status,
+                headed,
+                control_owner: summary.controlOwner,
+                handoffs: nextHandoffs,
+                tab_control_owners: nextTabControlOwners,
+              }
             : prev.status,
       };
     });
@@ -1136,7 +1556,7 @@ export function handleBrowserBusEvent(evt: BusEvent) {
       (typeof payload.reason === "string" && payload.reason.trim()) ||
       "Complete authentication or interactive step in the browser.";
     const url = typeof payload.url === "string" ? payload.url : null;
-    const tabId = typeof payload.tab_id === "string" ? payload.tab_id : null;
+    const tabId = cleanId(typeof payload.tab_id === "string" ? payload.tab_id : null);
     const agentId =
       (typeof payload.agent_id === "string" && payload.agent_id) ||
       evt.agent_id ||
@@ -1149,13 +1569,27 @@ export function handleBrowserBusEvent(evt: BusEvent) {
 
     const domain = extractDomain(url);
     browserStore.setState((prev) => {
+      const tabs = prev.status?.tabs ?? [];
+      const handoffEntry: BrowserHandoffState = {
+        scope_key: makeHandoffScopeKey(evtThreadId, tabId),
+        tab_id: tabId,
+        thread_id: evtThreadId,
+        agent_id: agentId,
+        reason,
+        url,
+        started_at_ms: Date.now(),
+      };
+      const nextHandoffs = upsertHandoff(getEffectiveHandoffs(prev), handoffEntry);
       const nextByThread = { ...prev.byThread };
-      for (const [tid, entry] of Object.entries(nextByThread)) {
-        if (entry.isAgentBrowsing) {
-          nextByThread[tid] = { ...entry, isAgentBrowsing: false };
+
+      // Clear agent browsing ONLY for the thread requesting handoff (or all threads if global)
+      if (!evtThreadId && !tabId) {
+        for (const [tid, entry] of Object.entries(nextByThread)) {
+          if (entry.isAgentBrowsing) {
+            nextByThread[tid] = { ...entry, isAgentBrowsing: false };
+          }
         }
-      }
-      if (evtThreadId) {
+      } else if (evtThreadId) {
         const existing = nextByThread[evtThreadId] ?? createEmptyThreadActivity(evtThreadId);
         nextByThread[evtThreadId] = {
           ...existing,
@@ -1164,18 +1598,23 @@ export function handleBrowserBusEvent(evt: BusEvent) {
           lastTabId: tabId ?? existing.lastTabId,
         };
       }
+
+      const summary = deriveSummaryFromHandoffs(
+        nextHandoffs,
+        tabs,
+        prev.status?.active_target_id,
+        true
+      );
+      const nextTabControlOwners = buildTabControlOwners(nextHandoffs, tabs);
+
       return {
         ...prev,
-        controlOwner: "human",
-        needsHumanControl: true,
-        handoffReason: reason,
-        handoffUrl: url ?? prev.handoffUrl,
-        handoffAgentId: agentId ?? prev.handoffAgentId,
-        handoffThreadId: evtThreadId ?? prev.handoffThreadId,
-        handoffTabId: tabId ?? prev.handoffTabId,
+        ...summary,
+        handoffs: nextHandoffs,
+        tabControlOwners: nextTabControlOwners,
         lastActiveThreadId: evtThreadId ?? prev.lastActiveThreadId,
         activeDomain: domain ?? prev.activeDomain,
-        isAgentBrowsing: false,
+        isAgentBrowsing: hasAnyThreadBrowsing(nextByThread),
         byThread: nextByThread,
         pipDismissed: false,
         pipDismissedKey: null,
@@ -1222,6 +1661,13 @@ export function handleBrowserBusEvent(evt: BusEvent) {
       | Record<string, unknown>
       | null;
     const argUrl = typeof toolArgs?.url === "string" ? toolArgs.url : null;
+    const argTabId = cleanId(
+      typeof toolArgs?.tab_id === "string"
+        ? toolArgs.tab_id
+        : typeof toolArgs?.target_id === "string"
+          ? toolArgs.target_id
+          : null
+    );
     const domain = extractDomain(argUrl);
 
     if (evt.kind === "tool_call_started" || topic === "tool.started") {
@@ -1243,21 +1689,29 @@ export function handleBrowserBusEvent(evt: BusEvent) {
       };
 
       browserStore.setState((prev) => {
+        const tabs = prev.status?.tabs ?? [];
+        const handoffs = getEffectiveHandoffs(prev);
+        const blockedForScope = Boolean(
+          findHandoffForScope(handoffs, tabs, evtThreadId, argTabId)
+        );
         const nextByThread = { ...prev.byThread };
         if (evtThreadId) {
           const existing = nextByThread[evtThreadId] ?? createEmptyThreadActivity(evtThreadId);
           nextByThread[evtThreadId] = {
             ...existing,
-            isAgentBrowsing: prev.controlOwner === "human" ? false : true,
+            isAgentBrowsing: blockedForScope ? false : true,
             activeDomain: domain ?? existing.activeDomain,
             liveActionLabel: fallbackAction.label,
             liveActionAgent: fallbackAction.agent_id ?? existing.liveActionAgent,
             liveActionUpdatedAt: now,
+            lastTabId: argTabId ?? existing.lastTabId,
           };
         }
         return {
           ...prev,
-          isAgentBrowsing: prev.controlOwner === "human" ? false : true,
+          isAgentBrowsing: blockedForScope
+            ? hasAnyThreadBrowsing(nextByThread)
+            : true,
           activeDomain: domain ?? prev.activeDomain,
           liveActionLabel: fallbackAction.label,
           liveActionAgent: fallbackAction.agent_id ?? prev.liveActionAgent,
