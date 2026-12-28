@@ -1399,7 +1399,7 @@ use jarvis_core::agent::load_agents_from_dir;
             })
             .expect("query schema_migrations");
 
-        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded.len(), 6);
         assert_eq!(recorded[0].0, 1);
         assert_eq!(recorded[0].1, "001_initial_schema");
         assert!(
@@ -1435,6 +1435,13 @@ use jarvis_core::agent::load_agents_from_dir;
             "v5 applied_at should be valid RFC3339: {}",
             recorded[4].2
         );
+        assert_eq!(recorded[5].0, 6);
+        assert_eq!(recorded[5].1, "006_swarm_worker_base_commit_sha");
+        assert!(
+            DateTime::parse_from_rfc3339(&recorded[5].2).is_ok(),
+            "v6 applied_at should be valid RFC3339: {}",
+            recorded[5].2
+        );
 
         drop(db);
         let _ = fs::remove_file(&path);
@@ -1465,7 +1472,7 @@ use jarvis_core::agent::load_agents_from_dir;
         };
 
         let first = read_migrations(&db);
-        assert_eq!(first.len(), 5);
+        assert_eq!(first.len(), 6);
         drop(db);
 
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -1521,6 +1528,7 @@ use jarvis_core::agent::load_agents_from_dir;
                 (3, "003_events_monotonic_seq".to_string()),
                 (4, "004_event_consumer_cursors".to_string()),
                 (5, "005_continuity_entity_zone_and_signals".to_string()),
+                (6, "006_swarm_worker_base_commit_sha".to_string()),
             ]
         );
         let threads = upgraded.list_threads().expect("list preserved threads");
@@ -1577,7 +1585,7 @@ use jarvis_core::agent::load_agents_from_dir;
                 Ok(out)
             })
             .expect("query schema_migrations on upgraded v1 db");
-        assert_eq!(v1_versions, vec![1, 2, 3, 4, 5]);
+        assert_eq!(v1_versions, vec![1, 2, 3, 4, 5, 6]);
 
         // Verify v3 migration backfilled `events.seq` monotonically from `rowid` and next insert continues cleanly
         let backfilled = upgraded_v1

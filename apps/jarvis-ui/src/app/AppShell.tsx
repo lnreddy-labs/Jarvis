@@ -20,6 +20,7 @@ import { homeActions } from "../state/homeStore";
 import { missionsActions, useMissionsStore } from "../state/missionsStore";
 import {
   clampRightPanelWidth,
+  getActiveWorkbenchThreadId,
   getThreadRightPanelState,
   getWidthForRightPanelTab,
   navigationActions,
@@ -37,6 +38,8 @@ export const AppShell: React.FC = () => {
     activeSurface,
     isMobile,
     isCompact,
+    splitMode,
+    focusedPane,
     sidebarOpen,
     rightPanelByThread,
     rightPanelTab,
@@ -49,7 +52,7 @@ export const AppShell: React.FC = () => {
   } = useNavigationStore();
 
   const { connected, harnessStatus, voiceRevision } = useConnectionStore();
-  const { threads, selectedThreadId, messages } = useChatStore();
+  const { threads, selectedThreadId, secondaryThreadId, messages } = useChatStore();
   const { missions, swarms } = useMissionsStore();
   const agents = useWorkforceStore((s) => s.agents);
   const {
@@ -72,10 +75,15 @@ export const AppShell: React.FC = () => {
     [approvals]
   );
 
-  // Thread-scoped unified Right Workbench state (active ONLY on the Chat surface)
+  // Thread-scoped unified Right Workbench state (follows focused split pane on the Chat surface)
+  const workbenchThreadId = getActiveWorkbenchThreadId(
+    { splitMode, focusedPane, isMobile },
+    selectedThreadId,
+    secondaryThreadId
+  );
   const threadPanel = useMemo(
-    () => getThreadRightPanelState({ rightPanelByThread, rightPanelTab }, selectedThreadId),
-    [rightPanelByThread, rightPanelTab, selectedThreadId]
+    () => getThreadRightPanelState({ rightPanelByThread, rightPanelTab }, workbenchThreadId),
+    [rightPanelByThread, rightPanelTab, workbenchThreadId]
   );
 
   const isSettingsFocus = activeSurface === "settings" && !isMobile;
@@ -95,26 +103,26 @@ export const AppShell: React.FC = () => {
     (isMobile && (sidebarOpen || (showRightPanel && !isRightPanelMaximized))) ||
     (isCompact && !isMobile && showRightPanel && !isRightPanelMaximized);
 
-  // Global Ctrl/Cmd + Shift + B shortcut for Live Browser tab in the active thread
+  // Global Ctrl/Cmd + Shift + B shortcut for Live Browser tab in the active workbench thread
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         e.stopImmediatePropagation();
         if (activeSurface !== "chat") {
-          navigationActions.openBrowserInspector(selectedThreadId, { navigateToChat: true });
+          navigationActions.openBrowserInspector(workbenchThreadId, { navigateToChat: true });
         } else {
-          browserActions.toggleStage(selectedThreadId);
+          browserActions.toggleStage(workbenchThreadId);
         }
         return;
       }
       if (e.key === "Escape" && (isMobile || isCompact) && showRightPanel) {
-        navigationActions.closeThreadRightPanel(selectedThreadId);
+        navigationActions.closeThreadRightPanel(workbenchThreadId);
       }
     };
     window.addEventListener("keydown", onKeyDown, { capture: true });
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
-  }, [activeSurface, isMobile, isCompact, showRightPanel, selectedThreadId]);
+  }, [activeSurface, isMobile, isCompact, showRightPanel, workbenchThreadId]);
 
   const handleStartRightResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -149,9 +157,9 @@ export const AppShell: React.FC = () => {
 
   const handlePatchPanelState = useCallback(
     (patch: Partial<ThreadRightPanelState>) => {
-      navigationActions.patchThreadRightPanelState(selectedThreadId, patch);
+      navigationActions.patchThreadRightPanelState(workbenchThreadId, patch);
     },
-    [selectedThreadId]
+    [workbenchThreadId]
   );
 
   const handleOpenMission = useCallback((missionId: string) => {
@@ -250,7 +258,7 @@ export const AppShell: React.FC = () => {
           aria-hidden="true"
           onClick={() => {
             if (isMobile) navigationActions.setSidebarOpen(false);
-            navigationActions.closeThreadRightPanel(selectedThreadId);
+            navigationActions.closeThreadRightPanel(workbenchThreadId);
           }}
         />
       )}
@@ -317,13 +325,13 @@ export const AppShell: React.FC = () => {
         >
           <RightPanel
             panelState={threadPanel}
-            onSelectTab={(tab) => navigationActions.setThreadRightPanelTab(selectedThreadId, tab)}
+            onSelectTab={(tab) => navigationActions.setThreadRightPanelTab(workbenchThreadId, tab)}
             onPatchPanelState={handlePatchPanelState}
-            onClose={() => navigationActions.closeThreadRightPanel(selectedThreadId)}
+            onClose={() => navigationActions.closeThreadRightPanel(workbenchThreadId)}
             onStartResize={handleStartRightResize}
             maximized={isRightPanelMaximized}
             onToggleMaximize={() =>
-              navigationActions.toggleThreadRightPanelMaximized(selectedThreadId)
+              navigationActions.toggleThreadRightPanelMaximized(workbenchThreadId)
             }
             isMobile={isMobile}
             thread={selectedThread}
