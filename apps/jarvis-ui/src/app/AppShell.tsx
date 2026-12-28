@@ -1,9 +1,16 @@
-import React, { useCallback, useEffect, useMemo } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo } from "react";
 import { BrowserPiP } from "../components/BrowserPiP";
-import { CommandPalette } from "../components/CommandPalette";
-import { QuickCommandBar } from "../components/QuickCommandBar";
-import { RightPanel } from "../components/RightPanel";
 import { ToastHost } from "../components/ToastHost";
+
+const CommandPalette = lazy(() =>
+  import("../components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
+const QuickCommandBar = lazy(() =>
+  import("../components/QuickCommandBar").then((m) => ({ default: m.QuickCommandBar }))
+);
+const RightPanel = lazy(() =>
+  import("../components/RightPanel").then((m) => ({ default: m.RightPanel }))
+);
 import { emitToast } from "../lib/toast";
 import { activityActions, useActivityStore } from "../state/activityStore";
 import { browserActions } from "../state/browserStore";
@@ -300,102 +307,119 @@ export const AppShell: React.FC = () => {
       </main>
 
       {showRightPanel && (
-        <RightPanel
-          panelState={threadPanel}
-          onSelectTab={(tab) => navigationActions.setThreadRightPanelTab(selectedThreadId, tab)}
-          onPatchPanelState={handlePatchPanelState}
-          onClose={() => navigationActions.closeThreadRightPanel(selectedThreadId)}
-          onStartResize={handleStartRightResize}
-          maximized={isRightPanelMaximized}
-          onToggleMaximize={() =>
-            navigationActions.toggleThreadRightPanelMaximized(selectedThreadId)
+        <Suspense
+          fallback={
+            <aside
+              className={`right-panel rp-panel ${isRightPanelMaximized ? "rp-maximized" : ""}`}
+              aria-label="Loading thread workspace panel"
+            />
           }
-          isMobile={isMobile}
-          thread={selectedThread}
-          threads={threads}
-          messages={messages}
-          defaultWorkingDirectory={harnessStatus?.default_working_directory ?? ""}
-          approvals={approvals}
-          clarifications={clarifications}
-          rules={rules}
-          runs={runs}
-          events={events}
-          subagents={subagents}
-          missions={missions}
-          swarms={swarms}
-          subagentStreamingById={subagentStreamingById}
-          subagentReasoningById={subagentReasoningById}
-          onSelectSubagent={activityActions.setSelectedSubagentId}
-          onExpandSubagentMonitor={(id) => {
-            activityActions.setSelectedSubagentId(id);
-            navigationActions.openSurface("activity", { subTab: "subagents" });
-          }}
-          onDecideApproval={activityActions.decideApproval}
-          onAnswerClarification={async (id, payload) => {
-            await activityActions.answerClarification(id, payload);
-            chatActions.refreshVisibleThreads(selectedThreadId);
-          }}
-          onOpenApprovals={() => {
-            navigationActions.openSurface("activity", { subTab: "approvals" });
-          }}
-          onOpenMission={handleOpenMission}
-          onOpenSwarmBoard={handleOpenSwarmBoard}
-          onStopMission={handleStopMission}
-          onStopSwarm={missionsActions.stopSwarm}
-          onRevokeRule={activityActions.revokeRule}
-          onOpenThread={(tid) => chatActions.selectThread(tid, true)}
-          onCancelRun={chatActions.cancelRun}
-          onReplayRun={async (runId) => {
-            const replayed = await activityActions.replayRun(runId);
-            chatActions.selectThread(replayed.thread_id, true);
-          }}
-          onSendToChat={(promptText) => {
-            if (!selectedThreadId) return;
-            navigationActions.openSurface("chat");
-            void chatActions.sendMessage(selectedThreadId, promptText, false);
-          }}
-        />
+        >
+          <RightPanel
+            panelState={threadPanel}
+            onSelectTab={(tab) => navigationActions.setThreadRightPanelTab(selectedThreadId, tab)}
+            onPatchPanelState={handlePatchPanelState}
+            onClose={() => navigationActions.closeThreadRightPanel(selectedThreadId)}
+            onStartResize={handleStartRightResize}
+            maximized={isRightPanelMaximized}
+            onToggleMaximize={() =>
+              navigationActions.toggleThreadRightPanelMaximized(selectedThreadId)
+            }
+            isMobile={isMobile}
+            thread={selectedThread}
+            threads={threads}
+            messages={messages}
+            defaultWorkingDirectory={harnessStatus?.default_working_directory ?? ""}
+            approvals={approvals}
+            clarifications={clarifications}
+            rules={rules}
+            runs={runs}
+            events={events}
+            subagents={subagents}
+            missions={missions}
+            swarms={swarms}
+            subagentStreamingById={subagentStreamingById}
+            subagentReasoningById={subagentReasoningById}
+            onSelectSubagent={activityActions.setSelectedSubagentId}
+            onExpandSubagentMonitor={(id) => {
+              activityActions.setSelectedSubagentId(id);
+              navigationActions.openSurface("activity", { subTab: "subagents" });
+            }}
+            onDecideApproval={activityActions.decideApproval}
+            onAnswerClarification={async (id, payload) => {
+              await activityActions.answerClarification(id, payload);
+              chatActions.refreshVisibleThreads(selectedThreadId);
+            }}
+            onOpenApprovals={() => {
+              navigationActions.openSurface("activity", { subTab: "approvals" });
+            }}
+            onOpenMission={handleOpenMission}
+            onOpenSwarmBoard={handleOpenSwarmBoard}
+            onStopMission={handleStopMission}
+            onStopSwarm={missionsActions.stopSwarm}
+            onRevokeRule={activityActions.revokeRule}
+            onOpenThread={(tid) => chatActions.selectThread(tid, true)}
+            onCancelRun={chatActions.cancelRun}
+            onReplayRun={async (runId) => {
+              const replayed = await activityActions.replayRun(runId);
+              chatActions.selectThread(replayed.thread_id, true);
+            }}
+            onSendToChat={(promptText) => {
+              if (!selectedThreadId) return;
+              navigationActions.openSurface("chat");
+              void chatActions.sendMessage(selectedThreadId, promptText, false);
+            }}
+          />
+        </Suspense>
       )}
 
       <BrowserPiP />
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => navigationActions.setPaletteOpen(false)}
-        agents={agents}
-        threads={threads}
-        pendingApprovals={pendingApprovals}
-        onNavigate={(tab) => navigationActions.openLegacyTab(tab)}
-        onSelectThread={(tid) => chatActions.selectThread(tid, true)}
-        onTriggerAgent={(agentId, dryRun) => void chatActions.triggerAgent(agentId, dryRun)}
-        onApproveNext={(id) => void activityActions.decideApproval(id, { approved: true })}
-        onOpenSettings={() => navigationActions.openSurface("settings")}
-        onToggleInspector={() => navigationActions.toggleThreadRightPanel(selectedThreadId)}
-        onToggleSplitView={chatActions.toggleSplitView}
-        themePreference={themePreference}
-        resolvedTheme={resolvedTheme}
-        onSetTheme={navigationActions.setTheme}
-        onToggleTheme={navigationActions.toggleTheme}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => navigationActions.setPaletteOpen(false)}
+            agents={agents}
+            threads={threads}
+            pendingApprovals={pendingApprovals}
+            onNavigate={(tab) => navigationActions.openLegacyTab(tab)}
+            onSelectThread={(tid) => chatActions.selectThread(tid, true)}
+            onTriggerAgent={(agentId, dryRun) => void chatActions.triggerAgent(agentId, dryRun)}
+            onApproveNext={(id) => void activityActions.decideApproval(id, { approved: true })}
+            onOpenSettings={() => navigationActions.openSurface("settings")}
+            onToggleInspector={() => navigationActions.toggleThreadRightPanel(selectedThreadId)}
+            onToggleSplitView={chatActions.toggleSplitView}
+            themePreference={themePreference}
+            resolvedTheme={resolvedTheme}
+            onSetTheme={navigationActions.setTheme}
+            onToggleTheme={navigationActions.toggleTheme}
+          />
+        </Suspense>
+      )}
 
-      <QuickCommandBar
-        open={quickCmdOpen}
-        initialMode={quickCmdMode}
-        agents={agents}
-        activeThreadId={selectedThread?.id}
-        voiceRevision={voiceRevision}
-        onClose={navigationActions.closeQuickCommand}
-        onAskNewThread={chatActions.quickAskNewThread}
-        onNavigate={(tab) => {
-          if (tab === "settings") navigationActions.openSurface("settings");
-          else navigationActions.openLegacyTab(tab);
-        }}
-        onTriggerAgent={chatActions.triggerAgent}
-        onCapturedToWiki={() => {
-          workforceActions.bumpKbRevision();
-          homeActions.bumpTodayRevision();
-        }}
-      />
+      {quickCmdOpen && (
+        <Suspense fallback={null}>
+          <QuickCommandBar
+            open={quickCmdOpen}
+            initialMode={quickCmdMode}
+            agents={agents}
+            activeThreadId={selectedThread?.id}
+            voiceRevision={voiceRevision}
+            onClose={navigationActions.closeQuickCommand}
+            onAskNewThread={chatActions.quickAskNewThread}
+            onNavigate={(tab) => {
+              if (tab === "settings") navigationActions.openSurface("settings");
+              else navigationActions.openLegacyTab(tab);
+            }}
+            onTriggerAgent={chatActions.triggerAgent}
+            onCapturedToWiki={() => {
+              workforceActions.bumpKbRevision();
+              homeActions.bumpTodayRevision();
+            }}
+          />
+        </Suspense>
+      )}
 
       <ToastHost />
     </div>

@@ -209,11 +209,6 @@ pub struct EffectiveCapabilitySpec {
 
 impl EffectiveCapabilitySpec {
     #[cfg(test)]
-    pub fn is_orchestrator(&self) -> bool {
-        matches!(self.origin, WorkerOrigin::Orchestrator)
-    }
-
-    #[cfg(test)]
     pub fn is_ephemeral_worker(&self) -> bool {
         matches!(self.origin, WorkerOrigin::EphemeralWorker)
     }

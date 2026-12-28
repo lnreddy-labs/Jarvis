@@ -42,6 +42,7 @@ pub struct HarnessAdvisoryJudge {
     pub rationale: Option<String>,
 }
 
+#[cfg(test)]
 impl HarnessAdvisoryJudge {
     pub fn is_approved(&self) -> bool {
         self.status

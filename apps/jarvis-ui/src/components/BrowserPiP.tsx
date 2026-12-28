@@ -6,7 +6,7 @@ import {
 } from "../state/browserStore";
 import { chatActions, useChatStore } from "../state/chatStore";
 import { useNavigationStore } from "../state/navigationStore";
-import "./BrowserStage.css";
+import "./BrowserPiP.css";
 
 export const BrowserPiP: React.FC = () => {
   const activeSurface = useNavigationStore((s) => s.activeSurface);

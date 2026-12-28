@@ -16,14 +16,17 @@ mod worktrees;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 pub use board::{
     board_post_coordinator_wake_mode, has_queued_worker_mentions, parse_swarm_mentions,
-    post_board_message,
 };
+pub use board::post_board_message;
 pub(crate) use dispatch::dispatch_next_waiting_worker;
+#[cfg(test)]
 pub use dispatch::{
     is_recoverable_worker_error, schedule_coordinator_wakeup, should_wake_coordinator,
 };
+#[cfg(test)]
 pub(crate) use watchdog::run_swarm_watchdog_tick;
 pub use watchdog::{recover_orphaned_swarms_on_startup, spawn_swarm_watchdog};
 pub use workers::{
