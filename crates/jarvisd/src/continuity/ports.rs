@@ -29,6 +29,7 @@ pub trait ContinuityLlmPort: Send + Sync {
 #[async_trait]
 pub trait ContinuityPort: Send + Sync {
     async fn resolve_context(&self, req: &ContextRequest) -> Result<ResolvedContext>;
+    #[allow(dead_code)]
     fn render_injection(
         &self,
         resolved: &ResolvedContext,

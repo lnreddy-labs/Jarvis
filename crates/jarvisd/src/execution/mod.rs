@@ -971,4 +971,5 @@ pub(crate) fn merge_reasoning_text(buffered: &str, explicit: Option<&str>) -> Op
     }
 }
 
+#[cfg(test)]
 pub use jarvis_core::{parse_leading_agent_mention, parse_swarm_slash_command};

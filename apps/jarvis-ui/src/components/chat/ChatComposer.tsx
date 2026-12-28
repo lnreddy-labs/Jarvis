@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import React, { Suspense, lazy, useRef } from "react";
 import { ACCEPT_ATTRIBUTE, type ComposerAttachment } from "../../lib/attachments";
 import type { VoiceStatusResponse } from "../../lib/voice";
 import { browserActions } from "../../state/browserStore";
@@ -16,12 +16,15 @@ import type {
 import { AttachmentChips } from "../AttachmentChips";
 import { ProviderSwitcher } from "../ProviderSwitcher";
 import { ThreadUsagePill } from "../ThreadUsagePill";
-import { VoiceModeOverlay } from "../VoiceModeOverlay";
 import {
   WorkspaceMentionPopover,
   type AtMentionMatch,
   type WorkspaceMentionSelection,
 } from "../WorkspaceMentionPopover";
+
+const VoiceModeOverlay = lazy(() =>
+  import("../VoiceModeOverlay").then((m) => ({ default: m.VoiceModeOverlay }))
+);
 import { ComposerPlusMenu } from "./ComposerPlusMenu";
 import type {
   BrowserHeaderState,
@@ -226,31 +229,33 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       )}
       {voiceModeActive && (
         <div style={{ width: "100%", maxWidth: "780px", margin: "0 auto" }}>
-          <VoiceModeOverlay
-            active={voiceModeActive}
-            threadId={thread.id}
-            onClose={onCloseVoiceMode}
-            onSendMessage={onVoiceSendMessage}
-            onInsertDraft={onDictationTranscript}
-            isBusy={isBusy}
-            streamingText={streamingText}
-            lastAssistantMessage={latestAssistantMessage}
-            pendingApproval={pendingApproval}
-            onDecideApproval={onVoiceApprovalDecision}
-            onCancelRun={
-              onCancelRun
-                ? () => onCancelRun(activeRun?.id ?? "", thread.id)
-                : undefined
-            }
-            onPromoteToMission={
-              onPromoteToMission
-                ? async () => {
-                    onPromoteToMission();
-                  }
-                : undefined
-            }
-            voiceStatus={voiceStatus}
-          />
+          <Suspense fallback={null}>
+            <VoiceModeOverlay
+              active={voiceModeActive}
+              threadId={thread.id}
+              onClose={onCloseVoiceMode}
+              onSendMessage={onVoiceSendMessage}
+              onInsertDraft={onDictationTranscript}
+              isBusy={isBusy}
+              streamingText={streamingText}
+              lastAssistantMessage={latestAssistantMessage}
+              pendingApproval={pendingApproval}
+              onDecideApproval={onVoiceApprovalDecision}
+              onCancelRun={
+                onCancelRun
+                  ? () => onCancelRun(activeRun?.id ?? "", thread.id)
+                  : undefined
+              }
+              onPromoteToMission={
+                onPromoteToMission
+                  ? async () => {
+                      onPromoteToMission();
+                    }
+                  : undefined
+              }
+              voiceStatus={voiceStatus}
+            />
+          </Suspense>
         </div>
       )}
 

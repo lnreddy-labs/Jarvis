@@ -1,13 +1,37 @@
-import React, { useEffect } from "react";
+import React, { Suspense, lazy, useEffect } from "react";
 import { hydrateForSurface } from "../state/bootstrap";
 import { useNavigationStore } from "../state/navigationStore";
-import { ActivitySurface } from "../surfaces/activity/ActivitySurface";
 import { ChatSurface } from "../surfaces/chat/ChatSurface";
-import { HomeSurface } from "../surfaces/home/HomeSurface";
-import { MissionsSurface } from "../surfaces/missions/MissionsSurface";
-import { ScheduleSurface } from "../surfaces/schedule/ScheduleSurface";
-import { SettingsSurface } from "../surfaces/settings/SettingsSurface";
-import { WorkforceSurface } from "../surfaces/workforce/WorkforceSurface";
+
+const HomeSurface = lazy(() =>
+  import("../surfaces/home/HomeSurface").then((m) => ({ default: m.HomeSurface }))
+);
+const MissionsSurface = lazy(() =>
+  import("../surfaces/missions/MissionsSurface").then((m) => ({ default: m.MissionsSurface }))
+);
+const ScheduleSurface = lazy(() =>
+  import("../surfaces/schedule/ScheduleSurface").then((m) => ({ default: m.ScheduleSurface }))
+);
+const WorkforceSurface = lazy(() =>
+  import("../surfaces/workforce/WorkforceSurface").then((m) => ({ default: m.WorkforceSurface }))
+);
+const ActivitySurface = lazy(() =>
+  import("../surfaces/activity/ActivitySurface").then((m) => ({ default: m.ActivitySurface }))
+);
+const SettingsSurface = lazy(() =>
+  import("../surfaces/settings/SettingsSurface").then((m) => ({ default: m.SettingsSurface }))
+);
+
+const surfaceFallback = (
+  <div
+    className="surface-loading"
+    role="status"
+    aria-live="polite"
+    style={{ padding: "24px", color: "var(--text-2)" }}
+  >
+    Loading…
+  </div>
+);
 
 export const SurfaceRouter: React.FC = () => {
   const activeSurface = useNavigationStore((s) => s.activeSurface);
@@ -16,22 +40,34 @@ export const SurfaceRouter: React.FC = () => {
     void hydrateForSurface(activeSurface);
   }, [activeSurface]);
 
+  if (activeSurface === "chat") {
+    return <ChatSurface />;
+  }
+
+  let content: React.ReactNode;
   switch (activeSurface) {
     case "home":
-      return <HomeSurface />;
-    case "chat":
-      return <ChatSurface />;
+      content = <HomeSurface />;
+      break;
     case "missions":
-      return <MissionsSurface />;
+      content = <MissionsSurface />;
+      break;
     case "schedule":
-      return <ScheduleSurface />;
+      content = <ScheduleSurface />;
+      break;
     case "workforce":
-      return <WorkforceSurface />;
+      content = <WorkforceSurface />;
+      break;
     case "activity":
-      return <ActivitySurface />;
+      content = <ActivitySurface />;
+      break;
     case "settings":
-      return <SettingsSurface />;
+      content = <SettingsSurface />;
+      break;
     default:
-      return <HomeSurface />;
+      content = <HomeSurface />;
+      break;
   }
+
+  return <Suspense fallback={surfaceFallback}>{content}</Suspense>;
 };

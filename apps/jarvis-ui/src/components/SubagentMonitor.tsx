@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AgentSummary,
   ApprovalRecord,
@@ -21,11 +21,14 @@ import { MarkdownBody } from "./MarkdownBody";
 import {
   AssistantHexBadge,
   CollapsiblePromptBubble,
-  SwarmBoard,
   ThreadThinkingBlock,
-} from "./SwarmBoard";
+} from "./swarm/SwarmPrimitives";
 import { ToolStepCard } from "./ToolStepCard";
 import "./SwarmBoard.css";
+
+const SwarmBoard = lazy(() =>
+  import("./SwarmBoard").then((m) => ({ default: m.SwarmBoard }))
+);
 
 function formatDurationMs(ms?: number | null): string {
   if (ms === undefined || ms === null || Number.isNaN(ms)) return "—";
@@ -764,18 +767,26 @@ export const SubagentMonitor: React.FC<SubagentMonitorProps> = ({
       </div>
 
       {activeView === "swarm" ? (
-        <SwarmBoard
-          agents={agents ?? []}
-          availableModels={availableModels}
-          defaultWorkingDirectory={defaultWorkingDirectory}
-          swarmRevision={swarmRevision}
-          initialSwarmId={selectedSwarmId}
-          selectionNonce={viewNonce}
-          onOpenThread={onOpenThread}
-          onSwarmsLoaded={handleSwarmsLoaded}
-          approvals={approvals}
-          onDecideApproval={onDecideApproval}
-        />
+        <Suspense
+          fallback={
+            <div className="empty-hint" role="status" style={{ padding: "24px" }}>
+              Loading swarm board…
+            </div>
+          }
+        >
+          <SwarmBoard
+            agents={agents ?? []}
+            availableModels={availableModels}
+            defaultWorkingDirectory={defaultWorkingDirectory}
+            swarmRevision={swarmRevision}
+            initialSwarmId={selectedSwarmId}
+            selectionNonce={viewNonce}
+            onOpenThread={onOpenThread}
+            onSwarmsLoaded={handleSwarmsLoaded}
+            approvals={approvals}
+            onDecideApproval={onDecideApproval}
+          />
+        </Suspense>
       ) : (
         <>
           <div className="subagent-monitor-topbar">

@@ -216,6 +216,7 @@ impl SecretStore {
     }
 
     /// Deterministic in-memory ephemeral key store for unit tests (never touches OS Credential Manager or disk key files).
+    #[cfg(test)]
     pub fn new_in_memory(db: Arc<Database>, scrub_subprocess_env: bool) -> Self {
         let key = generate_random_key().expect("SystemRandom failed generating test master key");
         Self::new_with_key(
@@ -228,6 +229,7 @@ impl SecretStore {
     }
 
     /// Deterministic store using a caller-supplied 32-byte key (useful for persistence / tamper / migration tests).
+    #[cfg(test)]
     pub fn new_with_key(
         db: Arc<Database>,
         key: [u8; 32],

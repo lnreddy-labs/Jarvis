@@ -77,6 +77,7 @@ impl EventBus {
     }
 
     /// Subscribes to high-frequency transient/ephemeral events only.
+    #[cfg(test)]
     pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<BusEvent> {
         self.ephemeral_tx.subscribe()
     }

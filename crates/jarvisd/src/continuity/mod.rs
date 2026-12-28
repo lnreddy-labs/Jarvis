@@ -11,7 +11,6 @@ pub mod temporal;
 #[cfg(test)]
 mod tests;
 
-pub use jarvis_core::{infer_scope_from_context, infer_zone_from_context};
 pub use ports::{
     ContinuityEventPublisher, ContinuityLlmPort, ContinuityPort, ContinuityWikiPort,
 };
