@@ -442,20 +442,44 @@ impl AgentRuntime {
 
         Ok(decided)
     }
+}
 
-    /// If a human currently holds control of the shared browser, pauses cleanly until they
-    /// click Hand Back (or timeout expires) so the agent never fights human clicks/typing.
+/// Extracts an optional browser tab/target ID from tool arguments so per-tab control locks
+/// can target a specific tab without blocking sibling tabs or threads.
+pub(crate) fn extract_browser_tab_id(args: &Value) -> Option<String> {
+    for key in ["tab_id", "target_id", "tabId", "targetId"] {
+        if let Some(s) = args
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+impl AgentRuntime {
+    /// If a human currently holds control of this thread/tab in the shared browser, pauses cleanly
+    /// until they click Hand Back (or timeout expires) so the agent never fights human clicks/typing,
+    /// while leaving unrelated threads and tabs free to browse concurrently.
     /// Returns `true` when agent control is available, `false` if waiting timed out.
     pub(crate) async fn wait_if_human_controls_browser(
         self: &Arc<Self>,
         tool_name: &str,
         agent_id: &str,
         thread_id: &str,
+        tab_id: Option<&str>,
         run_id: &str,
         mission_id: Option<&str>,
         correlation: &CorrelationContext,
     ) -> bool {
-        if !is_playwright_or_browser_tool(tool_name) || !self.browser.is_human_in_control() {
+        if !is_playwright_or_browser_tool(tool_name)
+            || !self
+                .browser
+                .is_human_in_control_for(Some(thread_id), tab_id)
+        {
             return true;
         }
 
@@ -480,6 +504,7 @@ impl AgentRuntime {
                     "url": snap.url,
                     "agent_id": snap.agent_id,
                     "thread_id": thread_id,
+                    "tab_id": tab_id,
                     "timestamp_ms": snap.timestamp_ms,
                 }),
             )
@@ -488,13 +513,18 @@ impl AgentRuntime {
         info!(
             agent_id = %agent_id,
             thread_id = %thread_id,
+            tab_id = ?tab_id,
             tool = %tool_name,
-            "Paused browser tool because human is currently driving the shared browser"
+            "Paused browser tool because human is currently driving this thread/tab"
         );
 
         matches!(
             self.browser
-                .wait_for_agent_control(Duration::from_secs(HUMAN_CONTROL_WAIT_TIMEOUT_SECS))
+                .wait_for_agent_control_for(
+                    Some(thread_id),
+                    tab_id,
+                    Duration::from_secs(HUMAN_CONTROL_WAIT_TIMEOUT_SECS),
+                )
                 .await,
             ControlWaitOutcome::HandedBack(_)
         )
@@ -509,13 +539,19 @@ impl AgentRuntime {
         arguments: &Value,
         step_num: usize,
     ) -> (bool, String, Option<String>) {
-        // Respect human-in-control lock before running any browser automation tool
-        if is_playwright_or_browser_tool(tool_name) && self.browser.is_human_in_control() {
+        // Respect per-thread/per-tab human-in-control lock before running any browser automation tool
+        let browser_tab_id = extract_browser_tab_id(arguments);
+        if is_playwright_or_browser_tool(tool_name)
+            && self
+                .browser
+                .is_human_in_control_for(Some(&ctx.thread_id), browser_tab_id.as_deref())
+        {
             let resumed = self
                 .wait_if_human_controls_browser(
                     tool_name,
                     &ctx.agent_id,
                     &ctx.thread_id,
+                    browser_tab_id.as_deref(),
                     &ctx.run_id,
                     ctx.mission_id.as_deref(),
                     &ctx.correlation,

@@ -117,6 +117,22 @@ pub enum ControlWaitOutcome {
     TimedOut,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserHandoffState {
+    pub scope_key: String,
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub started_at_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserControlSnapshot {
     #[cfg(test)]
@@ -127,8 +143,10 @@ pub struct BrowserControlSnapshot {
     pub handoff_reason: Option<String>,
     #[cfg(test)]
     pub handoff_url: Option<String>,
+    #[cfg(test)]
     pub handoff_agent_id: Option<String>,
     pub handoff_thread_id: Option<String>,
+    pub handoff_tab_id: Option<String>,
     pub handoff_note: Option<String>,
 }
 
@@ -147,6 +165,10 @@ pub struct BrowserTabInfo {
     pub owner_thread_id: Option<String>,
     #[serde(default)]
     pub is_agent_tab: bool,
+    #[serde(default)]
+    pub control_owner: Option<String>,
+    #[serde(default)]
+    pub handoff_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,6 +187,9 @@ pub struct BrowserStatus {
     pub handoff_url: Option<String>,
     pub handoff_agent_id: Option<String>,
     pub handoff_thread_id: Option<String>,
+    pub handoff_tab_id: Option<String>,
+    pub handoffs: Vec<BrowserHandoffState>,
+    pub tab_control_owners: HashMap<String, String>,
     pub last_action: Option<BrowserActionSnapshot>,
     pub headed: bool,
 }
@@ -187,12 +212,11 @@ struct BrowserInner {
     child: Option<Child>,
     binary: Option<String>,
     active_target_id: Option<String>,
-    control_owner: String,
-    handoff_reason: Option<String>,
-    handoff_url: Option<String>,
-    handoff_agent_id: Option<String>,
-    handoff_thread_id: Option<String>,
+    handoffs: HashMap<String, BrowserHandoffState>,
+    control_rev: u64,
     handoff_note: Option<String>,
+    last_notes_by_tab: HashMap<String, Option<String>>,
+    last_notes_by_thread: HashMap<String, Option<String>>,
     last_action: Option<BrowserActionSnapshot>,
     headed: bool,
     tab_owners: HashMap<String, BrowserTabOwner>,
@@ -200,6 +224,177 @@ struct BrowserInner {
 
 fn clean_opt(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn clean_str_opt(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl BrowserInner {
+    fn resolve_tab_thread(&self, tab_id: &str) -> Option<&str> {
+        self.tab_owners
+            .get(tab_id)
+            .and_then(|o| o.thread_id.as_deref())
+    }
+
+    fn handoff_matches_query(
+        &self,
+        h: &BrowserHandoffState,
+        thread_id: Option<&str>,
+        tab_id: Option<&str>,
+    ) -> bool {
+        let q_thread = clean_str_opt(thread_id);
+        let q_tab = clean_str_opt(tab_id);
+
+        // 1. Global handoff pauses every thread and tab.
+        if h.tab_id.is_none() && h.thread_id.is_none() {
+            return true;
+        }
+        // 2. Unscoped legacy query matches any active handoff.
+        if q_thread.is_none() && q_tab.is_none() {
+            return true;
+        }
+        // 3. When both handoff and query name a tab, require exact tab match.
+        if let (Some(ht), Some(qt)) = (h.tab_id.as_deref(), q_tab) {
+            return ht == qt;
+        }
+        // 4. Handoff is tab-scoped and query only specifies thread_id.
+        if let Some(ht) = h.tab_id.as_deref() {
+            let h_thread = h
+                .thread_id
+                .as_deref()
+                .or_else(|| self.resolve_tab_thread(ht));
+            return q_thread.is_some() && h_thread == q_thread;
+        }
+        // 5. Handoff is thread-scoped (no specific tab_id).
+        if let Some(hth) = h.thread_id.as_deref() {
+            if q_thread == Some(hth) {
+                return true;
+            }
+            if let Some(qt) = q_tab {
+                if self.resolve_tab_thread(qt) == Some(hth) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_human_in_control_for(&self, thread_id: Option<&str>, tab_id: Option<&str>) -> bool {
+        self.handoffs
+            .values()
+            .any(|h| self.handoff_matches_query(h, thread_id, tab_id))
+    }
+
+    fn handoff_for_tab(&self, tab_id: &str) -> Option<&BrowserHandoffState> {
+        let qt = tab_id.trim();
+        if qt.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self
+            .handoffs
+            .values()
+            .find(|h| h.tab_id.as_deref() == Some(qt))
+        {
+            return Some(exact);
+        }
+        if let Some(owner_tid) = self.resolve_tab_thread(qt) {
+            if let Some(thread_h) = self
+                .handoffs
+                .values()
+                .find(|h| h.tab_id.is_none() && h.thread_id.as_deref() == Some(owner_tid))
+            {
+                return Some(thread_h);
+            }
+        }
+        self.handoffs
+            .values()
+            .find(|h| h.tab_id.is_none() && h.thread_id.is_none())
+    }
+
+    fn primary_handoff(&self) -> Option<&BrowserHandoffState> {
+        if self.handoffs.is_empty() {
+            return None;
+        }
+        if let Some(active_id) = self.active_target_id.as_deref() {
+            if let Some(active_h) = self.handoff_for_tab(active_id) {
+                return Some(active_h);
+            }
+        }
+        self.handoffs
+            .values()
+            .max_by(|a, b| {
+                a.started_at_ms
+                    .cmp(&b.started_at_ms)
+                    .then_with(|| b.scope_key.cmp(&a.scope_key))
+            })
+    }
+
+    fn sorted_handoffs(&self) -> Vec<BrowserHandoffState> {
+        let mut list: Vec<BrowserHandoffState> = self.handoffs.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| a.scope_key.cmp(&b.scope_key))
+        });
+        list
+    }
+
+    fn tab_control_owners_map(&self, tabs: &[BrowserTabInfo]) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for tab in tabs {
+            if self.handoff_for_tab(&tab.id).is_some() {
+                map.insert(tab.id.clone(), "human".to_string());
+            }
+        }
+        for h in self.handoffs.values() {
+            if let Some(ref tid) = h.tab_id {
+                map.insert(tid.clone(), "human".to_string());
+            }
+        }
+        map
+    }
+
+    fn last_handoff_note_for(&self, thread_id: Option<&str>, tab_id: Option<&str>) -> Option<String> {
+        if let Some(qt) = clean_str_opt(tab_id) {
+            if let Some(note) = self.last_notes_by_tab.get(qt) {
+                return note.clone();
+            }
+        }
+        if let Some(qth) = clean_str_opt(thread_id) {
+            if let Some(note) = self.last_notes_by_thread.get(qth) {
+                return note.clone();
+            }
+        }
+        if clean_str_opt(thread_id).is_none() && clean_str_opt(tab_id).is_none() {
+            return self.handoff_note.clone();
+        }
+        None
+    }
+
+    fn summary_control_fields(
+        &self,
+    ) -> (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        if let Some(h) = self.primary_handoff() {
+            (
+                "human".to_string(),
+                h.reason.clone(),
+                h.url.clone(),
+                h.agent_id.clone(),
+                h.thread_id.clone(),
+                h.tab_id.clone(),
+            )
+        } else {
+            ("agent".to_string(), None, None, None, None, None)
+        }
+    }
 }
 
 /// Manages a shared Chromium instance exposing a Chrome DevTools Protocol (CDP)
@@ -210,7 +405,7 @@ pub struct BrowserManager {
     profile_dir: PathBuf,
     http: reqwest::Client,
     start_lock: tokio::sync::Mutex<()>,
-    control_tx: watch::Sender<String>,
+    control_tx: watch::Sender<u64>,
     inner: Mutex<BrowserInner>,
 }
 
@@ -225,7 +420,7 @@ impl BrowserManager {
             .and_then(|v| v.trim().parse::<u16>().ok())
             .filter(|&p| p >= 1024)
             .unwrap_or(PREFERRED_CDP_PORT_START);
-        let (control_tx, _control_rx) = watch::channel("agent".to_string());
+        let (control_tx, _control_rx) = watch::channel(0u64);
         Self {
             profile_dir,
             http,
@@ -236,12 +431,11 @@ impl BrowserManager {
                 child: None,
                 binary: detect_chromium_binary().map(|p| p.to_string_lossy().to_string()),
                 active_target_id: None,
-                control_owner: "agent".to_string(),
-                handoff_reason: None,
-                handoff_url: None,
-                handoff_agent_id: None,
-                handoff_thread_id: None,
+                handoffs: HashMap::new(),
+                control_rev: 0,
                 handoff_note: None,
+                last_notes_by_tab: HashMap::new(),
+                last_notes_by_thread: HashMap::new(),
                 last_action: None,
                 headed: false,
                 tab_owners: HashMap::new(),
@@ -261,31 +455,64 @@ impl BrowserManager {
         (DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT)
     }
 
+    /// Returns `true` when any human handoff lock is currently active (backward-compatible summary).
+    #[allow(dead_code)]
     pub fn is_human_in_control(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .expect("browser mutex poisoned")
+            .handoffs
+            .is_empty()
+    }
+
+    /// Returns `true` only when human control applies to the specified `thread_id` / `tab_id`
+    /// (or when a legacy unscoped global handoff is active).
+    pub fn is_human_in_control_for(&self, thread_id: Option<&str>, tab_id: Option<&str>) -> bool {
         self.inner
             .lock()
             .expect("browser mutex poisoned")
-            .control_owner
-            == "human"
+            .is_human_in_control_for(thread_id, tab_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_human_in_control_for_thread(&self, thread_id: &str) -> bool {
+        self.is_human_in_control_for(Some(thread_id), None)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_human_in_control_for_tab(&self, tab_id: &str) -> bool {
+        self.is_human_in_control_for(None, Some(tab_id))
     }
 
     pub fn control_snapshot(&self) -> BrowserControlSnapshot {
         let guard = self.inner.lock().expect("browser mutex poisoned");
+        let (
+            _control_owner,
+            _handoff_reason,
+            _handoff_url,
+            _handoff_agent_id,
+            handoff_thread_id,
+            handoff_tab_id,
+        ) = guard.summary_control_fields();
         BrowserControlSnapshot {
             #[cfg(test)]
-            control_owner: guard.control_owner.clone(),
+            control_owner: _control_owner,
             #[cfg(test)]
             headed: guard.headed,
             #[cfg(test)]
-            handoff_reason: guard.handoff_reason.clone(),
+            handoff_reason: _handoff_reason,
             #[cfg(test)]
-            handoff_url: guard.handoff_url.clone(),
-            handoff_agent_id: guard.handoff_agent_id.clone(),
-            handoff_thread_id: guard.handoff_thread_id.clone(),
+            handoff_url: _handoff_url,
+            #[cfg(test)]
+            handoff_agent_id: _handoff_agent_id,
+            handoff_thread_id,
+            handoff_tab_id,
             handoff_note: guard.handoff_note.clone(),
         }
     }
 
+    #[allow(dead_code)]
     pub fn take_over(
         &self,
         reason: Option<String>,
@@ -293,34 +520,185 @@ impl BrowserManager {
         thread_id: Option<String>,
         agent_id: Option<String>,
     ) {
-        let mut guard = self.inner.lock().expect("browser mutex poisoned");
-        guard.control_owner = "human".to_string();
-        guard.handoff_reason = clean_opt(reason);
-        guard.handoff_url = clean_opt(url);
-        guard.handoff_thread_id = clean_opt(thread_id);
-        guard.handoff_agent_id = clean_opt(agent_id);
-        guard.handoff_note = None;
-        let _ = self.control_tx.send("human".to_string());
+        let _ = self.take_over_for(reason, url, thread_id, agent_id, None);
     }
 
+    /// Acquires human control scoped to a specific tab (preferred) or thread (fallback),
+    /// or globally when neither `tab_id` nor `thread_id` is supplied.
+    pub fn take_over_for(
+        &self,
+        reason: Option<String>,
+        url: Option<String>,
+        thread_id: Option<String>,
+        agent_id: Option<String>,
+        tab_id: Option<String>,
+    ) -> BrowserHandoffState {
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        let clean_tab = clean_opt(tab_id);
+        let mut clean_thread = clean_opt(thread_id);
+        let mut clean_agent = clean_opt(agent_id);
+
+        if let Some(ref tab) = clean_tab {
+            if let Some(owner) = guard.tab_owners.get(tab) {
+                if clean_thread.is_none() {
+                    clean_thread = owner.thread_id.clone();
+                }
+                if clean_agent.is_none() && !owner.agent_id.is_empty() {
+                    clean_agent = Some(owner.agent_id.clone());
+                }
+            }
+        }
+
+        let scope_key = if let Some(ref tab) = clean_tab {
+            format!("tab:{tab}")
+        } else if let Some(ref tid) = clean_thread {
+            format!("thread:{tid}")
+        } else {
+            "global".to_string()
+        };
+
+        let state = BrowserHandoffState {
+            scope_key: scope_key.clone(),
+            tab_id: clean_tab.clone(),
+            thread_id: clean_thread.clone(),
+            agent_id: clean_agent,
+            reason: clean_opt(reason),
+            url: clean_opt(url),
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+
+        guard.handoffs.insert(scope_key, state.clone());
+        if let Some(ref tab) = clean_tab {
+            guard.last_notes_by_tab.remove(tab);
+        }
+        if let Some(ref tid) = clean_thread {
+            guard.last_notes_by_thread.remove(tid);
+        }
+        if clean_tab.is_none() && clean_thread.is_none() {
+            guard.handoff_note = None;
+        }
+        guard.control_rev = guard.control_rev.wrapping_add(1);
+        let _ = self.control_tx.send(guard.control_rev);
+        state
+    }
+
+    #[allow(dead_code)]
     pub fn hand_back(&self, note: Option<String>) {
-        let mut guard = self.inner.lock().expect("browser mutex poisoned");
-        guard.control_owner = "agent".to_string();
-        guard.handoff_note = clean_opt(note);
-        guard.handoff_reason = None;
-        guard.handoff_url = None;
-        guard.handoff_agent_id = None;
-        guard.handoff_thread_id = None;
-        let _ = self.control_tx.send("agent".to_string());
+        let _ = self.hand_back_for(note, None, None);
     }
 
-    /// Suspends cleanly while `control_owner == "human"` and wakes immediately when
-    /// `hand_back(...)` is called, returning the user's optional handback note.
+    /// Releases human control for the targeted `thread_id` / `tab_id` (or all active locks
+    /// when both are omitted), returning the handoff entries that were released.
+    pub fn hand_back_for(
+        &self,
+        note: Option<String>,
+        thread_id: Option<&str>,
+        tab_id: Option<&str>,
+    ) -> Vec<BrowserHandoffState> {
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        let clean_note = clean_opt(note);
+        let q_thread = clean_str_opt(thread_id);
+        let q_tab = clean_str_opt(tab_id);
+
+        let keys_to_remove: Vec<String> = if q_thread.is_none() && q_tab.is_none() {
+            guard.handoffs.keys().cloned().collect()
+        } else {
+            let mut matched: Vec<String> = guard
+                .handoffs
+                .iter()
+                .filter_map(|(key, h)| {
+                    if let Some(qt) = q_tab {
+                        let tab_matches = h.tab_id.as_deref() == Some(qt);
+                        let thread_wide_matches = h.tab_id.is_none()
+                            && h.thread_id.is_some()
+                            && (q_thread.is_some() && h.thread_id.as_deref() == q_thread
+                                || guard.resolve_tab_thread(qt) == h.thread_id.as_deref());
+                        if tab_matches || thread_wide_matches {
+                            return Some(key.clone());
+                        }
+                        None
+                    } else if let Some(qth) = q_thread {
+                        let thread_matches = h.thread_id.as_deref() == Some(qth);
+                        let owned_tab_matches = h
+                            .tab_id
+                            .as_deref()
+                            .and_then(|ht| guard.resolve_tab_thread(ht))
+                            == Some(qth);
+                        if thread_matches || owned_tab_matches {
+                            return Some(key.clone());
+                        }
+                        None
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            // If no scoped lock matched, release a fallback global lock if one exists so callers
+            // are never trapped behind an unattributed takeover.
+            if matched.is_empty() && guard.handoffs.contains_key("global") {
+                matched.push("global".to_string());
+            }
+            matched
+        };
+
+        let mut removed = Vec::with_capacity(keys_to_remove.len());
+        for key in keys_to_remove {
+            if let Some(entry) = guard.handoffs.remove(&key) {
+                removed.push(entry);
+            }
+        }
+
+        guard.handoff_note = clean_note.clone();
+        for entry in &removed {
+            if let Some(ref tab) = entry.tab_id {
+                guard
+                    .last_notes_by_tab
+                    .insert(tab.clone(), clean_note.clone());
+            }
+            if let Some(ref tid) = entry.thread_id {
+                guard
+                    .last_notes_by_thread
+                    .insert(tid.clone(), clean_note.clone());
+            }
+        }
+        if let Some(qt) = q_tab {
+            guard
+                .last_notes_by_tab
+                .insert(qt.to_string(), clean_note.clone());
+        }
+        if let Some(qth) = q_thread {
+            guard
+                .last_notes_by_thread
+                .insert(qth.to_string(), clean_note.clone());
+        }
+
+        guard.control_rev = guard.control_rev.wrapping_add(1);
+        let _ = self.control_tx.send(guard.control_rev);
+        removed
+    }
+
+    /// Suspends cleanly while any human handoff lock is active and wakes immediately when
+    /// `hand_back(...)` releases it (legacy unscoped helper).
+    #[allow(dead_code)]
     pub async fn wait_for_agent_control(&self, timeout: Duration) -> ControlWaitOutcome {
+        self.wait_for_agent_control_for(None, None, timeout).await
+    }
+
+    /// Suspends cleanly ONLY while the specified `thread_id` / `tab_id` is under human control,
+    /// allowing unrelated threads/tabs to proceed concurrently without blocking.
+    pub async fn wait_for_agent_control_for(
+        &self,
+        thread_id: Option<&str>,
+        tab_id: Option<&str>,
+        timeout: Duration,
+    ) -> ControlWaitOutcome {
         let mut rx = {
             let guard = self.inner.lock().expect("browser mutex poisoned");
-            if guard.control_owner != "human" {
-                return ControlWaitOutcome::HandedBack(guard.handoff_note.clone());
+            if !guard.is_human_in_control_for(thread_id, tab_id) {
+                return ControlWaitOutcome::HandedBack(
+                    guard.last_handoff_note_for(thread_id, tab_id),
+                );
             }
             self.control_tx.subscribe()
         };
@@ -330,8 +708,9 @@ impl BrowserManager {
                 if rx.changed().await.is_err() {
                     break;
                 }
-                let owner = rx.borrow_and_update().clone();
-                if owner != "human" {
+                let _ = *rx.borrow_and_update();
+                let guard = self.inner.lock().expect("browser mutex poisoned");
+                if !guard.is_human_in_control_for(thread_id, tab_id) {
                     break;
                 }
             }
@@ -343,12 +722,31 @@ impl BrowserManager {
                     .inner
                     .lock()
                     .expect("browser mutex poisoned")
-                    .handoff_note
-                    .clone();
+                    .last_handoff_note_for(thread_id, tab_id);
                 ControlWaitOutcome::HandedBack(note)
             }
             Err(_) => ControlWaitOutcome::TimedOut,
         }
+    }
+
+    #[allow(dead_code)]
+    pub async fn wait_for_agent_control_for_thread(
+        &self,
+        thread_id: &str,
+        timeout: Duration,
+    ) -> ControlWaitOutcome {
+        self.wait_for_agent_control_for(Some(thread_id), None, timeout)
+            .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn wait_for_agent_control_for_tab(
+        &self,
+        tab_id: &str,
+        timeout: Duration,
+    ) -> ControlWaitOutcome {
+        self.wait_for_agent_control_for(None, Some(tab_id), timeout)
+            .await
     }
 
     pub fn record_agent_action(
@@ -536,16 +934,39 @@ impl BrowserManager {
             .collect();
 
         let live_ids: HashSet<&str> = page_entries.iter().map(|e| e.id.as_str()).collect();
-        let owners_snapshot = {
+        let (owners_snapshot, tab_handoff_meta) = {
             let mut guard = self.inner.lock().expect("browser mutex poisoned");
             guard.tab_owners.retain(|id, _| live_ids.contains(id.as_str()));
-            guard.tab_owners.clone()
+            let prev_handoff_len = guard.handoffs.len();
+            guard.handoffs.retain(|_, h| match h.tab_id.as_deref() {
+                Some(tid) => live_ids.contains(tid),
+                None => true,
+            });
+            if guard.handoffs.len() != prev_handoff_len {
+                guard.control_rev = guard.control_rev.wrapping_add(1);
+                let _ = self.control_tx.send(guard.control_rev);
+            }
+            let meta: HashMap<String, (String, Option<String>)> = page_entries
+                .iter()
+                .map(|e| {
+                    if let Some(h) = guard.handoff_for_tab(&e.id) {
+                        (e.id.clone(), ("human".to_string(), h.reason.clone()))
+                    } else {
+                        (e.id.clone(), ("agent".to_string(), None))
+                    }
+                })
+                .collect();
+            (guard.tab_owners.clone(), meta)
         };
 
         page_entries
             .into_iter()
             .map(|e| {
                 let owner = owners_snapshot.get(&e.id);
+                let (tab_control_owner, tab_handoff_reason) = tab_handoff_meta
+                    .get(&e.id)
+                    .cloned()
+                    .unwrap_or_else(|| ("agent".to_string(), None));
                 BrowserTabInfo {
                     id: e.id,
                     title: if e.title.trim().is_empty() {
@@ -567,6 +988,8 @@ impl BrowserManager {
                         .filter(|s| !s.is_empty()),
                     owner_thread_id: owner.and_then(|o| o.thread_id.clone()),
                     is_agent_tab: owner.map(|o| o.is_agent_tab).unwrap_or(false),
+                    control_owner: Some(tab_control_owner),
+                    handoff_reason: tab_handoff_reason,
                 }
             })
             .collect()
@@ -589,6 +1012,9 @@ impl BrowserManager {
             handoff_url,
             handoff_agent_id,
             handoff_thread_id,
+            handoff_tab_id,
+            handoffs,
+            tab_control_owners,
             last_action,
             headed,
         ) = {
@@ -611,15 +1037,28 @@ impl BrowserManager {
             } else {
                 guard.active_target_id = None;
             }
+            let (
+                control_owner,
+                handoff_reason,
+                handoff_url,
+                handoff_agent_id,
+                handoff_thread_id,
+                handoff_tab_id,
+            ) = guard.summary_control_fields();
+            let handoffs = guard.sorted_handoffs();
+            let tab_control_owners = guard.tab_control_owners_map(&tabs);
             (
                 guard.child.is_some(),
                 guard.binary.clone(),
                 guard.active_target_id.clone(),
-                guard.control_owner.clone(),
-                guard.handoff_reason.clone(),
-                guard.handoff_url.clone(),
-                guard.handoff_agent_id.clone(),
-                guard.handoff_thread_id.clone(),
+                control_owner,
+                handoff_reason,
+                handoff_url,
+                handoff_agent_id,
+                handoff_thread_id,
+                handoff_tab_id,
+                handoffs,
+                tab_control_owners,
                 guard.last_action.clone(),
                 guard.headed,
             )
@@ -640,6 +1079,9 @@ impl BrowserManager {
             handoff_url,
             handoff_agent_id,
             handoff_thread_id,
+            handoff_tab_id,
+            handoffs,
+            tab_control_owners,
             last_action,
             headed,
         }
@@ -686,6 +1128,7 @@ impl BrowserManager {
 
         let mut preserved_urls: Vec<String> = Vec::new();
         let mut preserved_owners_by_url: HashMap<String, BrowserTabOwner> = HashMap::new();
+        let mut preserved_handoffs_by_url: HashMap<String, BrowserHandoffState> = HashMap::new();
         let mut active_url: Option<String> = None;
 
         if was_running {
@@ -695,18 +1138,14 @@ impl BrowserManager {
                 ));
             }
             let tabs = self.list_tabs().await;
-            let active_id = self
-                .inner
-                .lock()
-                .expect("browser mutex poisoned")
-                .active_target_id
-                .clone();
-            let owners_snapshot = self
-                .inner
-                .lock()
-                .expect("browser mutex poisoned")
-                .tab_owners
-                .clone();
+            let (active_id, owners_snapshot, handoffs_snapshot) = {
+                let guard = self.inner.lock().expect("browser mutex poisoned");
+                (
+                    guard.active_target_id.clone(),
+                    guard.tab_owners.clone(),
+                    guard.handoffs.clone(),
+                )
+            };
 
             for tab in &tabs {
                 let u = tab.url.trim();
@@ -718,6 +1157,12 @@ impl BrowserManager {
                     preserved_urls.push(u.to_string());
                     if let Some(owner) = owners_snapshot.get(&tab.id) {
                         preserved_owners_by_url.insert(u.to_string(), owner.clone());
+                    }
+                    if let Some(h) = handoffs_snapshot
+                        .values()
+                        .find(|h| h.tab_id.as_deref() == Some(tab.id.as_str()))
+                    {
+                        preserved_handoffs_by_url.insert(u.to_string(), h.clone());
                     }
                     if active_id.as_deref() == Some(tab.id.as_str()) {
                         active_url = Some(u.to_string());
@@ -745,8 +1190,11 @@ impl BrowserManager {
         self.spawn_managed_chromium_locked(headed, preferred_port, &preserved_urls)
             .await?;
 
-        // Re-associate preserved tab owners & active tab by URL best-effort
-        if !preserved_owners_by_url.is_empty() || active_url.is_some() {
+        // Re-associate preserved tab owners, tab-scoped handoffs & active tab by URL best-effort
+        if !preserved_owners_by_url.is_empty()
+            || !preserved_handoffs_by_url.is_empty()
+            || active_url.is_some()
+        {
             let new_tabs = self.list_tabs().await;
             let mut matched_active_id: Option<String> = None;
             for tab in &new_tabs {
@@ -776,6 +1224,15 @@ impl BrowserManager {
                             owner.mission_id.clone(),
                         );
                     }
+                }
+                if let Some(prev_h) = preserved_handoffs_by_url.get(tab.url.trim()) {
+                    self.take_over_for(
+                        prev_h.reason.clone(),
+                        prev_h.url.clone(),
+                        prev_h.thread_id.clone(),
+                        prev_h.agent_id.clone(),
+                        Some(tab.id.clone()),
+                    );
                 }
                 if matched_active_id.is_none()
                     && active_url
@@ -943,6 +1400,11 @@ impl BrowserManager {
             let mut guard = self.inner.lock().expect("browser mutex poisoned");
             guard.headed = false;
             guard.tab_owners.clear();
+            if !guard.handoffs.is_empty() {
+                guard.handoffs.clear();
+                guard.control_rev = guard.control_rev.wrapping_add(1);
+                let _ = self.control_tx.send(guard.control_rev);
+            }
         }
         info!("Stopped managed shared Chromium browser");
         Ok(())
@@ -993,6 +1455,8 @@ impl BrowserManager {
             owner_label: None,
             owner_thread_id: None,
             is_agent_tab: false,
+            control_owner: Some("agent".to_string()),
+            handoff_reason: None,
         };
         {
             let mut guard = self.inner.lock().expect("browser mutex poisoned");
@@ -1017,6 +1481,14 @@ impl BrowserManager {
             guard.active_target_id = None;
         }
         guard.tab_owners.remove(target_id);
+        let prev_len = guard.handoffs.len();
+        guard
+            .handoffs
+            .retain(|_, h| h.tab_id.as_deref() != Some(target_id));
+        if guard.handoffs.len() != prev_len {
+            guard.control_rev = guard.control_rev.wrapping_add(1);
+            let _ = self.control_tx.send(guard.control_rev);
+        }
         Ok(())
     }
 
@@ -1505,8 +1977,253 @@ mod tests {
         let status_resumed = mgr.status().await;
         assert_eq!(status_resumed.control_owner, "agent");
         assert_eq!(status_resumed.handoff_thread_id, None);
+        assert!(status_resumed.handoffs.is_empty());
+        assert!(status_resumed.tab_control_owners.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn per_thread_and_per_tab_handoff_locks_do_not_block_sibling_threads() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-browser-concurrency-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mgr = std::sync::Arc::new(BrowserManager::new(dir.clone()));
+
+        mgr.claim_tab_for_thread(
+            "tab-a1",
+            "thread-a",
+            Some("jarvis".to_string()),
+            Some("Billing".to_string()),
+            None,
+            true,
+        );
+        mgr.claim_tab_for_thread(
+            "tab-a2",
+            "thread-a",
+            Some("jarvis".to_string()),
+            Some("Billing Docs".to_string()),
+            None,
+            true,
+        );
+        mgr.claim_tab_for_thread(
+            "tab-b1",
+            "thread-b",
+            Some("researcher".to_string()),
+            Some("Research".to_string()),
+            None,
+            true,
+        );
+
+        // Thread A pauses for human SSO on tab-a1
+        let handoff_a = mgr.take_over_for(
+            Some("Complete Okta SSO".to_string()),
+            Some("https://sso.example.com/login".to_string()),
+            Some("thread-a".to_string()),
+            Some("jarvis".to_string()),
+            Some("tab-a1".to_string()),
+        );
+        assert_eq!(handoff_a.scope_key, "tab:tab-a1");
+        assert_eq!(handoff_a.tab_id.as_deref(), Some("tab-a1"));
+        assert_eq!(handoff_a.thread_id.as_deref(), Some("thread-a"));
+
+        // Thread A (and tab-a1) is locked under human control, while Thread B (and sibling tab-a2) is NOT blocked
+        assert!(mgr.is_human_in_control());
+        assert!(mgr.is_human_in_control_for(Some("thread-a"), Some("tab-a1")));
+        assert!(mgr.is_human_in_control_for_thread("thread-a"));
+        assert!(mgr.is_human_in_control_for_tab("tab-a1"));
+        assert!(!mgr.is_human_in_control_for(Some("thread-a"), Some("tab-a2")));
+        assert!(!mgr.is_human_in_control_for(Some("thread-b"), Some("tab-b1")));
+        assert!(!mgr.is_human_in_control_for_thread("thread-b"));
+        assert!(!mgr.is_human_in_control_for_tab("tab-b1"));
+
+        // Thread B proceeds immediately without blocking
+        assert_eq!(
+            mgr.wait_for_agent_control_for(
+                Some("thread-b"),
+                Some("tab-b1"),
+                Duration::from_millis(50)
+            )
+            .await,
+            ControlWaitOutcome::HandedBack(None)
+        );
+        assert_eq!(
+            mgr.wait_for_agent_control_for_thread("thread-b", Duration::from_millis(50))
+                .await,
+            ControlWaitOutcome::HandedBack(None)
+        );
+        assert_eq!(
+            mgr.wait_for_agent_control_for_tab("tab-b1", Duration::from_millis(50))
+                .await,
+            ControlWaitOutcome::HandedBack(None)
+        );
+        // Sibling tab-a2 also proceeds without blocking
+        assert_eq!(
+            mgr.wait_for_agent_control_for(
+                Some("thread-a"),
+                Some("tab-a2"),
+                Duration::from_millis(50)
+            )
+            .await,
+            ControlWaitOutcome::HandedBack(None)
+        );
+
+        // Thread A suspends while tab-a1 is under human control
+        assert_eq!(
+            mgr.wait_for_agent_control_for(
+                Some("thread-a"),
+                Some("tab-a1"),
+                Duration::from_millis(35)
+            )
+            .await,
+            ControlWaitOutcome::TimedOut
+        );
+        assert_eq!(
+            mgr.wait_for_agent_control_for_tab("tab-a1", Duration::from_millis(35))
+                .await,
+            ControlWaitOutcome::TimedOut
+        );
+
+        // Now Thread B ALSO pauses on tab-b1 concurrently
+        mgr.take_over_for(
+            Some("Approve GitHub MFA".to_string()),
+            Some("https://github.com/sessions/two-factor".to_string()),
+            Some("thread-b".to_string()),
+            Some("researcher".to_string()),
+            Some("tab-b1".to_string()),
+        );
+        let status_both = mgr.status().await;
+        assert_eq!(status_both.control_owner, "human");
+        assert_eq!(status_both.handoffs.len(), 2);
+        assert_eq!(
+            status_both.tab_control_owners.get("tab-a1").map(String::as_str),
+            Some("human")
+        );
+        assert_eq!(
+            status_both.tab_control_owners.get("tab-b1").map(String::as_str),
+            Some("human")
+        );
+
+        // Spawn concurrent waiters for Thread A and Thread B
+        let mgr_a = std::sync::Arc::clone(&mgr);
+        let waiter_a = tokio::spawn(async move {
+            mgr_a
+                .wait_for_agent_control_for(
+                    Some("thread-a"),
+                    Some("tab-a1"),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let mgr_b = std::sync::Arc::clone(&mgr);
+        let waiter_b = tokio::spawn(async move {
+            mgr_b
+                .wait_for_agent_control_for(
+                    Some("thread-b"),
+                    Some("tab-b1"),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Hand back ONLY Thread A (tab-a1)
+        let released_a = mgr.hand_back_for(
+            Some("Okta SSO completed".to_string()),
+            Some("thread-a"),
+            Some("tab-a1"),
+        );
+        assert_eq!(released_a.len(), 1);
+        assert_eq!(released_a[0].thread_id.as_deref(), Some("thread-a"));
+
+        // Thread A wakes immediately with its own note
+        let outcome_a = waiter_a.await.expect("waiter_a join");
+        assert_eq!(
+            outcome_a,
+            ControlWaitOutcome::HandedBack(Some("Okta SSO completed".to_string()))
+        );
+        assert!(!mgr.is_human_in_control_for_thread("thread-a"));
+        assert!(!mgr.is_human_in_control_for_tab("tab-a1"));
+
+        // Thread B is STILL suspended under human control!
+        assert!(mgr.is_human_in_control());
+        assert!(mgr.is_human_in_control_for_thread("thread-b"));
+        assert!(mgr.is_human_in_control_for_tab("tab-b1"));
+        assert!(!waiter_b.is_finished());
+
+        let status_b_only = mgr.status().await;
+        assert_eq!(status_b_only.control_owner, "human");
+        assert_eq!(status_b_only.handoffs.len(), 1);
+        assert_eq!(status_b_only.handoff_thread_id.as_deref(), Some("thread-b"));
+        assert_eq!(status_b_only.handoff_tab_id.as_deref(), Some("tab-b1"));
+
+        // Now hand back Thread B by thread_id only (no tab_id specified)
+        let released_b = mgr.hand_back_for(
+            Some("GitHub MFA approved".to_string()),
+            Some("thread-b"),
+            None,
+        );
+        assert_eq!(released_b.len(), 1);
+        assert_eq!(released_b[0].tab_id.as_deref(), Some("tab-b1"));
+
+        let outcome_b = waiter_b.await.expect("waiter_b join");
+        assert_eq!(
+            outcome_b,
+            ControlWaitOutcome::HandedBack(Some("GitHub MFA approved".to_string()))
+        );
+        assert!(!mgr.is_human_in_control());
+        let status_clear = mgr.status().await;
+        assert_eq!(status_clear.control_owner, "agent");
+        assert!(status_clear.handoffs.is_empty());
+        assert!(status_clear.tab_control_owners.is_empty());
+
+        // Legacy global takeover blocks all threads until hand_back clears it
+        mgr.take_over(Some("Global maintenance".to_string()), None, None, None);
+        assert!(mgr.is_human_in_control_for_thread("thread-a"));
+        assert!(mgr.is_human_in_control_for_thread("thread-b"));
+        mgr.hand_back(None);
+        assert!(!mgr.is_human_in_control());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_tab_releases_tab_scoped_handoff_and_wakes_waiter() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-browser-close-wakeup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mgr = std::sync::Arc::new(BrowserManager::new(dir.clone()));
+
+        mgr.take_over_for(
+            Some("Sign in".to_string()),
+            Some("https://example.com/login".to_string()),
+            Some("thread-a".to_string()),
+            Some("jarvis".to_string()),
+            Some("tab-close-1".to_string()),
+        );
+        assert!(mgr.is_human_in_control_for_tab("tab-close-1"));
+
+        let mgr_wait = std::sync::Arc::clone(&mgr);
+        let waiter = tokio::spawn(async move {
+            mgr_wait
+                .wait_for_agent_control_for(
+                    Some("thread-a"),
+                    Some("tab-close-1"),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let _ = mgr.close_tab("tab-close-1").await;
+        let outcome = waiter.await.expect("waiter join");
+        assert_eq!(outcome, ControlWaitOutcome::HandedBack(None));
+        assert!(!mgr.is_human_in_control_for_tab("tab-close-1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
 

@@ -267,6 +267,10 @@ pub(crate) fn thread_specs() -> Vec<HarnessCustomToolSpec> {
                         "type": "string",
                         "description": "Optional URL to open or focus in the shared browser before handing control to the user."
                     },
+                    "tab_id": {
+                        "type": "string",
+                        "description": "Optional specific CDP tab ID to scope the handoff lock to (defaults to this thread's active/owned tab)."
+                    },
                     "wait_secs": {
                         "type": "integer",
                         "minimum": 1,
@@ -1089,7 +1093,22 @@ pub(crate) async fn tool_browser_open(
     };
 
     let initial_status = rt.browser.ensure_running().await?;
-    let mut tab_id = initial_status.active_target_id.clone();
+    let mut tab_id = initial_status
+        .active_target_id
+        .as_deref()
+        .and_then(|aid| initial_status.tabs.iter().find(|t| t.id == aid))
+        .filter(|t| {
+            t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                || t.owner_thread_id.is_none()
+        })
+        .map(|t| t.id.clone())
+        .or_else(|| {
+            initial_status
+                .tabs
+                .iter()
+                .find(|t| t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str()))
+                .map(|t| t.id.clone())
+        });
 
     if let Some(ref target_url) = normalized_url {
         let target_trimmed = target_url.trim_end_matches('/');
@@ -1107,22 +1126,35 @@ pub(crate) async fn tool_browser_open(
     }
 
     if let Some(ref tid) = tab_id {
-        rt.browser.claim_tab_for_thread(
-            tid,
-            ctx.thread_id.clone(),
-            Some(ctx.agent_id.clone()),
-            None,
-            ctx.mission_id.clone(),
-            true,
-        );
+        let owned_by_other = initial_status
+            .tabs
+            .iter()
+            .find(|t| t.id == *tid)
+            .and_then(|t| t.owner_thread_id.as_deref())
+            .is_some_and(|owner| owner != ctx.thread_id.as_str());
+        if !owned_by_other {
+            rt.browser.claim_tab_for_thread(
+                tid,
+                ctx.thread_id.clone(),
+                Some(ctx.agent_id.clone()),
+                None,
+                ctx.mission_id.clone(),
+                true,
+            );
+        }
     }
 
     let status = rt.browser.status().await;
     let active_url = normalized_url.clone().or_else(|| {
-        status
-            .active_target_id
+        tab_id
             .as_deref()
-            .and_then(|aid| status.tabs.iter().find(|t| t.id == aid))
+            .and_then(|tid| status.tabs.iter().find(|t| t.id == tid))
+            .or_else(|| {
+                status
+                    .active_target_id
+                    .as_deref()
+                    .and_then(|aid| status.tabs.iter().find(|t| t.id == aid))
+            })
             .or_else(|| status.tabs.first())
             .map(|t| t.url.clone())
     });
@@ -1226,6 +1258,17 @@ pub(crate) async fn tool_browser_screenshot(
                 "status": post_open,
             }),
         ));
+    }
+
+    if tab_id.is_none() {
+        let cur_status = rt.browser.status().await;
+        if let Some(owned) = cur_status
+            .tabs
+            .iter()
+            .find(|t| t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str()))
+        {
+            tab_id = Some(owned.id.clone());
+        }
     }
 
     if wait_ms > 0 {
@@ -1454,6 +1497,7 @@ pub(crate) async fn tool_browser_request_handoff(
         Some(u) => Some(crate::browser::validate_browser_url(&normalize_browser_url(u))?),
         None => None,
     };
+    let requested_tab_id = opt_str(args, "tab_id").map(str::to_string);
     let wait_secs = args
         .get("wait_secs")
         .and_then(|v| v.as_u64())
@@ -1462,7 +1506,26 @@ pub(crate) async fn tool_browser_request_handoff(
 
     // Ensure shared CDP Chromium is running and open/focus requested URL when supplied.
     let initial_status = rt.browser.ensure_running().await?;
-    let mut handoff_tab_id = initial_status.active_target_id.clone();
+    let mut handoff_tab_id = requested_tab_id.or_else(|| {
+        // Prefer an active or existing tab owned by this thread; only fall back to the
+        // global active tab if it is unowned so we never hijack another thread's tab.
+        let active_owned = initial_status
+            .active_target_id
+            .as_deref()
+            .and_then(|aid| initial_status.tabs.iter().find(|t| t.id == aid))
+            .filter(|t| {
+                t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                    || t.owner_thread_id.is_none()
+            })
+            .map(|t| t.id.clone());
+        active_owned.or_else(|| {
+            initial_status
+                .tabs
+                .iter()
+                .find(|t| t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str()))
+                .map(|t| t.id.clone())
+        })
+    });
     if let Some(ref target_url) = requested_url {
         if let Some(existing) = initial_status.tabs.iter().find(|t| {
             t.url.trim() == target_url.trim()
@@ -1478,32 +1541,46 @@ pub(crate) async fn tool_browser_request_handoff(
     }
 
     if let Some(ref tid) = handoff_tab_id {
-        rt.browser.claim_tab_for_thread(
-            tid,
-            ctx.thread_id.clone(),
-            Some(ctx.agent_id.clone()),
-            None,
-            ctx.mission_id.clone(),
-            true,
-        );
+        let owned_by_other = initial_status
+            .tabs
+            .iter()
+            .find(|t| t.id == *tid)
+            .and_then(|t| t.owner_thread_id.as_deref())
+            .is_some_and(|owner| owner != ctx.thread_id.as_str());
+        if !owned_by_other {
+            rt.browser.claim_tab_for_thread(
+                tid,
+                ctx.thread_id.clone(),
+                Some(ctx.agent_id.clone()),
+                None,
+                ctx.mission_id.clone(),
+                true,
+            );
+        }
     }
 
     let pre_status = rt.browser.status().await;
     let handoff_url = requested_url.clone().or_else(|| {
-        pre_status
-            .active_target_id
+        handoff_tab_id
             .as_deref()
-            .and_then(|aid| pre_status.tabs.iter().find(|t| t.id == aid))
+            .and_then(|tid| pre_status.tabs.iter().find(|t| t.id == tid))
+            .or_else(|| {
+                pre_status
+                    .active_target_id
+                    .as_deref()
+                    .and_then(|aid| pre_status.tabs.iter().find(|t| t.id == aid))
+            })
             .or_else(|| pre_status.tabs.first())
             .map(|t| t.url.clone())
             .filter(|u| !u.trim().is_empty())
     });
 
-    rt.browser.take_over(
+    let _handoff = rt.browser.take_over_for(
         Some(reason.clone()),
         handoff_url.clone(),
         Some(ctx.thread_id.clone()),
         Some(ctx.agent_id.clone()),
+        handoff_tab_id.clone(),
     );
 
     let agent_name = rt
@@ -1547,14 +1624,23 @@ pub(crate) async fn tool_browser_request_handoff(
 
     let wait_outcome = rt
         .browser
-        .wait_for_agent_control(Duration::from_secs(wait_secs))
+        .wait_for_agent_control_for(
+            Some(&ctx.thread_id),
+            handoff_tab_id.as_deref(),
+            Duration::from_secs(wait_secs),
+        )
         .await;
 
     let post_status = rt.browser.status().await;
-    let active_url = post_status
-        .active_target_id
+    let active_url = handoff_tab_id
         .as_deref()
-        .and_then(|aid| post_status.tabs.iter().find(|t| t.id == aid))
+        .and_then(|tid| post_status.tabs.iter().find(|t| t.id == tid))
+        .or_else(|| {
+            post_status
+                .active_target_id
+                .as_deref()
+                .and_then(|aid| post_status.tabs.iter().find(|t| t.id == aid))
+        })
         .or_else(|| post_status.tabs.first())
         .map(|t| t.url.clone())
         .filter(|u| !u.trim().is_empty())
@@ -1568,6 +1654,7 @@ pub(crate) async fn tool_browser_request_handoff(
     Ok(json!({
         "status": handoff_status,
         "note": note,
+        "tab_id": handoff_tab_id,
         "active_url": active_url,
         "notification_routed": true,
         "summary": if handoff_status == "handed_back" {
