@@ -480,6 +480,36 @@ export const ThreadHeader: React.FC<ThreadHeaderProps> = ({
 
           {!isSecondaryPane && <BrowserHeaderTrigger {...browserHeader} />}
 
+          {!isSecondaryPane && onToggleInspector && (
+            <button
+              type="button"
+              className={`header-icon-btn ${inspectorOpen && !browserHeader.stageOpen ? "active" : ""}`}
+              title={
+                inspectorOpen
+                  ? "Close Workspace Panel (Cmd/Ctrl + \\)"
+                  : "Open Workspace Panel — Browser, Files & Work (Cmd/Ctrl + \\)"
+              }
+              aria-label={inspectorOpen ? "Close Workspace Panel" : "Open Workspace Panel"}
+              aria-pressed={inspectorOpen}
+              onClick={onToggleInspector}
+            >
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <line x1="15" y1="3" x2="15" y2="21" />
+              </svg>
+            </button>
+          )}
+
           <div className="calm-overflow-wrap" ref={headerMenuRef}>
             <button
               type="button"
@@ -674,7 +704,7 @@ export const ThreadHeader: React.FC<ThreadHeaderProps> = ({
                           <line x1="15" y1="3" x2="15" y2="21" />
                         </svg>
                       </span>
-                      <span>Telemetry Inspector</span>
+                      <span>Workspace Panel</span>
                     </span>
                     {inspectorOpen && <span className="calm-menu-check" aria-hidden="true">✓</span>}
                   </button>

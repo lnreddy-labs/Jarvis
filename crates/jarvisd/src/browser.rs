@@ -80,6 +80,10 @@ fn build_chromium_launch_args(
     args
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserActionSnapshot {
     pub tool: String,
@@ -88,15 +92,23 @@ pub struct BrowserActionSnapshot {
     pub url: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserTabOwner {
+    #[serde(default)]
     pub agent_id: String,
+    #[serde(default)]
     pub label: String,
     #[serde(default)]
     pub mission_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_agent_tab: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +144,8 @@ pub struct BrowserTabInfo {
     #[serde(default)]
     pub owner_label: Option<String>,
     #[serde(default)]
+    pub owner_thread_id: Option<String>,
+    #[serde(default)]
     pub is_agent_tab: bool,
 }
 
@@ -150,6 +164,7 @@ pub struct BrowserStatus {
     pub handoff_reason: Option<String>,
     pub handoff_url: Option<String>,
     pub handoff_agent_id: Option<String>,
+    pub handoff_thread_id: Option<String>,
     pub last_action: Option<BrowserActionSnapshot>,
     pub headed: bool,
 }
@@ -343,11 +358,23 @@ impl BrowserManager {
         label: impl Into<String>,
         url: Option<String>,
     ) -> BrowserActionSnapshot {
+        self.record_agent_action_for_thread(agent_id, None, tool, label, url)
+    }
+
+    pub fn record_agent_action_for_thread(
+        &self,
+        agent_id: Option<String>,
+        thread_id: Option<String>,
+        tool: impl Into<String>,
+        label: impl Into<String>,
+        url: Option<String>,
+    ) -> BrowserActionSnapshot {
         let snapshot = BrowserActionSnapshot {
             tool: tool.into(),
             label: label.into(),
             url: clean_opt(url),
             agent_id: clean_opt(agent_id),
+            thread_id: clean_opt(thread_id),
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
         };
         let mut guard = self.inner.lock().expect("browser mutex poisoned");
@@ -374,14 +401,96 @@ impl BrowserManager {
             raw_label.trim().to_string()
         };
         let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        let existing_thread_id = guard
+            .tab_owners
+            .get(clean_tab_id)
+            .and_then(|o| o.thread_id.clone());
         guard.tab_owners.insert(
             clean_tab_id.to_string(),
             BrowserTabOwner {
                 agent_id: clean_agent_id,
                 label: clean_label,
                 mission_id: clean_opt(mission_id),
+                thread_id: existing_thread_id,
+                is_agent_tab: true,
             },
         );
+    }
+
+    pub fn claim_tab_for_thread(
+        &self,
+        tab_id: &str,
+        thread_id: impl Into<String>,
+        agent_id: Option<String>,
+        label: Option<String>,
+        mission_id: Option<String>,
+        is_agent_tab: bool,
+    ) {
+        let clean_tab_id = tab_id.trim();
+        let clean_thread_id = thread_id.into().trim().to_string();
+        if clean_tab_id.is_empty() || clean_thread_id.is_empty() {
+            return;
+        }
+        let clean_agent = clean_opt(agent_id).unwrap_or_default();
+        let clean_label = clean_opt(label).unwrap_or_else(|| clean_agent.clone());
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        guard.tab_owners.insert(
+            clean_tab_id.to_string(),
+            BrowserTabOwner {
+                agent_id: clean_agent,
+                label: clean_label,
+                mission_id: clean_opt(mission_id),
+                thread_id: Some(clean_thread_id),
+                is_agent_tab,
+            },
+        );
+    }
+
+    pub fn associate_active_tab_with_thread_if_unowned(
+        &self,
+        thread_id: &str,
+        agent_id: Option<String>,
+        label: Option<String>,
+        mission_id: Option<String>,
+        is_agent_tab: bool,
+    ) {
+        let clean_thread_id = thread_id.trim();
+        if clean_thread_id.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().expect("browser mutex poisoned");
+        let Some(active_id) = guard.active_target_id.clone() else {
+            return;
+        };
+        let needs_thread = match guard.tab_owners.get(&active_id) {
+            None => true,
+            Some(owner) => owner.thread_id.is_none(),
+        };
+        if !needs_thread {
+            return;
+        }
+        let clean_agent = clean_opt(agent_id).unwrap_or_default();
+        let clean_label = clean_opt(label).unwrap_or_else(|| clean_agent.clone());
+        let entry = guard.tab_owners.entry(active_id).or_insert_with(|| BrowserTabOwner {
+            agent_id: clean_agent.clone(),
+            label: clean_label.clone(),
+            mission_id: clean_opt(mission_id.clone()),
+            thread_id: Some(clean_thread_id.to_string()),
+            is_agent_tab,
+        });
+        entry.thread_id = Some(clean_thread_id.to_string());
+        if entry.agent_id.is_empty() && !clean_agent.is_empty() {
+            entry.agent_id = clean_agent;
+        }
+        if entry.label.is_empty() && !clean_label.is_empty() {
+            entry.label = clean_label;
+        }
+        if entry.mission_id.is_none() {
+            entry.mission_id = clean_opt(mission_id);
+        }
+        if is_agent_tab {
+            entry.is_agent_tab = true;
+        }
     }
 
     pub fn clear_tab_owner(&self, tab_id: &str) {
@@ -450,9 +559,14 @@ impl BrowserManager {
                     },
                     url: e.url,
                     ws_debugger_url: e.ws_url,
-                    owner_agent_id: owner.map(|o| o.agent_id.clone()),
-                    owner_label: owner.map(|o| o.label.clone()),
-                    is_agent_tab: owner.is_some(),
+                    owner_agent_id: owner
+                        .map(|o| o.agent_id.clone())
+                        .filter(|s| !s.is_empty()),
+                    owner_label: owner
+                        .map(|o| o.label.clone())
+                        .filter(|s| !s.is_empty()),
+                    owner_thread_id: owner.and_then(|o| o.thread_id.clone()),
+                    is_agent_tab: owner.map(|o| o.is_agent_tab).unwrap_or(false),
                 }
             })
             .collect()
@@ -474,6 +588,7 @@ impl BrowserManager {
             handoff_reason,
             handoff_url,
             handoff_agent_id,
+            handoff_thread_id,
             last_action,
             headed,
         ) = {
@@ -504,6 +619,7 @@ impl BrowserManager {
                 guard.handoff_reason.clone(),
                 guard.handoff_url.clone(),
                 guard.handoff_agent_id.clone(),
+                guard.handoff_thread_id.clone(),
                 guard.last_action.clone(),
                 guard.headed,
             )
@@ -523,6 +639,7 @@ impl BrowserManager {
             handoff_reason,
             handoff_url,
             handoff_agent_id,
+            handoff_thread_id,
             last_action,
             headed,
         }
@@ -634,12 +751,31 @@ impl BrowserManager {
             let mut matched_active_id: Option<String> = None;
             for tab in &new_tabs {
                 if let Some(owner) = preserved_owners_by_url.get(tab.url.trim()) {
-                    self.claim_tab_for_agent(
-                        &tab.id,
-                        owner.agent_id.clone(),
-                        owner.label.clone(),
-                        owner.mission_id.clone(),
-                    );
+                    if let Some(ref tid) = owner.thread_id {
+                        self.claim_tab_for_thread(
+                            &tab.id,
+                            tid.clone(),
+                            if owner.agent_id.is_empty() {
+                                None
+                            } else {
+                                Some(owner.agent_id.clone())
+                            },
+                            if owner.label.is_empty() {
+                                None
+                            } else {
+                                Some(owner.label.clone())
+                            },
+                            owner.mission_id.clone(),
+                            owner.is_agent_tab,
+                        );
+                    } else if !owner.agent_id.is_empty() {
+                        self.claim_tab_for_agent(
+                            &tab.id,
+                            owner.agent_id.clone(),
+                            owner.label.clone(),
+                            owner.mission_id.clone(),
+                        );
+                    }
                 }
                 if matched_active_id.is_none()
                     && active_url
@@ -855,6 +991,7 @@ impl BrowserManager {
             ws_debugger_url: entry.ws_url,
             owner_agent_id: None,
             owner_label: None,
+            owner_thread_id: None,
             is_agent_tab: false,
         };
         {
@@ -1287,4 +1424,89 @@ mod tests {
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn thread_tab_ownership_and_handoff_attribution_are_isolated() {
+        let dir = std::env::temp_dir().join(format!("jarvis-browser-thread-{}", uuid::Uuid::new_v4()));
+        let mgr = BrowserManager::new(dir.clone());
+
+        // Human-opened tab in thread-a preserves is_agent_tab = false
+        mgr.claim_tab_for_thread("tab-human", "thread-a", None, Some("User".to_string()), None, false);
+        let human_owner = mgr.get_tab_owner("tab-human").expect("human owner should be stored");
+        assert_eq!(human_owner.thread_id.as_deref(), Some("thread-a"));
+        assert!(!human_owner.is_agent_tab);
+
+        // Agent-opened tab in thread-b preserves is_agent_tab = true
+        mgr.claim_tab_for_thread(
+            "tab-agent",
+            "thread-b",
+            Some("researcher".to_string()),
+            Some("Researcher".to_string()),
+            Some("mission-1".to_string()),
+            true,
+        );
+        let agent_owner = mgr.get_tab_owner("tab-agent").expect("agent owner should be stored");
+        assert_eq!(agent_owner.thread_id.as_deref(), Some("thread-b"));
+        assert_eq!(agent_owner.agent_id, "researcher");
+        assert!(agent_owner.is_agent_tab);
+
+        // associate_active_tab_with_thread_if_unowned claims unowned tab...
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.active_target_id = Some("tab-unowned".to_string());
+        }
+        mgr.associate_active_tab_with_thread_if_unowned(
+            "thread-c",
+            Some("jarvis".to_string()),
+            Some("Jarvis".to_string()),
+            None,
+            true,
+        );
+        let unowned_claimed = mgr.get_tab_owner("tab-unowned").expect("unowned tab should be claimed");
+        assert_eq!(unowned_claimed.thread_id.as_deref(), Some("thread-c"));
+        assert!(unowned_claimed.is_agent_tab);
+
+        // ...but does NOT hijack a tab already owned by another thread
+        mgr.associate_active_tab_with_thread_if_unowned(
+            "thread-d",
+            Some("other".to_string()),
+            Some("Other".to_string()),
+            None,
+            true,
+        );
+        let still_thread_c = mgr.get_tab_owner("tab-unowned").expect("owner should remain");
+        assert_eq!(still_thread_c.thread_id.as_deref(), Some("thread-c"));
+
+        // Action recording and handoff lifecycle preserve thread_id
+        let snap = mgr.record_agent_action_for_thread(
+            Some("jarvis".to_string()),
+            Some("thread-b".to_string()),
+            "browser_click",
+            "Sign in",
+            Some("https://example.com".to_string()),
+        );
+        assert_eq!(snap.thread_id.as_deref(), Some("thread-b"));
+
+        mgr.take_over(
+            Some("Sign in required".to_string()),
+            Some("https://example.com/login".to_string()),
+            Some("thread-b".to_string()),
+            Some("jarvis".to_string()),
+        );
+        let status_handoff = mgr.status().await;
+        assert_eq!(status_handoff.control_owner, "human");
+        assert_eq!(status_handoff.handoff_thread_id.as_deref(), Some("thread-b"));
+        assert_eq!(
+            status_handoff.last_action.as_ref().and_then(|a| a.thread_id.as_deref()),
+            Some("thread-b")
+        );
+
+        mgr.hand_back(None);
+        let status_resumed = mgr.status().await;
+        assert_eq!(status_resumed.control_owner, "agent");
+        assert_eq!(status_resumed.handoff_thread_id, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

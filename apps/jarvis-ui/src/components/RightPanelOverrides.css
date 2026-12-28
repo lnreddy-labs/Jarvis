@@ -22,6 +22,53 @@
   border-left: none;
 }
 
+.right-panel.rp-panel {
+  width: 100%;
+  min-width: 0;
+  transition: border-color 0.2s ease;
+}
+
+.right-panel.rp-panel.rp-tone-driving {
+  border-left-color: var(--accent-border-strong);
+}
+
+.right-panel.rp-panel.rp-tone-handoff,
+.right-panel.rp-panel.rp-tone-human {
+  border-left-color: var(--warn-border);
+}
+
+.rp-browser-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rp-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.rp-tab-dot.is-live {
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--ok-soft);
+}
+
+.rp-tab-dot.is-warn {
+  background: var(--warn);
+  box-shadow: 0 0 0 2px var(--warn-soft);
+}
+
+.rp-tab-badge-warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
+}
+
 /* Header action group (Maximize/Restore + Close) */
 .rp-header-actions {
   display: inline-flex;

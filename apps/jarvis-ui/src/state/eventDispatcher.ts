@@ -82,7 +82,7 @@ export function navigateFromNotification(
 
   if (normalizedTab === "browser" || normalizedKind === "agent_waiting_for_auth") {
     if (targetThreadId) chatActions.setSelectedThreadId(targetThreadId);
-    navigationActions.openBrowserInspector();
+    navigationActions.openBrowserInspector(targetThreadId);
     return;
   }
 
@@ -106,7 +106,7 @@ export function navigateFromNotification(
     if (targetThreadId) chatActions.setSelectedThreadId(targetThreadId);
     if (targetMissionId) missionsActions.setSelectedMissionId(targetMissionId);
     if (resolved.openBrowser) {
-      navigationActions.openBrowserInspector();
+      navigationActions.openBrowserInspector(targetThreadId);
     } else {
       navigationActions.openSurface(resolved.surface, {
         subTab: resolved.subTab,

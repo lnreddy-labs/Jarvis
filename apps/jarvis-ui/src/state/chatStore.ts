@@ -12,11 +12,16 @@ import type {
   ThreadWorkspacePatch,
 } from "../types/jarvis";
 import { activityActions } from "./activityStore";
+import { browserActions } from "./browserStore";
 import { connectionStore } from "./connectionStore";
 import { createStore, useStore } from "./createStore";
 import { homeActions } from "./homeStore";
 import { missionsActions, missionsStore } from "./missionsStore";
-import { navigationActions, navigationStore } from "./navigationStore";
+import {
+  navigationActions,
+  navigationStore,
+  registerActiveThreadResolver,
+} from "./navigationStore";
 import { workforceActions, workforceStore } from "./workforceStore";
 
 const NEW_THREAD_DEFAULTS_KEY = "jarvis.newThreadDefaults.v1";
@@ -131,6 +136,17 @@ export const chatStore = createStore<ChatState>({
   sendingThreadId: null,
   cancellingRunId: null,
   newThreadDefaults: readNewThreadDefaults(),
+});
+
+registerActiveThreadResolver(() => chatStore.getState().selectedThreadId);
+
+let lastSyncedSelectedThreadId: string | null = chatStore.getState().selectedThreadId;
+chatStore.subscribe(() => {
+  const cur = chatStore.getState().selectedThreadId;
+  if (cur !== lastSyncedSelectedThreadId) {
+    lastSyncedSelectedThreadId = cur;
+    navigationActions.syncActiveThreadContext(cur);
+  }
 });
 
 export function dedupeMessages(list: MessageRecord[]): MessageRecord[] {
@@ -415,6 +431,8 @@ export const chatActions = {
     }
     await jarvisClient.deleteThread(threadId);
     chatActions.clearThreadStreams(threadId);
+    navigationActions.pruneThreadRightPanel(threadId);
+    browserActions.pruneThreadBrowser(threadId);
     const remaining = chatStore.getState().threads.filter((t) => t.id !== threadId);
     const prevSelected = chatStore.getState().selectedThreadId;
     const prevSecondary = chatStore.getState().secondaryThreadId;

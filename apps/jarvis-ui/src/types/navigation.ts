@@ -38,7 +38,28 @@ export type SettingsSection =
   | "notifications"
   | "system";
 
-export type RightPanelTab = "files" | "tasks";
+export type RightPanelTab = "browser" | "files" | "work";
+export type LegacyRightPanelTab = RightPanelTab | "tasks";
+
+export type BrowserDevToolsDrawerTab = "none" | "console" | "network" | "captures";
+export type BrowserTabScope = "thread" | "all";
+
+export interface ThreadRightPanelState {
+  open: boolean;
+  activeTab: RightPanelTab;
+  maximized: boolean;
+  workAutoOpenDismissed: boolean;
+  filesSubMode: "explorer" | "changes";
+  relDir: string;
+  fileFilter: string;
+  selectedFilePath: string | null;
+  viewerMode: "file" | "diff";
+  selectedSubagentId: string | null;
+  showRawEvents: boolean;
+  browserTabId: string | null;
+  browserDrawerTab: BrowserDevToolsDrawerTab;
+  browserTabScope: BrowserTabScope;
+}
 
 export interface DeepLinkTarget {
   surface: SurfaceId;

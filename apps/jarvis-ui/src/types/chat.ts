@@ -153,6 +153,7 @@ export interface BrowserActionSnapshot {
   label: string;
   url?: string | null;
   agent_id?: string | null;
+  thread_id?: string | null;
   timestamp_ms: number;
 }
 
@@ -163,6 +164,7 @@ export interface BrowserTabInfo {
   ws_debugger_url?: string | null;
   owner_agent_id?: string | null;
   owner_label?: string | null;
+  owner_thread_id?: string | null;
   is_agent_tab?: boolean;
 }
 
@@ -180,6 +182,7 @@ export interface BrowserStatus {
   handoff_reason?: string | null;
   handoff_url?: string | null;
   handoff_agent_id?: string | null;
+  handoff_thread_id?: string | null;
   last_action?: BrowserActionSnapshot | null;
   headed?: boolean;
 }

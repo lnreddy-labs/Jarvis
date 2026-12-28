@@ -113,6 +113,7 @@ export interface QueuedDraft {
 }
 
 export interface BrowserHeaderState {
+  threadId: string | null;
   stageOpen: boolean;
   running: boolean;
   isAgentBrowsing: boolean;
@@ -121,6 +122,7 @@ export interface BrowserHeaderState {
   needsHumanControl: boolean;
   handoffReason: string | null;
   controlOwner: "agent" | "human";
+  threadTabCount: number;
 }
 
 export interface LinkedSwarmMeta {

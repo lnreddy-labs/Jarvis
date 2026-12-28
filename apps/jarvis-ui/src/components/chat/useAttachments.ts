@@ -76,9 +76,15 @@ export function useAttachments({
     setIsDragging(false);
   }, [thread?.id]);
 
-  // Seamless `Snap to Chat` screenshot intake from Live Browser
+  // Seamless `Snap to Chat` screenshot intake from Live Browser (scoped to target thread)
   useEffect(() => {
     if (isSecondaryPane || !pendingChatScreenshot || !thread) return;
+    if (
+      pendingChatScreenshot.threadId &&
+      pendingChatScreenshot.threadId !== thread.id
+    ) {
+      return;
+    }
     const { attachment, prompt } = pendingChatScreenshot;
     browserActions.consumePendingChatScreenshot();
 

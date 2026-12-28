@@ -88,18 +88,19 @@ export const BrowserStage: React.FC = () => {
             : "Drag to resize · Double-click to maximize"
         }
         onMouseDown={stageMaximized ? undefined : handleStartResize}
-        onDoubleClick={browserActions.toggleStageMaximized}
+        onDoubleClick={() => browserActions.toggleStageMaximized(selectedThreadId)}
       />
 
       <div className="browser-stage-inner">
         <LiveBrowserPanel
+          threadId={selectedThreadId}
           capturedScreenshots={capturedScreenshots}
           onSendToChat={handleSendToChat}
           onAttachScreenshotToChat={handleAttachScreenshotToChat}
           onOpenLightbox={setPreviewLightbox}
           isMaximized={stageMaximized}
-          onToggleMaximize={browserActions.toggleStageMaximized}
-          onClose={browserActions.closeStage}
+          onToggleMaximize={() => browserActions.toggleStageMaximized(selectedThreadId)}
+          onClose={() => browserActions.closeStage(selectedThreadId)}
         />
       </div>
 

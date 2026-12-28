@@ -199,7 +199,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: "layout-inspector",
         group: "Workspace",
-        label: "Toggle Right Inspector Panel",
+        label: "Toggle Workspace Panel",
         hint: "Ctrl/Cmd + \\",
         run: onToggleInspector,
       },

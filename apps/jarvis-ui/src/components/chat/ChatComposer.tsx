@@ -211,7 +211,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           <button
             type="button"
             className="calm-browser-handoff-dock-btn is-primary"
-            onClick={() => browserActions.openStage()}
+            onClick={() => browserActions.openStage({ threadId: browserHeader.threadId })}
           >
             Open Live Browser
           </button>

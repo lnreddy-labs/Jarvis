@@ -1,21 +1,26 @@
-import React, { useEffect, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo } from "react";
 import { BrowserPiP } from "../components/BrowserPiP";
-import { BrowserStage } from "../components/BrowserStage";
 import { CommandPalette } from "../components/CommandPalette";
 import { QuickCommandBar } from "../components/QuickCommandBar";
 import { RightPanel } from "../components/RightPanel";
 import { ToastHost } from "../components/ToastHost";
+import { emitToast } from "../lib/toast";
 import { activityActions, useActivityStore } from "../state/activityStore";
-import { browserActions, useBrowserStore } from "../state/browserStore";
+import { browserActions } from "../state/browserStore";
 import { chatActions, useChatStore } from "../state/chatStore";
 import { useConnectionStore } from "../state/connectionStore";
 import { homeActions } from "../state/homeStore";
+import { missionsActions, useMissionsStore } from "../state/missionsStore";
 import {
+  clampRightPanelWidth,
+  getThreadRightPanelState,
+  getWidthForRightPanelTab,
   navigationActions,
   SURFACE_LABELS,
   useNavigationStore,
 } from "../state/navigationStore";
 import { useWorkforceStore, workforceActions } from "../state/workforceStore";
+import type { ThreadRightPanelState } from "../types/jarvis";
 import { Sidebar } from "./Sidebar";
 import { SurfaceRouter } from "./SurfaceRouter";
 import "./CalmShell.css";
@@ -26,10 +31,9 @@ export const AppShell: React.FC = () => {
     isMobile,
     isCompact,
     sidebarOpen,
-    inspectorOpen,
+    rightPanelByThread,
     rightPanelTab,
-    rightPanelWidth,
-    rightPanelMaximized,
+    rightPanelWidthByMode,
     paletteOpen,
     quickCmdOpen,
     quickCmdMode,
@@ -38,16 +42,16 @@ export const AppShell: React.FC = () => {
   } = useNavigationStore();
 
   const { connected, harnessStatus, voiceRevision } = useConnectionStore();
-  const { threads, selectedThreadId } = useChatStore();
-  const { stageOpen, stageWidth, stageMaximized } = useBrowserStore();
+  const { threads, selectedThreadId, messages } = useChatStore();
+  const { missions, swarms } = useMissionsStore();
   const agents = useWorkforceStore((s) => s.agents);
   const {
     approvals,
+    clarifications,
     rules,
     runs,
     events,
     subagents,
-    selectedSubagentId,
     subagentStreamingById,
     subagentReasoningById,
   } = useActivityStore();
@@ -61,52 +65,70 @@ export const AppShell: React.FC = () => {
     [approvals]
   );
 
-  const isSettingsFocus = activeSurface === "settings" && !isMobile;
-  const showRightPanel = inspectorOpen && !stageOpen;
-  const hasRightDrawer = showRightPanel || stageOpen;
-  const isRightPanelMaximized = showRightPanel && rightPanelMaximized;
-  const isBrowserStageMaximized = stageOpen && stageMaximized;
-  const isAnyRightMaximized = isRightPanelMaximized || isBrowserStageMaximized;
-  const activeRightWidth = stageOpen ? stageWidth : rightPanelWidth;
-  const showDrawerScrim =
-    (isMobile && (sidebarOpen || (hasRightDrawer && !isAnyRightMaximized))) ||
-    (isCompact && !isMobile && hasRightDrawer && !isAnyRightMaximized);
+  // Thread-scoped unified Right Workbench state (active ONLY on the Chat surface)
+  const threadPanel = useMemo(
+    () => getThreadRightPanelState({ rightPanelByThread, rightPanelTab }, selectedThreadId),
+    [rightPanelByThread, rightPanelTab, selectedThreadId]
+  );
 
-  // Global Ctrl/Cmd + Shift + B shortcut for Live Browser Stage (captured before Ctrl/Cmd + B sidebar toggle)
+  const isSettingsFocus = activeSurface === "settings" && !isMobile;
+  const showRightPanel = activeSurface === "chat" && threadPanel.open;
+  const isBrowserTabActive = showRightPanel && threadPanel.activeTab === "browser";
+  const isRightPanelMaximized = showRightPanel && threadPanel.maximized;
+  const activeRightWidth = useMemo(
+    () =>
+      getWidthForRightPanelTab(
+        { rightPanelWidthByMode, sidebarOpen },
+        threadPanel.activeTab
+      ),
+    [rightPanelWidthByMode, sidebarOpen, threadPanel.activeTab]
+  );
+
+  const showDrawerScrim =
+    (isMobile && (sidebarOpen || (showRightPanel && !isRightPanelMaximized))) ||
+    (isCompact && !isMobile && showRightPanel && !isRightPanelMaximized);
+
+  // Global Ctrl/Cmd + Shift + B shortcut for Live Browser tab in the active thread
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        browserActions.toggleStage();
+        if (activeSurface !== "chat") {
+          navigationActions.openBrowserInspector(selectedThreadId, { navigateToChat: true });
+        } else {
+          browserActions.toggleStage(selectedThreadId);
+        }
         return;
       }
-      if (e.key === "Escape" && (isMobile || isCompact) && stageOpen) {
-        browserActions.closeStage();
+      if (e.key === "Escape" && (isMobile || isCompact) && showRightPanel) {
+        navigationActions.closeThreadRightPanel(selectedThreadId);
       }
     };
     window.addEventListener("keydown", onKeyDown, { capture: true });
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
-  }, [isMobile, isCompact, stageOpen]);
+  }, [activeSurface, isMobile, isCompact, showRightPanel, selectedThreadId]);
 
   const handleStartRightResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
-    const startWidth = rightPanelWidth;
-    const getMaxWidth = () => Math.max(720, Math.floor(window.innerWidth * 0.78));
+    const startWidth = activeRightWidth;
+    const resizingTab = threadPanel.activeTab;
     const onMove = (ev: MouseEvent) => {
       const delta = startX - ev.clientX;
-      navigationActions.setRightPanelWidth(
-        Math.max(320, Math.min(getMaxWidth(), startWidth + delta)),
-        false
-      );
+      const clamped = clampRightPanelWidth(startWidth + delta, {
+        tab: resizingTab,
+        sidebarOpen,
+      });
+      navigationActions.setRightPanelWidthForTab(resizingTab, clamped, false);
     };
     const onUp = (ev: MouseEvent) => {
       const delta = startX - ev.clientX;
-      navigationActions.setRightPanelWidth(
-        Math.max(320, Math.min(getMaxWidth(), startWidth + delta)),
-        true
-      );
+      const clamped = clampRightPanelWidth(startWidth + delta, {
+        tab: resizingTab,
+        sidebarOpen,
+      });
+      navigationActions.setRightPanelWidthForTab(resizingTab, clamped, true);
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
       document.body.style.cursor = "";
@@ -118,14 +140,47 @@ export const AppShell: React.FC = () => {
     document.addEventListener("mouseup", onUp);
   };
 
+  const handlePatchPanelState = useCallback(
+    (patch: Partial<ThreadRightPanelState>) => {
+      navigationActions.patchThreadRightPanelState(selectedThreadId, patch);
+    },
+    [selectedThreadId]
+  );
+
+  const handleOpenMission = useCallback((missionId: string) => {
+    missionsActions.setSelectedMissionId(missionId);
+    navigationActions.openSurface("missions", { subTab: "active" });
+  }, []);
+
+  const handleOpenSwarmBoard = useCallback(
+    (swarmId?: string) => {
+      missionsActions.setSelectedSwarmId(swarmId ?? null);
+      if (swarmId) {
+        const m = missions.find((x) => x.swarm_id === swarmId);
+        if (m) missionsActions.setSelectedMissionId(m.id);
+      }
+      navigationActions.openSurface("missions", { subTab: "active" });
+    },
+    [missions]
+  );
+
+  const handleStopMission = useCallback(async (missionId: string) => {
+    try {
+      await missionsActions.cancelMission(missionId, { reason: "Stopped from Workspace Panel" });
+      emitToast({ kind: "info", title: "Mission stopped" });
+    } catch {
+      // handled by store/toast
+    }
+  }, []);
+
   return (
     <div
       className={`shell ${sidebarOpen && !isSettingsFocus ? "" : "sidebar-collapsed"} ${
         isSettingsFocus ? "settings-focus-mode" : ""
-      } ${hasRightDrawer ? "" : "inspector-collapsed"} ${
-        stageOpen ? "browser-stage-open" : ""
-      } ${isAnyRightMaximized ? "right-panel-maximized" : ""} ${
-        isBrowserStageMaximized ? "browser-stage-maximized" : ""
+      } ${showRightPanel ? "" : "inspector-collapsed"} ${
+        isBrowserTabActive ? "browser-stage-open" : ""
+      } ${isRightPanelMaximized ? "right-panel-maximized" : ""} ${
+        isBrowserTabActive && isRightPanelMaximized ? "browser-stage-maximized" : ""
       } ${isCompact ? "is-compact" : ""} ${isMobile ? "is-mobile" : ""}`}
       style={{ "--right-panel-width": `${activeRightWidth}px` } as React.CSSProperties}
     >
@@ -165,17 +220,19 @@ export const AppShell: React.FC = () => {
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
             </button>
-            <button
-              type="button"
-              className={`mobile-icon-btn ${inspectorOpen ? "active" : ""}`}
-              aria-label="Toggle workspace inspector"
-              onClick={navigationActions.toggleInspector}
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="2" />
-                <line x1="15" y1="3" x2="15" y2="21" />
-              </svg>
-            </button>
+            {activeSurface === "chat" && (
+              <button
+                type="button"
+                className={`mobile-icon-btn ${showRightPanel ? "active" : ""}`}
+                aria-label="Toggle thread workspace panel"
+                onClick={() => navigationActions.toggleThreadRightPanel(selectedThreadId)}
+              >
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <line x1="15" y1="3" x2="15" y2="21" />
+                </svg>
+              </button>
+            )}
           </div>
         </header>
       )}
@@ -186,8 +243,7 @@ export const AppShell: React.FC = () => {
           aria-hidden="true"
           onClick={() => {
             if (isMobile) navigationActions.setSidebarOpen(false);
-            navigationActions.setInspectorOpen(false);
-            browserActions.closeStage();
+            navigationActions.closeThreadRightPanel(selectedThreadId);
           }}
         />
       )}
@@ -196,7 +252,7 @@ export const AppShell: React.FC = () => {
 
       <main
         className="center-column"
-        style={isAnyRightMaximized ? { display: "none" } : undefined}
+        style={isRightPanelMaximized ? { display: "none" } : undefined}
       >
         {activeSurface === "home" && !isMobile && !sidebarOpen && (
           <button
@@ -245,35 +301,47 @@ export const AppShell: React.FC = () => {
 
       {showRightPanel && (
         <RightPanel
-          activeTab={rightPanelTab}
-          onSelectTab={navigationActions.setRightPanelTab}
-          onClose={() => navigationActions.setInspectorOpen(false)}
-          width={rightPanelWidth}
+          panelState={threadPanel}
+          onSelectTab={(tab) => navigationActions.setThreadRightPanelTab(selectedThreadId, tab)}
+          onPatchPanelState={handlePatchPanelState}
+          onClose={() => navigationActions.closeThreadRightPanel(selectedThreadId)}
           onStartResize={handleStartRightResize}
-          maximized={rightPanelMaximized}
-          onToggleMaximize={navigationActions.toggleInspectorMaximized}
+          maximized={isRightPanelMaximized}
+          onToggleMaximize={() =>
+            navigationActions.toggleThreadRightPanelMaximized(selectedThreadId)
+          }
+          isMobile={isMobile}
           thread={selectedThread}
           threads={threads}
+          messages={messages}
           defaultWorkingDirectory={harnessStatus?.default_working_directory ?? ""}
           approvals={approvals}
+          clarifications={clarifications}
           rules={rules}
           runs={runs}
           events={events}
           subagents={subagents}
-          selectedSubagentId={selectedSubagentId}
+          missions={missions}
+          swarms={swarms}
           subagentStreamingById={subagentStreamingById}
           subagentReasoningById={subagentReasoningById}
           onSelectSubagent={activityActions.setSelectedSubagentId}
           onExpandSubagentMonitor={(id) => {
             activityActions.setSelectedSubagentId(id);
             navigationActions.openSurface("activity", { subTab: "subagents" });
-            navigationActions.setInspectorOpen(false);
           }}
           onDecideApproval={activityActions.decideApproval}
+          onAnswerClarification={async (id, payload) => {
+            await activityActions.answerClarification(id, payload);
+            chatActions.refreshVisibleThreads(selectedThreadId);
+          }}
           onOpenApprovals={() => {
             navigationActions.openSurface("activity", { subTab: "approvals" });
-            navigationActions.setInspectorOpen(false);
           }}
+          onOpenMission={handleOpenMission}
+          onOpenSwarmBoard={handleOpenSwarmBoard}
+          onStopMission={handleStopMission}
+          onStopSwarm={missionsActions.stopSwarm}
           onRevokeRule={activityActions.revokeRule}
           onOpenThread={(tid) => chatActions.selectThread(tid, true)}
           onCancelRun={chatActions.cancelRun}
@@ -289,7 +357,6 @@ export const AppShell: React.FC = () => {
         />
       )}
 
-      <BrowserStage />
       <BrowserPiP />
 
       <CommandPalette
@@ -303,7 +370,7 @@ export const AppShell: React.FC = () => {
         onTriggerAgent={(agentId, dryRun) => void chatActions.triggerAgent(agentId, dryRun)}
         onApproveNext={(id) => void activityActions.decideApproval(id, { approved: true })}
         onOpenSettings={() => navigationActions.openSurface("settings")}
-        onToggleInspector={navigationActions.toggleInspector}
+        onToggleInspector={() => navigationActions.toggleThreadRightPanel(selectedThreadId)}
         onToggleSplitView={chatActions.toggleSplitView}
         themePreference={themePreference}
         resolvedTheme={resolvedTheme}

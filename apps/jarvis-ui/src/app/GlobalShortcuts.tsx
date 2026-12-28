@@ -26,6 +26,10 @@ export const GlobalShortcuts: React.FC = () => {
         navigationActions.toggleSettings();
       } else if ((e.metaKey || e.ctrlKey) && isBackslashKey) {
         e.preventDefault();
+        const cur = navigationStore.getState();
+        if (cur.activeSurface !== "chat") {
+          navigationActions.openSurface("chat");
+        }
         if (e.shiftKey) {
           navigationActions.toggleInspectorMaximized();
         } else {

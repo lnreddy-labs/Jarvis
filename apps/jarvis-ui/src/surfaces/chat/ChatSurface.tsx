@@ -1,8 +1,7 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ThreadChat } from "../../components/ThreadChat";
 import { emitToast } from "../../lib/toast";
 import { activityActions, isActiveRunStatus, useActivityStore } from "../../state/activityStore";
-import { useBrowserStore } from "../../state/browserStore";
 import { chatActions, useChatStore } from "../../state/chatStore";
 import { connectionActions, useConnectionStore } from "../../state/connectionStore";
 import {
@@ -12,11 +11,15 @@ import {
   missionsActions,
   useMissionsStore,
 } from "../../state/missionsStore";
-import { navigationActions, useNavigationStore } from "../../state/navigationStore";
+import {
+  getThreadRightPanelState,
+  navigationActions,
+  useNavigationStore,
+} from "../../state/navigationStore";
 import { selectBudgetsEnabled, useSettingsStore } from "../../state/settingsStore";
 import { useWorkforceStore, workforceActions } from "../../state/workforceStore";
 import { MissionBudgetMeter, MissionStatusBadge } from "../missions/MissionBudgetMeter";
-import { LinkedWorkRail, computeLinkedWorkForThread } from "./LinkedWorkRail";
+import { computeLinkedWorkForThread } from "./LinkedWorkRail";
 import { PromoteToMissionModal } from "./PromoteToMissionModal";
 import "./CalmChat.css";
 
@@ -38,7 +41,8 @@ export const ChatSurface: React.FC = () => {
     isMobile,
     splitMode,
     sidebarOpen,
-    inspectorOpen,
+    rightPanelByThread,
+    rightPanelTab,
   } = useNavigationStore();
 
   const {
@@ -55,15 +59,16 @@ export const ChatSurface: React.FC = () => {
   const { approvals, clarifications, runs, a2aTasks, events, subagents } = useActivityStore();
   const { missions, swarms } = useMissionsStore();
   const budgetsEnabled = useSettingsStore(selectBudgetsEnabled);
-  const browserStageOpen = useBrowserStore((s) => s.stageOpen);
 
   const [promoteOpen, setPromoteOpen] = useState(false);
-  const [manualRailByThread, setManualRailByThread] = useState<
-    Record<string, "open" | "closed">
-  >({});
 
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
   const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
+
+  const threadPanel = useMemo(
+    () => getThreadRightPanelState({ rightPanelByThread, rightPanelTab }, selectedThreadId),
+    [rightPanelByThread, rightPanelTab, selectedThreadId]
+  );
 
   const pendingApprovals = useMemo(
     () => approvals.filter((a) => a.status === "pending"),
@@ -119,43 +124,30 @@ export const ChatSurface: React.FC = () => {
     ]
   );
 
-  const railThreadKey = selectedThreadId ?? "__default__";
-  const railManualChoice = manualRailByThread[railThreadKey];
-  const shouldAutoOpenRail =
-    !isMobile &&
-    !splitMode &&
-    !browserStageOpen &&
-    (linkedWork.activeWorkCount > 0 ||
-      linkedWork.pendingInputCount > 0 ||
-      linkedWork.missions.some((m) => m.needsInput));
-  const railOpen = railManualChoice ? railManualChoice === "open" : shouldAutoOpenRail;
+  const workPanelOpen = threadPanel.open && threadPanel.activeTab === "work";
+  const hasUrgentLinkedWork =
+    linkedWork.activeWorkCount > 0 ||
+    linkedWork.pendingInputCount > 0 ||
+    linkedWork.missions.some((m) => m.needsInput);
+
+  // Gently auto-open the unified RightPanel on the Work tab for THIS thread when linked work becomes active,
+  // unless the user already dismissed it for this thread or already has Browser/Files open.
+  useEffect(() => {
+    if (!selectedThreadId || isMobile || splitMode) return;
+    if (!hasUrgentLinkedWork) return;
+    if (threadPanel.open || threadPanel.workAutoOpenDismissed) return;
+    navigationActions.openThreadRightPanel(selectedThreadId, "work");
+  }, [
+    selectedThreadId,
+    isMobile,
+    splitMode,
+    hasUrgentLinkedWork,
+    threadPanel.open,
+    threadPanel.workAutoOpenDismissed,
+  ]);
 
   const handleToggleLinkedWork = () => {
-    setManualRailByThread((prev) => ({
-      ...prev,
-      [railThreadKey]: railOpen ? "closed" : "open",
-    }));
-  };
-
-  const handleCloseLinkedWork = () => {
-    setManualRailByThread((prev) => ({
-      ...prev,
-      [railThreadKey]: "closed",
-    }));
-  };
-
-  const handleOpenMission = (missionId: string) => {
-    missionsActions.setSelectedMissionId(missionId);
-    navigationActions.openSurface("missions", { subTab: "active" });
-  };
-
-  const handleStopMission = async (missionId: string) => {
-    try {
-      await missionsActions.cancelMission(missionId, { reason: "Stopped from Chat" });
-      emitToast({ kind: "info", title: "Mission stopped" });
-    } catch {
-      // handled by store/toast
-    }
+    navigationActions.toggleThreadRightPanel(selectedThreadId, "work");
   };
 
   const suggestedGoal = useMemo(() => {
@@ -171,8 +163,10 @@ export const ChatSurface: React.FC = () => {
     if (isMobile) {
       navigationActions.openSurface("activity", { subTab: "subagents" });
     } else {
-      navigationActions.setRightPanelTab("tasks");
-      navigationActions.setInspectorOpen(true);
+      navigationActions.patchThreadRightPanelState(selectedThreadId, {
+        selectedSubagentId: subId,
+      });
+      navigationActions.openThreadRightPanel(selectedThreadId, "work", { fromUser: true });
     }
   };
 
@@ -262,7 +256,7 @@ export const ChatSurface: React.FC = () => {
         </div>
       )}
 
-      <div className={`sf-chat-command-body ${railOpen ? "rail-open" : ""}`}>
+      <div className="sf-chat-command-body">
         <div className={`threads-stage ${splitMode && !isMobile ? "split-active" : ""}`}>
           <ThreadChat
             thread={selectedThread}
@@ -311,8 +305,12 @@ export const ChatSurface: React.FC = () => {
             onToggleSplit={isMobile ? undefined : chatActions.toggleSplitView}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={isMobile ? undefined : navigationActions.toggleSidebar}
-            inspectorOpen={inspectorOpen}
-            onToggleInspector={isMobile ? undefined : navigationActions.toggleInspector}
+            inspectorOpen={threadPanel.open}
+            onToggleInspector={
+              isMobile
+                ? undefined
+                : () => navigationActions.toggleThreadRightPanel(selectedThreadId)
+            }
             connected={connected}
             providerName={providerName}
             providersStatus={providersStatus}
@@ -328,7 +326,7 @@ export const ChatSurface: React.FC = () => {
             linkedWorkCount={linkedWork.totalWorkCount}
             linkedWorkActiveCount={linkedWork.activeWorkCount}
             linkedWorkPendingInputCount={linkedWork.pendingInputCount}
-            linkedWorkOpen={railOpen}
+            linkedWorkOpen={workPanelOpen}
             onToggleLinkedWork={handleToggleLinkedWork}
             onPromoteToMission={selectedThread ? () => setPromoteOpen(true) : undefined}
           />
@@ -355,8 +353,15 @@ export const ChatSurface: React.FC = () => {
               }
               onInspectSubagent={(subId) => {
                 activityActions.setSelectedSubagentId(subId);
-                navigationActions.setRightPanelTab("tasks");
-                navigationActions.setInspectorOpen(true);
+                if (secondaryThreadId) {
+                  chatActions.selectThread(secondaryThreadId, true);
+                  navigationActions.patchThreadRightPanelState(secondaryThreadId, {
+                    selectedSubagentId: subId,
+                  });
+                  navigationActions.openThreadRightPanel(secondaryThreadId, "work", {
+                    fromUser: true,
+                  });
+                }
               }}
               onOpenSubagentMonitor={handleOpenSubagentMonitor}
               linkedSwarm={findSwarmForThread(swarms, secondaryThread?.id)}
@@ -395,25 +400,6 @@ export const ChatSurface: React.FC = () => {
             />
           )}
         </div>
-
-        <LinkedWorkRail
-          open={railOpen}
-          isMobile={isMobile}
-          summary={linkedWork}
-          onClose={handleCloseLinkedWork}
-          onOpenMission={handleOpenMission}
-          onOpenSwarmBoard={handleOpenSwarmBoard}
-          onInspectSubagent={handleInspectSubagent}
-          onOpenThread={(tid) => chatActions.selectThread(tid, true)}
-          onStopMission={handleStopMission}
-          onStopSwarm={missionsActions.stopSwarm}
-          onDecideApproval={activityActions.decideApproval}
-          onAnswerClarification={async (id, payload) => {
-            await activityActions.answerClarification(id, payload);
-            chatActions.refreshVisibleThreads(selectedThreadId);
-          }}
-          onPromoteToMission={selectedThread ? () => setPromoteOpen(true) : undefined}
-        />
       </div>
 
       {promoteOpen && selectedThread && (

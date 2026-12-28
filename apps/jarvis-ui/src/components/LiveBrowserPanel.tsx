@@ -1,11 +1,32 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { jarvisClient } from "../lib/client";
 import { emitToast } from "../lib/toast";
-import { browserActions, useBrowserStore } from "../state/browserStore";
-import type { ImageAttachment } from "../types/jarvis";
+import {
+  browserActions,
+  selectThreadBrowserView,
+  useBrowserStore,
+} from "../state/browserStore";
+import { useNavigationStore } from "../state/navigationStore";
+import type {
+  BrowserDevToolsDrawerTab,
+  BrowserTabScope,
+  ImageAttachment,
+  ThreadRecord,
+} from "../types/jarvis";
 import "./LiveBrowserPanel.css";
 
 export interface LiveBrowserPanelProps {
+  threadId?: string | null;
+  threadTitle?: string | null;
+  threads?: ThreadRecord[];
+  preferredTabId?: string | null;
+  onActiveTabChange?: (tabId: string | null) => void;
+  drawerTab?: BrowserDevToolsDrawerTab;
+  onDrawerTabChange?: (tab: BrowserDevToolsDrawerTab) => void;
+  tabScope?: BrowserTabScope;
+  onTabScopeChange?: (scope: BrowserTabScope) => void;
+  onSelectThread?: (threadId: string) => void;
+  embeddedInWorkbench?: boolean;
   capturedScreenshots: ImageAttachment[];
   onSendToChat: (prompt: string) => void;
   onAttachScreenshotToChat?: (attachment: ImageAttachment, prompt?: string) => void;
@@ -143,6 +164,17 @@ function getFitDeviceScaleFactor(): number {
 }
 
 export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
+  threadId = null,
+  threadTitle = null,
+  threads = [],
+  preferredTabId = null,
+  onActiveTabChange,
+  drawerTab: controlledDrawerTab,
+  onDrawerTabChange,
+  tabScope: controlledTabScope,
+  onTabScopeChange,
+  onSelectThread,
+  embeddedInWorkbench = false,
   capturedScreenshots,
   onSendToChat,
   onAttachScreenshotToChat,
@@ -151,21 +183,32 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   onToggleMaximize,
   onClose,
 }) => {
-  // Shared reactive browser state from browserStore
-  const status = useBrowserStore((s) => s.status);
-  const controlOwner = useBrowserStore((s) => s.controlOwner);
-  const isAgentBrowsing = useBrowserStore((s) => s.isAgentBrowsing);
-  const liveActionLabel = useBrowserStore((s) => s.liveActionLabel);
-  const liveActionAgent = useBrowserStore((s) => s.liveActionAgent);
-  const handoffReason = useBrowserStore((s) => s.handoffReason);
-  const autoOpenOnAgentBrowse = useBrowserStore((s) => s.autoOpenOnAgentBrowse);
-  const controlBusy = useBrowserStore((s) => s.controlBusy);
-  const popoutBusy = useBrowserStore((s) => s.popoutBusy);
+  // Shared reactive browser state from browserStore + thread-scoped projection
+  const browser = useBrowserStore();
+  const rightPanelByThread = useNavigationStore((s) => s.rightPanelByThread);
+  const rightPanelTab = useNavigationStore((s) => s.rightPanelTab);
 
-  const isAgentActivelyDriving = Boolean(status?.running && controlOwner === "agent" && isAgentBrowsing);
+  const threadView = useMemo(
+    () =>
+      selectThreadBrowserView(
+        browser,
+        { rightPanelByThread, rightPanelTab },
+        threadId
+      ),
+    [browser, rightPanelByThread, rightPanelTab, threadId]
+  );
+
+  const status = browser.status;
+  const controlOwner = browser.controlOwner;
+  const autoOpenOnAgentBrowse = browser.autoOpenOnAgentBrowse;
+  const controlBusy = browser.controlBusy;
+  const popoutBusy = browser.popoutBusy;
+  const globalHandoffThreadId = browser.handoffThreadId;
+  const globalHandoffReason = browser.handoffReason;
+
   const isHumanInControl = Boolean(status?.running && controlOwner === "human");
 
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [activeTabId, setActiveTabId] = useState<string | null>(preferredTabId ?? null);
   const [urlInput, setUrlInput] = useState("");
   const [emptyUrlInput, setEmptyUrlInput] = useState("");
   const [urlFocused, setUrlFocused] = useState(false);
@@ -181,6 +224,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   // Live screencast & viewport emulation state
   const [wsState, setWsState] = useState<"idle" | "connecting" | "live" | "error">("idle");
+  const [wsReconnectNonce, setWsReconnectNonce] = useState(0);
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [viewportDims, setViewportDims] = useState<{ width: number; height: number }>({
     width: 1280,
@@ -201,15 +245,98 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [pickedElement, setPickedElement] = useState<InspectedElement | null>(null);
   const [elementNote, setElementNote] = useState("");
 
-  // DevTools bottom drawer state (Console, Network, Captures)
-  const [drawerTab, setDrawerTab] = useState<"none" | "console" | "network" | "captures">("none");
+  // DevTools bottom drawer state (Console, Network, Captures) + Tab scope
+  const [localDrawerTab, setLocalDrawerTab] = useState<BrowserDevToolsDrawerTab>("none");
+  const drawerTab = controlledDrawerTab ?? localDrawerTab;
+  const setDrawerTab = useCallback(
+    (
+      next:
+        | BrowserDevToolsDrawerTab
+        | ((prev: BrowserDevToolsDrawerTab) => BrowserDevToolsDrawerTab)
+    ) => {
+      const resolved = typeof next === "function" ? next(drawerTab) : next;
+      if (onDrawerTabChange) onDrawerTabChange(resolved);
+      else setLocalDrawerTab(resolved);
+    },
+    [drawerTab, onDrawerTabChange]
+  );
+
+  const [localTabScope, setLocalTabScope] = useState<BrowserTabScope>("thread");
+  const tabScope = controlledTabScope ?? localTabScope;
+  const setTabScope = useCallback(
+    (next: BrowserTabScope) => {
+      if (onTabScopeChange) onTabScopeChange(next);
+      else setLocalTabScope(next);
+    },
+    [onTabScopeChange]
+  );
+
   const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
   const [consoleFilter, setConsoleFilter] = useState<"all" | "error" | "warn">("all");
   const [networkEntries, setNetworkEntries] = useState<NetworkEntry[]>([]);
   const [networkFilter, setNetworkFilter] = useState<"all" | "xhr" | "failed">("all");
-  const [localSnapshots, setLocalSnapshots] = useState<ImageAttachment[]>([]);
+
+  const threadTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of threads) {
+      map.set(t.id, t.title || "Untitled thread");
+    }
+    return map;
+  }, [threads]);
+
+  const activeTab = status?.tabs.find((t) => t.id === activeTabId) ?? null;
+
+  // Determine whether an agent is actively driving the currently viewed tab/thread
+  const activeTabOwnerThreadId = activeTab?.owner_thread_id ?? null;
+  const activeTabOwnerActivity = activeTabOwnerThreadId
+    ? browser.byThread[activeTabOwnerThreadId]
+    : undefined;
+  const isAgentBrowsingCurrentView = Boolean(
+    threadView.isAgentBrowsing ||
+      (activeTabOwnerActivity?.isAgentBrowsing && controlOwner !== "human")
+  );
+  const liveActionLabel =
+    threadView.isAgentBrowsing
+      ? threadView.liveActionLabel
+      : activeTabOwnerActivity?.isAgentBrowsing
+        ? activeTabOwnerActivity.liveActionLabel
+        : null;
+  const liveActionAgent =
+    threadView.isAgentBrowsing
+      ? threadView.liveActionAgent
+      : activeTabOwnerActivity?.isAgentBrowsing
+        ? activeTabOwnerActivity.liveActionAgent
+        : null;
+  const drivingThreadId = threadView.isAgentBrowsing
+    ? threadId
+    : activeTabOwnerActivity?.isAgentBrowsing
+      ? activeTabOwnerThreadId
+      : null;
+
+  const isAgentActivelyDriving = Boolean(
+    status?.running && controlOwner === "agent" && isAgentBrowsingCurrentView
+  );
+  const handoffReason = threadView.handoffReason ?? globalHandoffReason;
+  const isOtherThreadTab = Boolean(
+    threadId && activeTabOwnerThreadId && activeTabOwnerThreadId !== threadId
+  );
+  const otherThreadTitle = isOtherThreadTab && activeTabOwnerThreadId
+    ? threadTitleById.get(activeTabOwnerThreadId) || "another thread"
+    : null;
+  const isOtherThreadHandoff = Boolean(
+    isHumanInControl &&
+      threadId &&
+      globalHandoffThreadId &&
+      globalHandoffThreadId !== threadId
+  );
+  const handoffThreadTitle =
+    globalHandoffThreadId ? threadTitleById.get(globalHandoffThreadId) || "another thread" : null;
+
+  const localSnapshots = threadView.localSnapshots;
 
   const wsRef = useRef<WebSocket | null>(null);
+  const wsRetriesRef = useRef(0);
+  const wsReconnectTimerRef = useRef<number | null>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const menuWrapRef = useRef<HTMLDivElement>(null);
@@ -222,6 +349,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const pasteHandledAtRef = useRef<number>(0);
   const drivingPromptTimerRef = useRef<number | null>(null);
   const snapIntentRef = useRef<"chat" | "lightbox">("chat");
+  const threadIdRef = useRef<string | null>(threadId);
+  threadIdRef.current = threadId;
+  const onActiveTabChangeRef = useRef(onActiveTabChange);
+  onActiveTabChangeRef.current = onActiveTabChange;
   const presetIdRef = useRef<ViewportPresetId>(presetId);
   presetIdRef.current = presetId;
 
@@ -238,6 +369,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     () => [...localSnapshots, ...capturedScreenshots],
     [localSnapshots, capturedScreenshots]
   );
+
+  const selectAndRememberTab = useCallback((nextId: string | null) => {
+    setActiveTabId(nextId);
+    onActiveTabChangeRef.current?.(nextId);
+  }, []);
 
   useEffect(() => {
     urlFocusedRef.current = urlFocused;
@@ -341,6 +477,57 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     void refreshStatus();
   }, [refreshStatus]);
 
+  // Reset transient per-thread state & focus this thread's tab when switching threads
+  const prevThreadIdRef = useRef<string | null>(threadId);
+  useEffect(() => {
+    if (prevThreadIdRef.current === threadId) return;
+    prevThreadIdRef.current = threadId;
+    setError(null);
+    setHoverElement(null);
+    setPickedElement(null);
+    setElementNote("");
+    setHandoffNote("");
+    setShowDrivingPrompt(false);
+    setPickMode(false);
+    setConsoleLogs([]);
+    setNetworkEntries([]);
+    setFrameSrc(null);
+    setUrlFocused(false);
+
+    if (!status?.running || status.tabs.length === 0) {
+      setActiveTabId(null);
+      setUrlInput("");
+      return;
+    }
+
+    const preferredValid =
+      preferredTabId && status.tabs.some((t) => t.id === preferredTabId)
+        ? preferredTabId
+        : null;
+    const ownedTab = threadId
+      ? status.tabs.find((t) => t.owner_thread_id === threadId) ?? null
+      : null;
+    const nextId =
+      preferredValid ?? ownedTab?.id ?? status.active_target_id ?? status.tabs[0]?.id ?? null;
+
+    setActiveTabId(nextId);
+    if (nextId) {
+      onActiveTabChangeRef.current?.(nextId);
+      const nextTab = status.tabs.find((t) => t.id === nextId);
+      setUrlInput(nextTab?.url && nextTab.url !== "about:blank" ? nextTab.url : "");
+      if (ownedTab && nextId === ownedTab.id && status.active_target_id !== nextId) {
+        lastManualTabSwitchAtRef.current = Date.now();
+        lastServerTargetIdRef.current = nextId;
+        void jarvisClient
+          .activateBrowserTab(nextId)
+          .then((s) => browserActions.setStatus(s))
+          .catch(() => {});
+      }
+    } else {
+      setUrlInput("");
+    }
+  }, [threadId, preferredTabId, status]);
+
   // Synchronize activeTabId whenever browserStore.status updates (handles agent tab switches, popout restarts, handoffs)
   useEffect(() => {
     if (!status || !status.running || status.tabs.length === 0) {
@@ -353,28 +540,49 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     const recentlySwitchedManually = Date.now() - lastManualTabSwitchAtRef.current < 3500;
 
     setActiveTabId((prev) => {
-      const serverTargetValid = Boolean(serverTarget && status.tabs.some((t) => t.id === serverTarget));
+      const serverTab = serverTarget
+        ? status.tabs.find((t) => t.id === serverTarget) ?? null
+        : null;
+      const serverTargetValid = Boolean(serverTab);
+      const serverBelongsToCurrentThread =
+        !threadId ||
+        !serverTab?.owner_thread_id ||
+        serverTab.owner_thread_id === threadId;
+
       if (
         serverTargetValid &&
         serverTarget &&
+        serverBelongsToCurrentThread &&
         serverTarget !== prev &&
         serverTarget !== prevServerTarget &&
         !recentlySwitchedManually
       ) {
+        onActiveTabChangeRef.current?.(serverTarget);
         return serverTarget;
       }
-      if (prev && status.tabs.some((t) => t.id === prev)) return prev;
-      return (serverTargetValid ? serverTarget : null) ?? status.tabs[0]?.id ?? null;
-    });
-  }, [status]);
 
-  const activeTab = status?.tabs.find((t) => t.id === activeTabId) ?? null;
+      if (prev && status.tabs.some((t) => t.id === prev)) return prev;
+
+      const preferredValid =
+        preferredTabId && status.tabs.some((t) => t.id === preferredTabId)
+          ? preferredTabId
+          : null;
+      const ownedTab = threadId
+        ? status.tabs.find((t) => t.owner_thread_id === threadId)?.id ?? null
+        : null;
+      const fallback =
+        preferredValid ?? ownedTab ?? (serverTargetValid ? serverTarget : null) ?? status.tabs[0]?.id ?? null;
+      onActiveTabChangeRef.current?.(fallback);
+      return fallback;
+    });
+  }, [status, threadId, preferredTabId]);
+
   useEffect(() => {
     activeTabUrlRef.current = activeTab?.url || "";
-    if (!urlFocused && activeTab?.url) {
-      setUrlInput(activeTab.url === "about:blank" ? "" : activeTab.url);
+    if (!urlFocused) {
+      setUrlInput(activeTab?.url && activeTab.url !== "about:blank" ? activeTab.url : "");
     }
-  }, [activeTab?.url, urlFocused]);
+  }, [activeTab?.url, activeTab?.id, urlFocused]);
 
   // Auto-Fit ResizeObserver when presetId === "fit"
   useEffect(() => {
@@ -423,25 +631,39 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     };
   }, [presetId, wsState, isMaximized, applyViewportToCdp]);
 
-  // Connect CDP screencast WebSocket whenever activeTabId changes
+  // Connect CDP screencast WebSocket whenever activeTabId changes (with clean reset + bounded auto-reconnect)
   useEffect(() => {
+    if (wsReconnectTimerRef.current !== null) {
+      window.clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
+
     if (!status?.running || !activeTabId) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
+      wsRetriesRef.current = 0;
       setWsState("idle");
+      setFrameSrc(null);
       return;
     }
 
+    let cancelled = false;
     setWsState("connecting");
     setError(null);
+    setFrameSrc(null);
+    setConsoleLogs([]);
+    setNetworkEntries([]);
     setHoverElement(null);
     setPickedElement(null);
+
     const ws = new WebSocket(jarvisClient.getBrowserWebSocketUrl(activeTabId));
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (cancelled) return;
+      wsRetriesRef.current = 0;
       setWsState("live");
       if (presetIdRef.current !== "fit") {
         window.setTimeout(() => applyViewportRef.current(), 80);
@@ -449,6 +671,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     };
 
     ws.onmessage = (event) => {
+      if (cancelled) return;
       try {
         const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
         const type = msg.type as string | undefined;
@@ -490,12 +713,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             data_url: `data:image/png;base64,${msg.data}`,
             label: `${activeTabUrlRef.current || "Browser"} (${msg.width ?? dims.width}×${msg.height ?? dims.height})`,
           };
-          setLocalSnapshots((prev) => [snap, ...prev].slice(0, 20));
+          browserActions.addLocalSnapshot(threadIdRef.current, snap);
           if (snapIntentRef.current === "chat") {
             if (onAttachScreenshotRef.current) {
               onAttachScreenshotRef.current(snap);
             } else {
-              browserActions.stageScreenshotForChat(snap);
+              browserActions.stageScreenshotForChat(snap, undefined, threadIdRef.current);
             }
             emitToast({
               kind: "ok",
@@ -590,6 +813,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     };
 
     ws.onerror = () => {
+      if (cancelled) return;
       setWsState("error");
     };
 
@@ -597,16 +821,39 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
+      if (cancelled) return;
       setWsState((cur) => (cur === "error" ? "error" : "idle"));
+      // Auto-retry a few times on transient closes (e.g. popout headed/headless restart)
+      if (wsRetriesRef.current < 3) {
+        const attempt = wsRetriesRef.current + 1;
+        wsRetriesRef.current = attempt;
+        wsReconnectTimerRef.current = window.setTimeout(() => {
+          wsReconnectTimerRef.current = null;
+          void refreshStatus();
+          setWsReconnectNonce((n) => n + 1);
+        }, attempt * 750);
+      }
     };
 
     return () => {
+      cancelled = true;
+      if (wsReconnectTimerRef.current !== null) {
+        window.clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
       ws.close();
     };
-  }, [status?.running, activeTabId, refreshStatus, onOpenLightbox]);
+  }, [status?.running, activeTabId, wsReconnectNonce, refreshStatus, onOpenLightbox]);
+
+  const handleManualReconnect = () => {
+    wsRetriesRef.current = 0;
+    setError(null);
+    void refreshStatus();
+    setWsReconnectNonce((n) => n + 1);
+  };
 
   const handleLaunchBrowser = async (initialUrl?: string) => {
     if (starting) return;
@@ -619,16 +866,28 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (initialUrl) {
         const cleanUrl = normalizeUrl(initialUrl);
         if (cleanUrl) {
-          const tab = await jarvisClient.newBrowserTab(cleanUrl);
+          const tab = await jarvisClient.newBrowserTab(cleanUrl, {
+            thread_id: threadId ?? undefined,
+            label: threadTitle ?? undefined,
+          });
           targetId = tab.id;
           lastManualTabSwitchAtRef.current = Date.now();
           lastServerTargetIdRef.current = targetId;
           setUrlInput(cleanUrl);
           await refreshStatus();
         }
+      } else if (targetId && threadId) {
+        const claimed = await jarvisClient
+          .setBrowserTabOwner(targetId, {
+            thread_id: threadId,
+            label: threadTitle ?? undefined,
+            is_agent_tab: false,
+          })
+          .catch(() => null);
+        if (claimed) browserActions.setStatus(claimed);
       }
       lastServerTargetIdRef.current = targetId;
-      setActiveTabId(targetId);
+      selectAndRememberTab(targetId);
       setEmptyUrlInput("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -646,7 +905,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       }
       const s = await jarvisClient.stopSharedBrowser();
       browserActions.setStatus(s);
-      setActiveTabId(null);
+      selectAndRememberTab(null);
       setFrameSrc(null);
       setWsState("idle");
       setPickMode(false);
@@ -671,16 +930,46 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       await handleLaunchBrowser(targetUrl);
       return;
     }
+    // If navigating while viewing another thread's tab, open a fresh tab for THIS thread instead of overwriting theirs
+    if (isOtherThreadTab && threadId) {
+      try {
+        const tab = await jarvisClient.newBrowserTab(targetUrl, {
+          thread_id: threadId,
+          label: threadTitle ?? undefined,
+        });
+        lastManualTabSwitchAtRef.current = Date.now();
+        lastServerTargetIdRef.current = tab.id;
+        selectAndRememberTab(tab.id);
+        await refreshStatus();
+        viewportRef.current?.focus();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    if (activeTabId && threadId && !activeTab?.owner_thread_id) {
+      void jarvisClient
+        .setBrowserTabOwner(activeTabId, {
+          thread_id: threadId,
+          label: threadTitle ?? undefined,
+          is_agent_tab: false,
+        })
+        .then((s) => browserActions.setStatus(s))
+        .catch(() => {});
+    }
     sendWs({ type: "navigate", url: targetUrl });
     viewportRef.current?.focus();
   };
 
   const handleNewTab = async () => {
     try {
-      const tab = await jarvisClient.newBrowserTab("about:blank");
+      const tab = await jarvisClient.newBrowserTab("about:blank", {
+        thread_id: threadId ?? undefined,
+        label: threadTitle ?? undefined,
+      });
       lastManualTabSwitchAtRef.current = Date.now();
       lastServerTargetIdRef.current = tab.id;
-      setActiveTabId(tab.id);
+      selectAndRememberTab(tab.id);
       setUrlInput("");
       setFrameSrc(null);
       setConsoleLogs([]);
@@ -691,10 +980,25 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   };
 
+  const handleAttachActiveTabToThread = async () => {
+    if (!activeTabId || !threadId) return;
+    try {
+      const s = await jarvisClient.setBrowserTabOwner(activeTabId, {
+        thread_id: threadId,
+        label: threadTitle ?? undefined,
+        is_agent_tab: false,
+      });
+      browserActions.setStatus(s);
+      emitToast({ kind: "ok", title: "Tab attached to this thread" });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleSelectTab = async (id: string) => {
     lastManualTabSwitchAtRef.current = Date.now();
     lastServerTargetIdRef.current = id;
-    setActiveTabId(id);
+    selectAndRememberTab(id);
     setFrameSrc(null);
     setConsoleLogs([]);
     setNetworkEntries([]);
@@ -715,9 +1019,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const s = await jarvisClient.closeBrowserTab(id);
       browserActions.setStatus(s);
       if (activeTabId === id) {
-        const nextId = s.active_target_id ?? s.tabs[0]?.id ?? null;
+        const nextThreadTab = threadId
+          ? s.tabs.find((t) => t.owner_thread_id === threadId)?.id ?? null
+          : null;
+        const nextId = nextThreadTab ?? s.active_target_id ?? s.tabs[0]?.id ?? null;
         lastServerTargetIdRef.current = nextId;
-        setActiveTabId(nextId);
+        selectAndRememberTab(nextId);
         setFrameSrc(null);
       }
     } catch {
@@ -729,6 +1036,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setShowDrivingPrompt(false);
     await browserActions.takeControl(undefined, {
       url: activeTab?.url && activeTab.url !== "about:blank" ? activeTab.url : undefined,
+      threadId: threadId ?? undefined,
     });
     viewportRef.current?.focus();
   };
@@ -1140,19 +1448,53 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const activeDriverName = formatAgentName(liveActionAgent);
   const hudLabel = liveActionLabel?.trim() || "Browsing…";
+  const drivingOtherThreadTitle =
+    drivingThreadId && threadId && drivingThreadId !== threadId
+      ? threadTitleById.get(drivingThreadId) || "Another thread"
+      : null;
+
+  const allTabs = status?.tabs ?? [];
+  const threadTabs = useMemo(
+    () => (threadId ? allTabs.filter((t) => t.owner_thread_id === threadId) : allTabs),
+    [allTabs, threadId]
+  );
+  const hasOtherTabs = threadId ? allTabs.length > threadTabs.length : false;
+  const effectiveShowAllTabs = tabScope === "all" || threadTabs.length === 0;
+  const visibleTabs = useMemo(() => {
+    if (effectiveShowAllTabs) return allTabs;
+    // Always keep the currently selected tab visible even if it belongs to another thread
+    if (activeTabId && !threadTabs.some((t) => t.id === activeTabId)) {
+      const sel = allTabs.find((t) => t.id === activeTabId);
+      return sel ? [...threadTabs, sel] : threadTabs;
+    }
+    return threadTabs;
+  }, [effectiveShowAllTabs, allTabs, threadTabs, activeTabId]);
 
   return (
     <div className="lb-panel">
-      {/* Row 1: Compact Tab Strip + Live Control State Pill */}
+      {/* Row 1: Compact Thread-Aware Tab Strip + Live Control State Pill */}
       {status?.running && (
         <div className="lb-calm-tabstrip">
-          <div className="lb-tabs-scroll" role="tablist" aria-label="Shared browser tabs">
-            {status.tabs.map((tab) => {
+          <div className="lb-tabs-scroll" role="tablist" aria-label="Browser tabs">
+            {visibleTabs.map((tab) => {
               const isSel = tab.id === activeTabId;
               const isAgentTab = Boolean(tab.is_agent_tab);
+              const tabOwnerTid = tab.owner_thread_id ?? null;
+              const belongsToOtherThread = Boolean(
+                threadId && tabOwnerTid && tabOwnerTid !== threadId
+              );
+              const tabOwnerThreadTitle = tabOwnerTid
+                ? threadTitleById.get(tabOwnerTid) || "Another thread"
+                : null;
               const ownerTooltip = tab.owner_label || tab.owner_agent_id;
               const tabTitle = [
-                isAgentTab && ownerTooltip ? `Agent tab · ${ownerTooltip}` : isAgentTab ? "Agent tab" : "",
+                belongsToOtherThread && tabOwnerThreadTitle
+                  ? `Thread: ${tabOwnerThreadTitle}`
+                  : isAgentTab && ownerTooltip
+                    ? `Agent tab · ${ownerTooltip}`
+                    : isAgentTab
+                      ? "Agent tab"
+                      : "",
                 tab.title || "New Tab",
                 tab.url,
               ]
@@ -1165,7 +1507,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   role="tab"
                   tabIndex={0}
                   aria-selected={isSel}
-                  className={`lb-tab ${isSel ? "active" : ""} ${isAgentTab ? "is-agent-tab" : ""}`}
+                  className={`lb-tab ${isSel ? "active" : ""} ${isAgentTab ? "is-agent-tab" : ""} ${
+                    belongsToOtherThread ? "is-other-thread" : ""
+                  }`}
                   title={tabTitle}
                   onClick={() => void handleSelectTab(tab.id)}
                   onKeyDown={(e) => {
@@ -1195,7 +1539,18 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
                   <span className="lb-tab-title">{tab.title || "New Tab"}</span>
 
-                  {isAgentTab && (
+                  {belongsToOtherThread ? (
+                    <span
+                      className="lb-thread-pill"
+                      title={
+                        tabOwnerThreadTitle
+                          ? `Opened in "${tabOwnerThreadTitle}"`
+                          : "Opened in another thread"
+                      }
+                    >
+                      Other
+                    </span>
+                  ) : isAgentTab ? (
                     <span
                       className="lb-agent-pill"
                       title={ownerTooltip ? `Owned by ${ownerTooltip}` : "Background agent tab"}
@@ -1203,7 +1558,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                       <span className="lb-agent-pill-dot" />
                       <span>Agent</span>
                     </span>
-                  )}
+                  ) : null}
 
                   {status.tabs.length > 1 && (
                     <button
@@ -1222,12 +1577,26 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <button
               type="button"
               className="lb-tab-new"
-              title="Open new browser tab"
+              title="Open new browser tab for this thread"
               aria-label="New tab"
               onClick={() => void handleNewTab()}
             >
               +
             </button>
+            {threadId && threadTabs.length > 0 && hasOtherTabs && (
+              <button
+                type="button"
+                className={`lb-scope-toggle ${tabScope === "all" ? "is-all" : ""}`}
+                title={
+                  tabScope === "all"
+                    ? `Show only this thread's tabs (${threadTabs.length})`
+                    : `Show all shared Chromium tabs (${allTabs.length})`
+                }
+                onClick={() => setTabScope(tabScope === "all" ? "thread" : "all")}
+              >
+                {tabScope === "all" ? `Thread (${threadTabs.length})` : `All (${allTabs.length})`}
+              </button>
+            )}
           </div>
 
           <div className="lb-control-cluster">
@@ -1246,10 +1615,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               <>
                 <span
                   className="lb-state-pill is-driving"
-                  title={`${activeDriverName} is actively driving · ${hudLabel}`}
+                  title={`${
+                    drivingOtherThreadTitle ? `${drivingOtherThreadTitle} · ` : ""
+                  }${activeDriverName} is actively driving · ${hudLabel}`}
                 >
                   <span className="lb-dot pulsing" />
-                  <span>Agent Driving</span>
+                  <span>{drivingOtherThreadTitle ? "Other Thread" : "Agent Driving"}</span>
                 </span>
                 <button
                   type="button"
@@ -1680,9 +2051,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             )}
           </div>
 
-          {(onToggleMaximize || onClose) && <span className="lb-omni-divider" aria-hidden="true" />}
+          {!embeddedInWorkbench && (onToggleMaximize || onClose) && (
+            <span className="lb-omni-divider" aria-hidden="true" />
+          )}
 
-          {onToggleMaximize && (
+          {!embeddedInWorkbench && onToggleMaximize && (
             <button
               type="button"
               className={`lb-btn-icon ${isMaximized ? "is-active" : ""}`}
@@ -1708,7 +2081,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             </button>
           )}
 
-          {onClose && (
+          {!embeddedInWorkbench && onClose && (
             <button
               type="button"
               className="lb-btn-icon"
@@ -1725,6 +2098,42 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         </div>
       </form>
 
+      {/* Subtle Context Strip when viewing a tab owned by another thread */}
+      {status?.running && isOtherThreadTab && (
+        <div className="lb-thread-context-strip" role="status">
+          <span className="lb-thread-context-text truncate">
+            Viewing tab from <strong>{otherThreadTitle}</strong>
+          </span>
+          <div className="lb-thread-context-actions">
+            <button
+              type="button"
+              className="lb-thread-context-btn"
+              onClick={() => void handleNewTab()}
+              title="Open a fresh tab dedicated to this thread"
+            >
+              + New tab
+            </button>
+            <button
+              type="button"
+              className="lb-thread-context-btn"
+              onClick={() => void handleAttachActiveTabToThread()}
+              title="Attach this tab to the current thread"
+            >
+              Attach here
+            </button>
+            {activeTabOwnerThreadId && onSelectThread && (
+              <button
+                type="button"
+                className="lb-thread-context-btn is-link"
+                onClick={() => onSelectThread(activeTabOwnerThreadId)}
+              >
+                Open thread →
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Amber "You're in control" Banner (right below OmniBar when human has control) */}
       {isHumanInControl && (
         <div className="lb-handoff-banner" role="status">
@@ -1734,10 +2143,24 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 <span className="lb-dot warn" />
                 <span>You&apos;re in control</span>
               </span>
+              {isOtherThreadHandoff && handoffThreadTitle && (
+                <span className="lb-handoff-reason">
+                  (requested by <strong>{handoffThreadTitle}</strong>)
+                </span>
+              )}
               {handoffReason && (
                 <span className="lb-handoff-reason">— {handoffReason}</span>
               )}
             </div>
+            {isOtherThreadHandoff && globalHandoffThreadId && onSelectThread && (
+              <button
+                type="button"
+                className="lb-thread-context-btn is-link"
+                onClick={() => onSelectThread(globalHandoffThreadId)}
+              >
+                Go to thread →
+              </button>
+            )}
           </div>
           <form className="lb-handoff-form" onSubmit={(e) => void handleHandBackSubmit(e)}>
             <input
@@ -1762,14 +2185,25 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       {error && (
         <div className="lb-error-strip">
           <span>{error}</span>
-          <button
-            type="button"
-            className="lb-error-dismiss"
-            aria-label="Dismiss error"
-            onClick={() => setError(null)}
-          >
-            ×
-          </button>
+          <div className="lb-error-actions">
+            {status?.running && activeTabId && (
+              <button
+                type="button"
+                className="lb-thread-context-btn"
+                onClick={handleManualReconnect}
+              >
+                Reconnect
+              </button>
+            )}
+            <button
+              type="button"
+              className="lb-error-dismiss"
+              aria-label="Dismiss error"
+              onClick={() => setError(null)}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
@@ -1787,7 +2221,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <div className="lb-empty-copy">
             <h3 className="lb-empty-title">Live Browser</h3>
             <p className="lb-empty-sub">
-              Shared persistent browser — logins stay saved across runs
+              Shared persistent browser — logins stay saved across threads and runs
             </p>
           </div>
           <form
@@ -1843,9 +2277,22 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               />
             ) : (
               <div className="lb-stage-placeholder">
-                {wsState === "connecting"
-                  ? "Connecting to shared browser…"
-                  : "Enter a URL above or ask Jarvis to browse."}
+                <span>
+                  {wsState === "connecting"
+                    ? "Connecting to shared browser…"
+                    : wsState === "error"
+                      ? "Browser stream disconnected."
+                      : "Enter a URL above or ask Jarvis to browse."}
+                </span>
+                {(wsState === "error" || (wsState === "idle" && activeTabId)) && (
+                  <button
+                    type="button"
+                    className="lb-reconnect-btn"
+                    onClick={handleManualReconnect}
+                  >
+                    Reconnect stream
+                  </button>
+                )}
               </div>
             )}
 
@@ -2160,7 +2607,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                       <button
                         type="button"
                         className="rp-link-btn"
-                        onClick={() => setLocalSnapshots([])}
+                        onClick={() => browserActions.clearLocalSnapshots(threadId)}
                       >
                         Clear snaps
                       </button>

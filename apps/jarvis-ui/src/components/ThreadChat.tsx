@@ -135,7 +135,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
 
-  const browserHeader = useBrowserHeaderState();
+  const browserHeader = useBrowserHeaderState(thread?.id ?? null);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
@@ -808,7 +808,11 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         threadUsage={threadUsage}
       />
 
-      <ImageLightbox image={lightboxImage} onClose={handleCloseLightbox} />
+      <ImageLightbox
+        image={lightboxImage}
+        threadId={thread?.id ?? null}
+        onClose={handleCloseLightbox}
+      />
     </div>
   );
 };

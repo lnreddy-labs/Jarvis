@@ -301,9 +301,9 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                 onClick={() => {
                   onClose();
                   if (browserHeader.needsHumanControl && !browserHeader.stageOpen) {
-                    browserActions.openStage();
+                    browserActions.openStage({ threadId: browserHeader.threadId });
                   } else {
-                    browserActions.toggleStage();
+                    browserActions.toggleStage(browserHeader.threadId);
                   }
                 }}
               >

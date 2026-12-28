@@ -7,10 +7,7 @@
    1. Settings Focus Mode (Full-width single-sidebar Settings, no double bar)
    -------------------------------------------------------------------------- */
 
-.shell.settings-focus-mode {
-  grid-template-columns: 1fr var(--right-panel-width, 410px);
-}
-
+.shell.settings-focus-mode,
 .shell.settings-focus-mode.inspector-collapsed {
   grid-template-columns: 1fr;
 }

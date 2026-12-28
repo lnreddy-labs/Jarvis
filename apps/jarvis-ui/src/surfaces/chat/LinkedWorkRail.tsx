@@ -398,6 +398,7 @@ export function computeLinkedWorkForThread(params: {
 export interface LinkedWorkRailProps {
   open: boolean;
   isMobile: boolean;
+  embedded?: boolean;
   summary: LinkedWorkSummary;
   onClose: () => void;
   onOpenMission: (missionId: string) => void;
@@ -417,6 +418,7 @@ export interface LinkedWorkRailProps {
 export const LinkedWorkRail: React.FC<LinkedWorkRailProps> = ({
   open,
   isMobile,
+  embedded = false,
   summary,
   onClose,
   onOpenMission,
@@ -440,7 +442,7 @@ export const LinkedWorkRail: React.FC<LinkedWorkRailProps> = ({
     [summary.subagents]
   );
 
-  if (!open) return null;
+  if (!embedded && !open) return null;
 
   const renderMissionCard = (item: LinkedMissionItem) => {
     const { mission, swarm, pendingClarifications, pendingApprovals, needsInput, isActive } = item;
@@ -731,6 +733,119 @@ export const LinkedWorkRail: React.FC<LinkedWorkRailProps> = ({
     );
   };
 
+  const bodySections = isEmpty ? (
+    <div className="lwr-empty">
+      <p className="lwr-empty-title">No linked background work yet</p>
+      <p className="lwr-empty-desc">
+        Missions, Swarms, and Subagents spawned from this thread will track live here
+        with inline approvals and choice cards.
+      </p>
+      {onPromoteToMission && (
+        <button
+          type="button"
+          className="btn-secondary btn-xs"
+          onClick={onPromoteToMission}
+        >
+          Promote to Mission
+        </button>
+      )}
+    </div>
+  ) : (
+    <>
+      {hasUnattachedInputs && (
+        <section className="lwr-section" aria-label="Pending inputs for this thread">
+          <div className="lwr-section-head">
+            <span className="lwr-section-label is-warn">Needs Input</span>
+          </div>
+          <div className="lwr-inline-slot">
+            {summary.unattachedClarifications.map((c) => (
+              <ClarificationCard
+                key={c.id}
+                item={c}
+                variant="compact"
+                onAnswer={onAnswerClarification}
+                onJumpToThread={onOpenThread}
+              />
+            ))}
+            {summary.unattachedApprovals.map((a) => (
+              <ApprovalCard
+                key={a.id}
+                item={a}
+                variant="compact"
+                onDecide={onDecideApproval}
+                onJumpToThread={onOpenThread}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {(summary.missions.length > 0 || summary.standaloneSwarms.length > 0) && (
+        <section className="lwr-section" aria-label="Linked missions and swarms">
+          <div className="lwr-section-head">
+            <span className="lwr-section-label">
+              Missions &amp; Swarms (
+              {summary.missions.length + summary.standaloneSwarms.length})
+            </span>
+          </div>
+          {summary.missions.map(renderMissionCard)}
+          {summary.standaloneSwarms.map(renderStandaloneSwarmCard)}
+        </section>
+      )}
+
+      {summary.subagents.length > 0 && (
+        <section className="lwr-section" aria-label="Linked subagents">
+          <div className="lwr-section-head">
+            <span className="lwr-section-label">
+              Subagents ({summary.subagents.length}
+              {activeSubagentCount > 0 ? ` · ${activeSubagentCount} live` : ""})
+            </span>
+          </div>
+          {summary.subagents.map((sub) => {
+            const sTone = subagentStatusTone(sub.status);
+            const runningTool = sub.tool_calls
+              .slice()
+              .reverse()
+              .find((tc) => tc.status === "running");
+            const toolCount = Math.max(sub.total_tool_calls || 0, sub.tool_calls.length);
+            const dur = formatDurationShort(sub.duration_ms);
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                className="lwr-subagent-card"
+                onClick={() => onInspectSubagent(sub.id)}
+                title={`Inspect ${sub.display_name || sub.name}`}
+              >
+                <div className="lwr-subagent-head">
+                  <span className="lwr-subagent-name truncate">
+                    <span className={`lwr-dot tone-${sTone}`} aria-hidden="true" />
+                    <span className="truncate">{sub.display_name || sub.name}</span>
+                  </span>
+                  <span className="lwr-mode-tag" style={{ textTransform: "capitalize" }}>
+                    {sub.status}
+                  </span>
+                </div>
+                <div className="lwr-meta-row truncate">
+                  {runningTool
+                    ? `Running ${runningTool.tool_name}…`
+                    : sub.description ||
+                      `${toolCount} ${toolCount === 1 ? "tool" : "tools"}${
+                        dur ? ` · ${dur}` : ""
+                      }`}
+                </div>
+              </button>
+            );
+          })}
+        </section>
+      )}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="lwr-embedded-body">{bodySections}</div>;
+  }
+
   const railContent = (
     <aside
       className={`lwr-rail ${isMobile ? "is-mobile-drawer" : ""}`}
@@ -772,116 +887,7 @@ export const LinkedWorkRail: React.FC<LinkedWorkRailProps> = ({
         </button>
       </div>
 
-      <div className="lwr-scroll">
-        {isEmpty ? (
-          <div className="lwr-empty">
-            <p className="lwr-empty-title">No linked background work yet</p>
-            <p className="lwr-empty-desc">
-              Missions, Swarms, and Subagents spawned from this thread will track live here
-              with inline approvals and choice cards.
-            </p>
-            {onPromoteToMission && (
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                onClick={onPromoteToMission}
-              >
-                Promote to Mission
-              </button>
-            )}
-          </div>
-        ) : (
-          <>
-            {hasUnattachedInputs && (
-              <section className="lwr-section" aria-label="Pending inputs for this thread">
-                <div className="lwr-section-head">
-                  <span className="lwr-section-label is-warn">Needs Input</span>
-                </div>
-                <div className="lwr-inline-slot">
-                  {summary.unattachedClarifications.map((c) => (
-                    <ClarificationCard
-                      key={c.id}
-                      item={c}
-                      variant="compact"
-                      onAnswer={onAnswerClarification}
-                      onJumpToThread={onOpenThread}
-                    />
-                  ))}
-                  {summary.unattachedApprovals.map((a) => (
-                    <ApprovalCard
-                      key={a.id}
-                      item={a}
-                      variant="compact"
-                      onDecide={onDecideApproval}
-                      onJumpToThread={onOpenThread}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {(summary.missions.length > 0 || summary.standaloneSwarms.length > 0) && (
-              <section className="lwr-section" aria-label="Linked missions and swarms">
-                <div className="lwr-section-head">
-                  <span className="lwr-section-label">
-                    Missions &amp; Swarms (
-                    {summary.missions.length + summary.standaloneSwarms.length})
-                  </span>
-                </div>
-                {summary.missions.map(renderMissionCard)}
-                {summary.standaloneSwarms.map(renderStandaloneSwarmCard)}
-              </section>
-            )}
-
-            {summary.subagents.length > 0 && (
-              <section className="lwr-section" aria-label="Linked subagents">
-                <div className="lwr-section-head">
-                  <span className="lwr-section-label">
-                    Subagents ({summary.subagents.length}
-                    {activeSubagentCount > 0 ? ` · ${activeSubagentCount} live` : ""})
-                  </span>
-                </div>
-                {summary.subagents.map((sub) => {
-                  const sTone = subagentStatusTone(sub.status);
-                  const runningTool = sub.tool_calls
-                    .slice()
-                    .reverse()
-                    .find((tc) => tc.status === "running");
-                  const toolCount = Math.max(sub.total_tool_calls || 0, sub.tool_calls.length);
-                  const dur = formatDurationShort(sub.duration_ms);
-                  return (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      className="lwr-subagent-card"
-                      onClick={() => onInspectSubagent(sub.id)}
-                      title={`Inspect ${sub.display_name || sub.name}`}
-                    >
-                      <div className="lwr-subagent-head">
-                        <span className="lwr-subagent-name truncate">
-                          <span className={`lwr-dot tone-${sTone}`} aria-hidden="true" />
-                          <span className="truncate">{sub.display_name || sub.name}</span>
-                        </span>
-                        <span className="lwr-mode-tag" style={{ textTransform: "capitalize" }}>
-                          {sub.status}
-                        </span>
-                      </div>
-                      <div className="lwr-meta-row truncate">
-                        {runningTool
-                          ? `Running ${runningTool.tool_name}…`
-                          : sub.description ||
-                            `${toolCount} ${toolCount === 1 ? "tool" : "tools"}${
-                              dur ? ` · ${dur}` : ""
-                            }`}
-                      </div>
-                    </button>
-                  );
-                })}
-              </section>
-            )}
-          </>
-        )}
-      </div>
+      <div className="lwr-scroll">{bodySections}</div>
     </aside>
   );
 

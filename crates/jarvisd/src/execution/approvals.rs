@@ -459,8 +459,9 @@ impl AgentRuntime {
             return true;
         }
 
-        let snap = self.browser.record_agent_action(
+        let snap = self.browser.record_agent_action_for_thread(
             Some(agent_id.to_string()),
+            Some(thread_id.to_string()),
             tool_name.to_string(),
             "Paused — waiting for human hand back…",
             None,

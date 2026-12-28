@@ -1,41 +1,38 @@
 import React, { useEffect, useMemo } from "react";
 import { resolveAttachmentUrl } from "../../lib/attachments";
-import { browserActions, useBrowserStore } from "../../state/browserStore";
+import {
+  browserActions,
+  selectThreadBrowserView,
+  useBrowserStore,
+} from "../../state/browserStore";
+import { useNavigationStore } from "../../state/navigationStore";
 import type { AttachmentRecord } from "../../types/jarvis";
 import type { BrowserHeaderState, VisualEvidenceItem } from "./types";
 
-export function useBrowserHeaderState(): BrowserHeaderState {
-  const stageOpen = useBrowserStore((s) => s.stageOpen);
-  const running = useBrowserStore((s) => Boolean(s.status?.running));
-  const isAgentBrowsing = useBrowserStore((s) => s.isAgentBrowsing);
-  const activeDomain = useBrowserStore((s) => s.activeDomain);
-  const liveActionLabel = useBrowserStore((s) => s.liveActionLabel);
-  const needsHumanControl = useBrowserStore((s) => s.needsHumanControl);
-  const handoffReason = useBrowserStore((s) => s.handoffReason);
-  const controlOwner = useBrowserStore((s) => s.controlOwner);
+export function useBrowserHeaderState(threadId?: string | null): BrowserHeaderState {
+  const browser = useBrowserStore();
+  const rightPanelByThread = useNavigationStore((s) => s.rightPanelByThread);
+  const rightPanelTab = useNavigationStore((s) => s.rightPanelTab);
 
-  return useMemo(
-    () => ({
-      stageOpen,
-      running,
-      isAgentBrowsing,
-      activeDomain,
-      liveActionLabel,
-      needsHumanControl,
-      handoffReason,
-      controlOwner,
-    }),
-    [
-      stageOpen,
-      running,
-      isAgentBrowsing,
-      activeDomain,
-      liveActionLabel,
-      needsHumanControl,
-      handoffReason,
-      controlOwner,
-    ]
-  );
+  return useMemo(() => {
+    const view = selectThreadBrowserView(
+      browser,
+      { rightPanelByThread, rightPanelTab },
+      threadId
+    );
+    return {
+      threadId: view.threadId,
+      stageOpen: view.stageOpen,
+      running: view.running,
+      isAgentBrowsing: view.isAgentBrowsing,
+      activeDomain: view.activeDomain,
+      liveActionLabel: view.liveActionLabel,
+      needsHumanControl: view.needsHumanControl,
+      handoffReason: view.handoffReason,
+      controlOwner: view.controlOwner,
+      threadTabCount: view.threadTabCount,
+    };
+  }, [browser, rightPanelByThread, rightPanelTab, threadId]);
 }
 
 export const GlobeIcon: React.FC<{ size?: number }> = ({ size = 15 }) => (
@@ -143,6 +140,7 @@ export const VisualEvidenceStrip: React.FC<{
 };
 
 export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
+  threadId,
   stageOpen,
   running,
   isAgentBrowsing,
@@ -151,8 +149,9 @@ export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
   needsHumanControl,
   handoffReason,
   controlOwner,
+  threadTabCount,
 }) => {
-  // State 1 — Handoff Needed
+  // State 1 — Handoff Needed (strictly scoped to THIS thread)
   if (needsHumanControl) {
     return (
       <button
@@ -168,7 +167,7 @@ export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
             ? `Browser input needed: ${handoffReason}`
             : "Browser input needed — click to take control"
         }
-        onClick={() => browserActions.openStage()}
+        onClick={() => browserActions.openStage({ threadId })}
       >
         <span className="calm-browser-dot is-amber" aria-hidden="true" />
         <span className="calm-browser-pill-text">Browser Input</span>
@@ -179,7 +178,7 @@ export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
     );
   }
 
-  // State 2 — Agent Actively Browsing (Ambient Background Pill)
+  // State 2 — Agent Actively Browsing in THIS thread
   if (isAgentBrowsing && !stageOpen) {
     const browsingLabel = activeDomain ? `Browsing ${activeDomain}` : "Browsing";
     const tooltip = liveActionLabel
@@ -193,7 +192,7 @@ export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
         className="calm-browser-pill is-browsing"
         title={tooltip}
         aria-label={`${browsingLabel} — Watch live browser`}
-        onClick={() => browserActions.openStage()}
+        onClick={() => browserActions.openStage({ threadId })}
       >
         <span className="calm-browser-dot is-live" aria-hidden="true" />
         <span className="calm-browser-pill-label truncate">{browsingLabel}</span>
@@ -206,11 +205,14 @@ export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
   }
 
   // State 3 — Idle / Stage Open
+  const hasThreadSession = running && threadTabCount > 0;
   const title = stageOpen
     ? "Close Live Browser (Ctrl+Shift+B)"
-    : running
-      ? "Open Live Browser — session active (Ctrl+Shift+B)"
-      : "Open Live Browser (Ctrl+Shift+B)";
+    : hasThreadSession
+      ? `Open Live Browser — ${threadTabCount} tab${threadTabCount > 1 ? "s" : ""} in this thread (Ctrl+Shift+B)`
+      : running
+        ? "Open Live Browser (Ctrl+Shift+B)"
+        : "Open Live Browser (Ctrl+Shift+B)";
 
   return (
     <button
@@ -219,10 +221,10 @@ export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
       title={title}
       aria-label={stageOpen ? "Close Live Browser" : "Open Live Browser"}
       aria-pressed={stageOpen}
-      onClick={() => browserActions.toggleStage()}
+      onClick={() => browserActions.toggleStage(threadId)}
     >
       <GlobeIcon size={15} />
-      {!stageOpen && running && (
+      {!stageOpen && hasThreadSession && (
         <span
           className={`calm-browser-icon-dot ${
             controlOwner === "human" ? "is-amber" : "is-live"
@@ -236,8 +238,9 @@ export const BrowserHeaderTrigger: React.FC<BrowserHeaderState> = ({
 
 export const ImageLightbox: React.FC<{
   image: AttachmentRecord | null;
+  threadId?: string | null;
   onClose: () => void;
-}> = ({ image, onClose }) => {
+}> = ({ image, threadId, onClose }) => {
   useEffect(() => {
     if (!image) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -266,7 +269,7 @@ export const ImageLightbox: React.FC<{
               className="btn-ghost btn-xs"
               onClick={() => {
                 onClose();
-                browserActions.openStage();
+                browserActions.openStage({ threadId });
               }}
             >
               Open Browser

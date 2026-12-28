@@ -8,16 +8,17 @@ import {
 import type {
   ActivitySubTab,
   DeepLinkTarget,
+  LegacyRightPanelTab,
   MissionsSubTab,
   RightPanelTab,
   ScheduleSubTab,
   SettingsSection,
   SurfaceId,
+  ThreadRightPanelState,
   WorkforceSubTab,
   WorkspaceTab,
 } from "../types/jarvis";
 import { createStore, useStore } from "./createStore";
-import { browserActions } from "./browserStore";
 
 export const SURFACE_LABELS: Record<SurfaceId, string> = {
   home: "Home",
@@ -55,6 +56,60 @@ const VALID_SETTINGS_SEC = new Set<SettingsSection>([
   "system",
 ]);
 
+export const DEFAULT_THREAD_PANEL_KEY = "__default__";
+const THREAD_PANELS_STORAGE_KEY = "jarvis.threadRightPanels.v1";
+const WORKBENCH_WIDTH_STORAGE_KEY = "jarvis.rightPanel.width";
+const BROWSER_WIDTH_STORAGE_KEY = "jarvis.browserStage.width";
+const RIGHT_PANEL_TAB_STORAGE_KEY = "jarvis.rightPanel.tab";
+const DEFAULT_WORKBENCH_WIDTH = 410;
+const DEFAULT_BROWSER_WIDTH = 540;
+const MIN_RIGHT_PANEL_WIDTH = 320;
+const MIN_BROWSER_PANEL_WIDTH = 360;
+const MAX_STORED_THREAD_PANELS = 40;
+
+let activeThreadResolver: () => string | null = () => null;
+
+export function registerActiveThreadResolver(fn: () => string | null): void {
+  activeThreadResolver = fn;
+}
+
+export function resolveActiveThreadId(explicitThreadId?: string | null): string | null {
+  if (explicitThreadId && explicitThreadId.trim()) return explicitThreadId.trim();
+  const resolved = activeThreadResolver();
+  return resolved && resolved.trim() ? resolved.trim() : null;
+}
+
+function panelKeyFor(threadId?: string | null): string {
+  return threadId && threadId.trim() ? threadId.trim() : DEFAULT_THREAD_PANEL_KEY;
+}
+
+export function normalizeRightPanelTab(raw?: string | null): RightPanelTab {
+  if (raw === "browser") return "browser";
+  if (raw === "work" || raw === "tasks") return "work";
+  return "files";
+}
+
+export function createDefaultThreadRightPanelState(
+  initialTab?: LegacyRightPanelTab
+): ThreadRightPanelState {
+  return {
+    open: false,
+    activeTab: normalizeRightPanelTab(initialTab ?? readDefaultRightPanelTab()),
+    maximized: false,
+    workAutoOpenDismissed: false,
+    filesSubMode: "explorer",
+    relDir: "",
+    fileFilter: "",
+    selectedFilePath: null,
+    viewerMode: "file",
+    selectedSubagentId: null,
+    showRawEvents: false,
+    browserTabId: null,
+    browserDrawerTab: "none",
+    browserTabScope: "thread",
+  };
+}
+
 export function getViewportMode() {
   if (typeof window === "undefined") {
     return { isMobile: false, isCompact: false };
@@ -63,6 +118,107 @@ export function getViewportMode() {
     isMobile: window.innerWidth < 768,
     isCompact: window.innerWidth < 1100,
   };
+}
+
+/**
+ * Clamps the right workbench width safely to the current viewport while
+ * preserving at least 420px for the Chat canvas on desktop.
+ */
+export function clampRightPanelWidth(
+  width: number,
+  opts?: { tab?: RightPanelTab; sidebarOpen?: boolean; viewportWidth?: number }
+): number {
+  const minWidth = opts?.tab === "browser" ? MIN_BROWSER_PANEL_WIDTH : MIN_RIGHT_PANEL_WIDTH;
+  const vw =
+    opts?.viewportWidth ?? (typeof window !== "undefined" ? window.innerWidth : 1440);
+  const sidebarW = opts?.sidebarOpen === false ? 0 : 276;
+  const availableForPanel = vw - sidebarW - 420;
+  const ratioMax = Math.floor(vw * 0.72);
+  const maxWidth = Math.max(minWidth, Math.min(ratioMax, Math.max(minWidth, availableForPanel)));
+  const numeric = Number.isFinite(width) ? Math.round(width) : DEFAULT_WORKBENCH_WIDTH;
+  return Math.max(minWidth, Math.min(maxWidth, numeric));
+}
+
+function readDefaultRightPanelTab(): RightPanelTab {
+  if (typeof window === "undefined") return "files";
+  try {
+    const saved = window.localStorage.getItem(RIGHT_PANEL_TAB_STORAGE_KEY);
+    if (saved) return normalizeRightPanelTab(saved);
+  } catch {
+    // ignore
+  }
+  return "files";
+}
+
+function readStoredWidth(key: string, fallback: number, tab: RightPanelTab): number {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const saved = Number(window.localStorage.getItem(key));
+    if (Number.isFinite(saved) && saved >= MIN_RIGHT_PANEL_WIDTH) {
+      return clampRightPanelWidth(saved, { tab, sidebarOpen: true });
+    }
+  } catch {
+    // ignore
+  }
+  return clampRightPanelWidth(fallback, { tab, sidebarOpen: true });
+}
+
+function readStoredThreadPanels(): Record<string, ThreadRightPanelState> {
+  if (typeof window === "undefined" || typeof window.sessionStorage === "undefined") {
+    return {};
+  }
+  try {
+    const raw = window.sessionStorage.getItem(THREAD_PANELS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, Partial<ThreadRightPanelState>>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, ThreadRightPanelState> = {};
+    for (const [tid, entry] of Object.entries(parsed).slice(0, MAX_STORED_THREAD_PANELS)) {
+      if (!entry || typeof entry !== "object") continue;
+      const base = createDefaultThreadRightPanelState();
+      out[tid] = {
+        ...base,
+        open: Boolean(entry.open),
+        activeTab: normalizeRightPanelTab(entry.activeTab),
+        maximized: false, // never restore stuck maximized across page reloads
+        workAutoOpenDismissed: Boolean(entry.workAutoOpenDismissed),
+        filesSubMode: entry.filesSubMode === "changes" ? "changes" : "explorer",
+        relDir: typeof entry.relDir === "string" ? entry.relDir : "",
+        fileFilter: typeof entry.fileFilter === "string" ? entry.fileFilter : "",
+        selectedFilePath:
+          typeof entry.selectedFilePath === "string" ? entry.selectedFilePath : null,
+        viewerMode: entry.viewerMode === "diff" ? "diff" : "file",
+        selectedSubagentId:
+          typeof entry.selectedSubagentId === "string" ? entry.selectedSubagentId : null,
+        showRawEvents: Boolean(entry.showRawEvents),
+        browserTabId: typeof entry.browserTabId === "string" ? entry.browserTabId : null,
+        browserDrawerTab:
+          entry.browserDrawerTab === "console" ||
+          entry.browserDrawerTab === "network" ||
+          entry.browserDrawerTab === "captures"
+            ? entry.browserDrawerTab
+            : "none",
+        browserTabScope: entry.browserTabScope === "all" ? "all" : "thread",
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistThreadPanels(map: Record<string, ThreadRightPanelState>): void {
+  if (typeof window === "undefined" || typeof window.sessionStorage === "undefined") return;
+  try {
+    const keys = Object.keys(map);
+    const trimmed =
+      keys.length > MAX_STORED_THREAD_PANELS
+        ? Object.fromEntries(keys.slice(-MAX_STORED_THREAD_PANELS).map((k) => [k, map[k]]))
+        : map;
+    window.sessionStorage.setItem(THREAD_PANELS_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 /**
@@ -221,28 +377,6 @@ export function parseInitialDeepLink(): DeepLinkTarget {
   };
 }
 
-function readInitialRightPanelTab(): RightPanelTab {
-  try {
-    const saved = window.localStorage.getItem("jarvis.rightPanel.tab");
-    if (saved === "files" || saved === "tasks") return saved;
-  } catch {
-    // ignore
-  }
-  return "files";
-}
-
-function readInitialRightPanelWidth(): number {
-  try {
-    const saved = Number(window.localStorage.getItem("jarvis.rightPanel.width"));
-    const maxWidth = Math.max(720, Math.floor(window.innerWidth * 0.78));
-    if (saved >= 320 && saved <= maxWidth) return saved;
-    if (saved > maxWidth) return maxWidth;
-  } catch {
-    // ignore
-  }
-  return 410;
-}
-
 export interface NavigationState {
   activeSurface: SurfaceId;
   previousSurface: SurfaceId;
@@ -260,6 +394,14 @@ export interface NavigationState {
   isMobile: boolean;
   isCompact: boolean;
   sidebarOpen: boolean;
+  /** Per-thread Right Workbench state (Browser | Files | Work) */
+  rightPanelByThread: Record<string, ThreadRightPanelState>;
+  /** Saved panel widths by mode */
+  rightPanelWidthByMode: {
+    browser: number;
+    workbench: number;
+  };
+  /** Convenience mirrors of the currently active thread's right panel state */
   inspectorOpen: boolean;
   rightPanelTab: RightPanelTab;
   rightPanelWidth: number;
@@ -273,9 +415,72 @@ export interface NavigationState {
   resolvedTheme: ResolvedTheme;
 }
 
+export function getThreadRightPanelState(
+  state: Pick<NavigationState, "rightPanelByThread" | "rightPanelTab">,
+  threadId?: string | null
+): ThreadRightPanelState {
+  const key = panelKeyFor(threadId);
+  return (
+    state.rightPanelByThread[key] ??
+    createDefaultThreadRightPanelState(state.rightPanelTab)
+  );
+}
+
+export function getWidthForRightPanelTab(
+  state: Pick<NavigationState, "rightPanelWidthByMode" | "sidebarOpen">,
+  tab: RightPanelTab
+): number {
+  const raw =
+    tab === "browser"
+      ? state.rightPanelWidthByMode.browser
+      : state.rightPanelWidthByMode.workbench;
+  return clampRightPanelWidth(raw, { tab, sidebarOpen: state.sidebarOpen });
+}
+
+function withActiveThreadMirrors(
+  state: NavigationState,
+  activeThreadId?: string | null
+): NavigationState {
+  const resolvedTid = resolveActiveThreadId(activeThreadId);
+  const panel = getThreadRightPanelState(state, resolvedTid);
+  const width = getWidthForRightPanelTab(state, panel.activeTab);
+  return {
+    ...state,
+    inspectorOpen: panel.open,
+    rightPanelTab: panel.activeTab,
+    rightPanelMaximized: panel.open && panel.maximized,
+    rightPanelWidth: width,
+  };
+}
+
 const initialVp = getViewportMode();
 const initialLink = parseInitialDeepLink();
 const initialThemePref = readStoredThemePreference();
+const initialRightPanelTab = readDefaultRightPanelTab();
+const initialWorkbenchWidth = readStoredWidth(
+  WORKBENCH_WIDTH_STORAGE_KEY,
+  DEFAULT_WORKBENCH_WIDTH,
+  "files"
+);
+const initialBrowserWidth = readStoredWidth(
+  BROWSER_WIDTH_STORAGE_KEY,
+  DEFAULT_BROWSER_WIDTH,
+  "browser"
+);
+const initialThreadPanels = readStoredThreadPanels();
+
+if (initialLink.openBrowser) {
+  const key = panelKeyFor(initialLink.threadId);
+  initialThreadPanels[key] = {
+    ...(initialThreadPanels[key] ?? createDefaultThreadRightPanelState("browser")),
+    open: true,
+    activeTab: "browser",
+  };
+}
+
+const initialActivePanel =
+  initialThreadPanels[panelKeyFor(initialLink.threadId)] ??
+  createDefaultThreadRightPanelState(initialRightPanelTab);
 
 export const navigationStore = createStore<NavigationState>({
   activeSurface: initialLink.surface,
@@ -318,10 +523,16 @@ export const navigationStore = createStore<NavigationState>({
   isMobile: initialVp.isMobile,
   isCompact: initialVp.isCompact,
   sidebarOpen: !initialVp.isMobile,
-  inspectorOpen: false,
-  rightPanelTab: readInitialRightPanelTab(),
-  rightPanelWidth: readInitialRightPanelWidth(),
-  rightPanelMaximized: false,
+  rightPanelByThread: initialThreadPanels,
+  rightPanelWidthByMode: {
+    browser: initialBrowserWidth,
+    workbench: initialWorkbenchWidth,
+  },
+  inspectorOpen: initialActivePanel.open,
+  rightPanelTab: initialActivePanel.activeTab,
+  rightPanelWidth:
+    initialActivePanel.activeTab === "browser" ? initialBrowserWidth : initialWorkbenchWidth,
+  rightPanelMaximized: initialActivePanel.open && initialActivePanel.maximized,
   splitMode: false,
   paletteOpen: false,
   quickCmdOpen: false,
@@ -331,7 +542,49 @@ export const navigationStore = createStore<NavigationState>({
   resolvedTheme: resolveTheme(initialThemePref),
 });
 
+function updateThreadPanel(
+  threadId: string | null | undefined,
+  updater: (current: ThreadRightPanelState, prevNav: NavigationState) => ThreadRightPanelState,
+  extraNavPatch?: (
+    prevNav: NavigationState,
+    nextPanel: ThreadRightPanelState
+  ) => Partial<NavigationState>
+) {
+  const key = panelKeyFor(resolveActiveThreadId(threadId));
+  navigationStore.setState((prev) => {
+    const current = prev.rightPanelByThread[key] ?? createDefaultThreadRightPanelState(prev.rightPanelTab);
+    const nextPanel = updater(current, prev);
+    const nextMap: Record<string, ThreadRightPanelState> = {
+      ...prev.rightPanelByThread,
+      [key]: nextPanel,
+    };
+    persistThreadPanels(nextMap);
+    const extra = extraNavPatch ? extraNavPatch(prev, nextPanel) : {};
+    const nextState: NavigationState = {
+      ...prev,
+      ...extra,
+      rightPanelByThread: nextMap,
+    };
+    return withActiveThreadMirrors(nextState);
+  });
+}
+
 export const navigationActions = {
+  syncActiveThreadContext(threadId: string | null) {
+    navigationStore.setState((prev) => {
+      // If a deep link opened `__default__` before threads finished loading, migrate it to the first selected thread once.
+      const defaultEntry = prev.rightPanelByThread[DEFAULT_THREAD_PANEL_KEY];
+      if (threadId && defaultEntry && !prev.rightPanelByThread[threadId]) {
+        const nextMap = { ...prev.rightPanelByThread };
+        nextMap[threadId] = defaultEntry;
+        delete nextMap[DEFAULT_THREAD_PANEL_KEY];
+        persistThreadPanels(nextMap);
+        return withActiveThreadMirrors({ ...prev, rightPanelByThread: nextMap }, threadId);
+      }
+      return withActiveThreadMirrors(prev, threadId);
+    });
+  },
+
   openSurface(
     surface: SurfaceId,
     opts?: {
@@ -349,8 +602,7 @@ export const navigationActions = {
             ? prev.activeSurface
             : prev.previousSurface,
         activeSurface: surface,
-        rightPanelMaximized: false,
-        ...(prev.isMobile ? { sidebarOpen: false, inspectorOpen: false } : {}),
+        ...(prev.isMobile ? { sidebarOpen: false } : {}),
       };
 
       if (surface === "missions" && opts?.subTab && VALID_MISSIONS_SUB.has(opts.subTab as MissionsSubTab)) {
@@ -382,14 +634,17 @@ export const navigationActions = {
           next.focusedSecretName = opts.secretName;
         }
       }
-      return next;
+      return withActiveThreadMirrors(next);
     });
   },
 
-  openLegacyTab(tab: WorkspaceTab | string, extras?: { kbPath?: string | null; agentId?: string | null }) {
+  openLegacyTab(
+    tab: WorkspaceTab | string,
+    extras?: { kbPath?: string | null; agentId?: string | null; threadId?: string | null }
+  ) {
     const resolved = resolveTargetString(tab, extras);
     if (resolved.openBrowser) {
-      navigationActions.openBrowserInspector();
+      navigationActions.openBrowserInspector(resolved.threadId ?? extras?.threadId ?? null);
       return;
     }
     navigationActions.openSurface(resolved.surface, {
@@ -422,95 +677,236 @@ export const navigationActions = {
     });
   },
 
-  openBrowserInspector() {
-    navigationStore.setState((prev) => ({
-      ...prev,
-      activeSurface: "chat",
-      inspectorOpen: false,
-      rightPanelMaximized: false,
-      ...(prev.isMobile ? { sidebarOpen: false } : {}),
-    }));
-    browserActions.openStage();
-  },
-
-  setScheduleSubTab(subTab: ScheduleSubTab) {
-    navigationStore.setState({ scheduleSubTab: subTab });
-  },
-
-  setRightPanelTab(tab: RightPanelTab) {
-    navigationStore.setState({ rightPanelTab: tab });
-    try {
-      window.localStorage.setItem("jarvis.rightPanel.tab", tab);
-    } catch {
-      // ignore
+  openThreadRightPanel(
+    threadId: string | null | undefined,
+    tab?: LegacyRightPanelTab,
+    opts?: {
+      maximized?: boolean;
+      browserTabId?: string | null;
+      navigateToChat?: boolean;
+      fromUser?: boolean;
     }
-  },
-
-  setRightPanelWidth(width: number, persist = false) {
-    navigationStore.setState({ rightPanelWidth: width });
-    if (persist) {
+  ) {
+    updateThreadPanel(
+      threadId,
+      (cur) => {
+        const nextTab = tab ? normalizeRightPanelTab(tab) : cur.activeTab;
+        return {
+          ...cur,
+          open: true,
+          activeTab: nextTab,
+          maximized: opts?.maximized !== undefined ? opts.maximized : cur.maximized,
+          workAutoOpenDismissed:
+            nextTab === "work" && opts?.fromUser ? false : cur.workAutoOpenDismissed,
+          browserTabId:
+            opts?.browserTabId !== undefined ? opts.browserTabId : cur.browserTabId,
+        };
+      },
+      (prev) => ({
+        ...(opts?.navigateToChat ? { activeSurface: "chat" as SurfaceId } : {}),
+        ...(prev.isMobile ? { sidebarOpen: false } : {}),
+      })
+    );
+    if (tab && typeof window !== "undefined") {
       try {
-        window.localStorage.setItem("jarvis.rightPanel.width", String(width));
+        window.localStorage.setItem(RIGHT_PANEL_TAB_STORAGE_KEY, normalizeRightPanelTab(tab));
       } catch {
         // ignore
       }
     }
   },
 
-  toggleSidebar() {
-    navigationStore.setState((prev) => ({
-      ...prev,
-      ...(prev.isMobile ? { inspectorOpen: false } : {}),
-      sidebarOpen: !prev.sidebarOpen,
+  closeThreadRightPanel(
+    threadId: string | null | undefined,
+    opts?: { markWorkDismissed?: boolean }
+  ) {
+    updateThreadPanel(threadId, (cur) => ({
+      ...cur,
+      open: false,
+      maximized: false,
+      workAutoOpenDismissed:
+        opts?.markWorkDismissed || cur.activeTab === "work" ? true : cur.workAutoOpenDismissed,
     }));
+  },
+
+  toggleThreadRightPanel(
+    threadId: string | null | undefined,
+    tab?: LegacyRightPanelTab
+  ) {
+    const resolvedTid = resolveActiveThreadId(threadId);
+    const cur = getThreadRightPanelState(navigationStore.getState(), resolvedTid);
+    const targetTab = tab ? normalizeRightPanelTab(tab) : cur.activeTab;
+    if (cur.open && (!tab || cur.activeTab === targetTab)) {
+      navigationActions.closeThreadRightPanel(resolvedTid, {
+        markWorkDismissed: cur.activeTab === "work",
+      });
+    } else {
+      navigationActions.openThreadRightPanel(resolvedTid, targetTab, { fromUser: true });
+    }
+  },
+
+  toggleThreadRightPanelMaximized(
+    threadId?: string | null,
+    defaultTab?: LegacyRightPanelTab
+  ) {
+    const resolvedTid = resolveActiveThreadId(threadId);
+    updateThreadPanel(
+      resolvedTid,
+      (cur) => {
+        if (!cur.open) {
+          return {
+            ...cur,
+            open: true,
+            activeTab: defaultTab ? normalizeRightPanelTab(defaultTab) : cur.activeTab,
+            maximized: true,
+          };
+        }
+        return {
+          ...cur,
+          maximized: !cur.maximized,
+        };
+      },
+      (prev, nextPanel) => ({
+        ...(prev.isMobile && nextPanel.open ? { sidebarOpen: false } : {}),
+      })
+    );
+  },
+
+  setThreadRightPanelTab(
+    threadId: string | null | undefined,
+    tab: LegacyRightPanelTab
+  ) {
+    const normalized = normalizeRightPanelTab(tab);
+    updateThreadPanel(threadId, (cur) => ({
+      ...cur,
+      activeTab: normalized,
+      workAutoOpenDismissed: normalized === "work" ? false : cur.workAutoOpenDismissed,
+    }));
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(RIGHT_PANEL_TAB_STORAGE_KEY, normalized);
+      } catch {
+        // ignore
+      }
+    }
+  },
+
+  patchThreadRightPanelState(
+    threadId: string | null | undefined,
+    patch: Partial<ThreadRightPanelState>
+  ) {
+    updateThreadPanel(threadId, (cur) => ({
+      ...cur,
+      ...patch,
+      activeTab: patch.activeTab ? normalizeRightPanelTab(patch.activeTab) : cur.activeTab,
+    }));
+  },
+
+  pruneThreadRightPanel(threadId: string) {
+    if (!threadId) return;
+    navigationStore.setState((prev) => {
+      if (!(threadId in prev.rightPanelByThread)) return prev;
+      const nextMap = { ...prev.rightPanelByThread };
+      delete nextMap[threadId];
+      persistThreadPanels(nextMap);
+      return withActiveThreadMirrors({ ...prev, rightPanelByThread: nextMap });
+    });
+  },
+
+  openBrowserInspector(
+    threadId?: string | null,
+    opts?: { tabId?: string | null; navigateToChat?: boolean }
+  ) {
+    navigationActions.openThreadRightPanel(threadId, "browser", {
+      browserTabId: opts?.tabId,
+      navigateToChat: opts?.navigateToChat !== false,
+      fromUser: true,
+    });
+  },
+
+  setScheduleSubTab(subTab: ScheduleSubTab) {
+    navigationStore.setState({ scheduleSubTab: subTab });
+  },
+
+  setRightPanelTab(tab: LegacyRightPanelTab, threadId?: string | null) {
+    navigationActions.setThreadRightPanelTab(threadId, tab);
+  },
+
+  setRightPanelWidthForTab(tab: RightPanelTab, width: number, persist = false) {
+    const prev = navigationStore.getState();
+    const clamped = clampRightPanelWidth(width, {
+      tab,
+      sidebarOpen: prev.sidebarOpen,
+    });
+    const modeKey = tab === "browser" ? "browser" : "workbench";
+    navigationStore.setState((cur) => {
+      const nextWidths = {
+        ...cur.rightPanelWidthByMode,
+        [modeKey]: clamped,
+      };
+      return withActiveThreadMirrors({
+        ...cur,
+        rightPanelWidthByMode: nextWidths,
+      });
+    });
+    if (persist && typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(
+          modeKey === "browser" ? BROWSER_WIDTH_STORAGE_KEY : WORKBENCH_WIDTH_STORAGE_KEY,
+          String(clamped)
+        );
+      } catch {
+        // ignore
+      }
+    }
+  },
+
+  setRightPanelWidth(width: number, persist = false) {
+    const activeTab = navigationStore.getState().rightPanelTab;
+    navigationActions.setRightPanelWidthForTab(activeTab, width, persist);
+  },
+
+  toggleSidebar() {
+    navigationStore.setState((prev) => {
+      const nextSidebarOpen = !prev.sidebarOpen;
+      const nextState: NavigationState = {
+        ...prev,
+        sidebarOpen: nextSidebarOpen,
+      };
+      if (prev.isMobile && nextSidebarOpen) {
+        const key = panelKeyFor(resolveActiveThreadId());
+        const curPanel = prev.rightPanelByThread[key];
+        if (curPanel?.open) {
+          const nextMap = {
+            ...prev.rightPanelByThread,
+            [key]: { ...curPanel, open: false, maximized: false },
+          };
+          persistThreadPanels(nextMap);
+          nextState.rightPanelByThread = nextMap;
+        }
+      }
+      return withActiveThreadMirrors(nextState);
+    });
   },
 
   setSidebarOpen(open: boolean) {
-    navigationStore.setState({ sidebarOpen: open });
+    navigationStore.setState((prev) => withActiveThreadMirrors({ ...prev, sidebarOpen: open }));
   },
 
-  toggleInspector() {
-    const willOpen = !navigationStore.getState().inspectorOpen;
-    if (willOpen) {
-      browserActions.closeStage();
-    }
-    navigationStore.setState((prev) => {
-      const next = !prev.inspectorOpen;
-      return {
-        ...prev,
-        ...(prev.isMobile ? { sidebarOpen: false } : {}),
-        inspectorOpen: next,
-        rightPanelMaximized: next ? prev.rightPanelMaximized : false,
-      };
-    });
+  toggleInspector(threadId?: string | null) {
+    navigationActions.toggleThreadRightPanel(threadId);
   },
 
-  setInspectorOpen(open: boolean) {
+  setInspectorOpen(open: boolean, threadId?: string | null) {
     if (open) {
-      browserActions.closeStage();
+      navigationActions.openThreadRightPanel(threadId, undefined, { fromUser: true });
+    } else {
+      navigationActions.closeThreadRightPanel(threadId);
     }
-    navigationStore.setState((prev) => ({
-      ...prev,
-      inspectorOpen: open,
-      rightPanelMaximized: open ? prev.rightPanelMaximized : false,
-    }));
   },
 
-  toggleInspectorMaximized() {
-    if (!navigationStore.getState().inspectorOpen) {
-      browserActions.closeStage();
-    }
-    navigationStore.setState((prev) => {
-      if (!prev.inspectorOpen) {
-        return {
-          ...prev,
-          ...(prev.isMobile ? { sidebarOpen: false } : {}),
-          inspectorOpen: true,
-          rightPanelMaximized: true,
-        };
-      }
-      return { ...prev, rightPanelMaximized: !prev.rightPanelMaximized };
-    });
+  toggleInspectorMaximized(threadId?: string | null) {
+    navigationActions.toggleThreadRightPanelMaximized(threadId);
   },
 
   setSplitMode(splitMode: boolean) {
@@ -565,13 +961,27 @@ export const navigationActions = {
   },
 
   syncViewport(isMobile: boolean, isCompact: boolean) {
-    navigationStore.setState((prev) => ({
-      ...prev,
-      isMobile,
-      isCompact,
-      ...(isMobile ? { sidebarOpen: false, inspectorOpen: false, splitMode: false } : {}),
-      ...(!isMobile && isCompact ? { inspectorOpen: false } : {}),
-    }));
+    navigationStore.setState((prev) => {
+      let nextMap = prev.rightPanelByThread;
+      if (isMobile || (!isMobile && isCompact)) {
+        const key = panelKeyFor(resolveActiveThreadId());
+        const curPanel = prev.rightPanelByThread[key];
+        if (curPanel?.open) {
+          nextMap = {
+            ...prev.rightPanelByThread,
+            [key]: { ...curPanel, open: false, maximized: false },
+          };
+          persistThreadPanels(nextMap);
+        }
+      }
+      return withActiveThreadMirrors({
+        ...prev,
+        isMobile,
+        isCompact,
+        rightPanelByThread: nextMap,
+        ...(isMobile ? { sidebarOpen: false, splitMode: false } : {}),
+      });
+    });
   },
 };
 

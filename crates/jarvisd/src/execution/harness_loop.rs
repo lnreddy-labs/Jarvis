@@ -787,8 +787,18 @@ impl AgentRuntime {
                                     &tool_name,
                                     &arguments,
                                 );
-                            let snap = consumer_runtime.browser.record_agent_action(
+                            consumer_runtime
+                                .browser
+                                .associate_active_tab_with_thread_if_unowned(
+                                    &c_thread_id,
+                                    Some(c_agent_id.clone()),
+                                    None,
+                                    c_mission_id.clone(),
+                                    true,
+                                );
+                            let snap = consumer_runtime.browser.record_agent_action_for_thread(
                                 Some(c_agent_id.clone()),
+                                Some(c_thread_id.clone()),
                                 tool_name.clone(),
                                 label,
                                 url,

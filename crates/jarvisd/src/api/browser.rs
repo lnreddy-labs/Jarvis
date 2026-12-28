@@ -20,6 +20,10 @@ use std::sync::Arc;
 pub(super) struct BrowserNewTabRequest {
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -53,6 +57,10 @@ pub(super) struct BrowserTabOwnerRequest {
     label: Option<String>,
     #[serde(default)]
     mission_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    is_agent_tab: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,7 +187,32 @@ pub(super) async fn browser_new_tab(
             .into_response();
     }
     match rt.browser.new_tab(Some(&validated_url)).await {
-        Ok(tab) => (StatusCode::CREATED, Json(json!(tab))).into_response(),
+        Ok(mut tab) => {
+            if let Some(tid) = req
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let label = req
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                rt.browser.claim_tab_for_thread(
+                    &tab.id,
+                    tid.to_string(),
+                    None,
+                    label.clone(),
+                    None,
+                    false,
+                );
+                tab.owner_thread_id = Some(tid.to_string());
+                tab.owner_label = label;
+            }
+            (StatusCode::CREATED, Json(json!(tab))).into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -280,16 +313,31 @@ pub(super) async fn browser_set_tab_owner(
     body: Option<Json<BrowserTabOwnerRequest>>,
 ) -> impl IntoResponse {
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    if let Some(agent_id) = req
+    let clean_thread = req
+        .thread_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_agent = req
         .agent_id
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        let label = req
-            .label
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| agent_id.clone());
+        .filter(|s| !s.is_empty());
+    let clean_label = req
+        .label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(thread_id) = clean_thread {
+        let is_agent = req.is_agent_tab.unwrap_or(clean_agent.is_some());
+        rt.browser.claim_tab_for_thread(
+            &id,
+            thread_id,
+            clean_agent,
+            clean_label,
+            req.mission_id,
+            is_agent,
+        );
+    } else if let Some(agent_id) = clean_agent {
+        let label = clean_label.unwrap_or_else(|| agent_id.clone());
         rt.browser
             .claim_tab_for_agent(&id, agent_id, label, req.mission_id);
     } else {

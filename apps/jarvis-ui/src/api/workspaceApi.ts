@@ -67,10 +67,17 @@ export function createWorkspaceApi(http: ApiTransport) {
       return http.request("/api/browser/stop", { method: "POST" });
     },
 
-    newBrowserTab(url?: string): Promise<BrowserTabInfo> {
+    newBrowserTab(
+      url?: string,
+      opts?: { thread_id?: string; label?: string }
+    ): Promise<BrowserTabInfo> {
       return http.request("/api/browser/tabs", {
         method: "POST",
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({
+          url,
+          thread_id: opts?.thread_id,
+          label: opts?.label,
+        }),
       });
     },
 
@@ -118,6 +125,8 @@ export function createWorkspaceApi(http: ApiTransport) {
         agent_id?: string | null;
         label?: string | null;
         mission_id?: string | null;
+        thread_id?: string | null;
+        is_agent_tab?: boolean;
       }
     ): Promise<BrowserStatus> {
       return http.request(`/api/browser/tabs/${encodeURIComponent(id)}/owner`, {
