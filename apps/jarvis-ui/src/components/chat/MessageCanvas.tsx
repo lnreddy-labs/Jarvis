@@ -57,6 +57,7 @@ export interface MessageCanvasProps {
   onPreviewImage: (att: AttachmentRecord) => void;
   onApprovePlan: () => void;
   onOpenWikiLink?: (target: string) => void;
+  onOpenFile?: (filePath: string, line?: number) => void;
   onSaveToWiki?: (content: string, title: string, threadId?: string) => Promise<void> | void;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
   onAnswerClarification?: (
@@ -98,6 +99,7 @@ export const MessageCanvas: React.FC<MessageCanvasProps> = ({
   onPreviewImage,
   onApprovePlan,
   onOpenWikiLink,
+  onOpenFile,
   onSaveToWiki,
   onDecideApproval,
   onAnswerClarification,
@@ -330,6 +332,7 @@ export const MessageCanvas: React.FC<MessageCanvasProps> = ({
                           content={m.content}
                           onApprovePlan={onApprovePlan}
                           onOpenWikiLink={onOpenWikiLink}
+                          onOpenFile={onOpenFile}
                         />
                       </div>
 
@@ -453,7 +456,11 @@ export const MessageCanvas: React.FC<MessageCanvasProps> = ({
                       )}
                       {streamingText && (
                         <div className="mc-assistant-body">
-                          <MarkdownBody content={streamingText} />
+                          <MarkdownBody
+                            content={streamingText}
+                            onOpenWikiLink={onOpenWikiLink}
+                            onOpenFile={onOpenFile}
+                          />
                           <span className="stream-cursor" aria-hidden="true" />
                         </div>
                       )}

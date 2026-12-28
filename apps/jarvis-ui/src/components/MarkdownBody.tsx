@@ -10,7 +10,10 @@ import {
 } from "./DeliverableActions";
 import { emitToast } from "../lib/toast";
 import { resolveAttachmentUrl } from "../lib/attachments";
+import { parseWorkspaceFileRef } from "../state/navigationStore";
 import "./Deliverables.css";
+
+export { parseWorkspaceFileRef };
 
 const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif)(?:[?#].*)?$/i;
 
@@ -175,16 +178,19 @@ interface MarkdownBodyProps {
   onApprovePlan?: (planText: string) => void;
   /** When provided, [[target]] / [[target|label]] render as clickable wiki-link chips. */
   onOpenWikiLink?: (target: string) => void;
+  /** When provided, workspace-relative file paths (e.g. `src/app.ts:42`) open in the Files workbench. */
+  onOpenFile?: (filePath: string, line?: number) => void;
 }
 
 function renderInline(
   text: string,
-  onOpenWikiLink?: (target: string) => void
+  onOpenWikiLink?: (target: string) => void,
+  onOpenFile?: (filePath: string, line?: number) => void
 ): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  // Matches `code`, **bold**, *italic*, [[wikilink]], ![alt](src), or [label](https://...)
+  // Matches `code`, **bold**, *italic*, [[wikilink]], ![alt](src), or [label](href)
   const pattern =
-    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)\n]+\)|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)\n]+\)|\[[^\]]+\]\([^)\s]+\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let keyIdx = 0;
@@ -195,11 +201,34 @@ function renderInline(
     }
     const token = match[0];
     if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code key={keyIdx++} className="md-inline-code">
-          {token.slice(1, -1)}
-        </code>
-      );
+      const codeText = token.slice(1, -1);
+      const fileRef = onOpenFile ? parseWorkspaceFileRef(codeText) : null;
+      if (fileRef && onOpenFile) {
+        nodes.push(
+          <button
+            key={keyIdx++}
+            type="button"
+            className="md-file-ref"
+            title={
+              fileRef.line
+                ? `Open ${fileRef.path} at line ${fileRef.line} in Files`
+                : `Open ${fileRef.path} in Files`
+            }
+            onClick={() => onOpenFile(fileRef.path, fileRef.line ?? undefined)}
+          >
+            <code className="md-file-ref-code">{codeText}</code>
+            <span className="md-file-ref-icon" aria-hidden="true">
+              ↗
+            </span>
+          </button>
+        );
+      } else {
+        nodes.push(
+          <code key={keyIdx++} className="md-inline-code">
+            {codeText}
+          </code>
+        );
+      }
     } else if (token.startsWith("**") && token.endsWith("**")) {
       nodes.push(<strong key={keyIdx++}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith("[[")) {
@@ -239,19 +268,47 @@ function renderInline(
         nodes.push(token);
       }
     } else if (token.startsWith("[")) {
-      const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      const linkMatch = token.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
       if (linkMatch) {
-        nodes.push(
-          <a
-            key={keyIdx++}
-            href={linkMatch[2]}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="md-link"
-          >
-            {linkMatch[1]}
-          </a>
-        );
+        const label = linkMatch[1];
+        const href = linkMatch[2];
+        if (/^https?:\/\//i.test(href)) {
+          nodes.push(
+            <a
+              key={keyIdx++}
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="md-link"
+            >
+              {label}
+            </a>
+          );
+        } else {
+          const fileRef = onOpenFile ? parseWorkspaceFileRef(href) : null;
+          if (fileRef && onOpenFile) {
+            nodes.push(
+              <button
+                key={keyIdx++}
+                type="button"
+                className="md-file-ref md-file-link"
+                title={
+                  fileRef.line
+                    ? `Open ${fileRef.path} at line ${fileRef.line} in Files`
+                    : `Open ${fileRef.path} in Files`
+                }
+                onClick={() => onOpenFile(fileRef.path, fileRef.line ?? undefined)}
+              >
+                <span className="md-file-ref-label">{label}</span>
+                <span className="md-file-ref-icon" aria-hidden="true">
+                  ↗
+                </span>
+              </button>
+            );
+          } else {
+            nodes.push(token);
+          }
+        }
       } else {
         nodes.push(token);
       }
@@ -738,7 +795,8 @@ const DeliverableCard: React.FC<{
   body: string;
   onApprovePlan?: (planText: string) => void;
   onOpenWikiLink?: (target: string) => void;
-}> = ({ kind, body, onApprovePlan, onOpenWikiLink }) => {
+  onOpenFile?: (filePath: string, line?: number) => void;
+}> = ({ kind, body, onApprovePlan, onOpenWikiLink, onOpenFile }) => {
   const [flash, showFlash] = useCopyFlash();
   const [approved, setApproved] = useState(false);
 
@@ -788,7 +846,11 @@ const DeliverableCard: React.FC<{
         )}
       </div>
       <div className="deliv-card-body">
-        <MarkdownBody content={body} onOpenWikiLink={onOpenWikiLink} />
+        <MarkdownBody
+          content={body}
+          onOpenWikiLink={onOpenWikiLink}
+          onOpenFile={onOpenFile}
+        />
       </div>
     </div>
   );
@@ -836,9 +898,10 @@ export const MarkdownBody: React.FC<MarkdownBodyProps> = ({
   content,
   onApprovePlan,
   onOpenWikiLink,
+  onOpenFile,
 }) => {
   const blocks = useMemo(() => {
-    const inline = (t: string) => renderInline(t, onOpenWikiLink);
+    const inline = (t: string) => renderInline(t, onOpenWikiLink, onOpenFile);
     const lines = content.replace(/\r\n/g, "\n").split("\n");
     const out: React.ReactNode[] = [];
     let i = 0;
@@ -883,6 +946,7 @@ export const MarkdownBody: React.FC<MarkdownBodyProps> = ({
               body={code}
               onApprovePlan={onApprovePlan}
               onOpenWikiLink={onOpenWikiLink}
+              onOpenFile={onOpenFile}
             />
           );
         } else {
@@ -1035,7 +1099,7 @@ export const MarkdownBody: React.FC<MarkdownBodyProps> = ({
       );
     }
     return out;
-  }, [content, onApprovePlan, onOpenWikiLink]);
+  }, [content, onApprovePlan, onOpenWikiLink, onOpenFile]);
 
   return <div className="md-root">{blocks}</div>;
 };

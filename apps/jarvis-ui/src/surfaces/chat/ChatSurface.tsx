@@ -40,6 +40,7 @@ export const ChatSurface: React.FC = () => {
   const {
     isMobile,
     splitMode,
+    focusedPane,
     sidebarOpen,
     rightPanelByThread,
     rightPanelTab,
@@ -64,6 +65,15 @@ export const ChatSurface: React.FC = () => {
 
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
   const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
+
+  const isSplitActive = splitMode && !isMobile && Boolean(secondaryThreadId);
+
+  // Automatically reset focusedPane to "primary" whenever split mode turns off or secondary thread clears
+  useEffect(() => {
+    if ((!splitMode || isMobile || !secondaryThreadId) && focusedPane !== "primary") {
+      navigationActions.setFocusedPane("primary");
+    }
+  }, [splitMode, isMobile, secondaryThreadId, focusedPane]);
 
   const threadPanel = useMemo(
     () => getThreadRightPanelState({ rightPanelByThread, rightPanelTab }, selectedThreadId),
@@ -148,6 +158,25 @@ export const ChatSurface: React.FC = () => {
 
   const handleToggleLinkedWork = () => {
     navigationActions.toggleThreadRightPanel(selectedThreadId, "work");
+  };
+
+  const handleOpenFileInPane = (
+    pane: "primary" | "secondary",
+    targetThreadId: string | null,
+    filePath: string,
+    line?: number
+  ) => {
+    if (!targetThreadId) return;
+    const opened = navigationActions.openThreadFileInRightPanel(targetThreadId, filePath, line);
+    if (!opened) return;
+    if (isSplitActive) {
+      navigationActions.setFocusedPane(pane, secondaryThreadId);
+      // AppShell mounts RightPanel when the primary thread's drawer shell is open;
+      // ensure it becomes visible when opening a file from the secondary split pane.
+      if (pane === "secondary" && !threadPanel.open && selectedThreadId) {
+        navigationActions.openThreadRightPanel(selectedThreadId);
+      }
+    }
   };
 
   const suggestedGoal = useMemo(() => {
@@ -302,6 +331,16 @@ export const ChatSurface: React.FC = () => {
             allThreads={threads}
             onChangeThread={(tid) => chatActions.setSelectedThreadId(tid)}
             splitMode={splitMode}
+            isFocusedPane={!isSplitActive || focusedPane === "primary"}
+            onFocusPane={
+              isSplitActive
+                ? () => {
+                    if (focusedPane !== "primary") {
+                      navigationActions.setFocusedPane("primary");
+                    }
+                  }
+                : undefined
+            }
             onToggleSplit={isMobile ? undefined : chatActions.toggleSplitView}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={isMobile ? undefined : navigationActions.toggleSidebar}
@@ -323,6 +362,9 @@ export const ChatSurface: React.FC = () => {
             voiceRevision={voiceRevision}
             onSaveToWiki={chatActions.saveToWiki}
             onOpenWikiLink={(target) => navigationActions.openMemoryPage(target)}
+            onOpenFile={(filePath, line) =>
+              handleOpenFileInPane("primary", selectedThreadId, filePath, line)
+            }
             linkedWorkCount={linkedWork.totalWorkCount}
             linkedWorkActiveCount={linkedWork.activeWorkCount}
             linkedWorkPendingInputCount={linkedWork.pendingInputCount}
@@ -354,13 +396,16 @@ export const ChatSurface: React.FC = () => {
               onInspectSubagent={(subId) => {
                 activityActions.setSelectedSubagentId(subId);
                 if (secondaryThreadId) {
-                  chatActions.selectThread(secondaryThreadId, true);
+                  navigationActions.setFocusedPane("secondary", secondaryThreadId);
                   navigationActions.patchThreadRightPanelState(secondaryThreadId, {
                     selectedSubagentId: subId,
                   });
                   navigationActions.openThreadRightPanel(secondaryThreadId, "work", {
                     fromUser: true,
                   });
+                  if (!threadPanel.open && selectedThreadId) {
+                    navigationActions.openThreadRightPanel(selectedThreadId);
+                  }
                 }
               }}
               onOpenSubagentMonitor={handleOpenSubagentMonitor}
@@ -381,7 +426,18 @@ export const ChatSurface: React.FC = () => {
                 chatActions.refreshVisibleThreads(secondaryThreadId);
               }}
               onUpdateThread={chatActions.updateThread}
+              splitMode={splitMode && !isMobile}
               isSecondaryPane
+              isFocusedPane={isSplitActive && focusedPane === "secondary"}
+              onFocusPane={
+                isSplitActive
+                  ? () => {
+                      if (focusedPane !== "secondary") {
+                        navigationActions.setFocusedPane("secondary", secondaryThreadId);
+                      }
+                    }
+                  : undefined
+              }
               allThreads={threads}
               onChangeThread={(tid) => chatActions.setSecondaryThreadId(tid)}
               onCloseSplit={() => navigationActions.setSplitMode(false)}
@@ -397,6 +453,9 @@ export const ChatSurface: React.FC = () => {
               voiceRevision={voiceRevision}
               onSaveToWiki={chatActions.saveToWiki}
               onOpenWikiLink={(target) => navigationActions.openMemoryPage(target)}
+              onOpenFile={(filePath, line) =>
+                handleOpenFileInPane("secondary", secondaryThreadId, filePath, line)
+              }
             />
           )}
         </div>

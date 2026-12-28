@@ -90,6 +90,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   onUpdateThread,
   splitMode = false,
   isSecondaryPane = false,
+  isFocusedPane = false,
+  onFocusPane,
   allThreads = [],
   onChangeThread,
   onToggleSplit,
@@ -110,6 +112,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   voiceRevision = 0,
   onSaveToWiki,
   onOpenWikiLink,
+  onOpenFile,
   linkedWorkCount = 0,
   linkedWorkActiveCount = 0,
   linkedWorkPendingInputCount = 0,
@@ -576,9 +579,19 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const handleCloseHeaderMenu = useCallback(() => setHeaderMenuOpen(false), []);
   const handleCloseLightbox = useCallback(() => setLightboxImage(null), []);
 
+  const paneFocusClass = splitMode
+    ? isFocusedPane
+      ? "pane-focused"
+      : "pane-unfocused"
+    : "";
+
   if (!thread) {
     return (
-      <div className="chat-pane-inner">
+      <div
+        className={`chat-pane-inner ${isSecondaryPane ? "secondary-pane" : ""} ${paneFocusClass}`}
+        onMouseDownCapture={onFocusPane}
+        onFocusCapture={onFocusPane}
+      >
         <EmptyThreadHeader
           isSecondaryPane={isSecondaryPane}
           sidebarOpen={sidebarOpen}
@@ -594,9 +607,11 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
   return (
     <div
-      className={`chat-pane-inner ${isSecondaryPane ? "secondary-pane" : ""} ${
+      className={`chat-pane-inner ${isSecondaryPane ? "secondary-pane" : ""} ${paneFocusClass} ${
         isDragging ? "chat-drop-active" : ""
       }`}
+      onMouseDownCapture={onFocusPane}
+      onFocusCapture={onFocusPane}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -687,6 +702,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           );
         }}
         onOpenWikiLink={onOpenWikiLink}
+        onOpenFile={onOpenFile}
         onSaveToWiki={onSaveToWiki}
         onDecideApproval={onDecideApproval}
         onAnswerClarification={onAnswerClarification}
