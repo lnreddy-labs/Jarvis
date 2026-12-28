@@ -60,6 +60,8 @@ export interface ThreadChatProps {
   onUpdateThread?: (threadId: string, patch: ThreadWorkspacePatch) => Promise<void>;
   splitMode?: boolean;
   isSecondaryPane?: boolean;
+  isFocusedPane?: boolean;
+  onFocusPane?: () => void;
   allThreads?: ThreadRecord[];
   onChangeThread?: (threadId: string) => void;
   onToggleSplit?: () => void;
@@ -83,6 +85,7 @@ export interface ThreadChatProps {
   voiceRevision?: number;
   onSaveToWiki?: (content: string, title: string, threadId?: string) => Promise<void> | void;
   onOpenWikiLink?: (target: string) => void;
+  onOpenFile?: (filePath: string, line?: number) => void;
   linkedWorkCount?: number;
   linkedWorkActiveCount?: number;
   linkedWorkPendingInputCount?: number;

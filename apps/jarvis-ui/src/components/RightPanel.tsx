@@ -6,7 +6,15 @@ import {
   selectThreadBrowserView,
   useBrowserStore,
 } from "../state/browserStore";
-import { useNavigationStore } from "../state/navigationStore";
+import { chatActions, useChatStore } from "../state/chatStore";
+import {
+  computeDiffStats,
+  getActiveWorkbenchThreadId,
+  getThreadRightPanelState,
+  navigationActions,
+  parseWorkspaceFileRef,
+  useNavigationStore,
+} from "../state/navigationStore";
 import {
   LinkedWorkRail,
   computeLinkedWorkForThread,
@@ -144,28 +152,100 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onReplayRun,
   onSendToChat,
 }) => {
-  const threadId = thread?.id ?? null;
-  const workingDir = thread?.working_directory || defaultWorkingDirectory || "";
+  // ---------------- SPLIT-VIEW ACTIVE PANE BINDING ----------------
+  const splitMode = useNavigationStore((s) => s.splitMode);
+  const focusedPane = useNavigationStore((s) => s.focusedPane);
+  const rightPanelByThread = useNavigationStore((s) => s.rightPanelByThread);
+  const rightPanelTab = useNavigationStore((s) => s.rightPanelTab);
+  const { selectedThreadId, secondaryThreadId, secondaryMessages } = useChatStore();
+
+  const isSplitActive = splitMode && !isMobile && Boolean(secondaryThreadId);
+  const threadId = getActiveWorkbenchThreadId(
+    { splitMode, focusedPane, isMobile },
+    thread?.id ?? selectedThreadId,
+    secondaryThreadId
+  );
+  const isSecondaryBound = Boolean(
+    isSplitActive && secondaryThreadId && threadId === secondaryThreadId
+  );
+
+  const activeThread = useMemo(
+    () =>
+      isSecondaryBound
+        ? threads.find((t) => t.id === threadId) ?? thread
+        : thread,
+    [isSecondaryBound, threads, threadId, thread]
+  );
+  const activeMessages = isSecondaryBound ? secondaryMessages : messages;
+  const activePanelState = useMemo(
+    () =>
+      isSecondaryBound
+        ? getThreadRightPanelState({ rightPanelByThread, rightPanelTab }, threadId)
+        : panelState,
+    [isSecondaryBound, rightPanelByThread, rightPanelTab, threadId, panelState]
+  );
+
+  const handleSelectTab = useCallback(
+    (tab: RightPanelTab) => {
+      if (isSecondaryBound && threadId) {
+        navigationActions.setThreadRightPanelTab(threadId, tab);
+      } else {
+        onSelectTab(tab);
+      }
+    },
+    [isSecondaryBound, threadId, onSelectTab]
+  );
+
+  const handlePatchState = useCallback(
+    (patch: Partial<ThreadRightPanelState>) => {
+      if (isSecondaryBound && threadId) {
+        navigationActions.patchThreadRightPanelState(threadId, patch);
+      } else {
+        onPatchPanelState(patch);
+      }
+    },
+    [isSecondaryBound, threadId, onPatchPanelState]
+  );
+
+  const handleClosePanel = useCallback(() => {
+    if (isSecondaryBound && threadId) {
+      navigationActions.closeThreadRightPanel(threadId);
+    }
+    onClose();
+  }, [isSecondaryBound, threadId, onClose]);
+
+  const handleSendPrompt = useCallback(
+    (prompt: string) => {
+      if (isSecondaryBound && threadId) {
+        navigationActions.openSurface("chat");
+        void chatActions.sendMessage(threadId, prompt, false);
+      } else {
+        onSendToChat(prompt);
+      }
+    },
+    [isSecondaryBound, threadId, onSendToChat]
+  );
+
+  const workingDir = activeThread?.working_directory || defaultWorkingDirectory || "";
   const workspaceLabel = getBasename(workingDir);
 
-  const effectiveTab: RightPanelTab = panelState.activeTab;
+  const effectiveTab: RightPanelTab = activePanelState.activeTab;
   const {
     filesSubMode,
     relDir,
     fileFilter,
     selectedFilePath,
+    highlightLine = null,
     viewerMode,
     selectedSubagentId,
     showRawEvents,
     browserTabId,
     browserDrawerTab,
     browserTabScope,
-  } = panelState;
+  } = activePanelState;
 
   // ---------------- BROWSER STATE (THREAD-SCOPED) ----------------
   const browser = useBrowserStore();
-  const rightPanelByThread = useNavigationStore((s) => s.rightPanelByThread);
-  const rightPanelTab = useNavigationStore((s) => s.rightPanelTab);
   const threadBrowser = useMemo(
     () =>
       selectThreadBrowserView(
@@ -179,7 +259,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
   const capturedScreenshots = useMemo<ImageAttachment[]>(() => {
     const out: ImageAttachment[] = [];
-    for (const m of messages) {
+    for (const m of activeMessages) {
       if (m.attachments && m.attachments.length > 0) {
         for (const att of m.attachments) {
           if (!isImageAttachment(att)) continue;
@@ -194,7 +274,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       }
     }
     return out.reverse();
-  }, [messages]);
+  }, [activeMessages]);
 
   // Clear lightbox when switching threads so Thread A's image doesn't remain open over Thread B
   useEffect(() => {
@@ -211,6 +291,24 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [viewerLoading, setViewerLoading] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [copiedDiff, setCopiedDiff] = useState(false);
+
+  // Quick-Search (`Ctrl/Cmd+P`) across loaded workspace entries & git changed files
+  type QuickSearchItem = {
+    rel_path: string;
+    name: string;
+    is_dir: boolean;
+    git_status?: string | null;
+    size?: number;
+    line?: number | null;
+    directOpen?: boolean;
+  };
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [quickSearchQuery, setQuickSearchQuery] = useState("");
+  const [quickSearchIdx, setQuickSearchIdx] = useState(0);
+  const [knownEntriesByPath, setKnownEntriesByPath] = useState<Record<string, QuickSearchItem>>({});
+  const quickSearchInputRef = useRef<HTMLInputElement>(null);
+  const viewerContentRef = useRef<HTMLDivElement>(null);
 
   const treeReqSeqRef = useRef(0);
   const viewerReqSeqRef = useRef(0);
@@ -225,6 +323,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     const prev = prevThreadContextRef.current;
     const sameThreadDifferentDir =
       prev.threadId === threadId && prev.workingDir !== workingDir;
+    const dirChanged = prev.workingDir !== workingDir;
     prevThreadContextRef.current = { threadId, workingDir };
 
     treeReqSeqRef.current += 1;
@@ -234,15 +333,21 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     setFileData(null);
     setDiffData(null);
     setViewerError(null);
+    setQuickSearchOpen(false);
+    setQuickSearchQuery("");
+    if (dirChanged) {
+      setKnownEntriesByPath({});
+    }
 
     if (sameThreadDifferentDir) {
-      onPatchPanelState({
+      handlePatchState({
         relDir: "",
         selectedFilePath: null,
+        highlightLine: null,
         fileFilter: "",
       });
     }
-  }, [threadId, workingDir, onPatchPanelState]);
+  }, [threadId, workingDir, handlePatchState]);
 
   const loadTree = useCallback(
     async (dirPath: string) => {
@@ -264,6 +369,34 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     },
     [workingDir]
   );
+
+  // Merge loaded tree entries and workspace-wide changed files into quick-search cache
+  useEffect(() => {
+    if (!treeData) return;
+    setKnownEntriesByPath((prev) => {
+      const next = { ...prev };
+      for (const entry of treeData.entries) {
+        next[entry.rel_path] = {
+          rel_path: entry.rel_path,
+          name: entry.name,
+          is_dir: entry.is_dir,
+          git_status: entry.git_status ?? null,
+          size: entry.size,
+        };
+      }
+      for (const cf of treeData.changed_files) {
+        const existing = next[cf.path];
+        next[cf.path] = {
+          rel_path: cf.path,
+          name: existing?.name || getBasename(cf.path),
+          is_dir: false,
+          git_status: cf.status,
+          size: existing?.size,
+        };
+      }
+      return next;
+    });
+  }, [treeData]);
 
   const loadFileOrDiff = useCallback(
     async (relPath: string, mode: "file" | "diff") => {
@@ -308,6 +441,45 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     }
   }, [effectiveTab, selectedFilePath, viewerMode, diffData?.path, fileData?.path, loadFileOrDiff]);
 
+  // Scroll highlighted line smoothly into view once the target file finishes loading
+  useEffect(() => {
+    if (
+      effectiveTab !== "files" ||
+      viewerMode !== "file" ||
+      !fileData ||
+      !selectedFilePath ||
+      fileData.path !== selectedFilePath ||
+      !highlightLine
+    ) {
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const container = viewerContentRef.current;
+      if (!container) return;
+      const targetEl = container.querySelector<HTMLElement>(`[data-line="${highlightLine}"]`);
+      targetEl?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [effectiveTab, viewerMode, fileData, selectedFilePath, highlightLine]);
+
+  // Ctrl/Cmd+P opens Files Quick-Search when the Files tab is active
+  useEffect(() => {
+    if (effectiveTab !== "files") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setQuickSearchOpen(true);
+        setQuickSearchIdx(0);
+        window.requestAnimationFrame(() => {
+          quickSearchInputRef.current?.focus();
+          quickSearchInputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [effectiveTab]);
+
   // Auto-refresh git changes & open file/diff when a run in this thread finishes
   const latestThreadRun = useMemo(
     () => (threadId ? runs.find((r) => r.thread_id === threadId) ?? null : null),
@@ -332,30 +504,141 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     }
   }, [latestRunSignature, latestThreadRun, effectiveTab, relDir, selectedFilePath, viewerMode, loadTree, loadFileOrDiff]);
 
-  const openFile = async (relPath: string, preferDiff = false) => {
-    const mode: "file" | "diff" = preferDiff ? "diff" : "file";
-    onPatchPanelState({ selectedFilePath: relPath, viewerMode: mode });
-    setFileData(null);
-    setDiffData(null);
-    await loadFileOrDiff(relPath, mode);
-  };
+  const openFile = useCallback(
+    async (relPath: string, preferDiff = false, line: number | null = null) => {
+      const mode: "file" | "diff" = preferDiff ? "diff" : "file";
+      const lastSlash = relPath.lastIndexOf("/");
+      const parentDir = lastSlash > 0 ? relPath.slice(0, lastSlash) : "";
+      handlePatchState({
+        selectedFilePath: relPath,
+        highlightLine: line,
+        viewerMode: mode,
+        ...(parentDir !== relDir ? { relDir: parentDir } : {}),
+      });
+      setFileData(null);
+      setDiffData(null);
+      await loadFileOrDiff(relPath, mode);
+    },
+    [handlePatchState, loadFileOrDiff, relDir]
+  );
 
   const switchViewerMode = async (mode: "file" | "diff") => {
     if (!selectedFilePath || viewerMode === mode) return;
-    onPatchPanelState({ viewerMode: mode });
+    handlePatchState({ viewerMode: mode });
     await loadFileOrDiff(selectedFilePath, mode);
   };
 
   const handleCopySelectedPath = async () => {
     if (!selectedFilePath) return;
+    const text =
+      highlightLine && viewerMode === "file"
+        ? `${selectedFilePath}:${highlightLine}`
+        : selectedFilePath;
     try {
-      await navigator.clipboard.writeText(selectedFilePath);
+      await navigator.clipboard.writeText(text);
       setCopiedPath(true);
       window.setTimeout(() => setCopiedPath(false), 1400);
     } catch {
       // ignore
     }
   };
+
+  const handleCopyDiff = async () => {
+    if (!diffData?.diff) return;
+    try {
+      await navigator.clipboard.writeText(diffData.diff);
+      setCopiedDiff(true);
+      window.setTimeout(() => setCopiedDiff(false), 1400);
+    } catch {
+      // ignore
+    }
+  };
+
+  const diffStats = useMemo(() => computeDiffStats(diffData?.diff), [diffData?.diff]);
+
+  const quickSearchResults = useMemo<QuickSearchItem[]>(() => {
+    const raw = quickSearchQuery.trim();
+    const parsedDirect = raw ? parseWorkspaceFileRef(raw) : null;
+    const lineMatch = raw.match(/^(.*?):(\d+)$/);
+    const queryPathPart = (parsedDirect?.path ?? (lineMatch ? lineMatch[1] : raw))
+      .trim()
+      .toLowerCase();
+    const queryLine =
+      parsedDirect?.line ??
+      (lineMatch && Number(lineMatch[2]) > 0 ? Number(lineMatch[2]) : null);
+
+    const allItems = Object.values(knownEntriesByPath);
+    const matched = queryPathPart
+      ? allItems.filter(
+          (item) =>
+            item.rel_path.toLowerCase().includes(queryPathPart) ||
+            item.name.toLowerCase().includes(queryPathPart)
+        )
+      : allItems;
+
+    matched.sort((a, b) => {
+      if (queryPathPart) {
+        const aExact = a.name.toLowerCase() === queryPathPart ? 0 : 1;
+        const bExact = b.name.toLowerCase() === queryPathPart ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        const aStarts = a.name.toLowerCase().startsWith(queryPathPart) ? 0 : 1;
+        const bStarts = b.name.toLowerCase().startsWith(queryPathPart) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+      }
+      const aChanged = a.git_status ? 0 : 1;
+      const bChanged = b.git_status ? 0 : 1;
+      if (aChanged !== bChanged) return aChanged - bChanged;
+      if (a.is_dir !== b.is_dir) return a.is_dir ? 1 : -1;
+      if (a.rel_path.length !== b.rel_path.length) return a.rel_path.length - b.rel_path.length;
+      return a.rel_path.localeCompare(b.rel_path);
+    });
+
+    const top = matched.slice(0, 24).map((item) => ({
+      ...item,
+      line: item.is_dir ? null : queryLine,
+    }));
+
+    if (
+      parsedDirect &&
+      !top.some((item) => item.rel_path.toLowerCase() === parsedDirect.path.toLowerCase())
+    ) {
+      top.push({
+        rel_path: parsedDirect.path,
+        name: getBasename(parsedDirect.path),
+        is_dir: false,
+        line: parsedDirect.line,
+        directOpen: true,
+      });
+    }
+
+    return top;
+  }, [quickSearchQuery, knownEntriesByPath]);
+
+  useEffect(() => {
+    setQuickSearchIdx((idx) => {
+      if (quickSearchResults.length === 0) return 0;
+      return Math.max(0, Math.min(idx, quickSearchResults.length - 1));
+    });
+  }, [quickSearchResults.length]);
+
+  const handleSelectQuickSearchItem = useCallback(
+    (item: QuickSearchItem) => {
+      setQuickSearchOpen(false);
+      setQuickSearchQuery("");
+      if (item.is_dir) {
+        handlePatchState({
+          filesSubMode: "explorer",
+          relDir: item.rel_path,
+          selectedFilePath: null,
+          highlightLine: null,
+          fileFilter: "",
+        });
+      } else {
+        void openFile(item.rel_path, false, item.line ?? null);
+      }
+    },
+    [handlePatchState, openFile]
+  );
 
   // ---------------- THREAD-SCOPED WORK & TELEMETRY DATA ----------------
   const pendingApprovals = useMemo(
@@ -370,7 +653,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const linkedWork = useMemo(
     () =>
       computeLinkedWorkForThread({
-        thread,
+        thread: activeThread,
         missions,
         swarms,
         subagents,
@@ -378,7 +661,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         pendingApprovals,
         pendingClarifications,
       }),
-    [thread, missions, swarms, subagents, runs, pendingApprovals, pendingClarifications]
+    [activeThread, missions, swarms, subagents, runs, pendingApprovals, pendingClarifications]
   );
 
   const linkedWorkerThreadIds = useMemo(() => {
@@ -498,7 +781,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             role="tab"
             aria-selected={effectiveTab === "browser"}
             className={`rp-tab ${effectiveTab === "browser" ? "active" : ""}`}
-            onClick={() => onSelectTab("browser")}
+            onClick={() => handleSelectTab("browser")}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="10" />
@@ -520,7 +803,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             role="tab"
             aria-selected={effectiveTab === "files"}
             className={`rp-tab ${effectiveTab === "files" ? "active" : ""}`}
-            onClick={() => onSelectTab("files")}
+            onClick={() => handleSelectTab("files")}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
@@ -534,7 +817,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             role="tab"
             aria-selected={effectiveTab === "work"}
             className={`rp-tab ${effectiveTab === "work" ? "active" : ""}`}
-            onClick={() => onSelectTab("work")}
+            onClick={() => handleSelectTab("work")}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
@@ -603,7 +886,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             className="rp-close-btn"
             title="Close panel (Cmd/Ctrl + \)"
             aria-label="Close panel"
-            onClick={onClose}
+            onClick={handleClosePanel}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <line x1="18" y1="6" x2="6" y2="18" />
@@ -613,36 +896,79 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         </div>
       </div>
 
+      {/* Compact Thread Context Chip — shows active bound thread & split pane */}
+      {activeThread && (
+        <div
+          className={`rp-context-bar ${isSecondaryBound ? "is-secondary" : ""}`}
+          title={
+            workingDir
+              ? `Workbench bound to ${activeThread.title || "thread"} (${workingDir})`
+              : `Workbench bound to ${activeThread.title || "thread"}`
+          }
+        >
+          <div className="rp-context-chip">
+            <span className="rp-context-dot" aria-hidden="true" />
+            {isSplitActive && (
+              <span className={`rp-pane-badge ${isSecondaryBound ? "is-secondary" : ""}`}>
+                {isSecondaryBound ? "Pane 2" : "Pane 1"}
+              </span>
+            )}
+            <span className="rp-context-title truncate">
+              {activeThread.title || "Untitled thread"}
+            </span>
+          </div>
+          {isSplitActive && secondaryThreadId && (
+            <button
+              type="button"
+              className="rp-context-switch-btn"
+              title={
+                isSecondaryBound
+                  ? "Bind workbench to primary pane (Pane 1)"
+                  : "Bind workbench to secondary pane (Pane 2)"
+              }
+              onClick={() =>
+                navigationActions.setFocusedPane(
+                  isSecondaryBound ? "primary" : "secondary",
+                  secondaryThreadId
+                )
+              }
+            >
+              ⇄ {isSecondaryBound ? "Pane 1" : "Pane 2"}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* ==================== TAB 1: THREAD-SCOPED LIVE BROWSER ==================== */}
       {effectiveTab === "browser" && (
         <div className="rp-body rp-browser-body">
           <LiveBrowserPanel
             threadId={threadId}
-            threadTitle={thread?.title ?? null}
+            threadTitle={activeThread?.title ?? null}
             threads={threads}
             preferredTabId={browserTabId}
             onActiveTabChange={(nextTabId) =>
-              onPatchPanelState({ browserTabId: nextTabId })
+              handlePatchState({ browserTabId: nextTabId })
             }
             drawerTab={browserDrawerTab}
             onDrawerTabChange={(nextDrawer) =>
-              onPatchPanelState({ browserDrawerTab: nextDrawer })
+              handlePatchState({ browserDrawerTab: nextDrawer })
             }
             tabScope={browserTabScope}
             onTabScopeChange={(nextScope) =>
-              onPatchPanelState({ browserTabScope: nextScope })
+              handlePatchState({ browserTabScope: nextScope })
             }
             onSelectThread={onOpenThread}
             embeddedInWorkbench
             capturedScreenshots={capturedScreenshots}
-            onSendToChat={onSendToChat}
+            onSendToChat={handleSendPrompt}
             onAttachScreenshotToChat={(attachment, prompt) =>
               browserActions.stageScreenshotForChat(attachment, prompt, threadId)
             }
             onOpenLightbox={setPreviewLightbox}
             isMaximized={maximized}
             onToggleMaximize={onToggleMaximize}
-            onClose={onClose}
+            onClose={handleClosePanel}
           />
         </div>
       )}
@@ -668,7 +994,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   type="button"
                   className={`rp-seg-btn ${filesSubMode === "explorer" ? "active" : ""}`}
                   onClick={() =>
-                    onPatchPanelState({ filesSubMode: "explorer", selectedFilePath: null })
+                    handlePatchState({
+                      filesSubMode: "explorer",
+                      selectedFilePath: null,
+                      highlightLine: null,
+                    })
                   }
                 >
                   Tree
@@ -677,12 +1007,40 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   type="button"
                   className={`rp-seg-btn ${filesSubMode === "changes" ? "active" : ""}`}
                   onClick={() =>
-                    onPatchPanelState({ filesSubMode: "changes", selectedFilePath: null })
+                    handlePatchState({
+                      filesSubMode: "changes",
+                      selectedFilePath: null,
+                      highlightLine: null,
+                    })
                   }
                 >
                   Changes{changedCount > 0 ? ` (${changedCount})` : ""}
                 </button>
               </div>
+              <button
+                type="button"
+                className={`rp-mini-icon-btn ${quickSearchOpen ? "active" : ""}`}
+                title="Quick Open file (Ctrl/Cmd + P)"
+                aria-label="Quick Open file"
+                aria-expanded={quickSearchOpen}
+                onClick={() => {
+                  setQuickSearchOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setQuickSearchIdx(0);
+                      window.requestAnimationFrame(() => {
+                        quickSearchInputRef.current?.focus();
+                      });
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+              </button>
               <button
                 type="button"
                 className="rp-mini-icon-btn"
@@ -703,19 +1061,126 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </div>
           </div>
 
+          {quickSearchOpen && (
+            <div className="rp-quick-search" role="region" aria-label="Quick Open file">
+              <div className="rp-quick-search-input-row">
+                <input
+                  ref={quickSearchInputRef}
+                  type="text"
+                  className="rp-filter-input rp-quick-search-input"
+                  value={quickSearchQuery}
+                  onChange={(e) => {
+                    setQuickSearchQuery(e.target.value);
+                    setQuickSearchIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setQuickSearchOpen(false);
+                      return;
+                    }
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      if (quickSearchResults.length > 0) {
+                        setQuickSearchIdx((i) => (i + 1) % quickSearchResults.length);
+                      }
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      if (quickSearchResults.length > 0) {
+                        setQuickSearchIdx(
+                          (i) => (i - 1 + quickSearchResults.length) % quickSearchResults.length
+                        );
+                      }
+                      return;
+                    }
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const chosen = quickSearchResults[quickSearchIdx] ?? quickSearchResults[0];
+                      if (chosen) {
+                        handleSelectQuickSearchItem(chosen);
+                      }
+                    }
+                  }}
+                  placeholder="Jump to file or path:line… (Enter to open, Esc to close)"
+                />
+                <button
+                  type="button"
+                  className="rp-quick-search-close"
+                  aria-label="Close quick open"
+                  onClick={() => setQuickSearchOpen(false)}
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="rp-quick-search-list" role="listbox">
+                {quickSearchResults.length === 0 ? (
+                  <div className="rp-quick-search-empty">
+                    No matching loaded files. Type a relative path (e.g. <code>src/app.ts:42</code>) to jump directly.
+                  </div>
+                ) : (
+                  quickSearchResults.map((item, idx) => (
+                    <button
+                      key={`${item.directOpen ? "direct:" : ""}${item.rel_path}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === quickSearchIdx}
+                      className={`rp-quick-search-item ${idx === quickSearchIdx ? "is-selected" : ""}`}
+                      onMouseEnter={() => setQuickSearchIdx(idx)}
+                      onClick={() => handleSelectQuickSearchItem(item)}
+                    >
+                      <span className="rp-quick-search-name truncate">
+                        {item.directOpen ? `Open ${item.rel_path}` : item.name}
+                        {item.line ? `:${item.line}` : ""}
+                      </span>
+                      <span className="rp-quick-search-meta">
+                        {!item.directOpen && item.rel_path !== item.name && (
+                          <span className="rp-quick-search-path truncate">{item.rel_path}</span>
+                        )}
+                        {item.git_status && (
+                          <span className={`rp-git-badge ${gitStatusTone(item.git_status)}`}>
+                            {item.git_status}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
           {selectedFilePath ? (
             <div className="rp-viewer">
               <div className="rp-viewer-bar">
                 <button
                   type="button"
                   className="rp-back-btn"
-                  onClick={() => onPatchPanelState({ selectedFilePath: null })}
+                  onClick={() =>
+                    handlePatchState({ selectedFilePath: null, highlightLine: null })
+                  }
                 >
                   ← Back
                 </button>
                 <span className="rp-viewer-path truncate" title={selectedFilePath}>
                   {selectedFilePath}
                 </span>
+                {viewerMode === "file" && highlightLine && (
+                  <button
+                    type="button"
+                    className="rp-line-pill"
+                    title="Scroll to highlighted line"
+                    onClick={() => {
+                      const targetEl = viewerContentRef.current?.querySelector<HTMLElement>(
+                        `[data-line="${highlightLine}"]`
+                      );
+                      targetEl?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+                    }}
+                  >
+                    L{highlightLine}
+                  </button>
+                )}
                 <div className="rp-viewer-actions">
                   {selectedFileHasChanges && (
                     <div className="rp-seg">
@@ -738,27 +1203,61 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   <button
                     type="button"
                     className="rp-mini-btn"
-                    title="Copy relative path"
+                    title={
+                      highlightLine && viewerMode === "file"
+                        ? `Copy ${selectedFilePath}:${highlightLine}`
+                        : "Copy relative path"
+                    }
                     onClick={() => void handleCopySelectedPath()}
                   >
-                    {copiedPath ? "Copied" : "Copy"}
+                    {copiedPath ? "Copied" : "Copy path"}
                   </button>
                   <button
                     type="button"
                     className="rp-mini-btn rp-mini-btn-accent"
                     title="Ask Jarvis about this file"
-                    onClick={() =>
-                      onSendToChat(
-                        `Inspect \`${selectedFilePath}\` and explain what it does or flag any issues.`
-                      )
-                    }
+                    onClick={() => {
+                      const refLabel =
+                        highlightLine && viewerMode === "file"
+                          ? `${selectedFilePath}:${highlightLine}`
+                          : selectedFilePath;
+                      handleSendPrompt(
+                        `Inspect \`${refLabel}\` and explain what it does or flag any issues.`
+                      );
+                    }}
                   >
                     Ask
                   </button>
                 </div>
               </div>
 
-              <div className="rp-viewer-content">
+              {viewerMode === "diff" && diffData?.diff?.trim() && !viewerLoading && !viewerError && (
+                <div className="rp-diff-summary">
+                  <div className="rp-diff-stats">
+                    <span className="rp-diff-stat is-add" title="Added lines">
+                      +{diffStats.additions}
+                    </span>
+                    <span className="rp-diff-stat is-del" title="Removed lines">
+                      -{diffStats.deletions}
+                    </span>
+                    {diffStats.hunks > 0 && (
+                      <span className="rp-diff-hunks">
+                        {diffStats.hunks} {diffStats.hunks === 1 ? "hunk" : "hunks"}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="rp-mini-btn"
+                    title="Copy unified diff"
+                    onClick={() => void handleCopyDiff()}
+                  >
+                    {copiedDiff ? "Copied diff" : "Copy diff"}
+                  </button>
+                </div>
+              )}
+
+              <div ref={viewerContentRef} className="rp-viewer-content">
                 {viewerLoading ? (
                   <div className="rp-empty-state">Loading…</div>
                 ) : viewerError ? (
@@ -799,12 +1298,31 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       </div>
                     )}
                     <pre className="rp-code-pre">
-                      {fileData.content.split("\n").map((line, idx) => (
-                        <div key={idx} className="rp-code-line">
-                          <span className="rp-line-no">{idx + 1}</span>
-                          <span className="rp-line-txt">{line || " "}</span>
-                        </div>
-                      ))}
+                      {fileData.content.split("\n").map((line, idx) => {
+                        const lineNo = idx + 1;
+                        const isHighlighted = highlightLine === lineNo;
+                        return (
+                          <div
+                            key={idx}
+                            data-line={lineNo}
+                            className={`rp-code-line ${isHighlighted ? "is-highlighted" : ""}`}
+                          >
+                            <button
+                              type="button"
+                              className="rp-line-no"
+                              title={`Highlight line ${lineNo}`}
+                              onClick={() =>
+                                handlePatchState({
+                                  highlightLine: isHighlighted ? null : lineNo,
+                                })
+                              }
+                            >
+                              {lineNo}
+                            </button>
+                            <span className="rp-line-txt">{line || " "}</span>
+                          </div>
+                        );
+                      })}
                     </pre>
                   </>
                 ) : null}
@@ -817,7 +1335,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   <button
                     type="button"
                     className={`rp-crumb ${!relDir ? "current" : ""}`}
-                    onClick={() => onPatchPanelState({ relDir: "" })}
+                    onClick={() => handlePatchState({ relDir: "" })}
                   >
                     {workspaceLabel}
                   </button>
@@ -827,7 +1345,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       <button
                         type="button"
                         className={`rp-crumb ${idx === breadcrumbs.length - 1 ? "current" : ""}`}
-                        onClick={() => onPatchPanelState({ relDir: b.path })}
+                        onClick={() => handlePatchState({ relDir: b.path })}
                       >
                         {b.label}
                       </button>
@@ -841,11 +1359,31 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   type="text"
                   className="rp-filter-input"
                   value={fileFilter}
-                  onChange={(e) => onPatchPanelState({ fileFilter: e.target.value })}
+                  onChange={(e) => handlePatchState({ fileFilter: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter") return;
+                    if (filesSubMode === "changes") {
+                      const first = filteredChanges[0];
+                      if (first) {
+                        e.preventDefault();
+                        void openFile(first.path, true);
+                      }
+                    } else {
+                      const first = filteredEntries[0];
+                      if (first) {
+                        e.preventDefault();
+                        if (first.is_dir) {
+                          handlePatchState({ fileFilter: "", relDir: first.rel_path });
+                        } else {
+                          void openFile(first.rel_path, false);
+                        }
+                      }
+                    }
+                  }}
                   placeholder={
                     filesSubMode === "explorer"
-                      ? "Filter current folder..."
-                      : "Filter changed files..."
+                      ? "Filter current folder… (Ctrl+P for Quick Open)"
+                      : "Filter changed files… (Ctrl+P for Quick Open)"
                   }
                 />
               </div>
@@ -886,7 +1424,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                         className="rp-file-row"
                         onClick={() => {
                           const parent = relDir.split("/").slice(0, -1).join("/");
-                          onPatchPanelState({ relDir: parent });
+                          handlePatchState({ relDir: parent });
                         }}
                       >
                         <span className="rp-file-icon">↩</span>
@@ -900,7 +1438,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                         className="rp-file-row"
                         onClick={() => {
                           if (entry.is_dir) {
-                            onPatchPanelState({ fileFilter: "", relDir: entry.rel_path });
+                            handlePatchState({ fileFilter: "", relDir: entry.rel_path });
                           } else {
                             void openFile(entry.rel_path, false);
                           }
@@ -954,7 +1492,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   type="button"
                   className="rp-back-btn"
                   onClick={() => {
-                    onPatchPanelState({ selectedSubagentId: null });
+                    handlePatchState({ selectedSubagentId: null });
                     onSelectSubagent(null);
                   }}
                 >
@@ -978,7 +1516,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   streamingById={subagentStreamingById}
                   reasoningById={subagentReasoningById}
                   onSelectSubagent={(id) => {
-                    onPatchPanelState({ selectedSubagentId: id });
+                    handlePatchState({ selectedSubagentId: id });
                     onSelectSubagent(id);
                   }}
                   onOpenThread={onOpenThread}
@@ -1026,11 +1564,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 embedded
                 isMobile={isMobile}
                 summary={linkedWork}
-                onClose={onClose}
+                onClose={handleClosePanel}
                 onOpenMission={onOpenMission}
                 onOpenSwarmBoard={onOpenSwarmBoard}
                 onInspectSubagent={(subId) => {
-                  onPatchPanelState({ selectedSubagentId: subId });
+                  handlePatchState({ selectedSubagentId: subId });
                   onSelectSubagent(subId);
                 }}
                 onOpenThread={onOpenThread}
@@ -1107,7 +1645,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 <button
                   type="button"
                   className="rp-collapse-head"
-                  onClick={() => onPatchPanelState({ showRawEvents: !showRawEvents })}
+                  onClick={() => handlePatchState({ showRawEvents: !showRawEvents })}
                 >
                   <span>{showRawEvents ? "▾" : "▸"} Thread Event Telemetry</span>
                   <span className="muted">{threadEventsCount}</span>
@@ -1117,7 +1655,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     events={events}
                     runs={runs}
                     activeThreadId={threadId}
-                    activeAgentId={thread?.agent_id ?? null}
+                    activeAgentId={activeThread?.agent_id ?? null}
                     linkedThreadIds={linkedWorkerThreadIds}
                     onReplayRun={onReplayRun}
                   />

@@ -40,9 +40,16 @@ export type SettingsSection =
 
 export type RightPanelTab = "browser" | "files" | "work";
 export type LegacyRightPanelTab = RightPanelTab | "tasks";
+export type FocusedChatPane = "primary" | "secondary";
 
 export type BrowserDevToolsDrawerTab = "none" | "console" | "network" | "captures";
 export type BrowserTabScope = "thread" | "all";
+
+export interface WorkspaceFileRef {
+  path: string;
+  line: number | null;
+  column: number | null;
+}
 
 export interface ThreadRightPanelState {
   open: boolean;
@@ -53,6 +60,7 @@ export interface ThreadRightPanelState {
   relDir: string;
   fileFilter: string;
   selectedFilePath: string | null;
+  highlightLine?: number | null;
   viewerMode: "file" | "diff";
   selectedSubagentId: string | null;
   showRawEvents: boolean;

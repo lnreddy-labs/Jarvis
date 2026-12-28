@@ -514,20 +514,63 @@
 .rp-code-line {
   display: flex;
   padding: 0 10px;
+  transition: background 0.12s ease;
 }
 
 .rp-code-line:hover {
   background: var(--bg-tint-2);
 }
 
+.rp-code-line.is-highlighted {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 0 var(--accent);
+}
+
 .rp-line-no {
-  width: 34px;
+  width: 38px;
   flex-shrink: 0;
   color: var(--text-2);
-  opacity: 0.55;
+  opacity: 0.58;
   text-align: right;
-  padding-right: 10px;
+  padding: 0 10px 0 0;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  cursor: pointer;
   user-select: none;
+  transition: color 0.1s ease, opacity 0.1s ease;
+}
+
+.rp-line-no:hover {
+  color: var(--text-0);
+  opacity: 1;
+}
+
+.rp-code-line.is-highlighted .rp-line-no {
+  color: var(--accent);
+  opacity: 1;
+  font-weight: 700;
+}
+
+.rp-line-pill {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+
+.rp-line-pill:hover {
+  background: var(--accent-soft-hover);
 }
 
 .rp-line-txt {
@@ -1703,5 +1746,83 @@
   height: 92px;
   object-fit: cover;
   border-radius: 4px;
-  background: #fff;
+  background: var(--bg-elevated);
 }
+
+/* --------------------------------------------------------------------------
+   Split-View Focused Pane Indicator & Clickable File Links in Chat
+   -------------------------------------------------------------------------- */
+
+.threads-stage.split-active .chat-pane-inner {
+  transition: box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+.threads-stage.split-active .chat-pane-inner.pane-focused {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.threads-stage.split-active .chat-pane-inner.pane-unfocused .mc-header {
+  opacity: 0.8;
+  transition: opacity 0.14s ease;
+}
+
+.threads-stage.split-active .chat-pane-inner.pane-focused .mc-header {
+  opacity: 1;
+}
+
+.md-file-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin: 0 1px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-tint-3);
+  color: var(--text-code);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.md-file-ref:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.md-file-ref:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.md-file-ref-code {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+.md-file-ref.md-file-link {
+  font-family: inherit;
+  font-size: 0.94em;
+}
+
+.md-file-ref-icon {
+  font-size: 10px;
+  color: var(--accent);
+  opacity: 0.65;
+  flex-shrink: 0;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.md-file-ref:hover .md-file-ref-icon {
+  opacity: 1;
+  transform: translate(1px, -1px);
+}
+

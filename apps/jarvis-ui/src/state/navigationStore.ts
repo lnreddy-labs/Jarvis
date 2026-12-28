@@ -8,6 +8,7 @@ import {
 import type {
   ActivitySubTab,
   DeepLinkTarget,
+  FocusedChatPane,
   LegacyRightPanelTab,
   MissionsSubTab,
   RightPanelTab,
@@ -16,6 +17,7 @@ import type {
   SurfaceId,
   ThreadRightPanelState,
   WorkforceSubTab,
+  WorkspaceFileRef,
   WorkspaceTab,
 } from "../types/jarvis";
 import { createStore, useStore } from "./createStore";
@@ -89,6 +91,232 @@ export function normalizeRightPanelTab(raw?: string | null): RightPanelTab {
   return "files";
 }
 
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  "Makefile",
+  "Dockerfile",
+  "Justfile",
+  "Procfile",
+  "README",
+  "LICENSE",
+  "Gemfile",
+  "Rakefile",
+  "Vagrantfile",
+  "Caddyfile",
+  "Brewfile",
+]);
+
+const KNOWN_DOTFILES = new Set([
+  ".gitignore",
+  ".gitattributes",
+  ".editorconfig",
+  ".npmrc",
+  ".nvmrc",
+  ".prettierrc",
+  ".eslintrc",
+  ".dockerignore",
+  ".env.example",
+]);
+
+const ROOT_FILE_EXTENSIONS = new Set([
+  "ts",
+  "tsx",
+  "jsx",
+  "mjs",
+  "cjs",
+  "rs",
+  "py",
+  "go",
+  "rb",
+  "java",
+  "kt",
+  "swift",
+  "cpp",
+  "hpp",
+  "cc",
+  "hh",
+  "css",
+  "scss",
+  "less",
+  "html",
+  "htm",
+  "toml",
+  "yaml",
+  "yml",
+  "json",
+  "jsonc",
+  "md",
+  "mdx",
+  "sql",
+  "sh",
+  "bash",
+  "zsh",
+  "ps1",
+  "lock",
+  "svg",
+  "vue",
+  "svelte",
+  "astro",
+  "graphql",
+  "gql",
+  "proto",
+  "tf",
+  "hcl",
+  "xml",
+  "ini",
+  "cfg",
+  "conf",
+  "env",
+  "txt",
+  "csv",
+]);
+
+const DOMAIN_SEGMENT_RE =
+  /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|gov|edu|co|app|gg|xyz|me|tv|uk|de|fr|jp)$/i;
+
+/**
+ * Parses a workspace-relative file reference with optional `:line`, `:line:col`,
+ * or `#L<line>` / `#L<start>-L<end>` suffix. Rejects URLs, absolute paths,
+ * path traversal (`..`), and non-file code tokens like `console.log`.
+ */
+export function parseWorkspaceFileRef(raw: string): WorkspaceFileRef | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 260) return null;
+  if (/[\s"'<>?*|{}()[\]$;&=]/.test(trimmed)) return null;
+  // Reject URLs, schemes, Windows drive paths, UNC paths, home paths, and POSIX absolute paths
+  if (
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ||
+    /^(?:mailto|javascript|vbscript|data|tel):/i.test(trimmed) ||
+    /^[a-z]:[\\/]/i.test(trimmed) ||
+    trimmed.startsWith("\\\\") ||
+    trimmed.startsWith("~/") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("@")
+  ) {
+    return null;
+  }
+
+  let candidate = trimmed.replace(/\\/g, "/");
+  let line: number | null = null;
+  let column: number | null = null;
+
+  // Support GitHub-style `#L42` or `#L42-L55`
+  if (candidate.includes("#")) {
+    const hashMatch = candidate.match(/^([^#]+)#L(\d+)(?:-L?\d+)?$/);
+    if (!hashMatch) return null;
+    const parsedLine = Number(hashMatch[2]);
+    if (!Number.isInteger(parsedLine) || parsedLine < 1) return null;
+    candidate = hashMatch[1];
+    line = parsedLine;
+  }
+
+  // Support editor-style `path:line` or `path:line:col`
+  if (candidate.includes(":")) {
+    if (line !== null) return null;
+    const colonMatch = candidate.match(/^([^:]+):(\d+)(?::(\d+))?$/);
+    if (!colonMatch) return null;
+    const parsedLine = Number(colonMatch[2]);
+    if (!Number.isInteger(parsedLine) || parsedLine < 1) return null;
+    const parsedCol = colonMatch[3] ? Number(colonMatch[3]) : null;
+    if (parsedCol !== null && (!Number.isInteger(parsedCol) || parsedCol < 1)) return null;
+    candidate = colonMatch[1];
+    line = parsedLine;
+    column = parsedCol;
+  }
+
+  // Strip leading `./` prefixes
+  while (candidate.startsWith("./")) {
+    candidate = candidate.slice(2);
+  }
+
+  if (!candidate || candidate.endsWith("/")) return null;
+
+  const segments = candidate.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    return null;
+  }
+
+  // Reject domain-prefixed paths such as `github.com/org/repo.git`
+  if (segments.length > 1 && DOMAIN_SEGMENT_RE.test(segments[0])) {
+    return null;
+  }
+
+  const fileName = segments[segments.length - 1];
+  const isKnownNamed =
+    KNOWN_EXTENSIONLESS_FILES.has(fileName) || KNOWN_DOTFILES.has(fileName);
+
+  if (!isKnownNamed) {
+    const lastDot = fileName.lastIndexOf(".");
+    if (lastDot <= 0 || lastDot === fileName.length - 1) {
+      return null;
+    }
+    const ext = fileName.slice(lastDot + 1).toLowerCase();
+    if (!/^[a-z0-9]{1,12}$/.test(ext) || /^\d+$/.test(ext)) {
+      return null;
+    }
+    if (segments.length === 1) {
+      const allowRootJs = ext === "js" && line !== null;
+      if (!ROOT_FILE_EXTENSIONS.has(ext) && !allowRootJs) {
+        return null;
+      }
+    }
+  }
+
+  return {
+    path: segments.join("/"),
+    line,
+    column,
+  };
+}
+
+function sanitizeWorkspaceRelativePath(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  let candidate = raw.trim().replace(/\\/g, "/");
+  if (!candidate || candidate.length > 260) return null;
+  if (
+    /[\r\n\0]/.test(candidate) ||
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(candidate) ||
+    /^[a-z]:\//i.test(candidate) ||
+    candidate.startsWith("/") ||
+    candidate.startsWith("~/")
+  ) {
+    return null;
+  }
+  while (candidate.startsWith("./")) {
+    candidate = candidate.slice(2);
+  }
+  candidate = candidate.replace(/\/+$/, "");
+  if (!candidate) return null;
+  const segments = candidate.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    return null;
+  }
+  return segments.join("/");
+}
+
+export interface DiffStats {
+  additions: number;
+  deletions: number;
+  hunks: number;
+}
+
+export function computeDiffStats(diffText?: string | null): DiffStats {
+  if (!diffText) return { additions: 0, deletions: 0, hunks: 0 };
+  let additions = 0;
+  let deletions = 0;
+  let hunks = 0;
+  for (const line of diffText.split("\n")) {
+    if (line.startsWith("@@")) {
+      hunks += 1;
+    } else if (line.startsWith("+") && !line.startsWith("+++")) {
+      additions += 1;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      deletions += 1;
+    }
+  }
+  return { additions, deletions, hunks };
+}
+
 export function createDefaultThreadRightPanelState(
   initialTab?: LegacyRightPanelTab
 ): ThreadRightPanelState {
@@ -101,6 +329,7 @@ export function createDefaultThreadRightPanelState(
     relDir: "",
     fileFilter: "",
     selectedFilePath: null,
+    highlightLine: null,
     viewerMode: "file",
     selectedSubagentId: null,
     showRawEvents: false,
@@ -176,6 +405,12 @@ function readStoredThreadPanels(): Record<string, ThreadRightPanelState> {
     for (const [tid, entry] of Object.entries(parsed).slice(0, MAX_STORED_THREAD_PANELS)) {
       if (!entry || typeof entry !== "object") continue;
       const base = createDefaultThreadRightPanelState();
+      const restoredLine =
+        typeof entry.highlightLine === "number" &&
+        Number.isInteger(entry.highlightLine) &&
+        entry.highlightLine > 0
+          ? entry.highlightLine
+          : null;
       out[tid] = {
         ...base,
         open: Boolean(entry.open),
@@ -187,6 +422,7 @@ function readStoredThreadPanels(): Record<string, ThreadRightPanelState> {
         fileFilter: typeof entry.fileFilter === "string" ? entry.fileFilter : "",
         selectedFilePath:
           typeof entry.selectedFilePath === "string" ? entry.selectedFilePath : null,
+        highlightLine: restoredLine,
         viewerMode: entry.viewerMode === "diff" ? "diff" : "file",
         selectedSubagentId:
           typeof entry.selectedSubagentId === "string" ? entry.selectedSubagentId : null,
@@ -407,12 +643,26 @@ export interface NavigationState {
   rightPanelWidth: number;
   rightPanelMaximized: boolean;
   splitMode: boolean;
+  focusedPane: FocusedChatPane;
   paletteOpen: boolean;
   quickCmdOpen: boolean;
   quickCmdMode: "ask" | "capture";
   homeVoiceOpen: boolean;
   themePreference: ThemePreference;
   resolvedTheme: ResolvedTheme;
+}
+
+export function getActiveWorkbenchThreadId(
+  state: Pick<NavigationState, "splitMode" | "focusedPane"> & { isMobile?: boolean },
+  selectedThreadId: string | null | undefined,
+  secondaryThreadId?: string | null
+): string | null {
+  const primary = selectedThreadId?.trim() || null;
+  const secondary = secondaryThreadId?.trim() || null;
+  if (state.splitMode && !state.isMobile && state.focusedPane === "secondary" && secondary) {
+    return secondary;
+  }
+  return primary;
 }
 
 export function getThreadRightPanelState(
@@ -534,6 +784,7 @@ export const navigationStore = createStore<NavigationState>({
     initialActivePanel.activeTab === "browser" ? initialBrowserWidth : initialWorkbenchWidth,
   rightPanelMaximized: initialActivePanel.open && initialActivePanel.maximized,
   splitMode: false,
+  focusedPane: "primary",
   paletteOpen: false,
   quickCmdOpen: false,
   quickCmdMode: "ask",
@@ -824,6 +1075,51 @@ export const navigationActions = {
     });
   },
 
+  openThreadFileInRightPanel(
+    threadId: string | null | undefined,
+    filePath: string,
+    line?: number | null,
+    opts?: {
+      viewerMode?: "file" | "diff";
+      navigateToChat?: boolean;
+    }
+  ): boolean {
+    const parsed = parseWorkspaceFileRef(filePath);
+    const cleanedPath = parsed?.path ?? sanitizeWorkspaceRelativePath(filePath);
+    if (!cleanedPath) return false;
+    const resolvedLine =
+      typeof line === "number" && Number.isInteger(line) && line > 0
+        ? line
+        : parsed?.line ?? null;
+    const lastSlash = cleanedPath.lastIndexOf("/");
+    const parentDir = lastSlash > 0 ? cleanedPath.slice(0, lastSlash) : "";
+    updateThreadPanel(
+      threadId,
+      (cur) => ({
+        ...cur,
+        open: true,
+        activeTab: "files",
+        filesSubMode: opts?.viewerMode === "diff" ? "changes" : cur.filesSubMode,
+        relDir: parentDir,
+        selectedFilePath: cleanedPath,
+        highlightLine: resolvedLine,
+        viewerMode: opts?.viewerMode ?? "file",
+      }),
+      (prev) => ({
+        ...(opts?.navigateToChat ? { activeSurface: "chat" as SurfaceId } : {}),
+        ...(prev.isMobile ? { sidebarOpen: false } : {}),
+      })
+    );
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(RIGHT_PANEL_TAB_STORAGE_KEY, "files");
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  },
+
   setScheduleSubTab(subTab: ScheduleSubTab) {
     navigationStore.setState({ scheduleSubTab: subTab });
   },
@@ -909,12 +1205,42 @@ export const navigationActions = {
     navigationActions.toggleThreadRightPanelMaximized(threadId);
   },
 
+  setFocusedPane(pane: FocusedChatPane, secondaryThreadId?: string | null) {
+    navigationStore.setState((prev) => {
+      const hasMissingSecondary =
+        pane === "secondary" &&
+        secondaryThreadId !== undefined &&
+        !(secondaryThreadId && secondaryThreadId.trim());
+      const normalized: FocusedChatPane =
+        !prev.splitMode || prev.isMobile || hasMissingSecondary ? "primary" : pane;
+      const targetThreadId =
+        normalized === "secondary" && secondaryThreadId && secondaryThreadId.trim()
+          ? secondaryThreadId.trim()
+          : resolveActiveThreadId();
+      if (prev.focusedPane === normalized && normalized === "primary") {
+        return prev;
+      }
+      return withActiveThreadMirrors(
+        {
+          ...prev,
+          focusedPane: normalized,
+        },
+        targetThreadId
+      );
+    });
+  },
+
   setSplitMode(splitMode: boolean) {
-    navigationStore.setState((prev) => ({
-      ...prev,
-      splitMode: prev.isMobile ? false : splitMode,
-      ...(splitMode && !prev.isMobile ? { activeSurface: "chat" } : {}),
-    }));
+    navigationStore.setState((prev) => {
+      const nextSplit = prev.isMobile ? false : splitMode;
+      const nextFocused: FocusedChatPane = nextSplit ? prev.focusedPane : "primary";
+      return withActiveThreadMirrors({
+        ...prev,
+        splitMode: nextSplit,
+        focusedPane: nextFocused,
+        ...(nextSplit ? { activeSurface: "chat" } : {}),
+      });
+    });
   },
 
   setPaletteOpen(open: boolean) {
@@ -979,11 +1305,25 @@ export const navigationActions = {
         isMobile,
         isCompact,
         rightPanelByThread: nextMap,
-        ...(isMobile ? { sidebarOpen: false, splitMode: false } : {}),
+        ...(isMobile
+          ? { sidebarOpen: false, splitMode: false, focusedPane: "primary" as FocusedChatPane }
+          : {}),
       });
     });
   },
 };
+
+export function openThreadFileInRightPanel(
+  threadId: string | null | undefined,
+  filePath: string,
+  line?: number | null,
+  opts?: {
+    viewerMode?: "file" | "diff";
+    navigateToChat?: boolean;
+  }
+): boolean {
+  return navigationActions.openThreadFileInRightPanel(threadId, filePath, line, opts);
+}
 
 export function useNavigationStore<S = NavigationState>(
   selector?: (state: NavigationState) => S
