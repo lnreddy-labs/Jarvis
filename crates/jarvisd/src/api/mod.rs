@@ -646,6 +646,10 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
         .route("/api/browser/handback", post(browser::browser_handback))
         .route("/api/browser/popout", post(browser::browser_popout))
         .route(
+            "/api/browser/isolation",
+            post(browser::browser_set_isolation),
+        )
+        .route(
             "/api/browser/tabs",
             get(browser::browser_tabs).post(browser::browser_new_tab),
         )

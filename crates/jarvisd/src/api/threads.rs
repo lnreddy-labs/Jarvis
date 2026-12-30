@@ -232,11 +232,14 @@ pub(super) async fn delete_thread(
     }
 
     match rt.delete_thread(&thread_id).await {
-        Ok(Some(_)) => (
-            StatusCode::OK,
-            Json(json!({ "deleted": true, "id": thread_id })),
-        )
-            .into_response(),
+        Ok(Some(_)) => {
+            rt.browser.dispose_thread_context(&thread_id).await;
+            (
+                StatusCode::OK,
+                Json(json!({ "deleted": true, "id": thread_id })),
+            )
+                .into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -615,6 +618,116 @@ mod tests {
             calls[2].1.as_deref(),
             Some("manual"),
             "Ephemeral swarm worker thread (even with agent_id=jarvis) MUST stay clamped to manual on live PATCH"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_isolation_endpoint_and_delete_thread_cleanup() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-api-threads-iso-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = JarvisConfig::default();
+        cfg.daemon.db_path = dir.join("jarvis.db").to_string_lossy().to_string();
+        cfg.daemon.agents_dir = dir.join("agents").to_string_lossy().to_string();
+        cfg.daemon.mcp_config_path = dir.join("mcp.json").to_string_lossy().to_string();
+        cfg.daemon.knowledge_dir = dir.join("knowledge").to_string_lossy().to_string();
+
+        let db = Arc::new(Database::open(&dir.join("jarvis.db")).unwrap());
+        let bus = Arc::new(EventBus::new(db.clone(), 3));
+        let mcp_store =
+            Arc::new(McpStore::load_or_migrate(dir.join("mcp.json"), &[]).unwrap());
+        let kb = Arc::new(KnowledgeBase::open(dir.join("knowledge")).unwrap());
+        let recording = Arc::new(RecordingHarness::new());
+        let harness: Arc<dyn AgentHarness> = recording;
+        let rt = Arc::new(AgentRuntime::new(
+            cfg,
+            db.clone(),
+            bus,
+            harness,
+            mcp_store,
+            kb,
+            Vec::new(),
+        ));
+
+        let thread = db.create_thread("jarvis", "Isolated Account Thread").unwrap();
+        let router = crate::api::build_router(Arc::clone(&rt));
+
+        // 1. Empty thread_id is rejected with 400
+        let bad_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/browser/isolation")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "thread_id": "   ", "isolated": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Enabling isolation via POST /api/browser/isolation returns expected JSON contract
+        let enable_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/browser/isolation")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "thread_id": thread.id, "isolated": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enable_resp.status(), StatusCode::OK);
+        let enable_bytes = enable_resp.into_body().collect().await.unwrap().to_bytes();
+        let enable_json: Value = serde_json::from_slice(&enable_bytes).unwrap();
+        assert_eq!(enable_json.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            enable_json.get("thread_id").and_then(|v| v.as_str()),
+            Some(thread.id.as_str())
+        );
+        assert_eq!(
+            enable_json.get("isolated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let iso_list = enable_json
+            .pointer("/status/isolated_threads")
+            .and_then(|v| v.as_array())
+            .expect("status.isolated_threads must be an array");
+        assert!(iso_list.iter().any(|v| v.as_str() == Some(thread.id.as_str())));
+        assert!(rt.browser.is_thread_isolated(&thread.id));
+
+        // 3. Deleting the thread cleans up its isolated session state
+        let del_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/threads/{}", thread.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert!(
+            !rt.browser.is_thread_isolated(&thread.id),
+            "DELETE /api/threads/:id must dispose and clear thread isolation"
         );
 
         let _ = fs::remove_dir_all(&dir);

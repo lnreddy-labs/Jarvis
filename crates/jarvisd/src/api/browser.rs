@@ -24,6 +24,14 @@ pub(super) struct BrowserNewTabRequest {
     thread_id: Option<String>,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    pub isolated: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BrowserIsolationRequest {
+    thread_id: String,
+    isolated: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -192,33 +200,34 @@ pub(super) async fn browser_new_tab(
         )
             .into_response();
     }
-    match rt.browser.new_tab(Some(&validated_url)).await {
-        Ok(mut tab) => {
-            if let Some(tid) = req
-                .thread_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let label = req
-                    .label
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                rt.browser.claim_tab_for_thread(
-                    &tab.id,
-                    tid.to_string(),
-                    None,
-                    label.clone(),
-                    None,
-                    false,
-                );
-                tab.owner_thread_id = Some(tid.to_string());
-                tab.owner_label = label;
-            }
-            (StatusCode::CREATED, Json(json!(tab))).into_response()
-        }
+    let clean_thread = req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    match rt
+        .browser
+        .new_tab_with_options(
+            Some(&validated_url),
+            crate::browser::NewTabOptions {
+                thread_id: clean_thread,
+                agent_id: None,
+                label: clean_label,
+                mission_id: None,
+                is_agent_tab: false,
+                isolated: req.isolated,
+            },
+        )
+        .await
+    {
+        Ok(tab) => (StatusCode::CREATED, Json(json!(tab))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -349,6 +358,48 @@ pub(super) async fn browser_popout(
             let owner = status.control_owner.clone();
             publish_browser_control_changed(&rt, &status, None, None, None, &owner);
             (StatusCode::OK, Json(json!(status))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn browser_set_isolation(
+    State(rt): State<Arc<AgentRuntime>>,
+    Json(req): Json<BrowserIsolationRequest>,
+) -> impl IntoResponse {
+    let thread_id = req.thread_id.trim().to_string();
+    if thread_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "thread_id is required" })),
+        )
+            .into_response();
+    }
+    match rt.browser.set_thread_isolation(&thread_id, req.isolated).await {
+        Ok(status) => {
+            let owner = status.control_owner.clone();
+            publish_browser_control_changed(
+                &rt,
+                &status,
+                Some(thread_id.clone()),
+                None,
+                None,
+                &owner,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "thread_id": thread_id,
+                    "isolated": req.isolated,
+                    "status": status,
+                })),
+            )
+                .into_response()
         }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
