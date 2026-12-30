@@ -9,11 +9,12 @@ browser handoff locks and workspace files/diffs, and verifies:
   3. Clickable workspace file path in Chat -> opens Right Workbench Files tab,
      highlights target line, and renders Diff stats bar.
   4. Files Quick-Search (`Ctrl+P`) -> filters and opens selected file.
-  5. Thread switching & per-thread Right Workbench isolation.
+  5. Thread switching & per-thread Right Workbench isolation + lazy loading of `LiveBrowserPanel`.
   6. Per-tab / per-thread Browser concurrency isolation (`Take Control` / `Hand Back`).
-  7. Split-view pane binding (`Pane 1` <-> `Pane 2` context chip & focus switching).
-  8. Lazy-loaded surface navigation (`Home`, `Missions`, `Workforce`, `Activity`, `Settings`).
-  9. Responsive breakpoints (Desktop 1440x900, Compact 1024x768, Mobile 390x844).
+  7. Per-thread Isolated Browser Session toggle (`Shared` <-> `Isolated`, `POST /api/browser/isolation`, isolated new-tab creation & shield indicator).
+  8. Split-view pane binding (`Pane 1` <-> `Pane 2` context chip & focus switching).
+  9. Lazy-loaded surface navigation (`Home`, `Missions`, `Workforce`, `Activity`, `Settings`).
+ 10. Responsive breakpoints (Desktop 1440x900, Compact 1024x768, Mobile 390x844).
 """
 
 from __future__ import annotations
@@ -200,6 +201,10 @@ def make_mock_state() -> dict:
         "handoffs": [],
         "takeover_calls": [],
         "handback_calls": [],
+        "isolated_threads": [],
+        "isolation_calls": [],
+        "new_tab_calls": [],
+        "tab_seq": 1,
     }
 
 
@@ -246,6 +251,7 @@ def build_browser_status(state: dict) -> dict:
         "tab_control_owners": tab_control_owners,
         "last_action": None,
         "headed": False,
+        "isolated_threads": sorted(state["isolated_threads"]),
     }
 
 
@@ -281,6 +287,7 @@ def run_smoke() -> None:
         console_errors: list[str] = []
         page_errors: list[str] = []
         failed_assets: list[str] = []
+        loaded_js_chunks: list[str] = []
 
         exec_path = resolve_chromium_executable()
         launch_kwargs: dict = {"headless": True, "args": ["--no-sandbox"]}
@@ -337,6 +344,15 @@ def run_smoke() -> None:
                 "requestfailed",
                 lambda req: failed_assets.append(f"{req.method} {req.url}: {req.failure}")
                 if req.url.startswith(base_url) and "/api/" not in req.url and "/ws" not in req.url
+                else None,
+            )
+            page.on(
+                "response",
+                lambda res: loaded_js_chunks.append(urlparse(res.url).path)
+                if res.url.startswith(base_url)
+                and "/assets/" in res.url
+                and res.url.endswith(".js")
+                and res.status == 200
                 else None,
             )
 
@@ -413,6 +429,61 @@ def run_smoke() -> None:
                     )
                 if path == "/api/browser/status":
                     return ok(build_browser_status(state))
+                if path == "/api/browser/isolation" and method == "POST":
+                    body = json.loads(route.request.post_data or "{}")
+                    state["isolation_calls"].append(body)
+                    tid = str(body.get("thread_id") or "").strip()
+                    isolated = bool(body.get("isolated"))
+                    if isolated and tid and tid not in state["isolated_threads"]:
+                        state["isolated_threads"].append(tid)
+                    elif not isolated and tid:
+                        state["isolated_threads"] = [
+                            t for t in state["isolated_threads"] if t != tid
+                        ]
+                        # Simulate disposing isolated tabs for that thread
+                        state["tabs"] = [
+                            tab
+                            for tab in state["tabs"]
+                            if not (tab.get("owner_thread_id") == tid and tab.get("isolated"))
+                        ]
+                        if state["tabs"] and not any(
+                            tab["id"] == state["active_target_id"] for tab in state["tabs"]
+                        ):
+                            state["active_target_id"] = state["tabs"][0]["id"]
+                    return ok(
+                        {
+                            "ok": True,
+                            "thread_id": tid,
+                            "isolated": isolated,
+                            "status": build_browser_status(state),
+                        }
+                    )
+                if path == "/api/browser/tabs" and method == "POST":
+                    body = json.loads(route.request.post_data or "{}")
+                    state["new_tab_calls"].append(body)
+                    tid = body.get("thread_id")
+                    isolated = bool(body.get("isolated"))
+                    seq = state["tab_seq"]
+                    state["tab_seq"] += 1
+                    new_tab = {
+                        "id": f"tab-new-{seq}",
+                        "title": "Isolated Tab" if isolated else "New Tab",
+                        "url": body.get("url") or "about:blank",
+                        "active": True,
+                        "owner_agent_id": None,
+                        "owner_label": body.get("label"),
+                        "owner_thread_id": tid,
+                        "is_agent_tab": False,
+                        "isolated": isolated,
+                        "browser_context_id": f"ctx-{tid}" if isolated and tid else None,
+                    }
+                    state["tabs"].append(new_tab)
+                    state["active_target_id"] = new_tab["id"]
+                    return route.fulfill(
+                        status=201,
+                        content_type="application/json",
+                        body=json.dumps(new_tab),
+                    )
                 if path == "/api/browser/takeover" and method == "POST":
                     body = json.loads(route.request.post_data or "{}")
                     state["takeover_calls"].append(body)
@@ -607,20 +678,29 @@ def run_smoke() -> None:
             page.wait_for_selector("aside.right-panel >> text=AppShell.tsx", timeout=5000)
             print("[PASS] 4. Files Ctrl+P Quick-Search filtered & opened AppShell.tsx")
 
-            # 5. Thread switching & per-thread Right Workbench isolation
+            # 5. Thread switching & per-thread Right Workbench isolation + lazy LiveBrowserPanel chunk
+            assert not any("LiveBrowserPanel" in c for c in loaded_js_chunks), (
+                f"LiveBrowserPanel chunk loaded eagerly before opening Browser tab: {loaded_js_chunks}"
+            )
             page.locator("aside.sidebar").get_by_text("Beta Browser QA").click()
             # Thread Beta hasn't opened its workbench yet, so RightPanel should not show Alpha's open Files panel
             page.wait_for_timeout(200)
             assert page.locator("aside.right-panel").count() == 0, "Alpha's open RightPanel leaked into Beta!"
-            # Open Beta's Workspace Panel -> Browser tab
+            # Open Beta's Workspace Panel -> Browser tab (triggers lazy LiveBrowserPanel chunk)
             page.locator('button[aria-label="Open Workspace Panel"]').first.click()
             page.wait_for_selector("aside.right-panel", timeout=5000)
             page.locator('aside.right-panel [role="tab"]', has_text="Browser").click()
             page.wait_for_selector(".lb-panel", timeout=5000)
+            live_browser_chunks = [c for c in loaded_js_chunks if "LiveBrowserPanel" in c]
+            assert live_browser_chunks, (
+                f"Expected lazy LiveBrowserPanel chunk to load on Browser tab open; loaded: {loaded_js_chunks}"
+            )
             # Switch back to Alpha -> must still have Files tab open with AppShell.tsx!
             page.locator("aside.sidebar").get_by_text("Alpha API Refactor").click()
             page.wait_for_selector("aside.right-panel >> text=AppShell.tsx", timeout=5000)
-            print("[PASS] 5. Thread switching preserves per-thread Right Workbench state cleanly")
+            print(
+                f"[PASS] 5. Thread switching preserves per-thread Right Workbench state & lazy-loaded {live_browser_chunks[0]}"
+            )
 
             # 6. Per-tab / per-thread Browser Concurrency Isolation
             page.locator("aside.sidebar").get_by_text("Beta Browser QA").click()
@@ -648,7 +728,38 @@ def run_smoke() -> None:
             assert state["handback_calls"][0].get("tab_id") == "tab-beta"
             print("[PASS] 6. Per-tab/per-thread browser handoff isolated cleanly (Beta locked, Alpha free, targeted handback)")
 
-            # 7. Split-View Pane Binding
+            # 7. Per-Thread Isolated Browser Session Toggle & Isolated Tab Creation
+            iso_btn = page.locator(".lb-isolation-toggle").first
+            iso_btn.wait_for(state="visible", timeout=5000)
+            assert iso_btn.get_attribute("data-isolated") == "false", (
+                f"Expected Beta isolation toggle to start Shared: {iso_btn.get_attribute('data-isolated')}"
+            )
+            iso_btn.click()
+            page.wait_for_selector('.lb-isolation-toggle.is-isolated[data-isolated="true"]', timeout=5000)
+            assert len(state["isolation_calls"]) == 1
+            assert state["isolation_calls"][0] == {"thread_id": "thread-beta", "isolated": True}
+            # Open a new tab while isolated -> must send isolated: true and show shield badge
+            page.locator(".lb-tab-new").first.click()
+            page.wait_for_selector(".lb-tab.is-isolated-tab .lb-tab-isolated-icon", timeout=5000)
+            assert len(state["new_tab_calls"]) >= 1
+            assert state["new_tab_calls"][-1].get("thread_id") == "thread-beta"
+            assert state["new_tab_calls"][-1].get("isolated") is True
+            # Switch to Alpha -> must remain Shared (no cross-thread isolation leakage)
+            page.locator("aside.sidebar").get_by_text("Alpha API Refactor").click()
+            page.wait_for_selector(".lb-isolation-toggle", timeout=5000)
+            assert page.locator(".lb-isolation-toggle").first.get_attribute("data-isolated") == "false", (
+                "Thread Beta's isolated session state leaked into Thread Alpha!"
+            )
+            # Switch back to Beta -> still Isolated, then toggle back to Shared
+            page.locator("aside.sidebar").get_by_text("Beta Browser QA").click()
+            page.wait_for_selector('.lb-isolation-toggle.is-isolated[data-isolated="true"]', timeout=5000)
+            page.locator(".lb-isolation-toggle").first.click()
+            page.wait_for_selector('.lb-isolation-toggle[data-isolated="false"]', timeout=5000)
+            assert len(state["isolation_calls"]) == 2
+            assert state["isolation_calls"][1] == {"thread_id": "thread-beta", "isolated": False}
+            print("[PASS] 7. Per-thread Isolated Browser Session toggle, isolated new-tab shield badge, and sibling non-leakage verified")
+
+            # 8. Split-View Pane Binding
             # Open Thread options overflow menu -> Split view
             page.locator('button[aria-label="Thread options"]').first.click()
             page.locator('[role="menu"] button', has_text="Split").first.click()
@@ -671,9 +782,9 @@ def run_smoke() -> None:
             page.locator('button[aria-label="Close secondary pane"]').first.click()
             page.wait_for_timeout(150)
             assert page.locator(".threads-stage.split-active").count() == 0
-            print("[PASS] 7. Split-view pane binding switches Right Workbench between Pane 1 & Pane 2 cleanly")
+            print("[PASS] 8. Split-view pane binding switches Right Workbench between Pane 1 & Pane 2 cleanly")
 
-            # 8. Lazy-loaded surface navigation
+            # 9. Lazy-loaded surface navigation
             for surface_label in ("Home", "Missions", "Workforce", "Activity"):
                 page.locator("aside.sidebar button", has_text=surface_label).first.click()
                 page.wait_for_timeout(250)
@@ -683,9 +794,9 @@ def run_smoke() -> None:
             page.wait_for_selector("aside.sidebar", timeout=5000)
             page.locator("aside.sidebar").get_by_text("Alpha API Refactor").click()
             page.wait_for_selector(".chat-pane-inner", timeout=5000)
-            print("[PASS] 8. All lazy-loaded surfaces mounted cleanly with zero chunk errors")
+            print("[PASS] 9. All lazy-loaded surfaces mounted cleanly with zero chunk errors")
 
-            # 9. Responsive breakpoints (Compact 1024x768 & Mobile 390x844)
+            # 10. Responsive breakpoints (Compact 1024x768 & Mobile 390x844)
             page.set_viewport_size({"width": 1024, "height": 768})
             page.wait_for_selector(".shell.is-compact", timeout=5000)
             page.set_viewport_size({"width": 390, "height": 844})
@@ -695,14 +806,14 @@ def run_smoke() -> None:
                 "document.documentElement.scrollWidth - window.innerWidth"
             )
             assert overflow <= 2, f"Mobile horizontal overflow detected: {overflow}px"
-            print(f"[PASS] 9. Responsive breakpoints verified (desktop/compact/mobile, overflow={overflow}px)")
+            print(f"[PASS] 10. Responsive breakpoints verified (desktop/compact/mobile, overflow={overflow}px)")
 
             browser.close()
 
         assert not console_errors, f"Console errors detected: {console_errors}"
         assert not page_errors, f"Uncaught page errors detected: {page_errors}"
         assert not failed_assets, f"Failed static assets/chunks: {failed_assets}"
-        print("\nALL 9 PLAYWRIGHT E2E SMOKE CHECKS PASSED (0 console errors, 0 page errors, 0 failed chunks)")
+        print("\nALL 10 PLAYWRIGHT E2E SMOKE CHECKS PASSED (0 console errors, 0 page errors, 0 failed chunks)")
 
     finally:
         try:
