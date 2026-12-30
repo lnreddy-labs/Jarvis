@@ -71,6 +71,9 @@ function installBrowserGlobals() {
 describe("right workbench power features", () => {
   let viteServer;
   let navigationMod;
+  let threadPanelMod;
+  let routeResolverMod;
+  let workbenchHelpersMod;
 
   before(async () => {
     installBrowserGlobals();
@@ -82,6 +85,9 @@ describe("right workbench power features", () => {
     });
 
     navigationMod = await viteServer.ssrLoadModule("/src/state/navigationStore.ts");
+    threadPanelMod = await viteServer.ssrLoadModule("/src/state/navigation/threadPanel.ts");
+    routeResolverMod = await viteServer.ssrLoadModule("/src/state/navigation/routeResolver.ts");
+    workbenchHelpersMod = await viteServer.ssrLoadModule("/src/components/workbench/helpers.ts");
   });
 
   after(async () => {
@@ -400,5 +406,252 @@ describe("right workbench power features", () => {
         hunks: 0,
       });
     });
+
+    it("handles null, undefined, header-only, and multi-hunk diff edge cases via workbench/helpers", () => {
+      const { computeDiffStats } = workbenchHelpersMod;
+
+      assert.deepEqual(computeDiffStats(null), { additions: 0, deletions: 0, hunks: 0 });
+      assert.deepEqual(computeDiffStats(undefined), { additions: 0, deletions: 0, hunks: 0 });
+      assert.deepEqual(
+        computeDiffStats(["diff --git a/x.ts b/x.ts", "--- a/x.ts", "+++ b/x.ts"].join("\n")),
+        { additions: 0, deletions: 0, hunks: 0 }
+      );
+      assert.deepEqual(
+        computeDiffStats(
+          [
+            "@@ -1,2 +1,3 @@",
+            "+++ b/should-ignore",
+            "--- a/should-ignore",
+            "++not-a-header",
+            "--also-not-a-header",
+            "+added",
+            "-removed",
+            "@@ -10,1 +11,1 @@",
+            "+second-hunk-add",
+          ].join("\n")
+        ),
+        { additions: 3, deletions: 2, hunks: 2 }
+      );
+    });
+  });
+
+  describe("navigation/threadPanel submodule", () => {
+    it("evicts least-recently-used thread panels when exceeding maxEntries and refreshes touched keys", () => {
+      const {
+        capThreadPanelMap,
+        upsertThreadPanelLRU,
+        createDefaultThreadRightPanelState,
+        MAX_STORED_THREAD_PANELS,
+      } = threadPanelMod;
+
+      let map = {};
+      for (let i = 1; i <= 5; i += 1) {
+        map = upsertThreadPanelLRU(
+          map,
+          `thread-${i}`,
+          { ...createDefaultThreadRightPanelState("files"), relDir: `dir-${i}` },
+          3
+        );
+      }
+      assert.deepEqual(Object.keys(map), ["thread-3", "thread-4", "thread-5"]);
+
+      // Re-touching thread-3 promotes it to MRU so thread-4 gets evicted next
+      map = upsertThreadPanelLRU(
+        map,
+        "thread-3",
+        { ...map["thread-3"], activeTab: "work" },
+        3
+      );
+      map = upsertThreadPanelLRU(
+        map,
+        "thread-6",
+        { ...createDefaultThreadRightPanelState("browser"), open: true },
+        3
+      );
+      assert.deepEqual(Object.keys(map), ["thread-5", "thread-3", "thread-6"]);
+      assert.equal(map["thread-3"].activeTab, "work");
+      assert.deepEqual(Object.keys(capThreadPanelMap(map, 0)), []);
+
+      // Verify store actions enforce MAX_STORED_THREAD_PANELS LRU cap end-to-end
+      for (let i = 1; i <= MAX_STORED_THREAD_PANELS + 5; i += 1) {
+        navigationMod.navigationActions.openThreadRightPanel(`lru-thread-${i}`, "files");
+      }
+      const storedKeys = Object.keys(navigationMod.navigationStore.getState().rightPanelByThread);
+      assert.equal(storedKeys.length, MAX_STORED_THREAD_PANELS);
+      assert.equal(storedKeys.includes("lru-thread-1"), false);
+      assert.equal(storedKeys.includes(`lru-thread-${MAX_STORED_THREAD_PANELS + 5}`), true);
+    });
+
+    it("normalizes persisted thread panel entries and clamps panel widths safely", () => {
+      const {
+        normalizeStoredThreadPanelEntry,
+        clampRightPanelWidth,
+        migrateDefaultThreadPanel,
+        DEFAULT_THREAD_PANEL_KEY,
+        createDefaultThreadRightPanelState,
+      } = threadPanelMod;
+
+      const normalized = normalizeStoredThreadPanelEntry({
+        open: true,
+        activeTab: "tasks",
+        maximized: true,
+        highlightLine: -5,
+        browserDrawerTab: "network",
+        browserTabScope: "all",
+      });
+      assert.equal(normalized.open, true);
+      assert.equal(normalized.activeTab, "work");
+      assert.equal(normalized.maximized, false);
+      assert.equal(normalized.highlightLine, null);
+      assert.equal(normalized.browserDrawerTab, "network");
+      assert.equal(normalized.browserTabScope, "all");
+
+      // Width clamping respects min bounds and leaves >=420px for chat canvas
+      assert.equal(
+        clampRightPanelWidth(100, { tab: "files", sidebarOpen: true, viewportWidth: 1440 }),
+        320
+      );
+      assert.equal(
+        clampRightPanelWidth(100, { tab: "browser", sidebarOpen: true, viewportWidth: 1440 }),
+        360
+      );
+      assert.equal(
+        clampRightPanelWidth(1200, { tab: "files", sidebarOpen: true, viewportWidth: 1440 }),
+        744
+      );
+      assert.equal(
+        clampRightPanelWidth(Number.NaN, { tab: "files", sidebarOpen: true, viewportWidth: 1440 }),
+        410
+      );
+
+      // Default panel key migrates once to first selected thread without overwriting existing
+      const seeded = {
+        [DEFAULT_THREAD_PANEL_KEY]: {
+          ...createDefaultThreadRightPanelState("browser"),
+          open: true,
+        },
+      };
+      const migrated = migrateDefaultThreadPanel(seeded, "thread-first");
+      assert.ok(migrated);
+      assert.equal(DEFAULT_THREAD_PANEL_KEY in migrated, false);
+      assert.equal(migrated["thread-first"].activeTab, "browser");
+      assert.equal(migrateDefaultThreadPanel(migrated, "thread-second"), null);
+    });
+  });
+
+  describe("navigation/routeResolver submodule", () => {
+    it("resolves canonical surfaces, colon sub-tabs, and legacy tab migrations", () => {
+      const { resolveTargetString, parseInitialDeepLink } = routeResolverMod;
+
+      assert.deepEqual(resolveTargetString("today"), { surface: "home", threadId: null });
+      assert.deepEqual(resolveTargetString("browser", { threadId: "t-9" }), {
+        surface: "chat",
+        threadId: "t-9",
+        openBrowser: true,
+      });
+      assert.deepEqual(resolveTargetString("missions:schedules"), {
+        surface: "schedule",
+        subTab: "automations",
+      });
+      assert.deepEqual(resolveTargetString("tasks"), {
+        surface: "schedule",
+        subTab: "tasks",
+      });
+      assert.deepEqual(resolveTargetString("swarm", { view: "subagents" }), {
+        surface: "activity",
+        subTab: "subagents",
+      });
+      assert.deepEqual(resolveTargetString("kb", { kbPath: "notes/plan.md" }), {
+        surface: "workforce",
+        subTab: "knowledge",
+        kbPath: "notes/plan.md",
+      });
+      assert.deepEqual(resolveTargetString("mcp"), {
+        surface: "settings",
+        subTab: "mcp",
+      });
+      assert.deepEqual(resolveTargetString("settings:unknown"), {
+        surface: "settings",
+        subTab: "general",
+      });
+      assert.deepEqual(resolveTargetString("nonexistent-target", { threadId: "t-1" }), {
+        surface: "chat",
+        threadId: "t-1",
+      });
+
+      const prevSearch = globalThis.window.location.search;
+      try {
+        globalThis.window.location.search = "?tab=browser&thread=t-deep";
+        assert.deepEqual(parseInitialDeepLink(), {
+          surface: "chat",
+          threadId: "t-deep",
+          openBrowser: true,
+        });
+        globalThis.window.location.search =
+          "?surface=workforce&sub=knowledge&path=docs/guide.md";
+        assert.deepEqual(parseInitialDeepLink(), {
+          surface: "workforce",
+          subTab: "knowledge",
+          agentId: null,
+          kbPath: "docs/guide.md",
+        });
+      } finally {
+        globalThis.window.location.search = prevSearch;
+      }
+    });
+  });
+
+  describe("workbench/helpers submodule", () => {
+    it("formats paths, sizes, breadcrumbs, language labels, and quick-search results", () => {
+      const {
+        getBasename,
+        formatBytes,
+        gitStatusTone,
+        getLanguageLabel,
+        isImageFilePath,
+        buildBreadcrumbs,
+        getParentRelDir,
+        filterQuickSearchItems,
+      } = workbenchHelpersMod;
+
+      assert.equal(getBasename("/home/user/Jarvis/"), "Jarvis");
+      assert.equal(getBasename(""), "Workspace");
+      assert.equal(formatBytes(512), "512 B");
+      assert.equal(formatBytes(2048), "2.0 KB");
+      assert.equal(formatBytes(3 * 1024 * 1024), "3.0 MB");
+      assert.equal(gitStatusTone("M"), "git-m");
+      assert.equal(gitStatusTone("U"), "git-a");
+      assert.equal(gitStatusTone("D"), "git-d");
+      assert.equal(gitStatusTone("R"), "git-r");
+      assert.equal(gitStatusTone("?"), "");
+      assert.equal(getLanguageLabel("src/main.rs"), "Rust");
+      assert.equal(getLanguageLabel("RightPanel.tsx"), "TSX");
+      assert.equal(isImageFilePath("assets/logo.png"), true);
+      assert.equal(isImageFilePath("src/app.ts"), false);
+      assert.deepEqual(buildBreadcrumbs("apps/jarvis-ui/src"), [
+        { label: "apps", path: "apps" },
+        { label: "jarvis-ui", path: "apps/jarvis-ui" },
+        { label: "src", path: "apps/jarvis-ui/src" },
+      ]);
+      assert.equal(getParentRelDir("apps/jarvis-ui/src/App.tsx"), "apps/jarvis-ui/src");
+      assert.equal(getParentRelDir("README.md"), "");
+
+      const entries = {
+        "src/app.ts": { rel_path: "src/app.ts", name: "app.ts", is_dir: false, git_status: "M" },
+        "src/app.test.ts": { rel_path: "src/app.test.ts", name: "app.test.ts", is_dir: false },
+        "src/app": { rel_path: "src/app", name: "app", is_dir: true },
+      };
+      const results = filterQuickSearchItems("app.ts:42", entries);
+      assert.equal(results[0].rel_path, "src/app.ts");
+      assert.equal(results[0].line, 42);
+
+      // Direct-open synthetic entry appended when valid workspace path is not in cache
+      const directResults = filterQuickSearchItems("crates/jarvisd/src/main.rs:15", entries);
+      assert.equal(directResults.length, 1);
+      assert.equal(directResults[0].directOpen, true);
+      assert.equal(directResults[0].rel_path, "crates/jarvisd/src/main.rs");
+      assert.equal(directResults[0].line, 15);
+    });
   });
 });
+
