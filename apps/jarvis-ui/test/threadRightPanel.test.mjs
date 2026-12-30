@@ -212,11 +212,15 @@ describe("thread-aware right panel & browser workbench", () => {
       handoffTabId: null,
       handoffs: [],
       tabControlOwners: {},
+      isolatedThreads: [],
       activeDomain: null,
       liveActionLabel: null,
       liveActionAgent: null,
       liveActionUpdatedAt: 0,
       byThread: {},
+      controlBusy: false,
+      popoutBusy: false,
+      isolationBusy: false,
       pendingChatScreenshot: null,
     });
   });
@@ -712,5 +716,233 @@ describe("thread-aware right panel & browser workbench", () => {
     assert.equal(pipOnA.isHandoff, true);
     assert.equal(pipOnA.caption, "Approve GitHub MFA");
   });
+
+  it("hydrates isolated_threads from BrowserStatus and scopes isThreadIsolated per thread", () => {
+    const { browserActions, browserStore, selectThreadBrowserView } = browserMod;
+    const { navigationStore } = navigationMod;
+
+    browserActions.setStatus({
+      running: true,
+      managed: true,
+      cdp_endpoint: "http://127.0.0.1:9333",
+      browser_binary: "/usr/bin/chromium",
+      profile_dir: "/tmp/profile",
+      viewport_width: 1280,
+      viewport_height: 840,
+      active_target_id: "tab-iso-a",
+      isolated_threads: ["thread-a"],
+      tabs: [
+        {
+          id: "tab-iso-a",
+          title: "Account A",
+          url: "https://mail.example.com",
+          owner_thread_id: "thread-a",
+          browser_context_id: "ctx-a-001",
+          isolated: true,
+        },
+        {
+          id: "tab-shared-b",
+          title: "Shared Docs",
+          url: "https://docs.example.com",
+          owner_thread_id: "thread-b",
+          isolated: false,
+        },
+      ],
+    });
+
+    assert.deepEqual(browserStore.getState().isolatedThreads, ["thread-a"]);
+
+    const viewA = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-a"
+    );
+    const viewB = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      "thread-b"
+    );
+    const viewNone = selectThreadBrowserView(
+      browserStore.getState(),
+      navigationStore.getState(),
+      null
+    );
+
+    assert.equal(viewA.isThreadIsolated, true);
+    assert.equal(viewA.threadTabs[0].isolated, true);
+    assert.equal(viewA.threadTabs[0].browser_context_id, "ctx-a-001");
+    assert.equal(viewB.isThreadIsolated, false);
+    assert.equal(viewNone.isThreadIsolated, false);
+
+    // Stopping Chromium preserves isolated_threads preferences reported by backend
+    browserActions.setStatus({
+      running: false,
+      managed: true,
+      cdp_endpoint: "http://127.0.0.1:9333",
+      browser_binary: "/usr/bin/chromium",
+      profile_dir: "/tmp/profile",
+      viewport_width: 1280,
+      viewport_height: 840,
+      active_target_id: null,
+      isolated_threads: ["thread-a"],
+      tabs: [],
+    });
+
+    assert.equal(
+      selectThreadBrowserView(browserStore.getState(), navigationStore.getState(), "thread-a")
+        .isThreadIsolated,
+      true
+    );
+    assert.equal(
+      selectThreadBrowserView(browserStore.getState(), navigationStore.getState(), "thread-b")
+        .isThreadIsolated,
+      false
+    );
+
+    // Pruning thread-a clears its isolated flag from store
+    browserActions.pruneThreadBrowser("thread-a");
+    assert.deepEqual(browserStore.getState().isolatedThreads, []);
+    assert.equal(
+      selectThreadBrowserView(browserStore.getState(), navigationStore.getState(), "thread-a")
+        .isThreadIsolated,
+      false
+    );
+  });
+
+  it("toggles per-thread isolation via POST /api/browser/isolation and rolls back cleanly on error", async () => {
+    const { browserActions, browserStore, handleBrowserBusEvent, selectThreadBrowserView } =
+      browserMod;
+    const { navigationStore } = navigationMod;
+    const clientMod = await viteServer.ssrLoadModule("/src/lib/client.ts");
+
+    const calls = [];
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (url, init = {}) => {
+        const parsedBody = init.body ? JSON.parse(String(init.body)) : null;
+        calls.push({ url: String(url), method: init.method ?? "GET", body: parsedBody });
+
+        if (String(url).endsWith("/api/browser/isolation")) {
+          if (parsedBody.thread_id === "thread-fail") {
+            return new Response(JSON.stringify({ error: "cdp unavailable" }), {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const nextThreads = parsedBody.isolated ? [parsedBody.thread_id] : [];
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              thread_id: parsedBody.thread_id,
+              isolated: parsedBody.isolated,
+              status: {
+                running: true,
+                managed: true,
+                cdp_endpoint: "http://127.0.0.1:9333",
+                browser_binary: "/usr/bin/chromium",
+                profile_dir: "/tmp/profile",
+                viewport_width: 1280,
+                viewport_height: 840,
+                active_target_id: "tab-a1",
+                isolated_threads: nextThreads,
+                tabs: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+
+        if (String(url).endsWith("/api/browser/tabs")) {
+          return new Response(
+            JSON.stringify({
+              id: "tab-new-iso",
+              title: "New Tab",
+              url: parsedBody.url || "about:blank",
+              owner_thread_id: parsedBody.thread_id,
+              isolated: Boolean(parsedBody.isolated),
+              browser_context_id: parsedBody.isolated ? "ctx-thread-a" : null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+
+      // Enable isolation for Thread A only
+      const statusOn = await browserActions.setThreadIsolation("thread-a", true);
+      assert.ok(statusOn);
+      assert.equal(calls[0].method, "POST");
+      assert.ok(calls[0].url.endsWith("/api/browser/isolation"));
+      assert.deepEqual(calls[0].body, { thread_id: "thread-a", isolated: true });
+
+      assert.equal(
+        selectThreadBrowserView(browserStore.getState(), navigationStore.getState(), "thread-a")
+          .isThreadIsolated,
+        true
+      );
+      assert.equal(
+        selectThreadBrowserView(browserStore.getState(), navigationStore.getState(), "thread-b")
+          .isThreadIsolated,
+        false
+      );
+      assert.equal(browserStore.getState().isolationBusy, false);
+
+      // newBrowserTab forwards `isolated` flag when provided
+      const createdTab = await clientMod.jarvisClient.newBrowserTab("https://app.example.com", {
+        thread_id: "thread-a",
+        label: "Billing Flow",
+        isolated: true,
+      });
+      assert.equal(createdTab.isolated, true);
+      assert.equal(createdTab.browser_context_id, "ctx-thread-a");
+      assert.deepEqual(calls[1].body, {
+        url: "https://app.example.com",
+        thread_id: "thread-a",
+        label: "Billing Flow",
+        isolated: true,
+      });
+
+      // Server failure rolls back optimistic isolation state cleanly
+      const failedRes = await browserActions.setThreadIsolation("thread-fail", true);
+      assert.equal(failedRes, null);
+      assert.deepEqual(browserStore.getState().isolatedThreads, ["thread-a"]);
+      assert.equal(browserStore.getState().isolationBusy, false);
+
+      // Bus event `browser.isolation_changed` updates state in real time
+      handleBrowserBusEvent({
+        id: "evt-iso-b",
+        topic: "browser.isolation_changed",
+        kind: "custom_topic",
+        thread_id: "thread-b",
+        created_at: new Date().toISOString(),
+        payload: {
+          thread_id: "thread-b",
+          isolated: true,
+        },
+      });
+      assert.equal(
+        selectThreadBrowserView(browserStore.getState(), navigationStore.getState(), "thread-b")
+          .isThreadIsolated,
+        true
+      );
+
+      // Disable isolation for Thread A leaves Thread B unaffected if backend returns updated list
+      const statusOff = await browserActions.setThreadIsolation("thread-a", false);
+      assert.ok(statusOff);
+      assert.deepEqual(calls[3].body, { thread_id: "thread-a", isolated: false });
+      assert.equal(
+        selectThreadBrowserView(browserStore.getState(), navigationStore.getState(), "thread-a")
+          .isThreadIsolated,
+        false
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });
+
 

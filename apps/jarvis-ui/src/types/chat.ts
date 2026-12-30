@@ -178,6 +178,8 @@ export interface BrowserTabInfo {
   is_agent_tab?: boolean;
   control_owner?: BrowserControlOwner;
   handoff_reason?: string | null;
+  browser_context_id?: string | null;
+  isolated?: boolean;
 }
 
 export interface BrowserStatus {
@@ -200,4 +202,5 @@ export interface BrowserStatus {
   tab_control_owners?: Record<string, BrowserControlOwner>;
   last_action?: BrowserActionSnapshot | null;
   headed?: boolean;
+  isolated_threads?: string[];
 }

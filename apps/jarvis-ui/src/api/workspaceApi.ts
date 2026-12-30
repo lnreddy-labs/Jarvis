@@ -69,15 +69,29 @@ export function createWorkspaceApi(http: ApiTransport) {
 
     newBrowserTab(
       url?: string,
-      opts?: { thread_id?: string; label?: string }
+      opts?: { thread_id?: string; label?: string; isolated?: boolean }
     ): Promise<BrowserTabInfo> {
+      const body: Record<string, unknown> = {
+        url,
+        thread_id: opts?.thread_id,
+        label: opts?.label,
+      };
+      if (opts?.isolated !== undefined) {
+        body.isolated = opts.isolated;
+      }
       return http.request("/api/browser/tabs", {
         method: "POST",
-        body: JSON.stringify({
-          url,
-          thread_id: opts?.thread_id,
-          label: opts?.label,
-        }),
+        body: JSON.stringify(body),
+      });
+    },
+
+    setBrowserThreadIsolation(
+      threadId: string,
+      isolated: boolean
+    ): Promise<{ ok: boolean; thread_id: string; isolated: boolean; status: BrowserStatus }> {
+      return http.request("/api/browser/isolation", {
+        method: "POST",
+        body: JSON.stringify({ thread_id: threadId, isolated }),
       });
     },
 
