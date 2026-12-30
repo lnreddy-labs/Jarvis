@@ -706,6 +706,7 @@ pub(crate) async fn tool_delete_thread(
         .delete_thread(thread_id)
         .await?
         .ok_or_else(|| anyhow!("thread `{thread_id}` not found"))?;
+    rt.browser.dispose_thread_context(&deleted.id).await;
     emit_ui_refresh(
         rt,
         ctx,
@@ -1087,42 +1088,81 @@ pub(crate) async fn tool_browser_open(
 ) -> Result<Value> {
     let raw_url = opt_str(args, "url").map(str::to_string);
     let show_stage = opt_bool(args, "show_stage").unwrap_or(true);
+    let requested_isolated = opt_bool(args, "isolated");
+    let effective_isolated =
+        requested_isolated.unwrap_or_else(|| rt.browser.is_thread_isolated(&ctx.thread_id));
     let normalized_url = match raw_url {
         Some(u) => Some(crate::browser::validate_browser_url(&normalize_browser_url(&u))?),
         None => None,
     };
 
     let initial_status = rt.browser.ensure_running().await?;
+    let tab_matches_isolation = |t: &crate::browser::BrowserTabInfo| -> bool {
+        if effective_isolated {
+            t.isolated && t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+        } else {
+            !t.isolated
+                && (t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                    || t.owner_thread_id.is_none())
+        }
+    };
     let mut tab_id = initial_status
         .active_target_id
         .as_deref()
         .and_then(|aid| initial_status.tabs.iter().find(|t| t.id == aid))
-        .filter(|t| {
-            t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
-                || t.owner_thread_id.is_none()
-        })
+        .filter(|t| tab_matches_isolation(t))
         .map(|t| t.id.clone())
         .or_else(|| {
             initial_status
                 .tabs
                 .iter()
-                .find(|t| t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str()))
+                .find(|t| {
+                    t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                        && t.isolated == effective_isolated
+                })
                 .map(|t| t.id.clone())
         });
 
     if let Some(ref target_url) = normalized_url {
         let target_trimmed = target_url.trim_end_matches('/');
         if let Some(existing) = initial_status.tabs.iter().find(|t| {
-            t.url.trim().trim_end_matches('/') == target_trimmed
-                && (t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
-                    || t.owner_thread_id.is_none())
+            t.url.trim().trim_end_matches('/') == target_trimmed && tab_matches_isolation(t)
         }) {
             let _ = rt.browser.activate_tab(&existing.id).await;
             tab_id = Some(existing.id.clone());
         } else {
-            let created = rt.browser.new_tab(Some(target_url)).await?;
+            let created = rt
+                .browser
+                .new_tab_with_options(
+                    Some(target_url),
+                    crate::browser::NewTabOptions {
+                        thread_id: Some(ctx.thread_id.clone()),
+                        agent_id: Some(ctx.agent_id.clone()),
+                        label: None,
+                        mission_id: ctx.mission_id.clone(),
+                        is_agent_tab: true,
+                        isolated: Some(effective_isolated),
+                    },
+                )
+                .await?;
             tab_id = Some(created.id);
         }
+    } else if tab_id.is_none() && effective_isolated {
+        let created = rt
+            .browser
+            .new_tab_with_options(
+                Some("about:blank"),
+                crate::browser::NewTabOptions {
+                    thread_id: Some(ctx.thread_id.clone()),
+                    agent_id: Some(ctx.agent_id.clone()),
+                    label: None,
+                    mission_id: ctx.mission_id.clone(),
+                    is_agent_tab: true,
+                    isolated: Some(true),
+                },
+            )
+            .await?;
+        tab_id = Some(created.id);
     }
 
     if let Some(ref tid) = tab_id {
@@ -1171,6 +1211,7 @@ pub(crate) async fn tool_browser_open(
             "tab_id": tab_id,
             "thread_id": ctx.thread_id,
             "show_stage": show_stage,
+            "isolated": effective_isolated,
             "status": status,
         }),
     ));
@@ -1180,6 +1221,7 @@ pub(crate) async fn tool_browser_open(
         "url": active_url,
         "tab_id": tab_id,
         "show_stage": show_stage,
+        "isolated": effective_isolated,
         "running": status.running,
         "summary": match active_url.as_deref() {
             Some(u) if !u.is_empty() && u != "about:blank" => {
@@ -1220,16 +1262,35 @@ pub(crate) async fn tool_browser_screenshot(
     // If a URL was provided, open or focus it first so we capture the right page cleanly.
     if let Some(ref target_url) = requested_url {
         let initial_status = rt.browser.ensure_running().await?;
+        let thread_isolated = rt.browser.is_thread_isolated(&ctx.thread_id);
         let target_trimmed = target_url.trim_end_matches('/');
         if let Some(existing) = initial_status.tabs.iter().find(|t| {
             t.url.trim().trim_end_matches('/') == target_trimmed
-                && (t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
-                    || t.owner_thread_id.is_none())
+                && if thread_isolated {
+                    t.isolated && t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                } else {
+                    !t.isolated
+                        && (t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                            || t.owner_thread_id.is_none())
+                }
         }) {
             let _ = rt.browser.activate_tab(&existing.id).await;
             tab_id = Some(existing.id.clone());
         } else {
-            let created = rt.browser.new_tab(Some(target_url)).await?;
+            let created = rt
+                .browser
+                .new_tab_with_options(
+                    Some(target_url),
+                    crate::browser::NewTabOptions {
+                        thread_id: Some(ctx.thread_id.clone()),
+                        agent_id: Some(ctx.agent_id.clone()),
+                        label: None,
+                        mission_id: ctx.mission_id.clone(),
+                        is_agent_tab: true,
+                        isolated: Some(thread_isolated),
+                    },
+                )
+                .await?;
             tab_id = Some(created.id);
         }
         if let Some(ref tid) = tab_id {
@@ -1506,6 +1567,16 @@ pub(crate) async fn tool_browser_request_handoff(
 
     // Ensure shared CDP Chromium is running and open/focus requested URL when supplied.
     let initial_status = rt.browser.ensure_running().await?;
+    let thread_isolated = rt.browser.is_thread_isolated(&ctx.thread_id);
+    let tab_matches_isolation = |t: &crate::browser::BrowserTabInfo| -> bool {
+        if thread_isolated {
+            t.isolated && t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+        } else {
+            !t.isolated
+                && (t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                    || t.owner_thread_id.is_none())
+        }
+    };
     let mut handoff_tab_id = requested_tab_id.or_else(|| {
         // Prefer an active or existing tab owned by this thread; only fall back to the
         // global active tab if it is unowned so we never hijack another thread's tab.
@@ -1513,29 +1584,42 @@ pub(crate) async fn tool_browser_request_handoff(
             .active_target_id
             .as_deref()
             .and_then(|aid| initial_status.tabs.iter().find(|t| t.id == aid))
-            .filter(|t| {
-                t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
-                    || t.owner_thread_id.is_none()
-            })
+            .filter(|t| tab_matches_isolation(t))
             .map(|t| t.id.clone());
         active_owned.or_else(|| {
             initial_status
                 .tabs
                 .iter()
-                .find(|t| t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str()))
+                .find(|t| {
+                    t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
+                        && t.isolated == thread_isolated
+                })
                 .map(|t| t.id.clone())
         })
     });
     if let Some(ref target_url) = requested_url {
-        if let Some(existing) = initial_status.tabs.iter().find(|t| {
-            t.url.trim() == target_url.trim()
-                && (t.owner_thread_id.as_deref() == Some(ctx.thread_id.as_str())
-                    || t.owner_thread_id.is_none())
-        }) {
+        if let Some(existing) = initial_status
+            .tabs
+            .iter()
+            .find(|t| t.url.trim() == target_url.trim() && tab_matches_isolation(t))
+        {
             let _ = rt.browser.activate_tab(&existing.id).await;
             handoff_tab_id = Some(existing.id.clone());
         } else {
-            let created = rt.browser.new_tab(Some(target_url)).await?;
+            let created = rt
+                .browser
+                .new_tab_with_options(
+                    Some(target_url),
+                    crate::browser::NewTabOptions {
+                        thread_id: Some(ctx.thread_id.clone()),
+                        agent_id: Some(ctx.agent_id.clone()),
+                        label: None,
+                        mission_id: ctx.mission_id.clone(),
+                        is_agent_tab: true,
+                        isolated: Some(thread_isolated),
+                    },
+                )
+                .await?;
             handoff_tab_id = Some(created.id);
         }
     }
