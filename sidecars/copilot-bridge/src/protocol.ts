@@ -63,6 +63,7 @@ export interface IncomingByokProvider {
     api_version?: string;
     apiVersion?: string;
   };
+  vision?: boolean;
 }
 
 export interface IncomingMcpServerConfig {

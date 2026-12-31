@@ -338,6 +338,7 @@ impl CopilotSdkHarness {
         let mut obj = json!({
             "type": provider_type,
             "baseUrl": base_url,
+            "vision": byok.vision,
         });
         if provider_type.eq_ignore_ascii_case("openai")
             || provider_type.eq_ignore_ascii_case("azure")
@@ -413,7 +414,8 @@ impl CopilotSdkHarness {
             .env_remove("JARVIS_COPILOT_BYOK_API_KEY_ENV")
             .env_remove("JARVIS_COPILOT_BYOK_API_KEY")
             .env_remove("JARVIS_COPILOT_BYOK_BEARER_TOKEN")
-            .env_remove("JARVIS_COPILOT_BYOK_AZURE_API_VERSION");
+            .env_remove("JARVIS_COPILOT_BYOK_AZURE_API_VERSION")
+            .env_remove("JARVIS_COPILOT_BYOK_VISION");
 
         let mut child = cmd.spawn().with_context(|| {
             format!(

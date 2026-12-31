@@ -119,6 +119,7 @@ impl JarvisConfig {
                         api_key_env: default_gemini_key_env(),
                         bearer_token_env: None,
                         azure_api_version: None,
+                        vision: true,
                     });
                 byok.base_url = trimmed;
             }
@@ -142,6 +143,14 @@ impl JarvisConfig {
             if let Ok(bearer_env) = std::env::var("JARVIS_COPILOT_BYOK_BEARER_TOKEN_ENV") {
                 if !bearer_env.trim().is_empty() {
                     byok.bearer_token_env = Some(bearer_env.trim().to_string());
+                }
+            }
+            if let Ok(vision_env) = std::env::var("JARVIS_COPILOT_BYOK_VISION") {
+                let norm = vision_env.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "0" | "false" | "no" | "off") {
+                    byok.vision = false;
+                } else if matches!(norm.as_str(), "1" | "true" | "yes" | "on") {
+                    byok.vision = true;
                 }
             }
         }
@@ -547,6 +556,10 @@ pub struct CopilotByokConfig {
     /// Optional Azure OpenAI API version (only applies when type = "azure")
     #[serde(default)]
     pub azure_api_version: Option<String>,
+    /// Whether the BYOK model supports vision/image inputs (defaults to true).
+    /// Passed to Copilot SDK v2 via `inference.capabilities.supports.vision`.
+    #[serde(default = "default_true")]
+    pub vision: bool,
 }
 
 fn default_copilot_byok_type() -> String {
@@ -1380,6 +1393,7 @@ mod tests {
             api_key_env: "GEMINI_API_KEY".to_string(),
             bearer_token_env: None,
             azure_api_version: None,
+            vision: true,
         });
         // Backward-compatible default: mode omitted with BYOK present -> byok
         assert_eq!(cfg.effective_mode(), "byok");

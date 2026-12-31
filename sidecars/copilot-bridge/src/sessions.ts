@@ -13,9 +13,11 @@ import type {
 } from "@microsoft/copilot-sdk";
 import { materializeAttachments } from "./attachments.js";
 import {
+  DEFAULT_BYOK_VISION_CAPABILITIES,
   getCurrentSharedClient,
   getSharedClient,
   resolveByokProvider,
+  resolveByokVision,
   stopSharedClient,
 } from "./clientPool.js";
 import { handleMockSessionSend } from "./mockMode.js";
@@ -291,6 +293,7 @@ export interface GetOrCreateManagedSessionOptions {
   permissionMode: SessionPermissionMode;
   agentMode: SessionAgentMode;
   byokProvider: NamedProviderConfig | undefined;
+  byokVision?: boolean;
 }
 
 export interface SessionSendDependencies {
@@ -326,15 +329,21 @@ async function getOrCreateManagedSessionUnlocked(
     permissionMode,
     agentMode,
     byokProvider,
+    byokVision,
   } = opts;
 
   const isByok = Boolean(byokProvider);
+  const effectiveByokVision = isByok ? byokVision !== false : false;
   const normalizedSystemInstruction = systemInstruction?.trim() || undefined;
   const systemInstructionHash = sha256(normalizedSystemInstruction ?? "");
   const mcpHash = sha256(stableStringify(mcpServers ?? {}));
   const toolsHash = sha256(stableStringify(customTools ?? []));
   const customAgentsHash = sha256(stableStringify(customAgents ?? []));
-  const providerHash = sha256(stableStringify(byokProvider ?? null));
+  const providerHash = sha256(
+    stableStringify(
+      byokProvider ? { provider: byokProvider, vision: effectiveByokVision } : null
+    )
+  );
   const additionalDirectoriesHash = sha256(
     stableStringify(additionalDirectories ?? [])
   );
@@ -462,6 +471,9 @@ async function getOrCreateManagedSessionUnlocked(
     baseConfig.inference = {
       providers: [byokProvider],
       defaultProvider: byokProvider.name,
+      capabilities: effectiveByokVision
+        ? DEFAULT_BYOK_VISION_CAPABILITIES
+        : { supports: { vision: false } },
     };
     baseConfig.github = {
       ...baseConfig.github,
@@ -653,6 +665,7 @@ export async function handleSessionSend(
   activeRequests.set(requestId, handle);
 
   const byokProvider = resolveByokProvider(params.provider);
+  const byokVision = resolveByokVision(params.provider);
   const model =
     params.model?.trim() ||
     process.env.JARVIS_COPILOT_MODEL?.trim() ||
@@ -736,6 +749,7 @@ export async function handleSessionSend(
         permissionMode,
         agentMode,
         byokProvider,
+        byokVision,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

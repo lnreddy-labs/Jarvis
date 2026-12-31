@@ -1131,6 +1131,7 @@ mod tests {
                 bearer_token_env: None,
                 wire_api: "completions".to_string(),
                 azure_api_version: None,
+                vision: true,
             });
         }
         let (u1, _) = registry

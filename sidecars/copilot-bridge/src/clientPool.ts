@@ -3,6 +3,7 @@ import type {
   ClientObservabilityOptions,
   CopilotClient,
   CopilotClientOptions,
+  ModelCapabilitiesOverride,
   NamedProviderConfig,
 } from "@microsoft/copilot-sdk";
 import {
@@ -24,6 +25,39 @@ import {
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_BYOK_PROVIDER_NAME = "jarvis-byok";
+
+export const DEFAULT_BYOK_VISION_CAPABILITIES: ModelCapabilitiesOverride = {
+  supports: {
+    vision: true,
+  },
+  limits: {
+    vision: {
+      supported_media_types: [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+      ],
+      max_prompt_images: 16,
+      max_prompt_image_size: 20 * 1024 * 1024,
+    },
+  },
+};
+
+export function resolveByokVision(
+  param?: IncomingByokProvider | null
+): boolean {
+  if (typeof param?.vision === "boolean") {
+    return param.vision;
+  }
+  const envVal = (process.env.JARVIS_COPILOT_BYOK_VISION ?? "")
+    .trim()
+    .toLowerCase();
+  if (envVal === "0" || envVal === "false" || envVal === "no" || envVal === "off") {
+    return false;
+  }
+  return true;
+}
 
 export function resolveByokProvider(
   param?: IncomingByokProvider | null

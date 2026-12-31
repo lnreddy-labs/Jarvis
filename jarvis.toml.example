@@ -284,6 +284,7 @@ type = "openai"
 wire_api = "completions"
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 api_key_env = "GEMINI_API_KEY"
+vision = true
 
 # --- Custom OpenAI-compatible provider profiles (uncomment to enable) ---
 # Any [providers.custom.<id>] entry automatically appears in the UI provider switcher.

@@ -790,6 +790,45 @@ describe("copilot-bridge sessions P0-6 / P0-8 / P0-9", () => {
         },
       ],
       defaultProvider: "jarvis-byok",
+      capabilities: {
+        supports: {
+          vision: true,
+        },
+        limits: {
+          vision: {
+            supported_media_types: [
+              "image/png",
+              "image/jpeg",
+              "image/webp",
+              "image/gif",
+            ],
+            max_prompt_images: 16,
+            max_prompt_image_size: 20 * 1024 * 1024,
+          },
+        },
+      },
+    });
+
+    // Disabling vision explicitly overrides supports.vision to false and invalidates cached session
+    await handleSessionSend(
+      "req-v2-2",
+      {
+        session_id: "sess-v2-byok",
+        model: "gemini-4-hydrogen",
+        prompt: "Text only turn",
+        working_directory: "/tmp/workspace",
+        provider: {
+          type: "openai",
+          base_url: "https://byok.example.test/v1",
+          api_key: "sk-v2",
+          vision: false,
+        },
+      },
+      deps
+    );
+    assert.equal(client.createConfigs.length, 2);
+    assert.deepEqual(client.createConfigs[1].inference?.capabilities, {
+      supports: { vision: false },
     });
   });
 

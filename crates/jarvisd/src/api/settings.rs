@@ -132,6 +132,7 @@ struct CopilotByokSettingsInfo {
     bearer_token_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     azure_api_version: Option<String>,
+    vision: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,6 +308,8 @@ struct CopilotByokPatch {
     bearer_token_env: Option<String>,
     #[serde(default)]
     azure_api_version: Option<String>,
+    #[serde(default)]
+    vision: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -527,6 +530,7 @@ fn build_settings_response(rt: &AgentRuntime) -> SettingsResponse {
                 bearer_token_env: b.bearer_token_env.clone(),
                 bearer_token_configured: bearer_configured,
                 azure_api_version: b.azure_api_version.clone(),
+                vision: b.vision,
             }
         }),
     };
@@ -913,6 +917,7 @@ pub(super) async fn update_settings(
                 api_key_env: "GEMINI_API_KEY".to_string(),
                 bearer_token_env: None,
                 azure_api_version: None,
+                vision: true,
             });
             if let Some(t) = byok_patch.provider_type {
                 let norm = t.trim().to_ascii_lowercase();
@@ -947,6 +952,9 @@ pub(super) async fn update_settings(
                 } else {
                     Some(trimmed)
                 };
+            }
+            if let Some(vision) = byok_patch.vision {
+                byok.vision = vision;
             }
         }
 
